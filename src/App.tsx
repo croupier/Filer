@@ -304,6 +304,23 @@ export default function App() {
     [startTask],
   );
 
+  const confirmTransfer = useCallback(
+    (entries: FileEntry[], destination: string, move: boolean, overwrite: boolean) => {
+      const label = move ? 'Переместить' : 'Скопировать';
+      setDialog({
+        kind: 'confirm',
+        danger: move || overwrite,
+        title: `${label}?`,
+        message: `${shortList(entries)} · ${formatCount(entries.length)} → ${destination}. ${
+          overwrite ? 'Совпадающие объекты будут заменены.' : 'Существующие объекты не будут перезаписаны.'
+        }`,
+        submitLabel: label,
+        onSubmit: () => runTransfer(entries, destination, move, overwrite),
+      });
+    },
+    [runTransfer],
+  );
+
   const transfer = useCallback(
     async (move: boolean) => {
       const label = move ? 'Переместить' : 'Скопировать';
@@ -341,7 +358,7 @@ export default function App() {
 
       const conflicts = preflight.conflicts;
       if (conflicts.length === 0) {
-        runTransfer(eligible, targetPath, move, false);
+        confirmTransfer(eligible, targetPath, move, false);
         return;
       }
 
@@ -359,19 +376,21 @@ export default function App() {
           {
             label: 'Перезаписать',
             danger: true,
-            onSubmit: () => runTransfer(eligible, targetPath, move, true),
+            closeOnAction: false,
+            onSubmit: () => confirmTransfer(eligible, targetPath, move, true),
           },
           {
             label: 'Пропустить',
+            closeOnAction: rest.length === 0,
             onSubmit: () =>
               rest.length > 0
-                ? runTransfer(rest, targetPath, move, false)
+                ? confirmTransfer(rest, targetPath, move, false)
                 : addLog(`${label}: все выбранные объекты уже в приёмнике`, 'warning'),
           },
         ],
       });
     },
-    [addLog, runTransfer, selectedEntries, singlePanel, targetPath],
+    [addLog, confirmTransfer, selectedEntries, singlePanel, targetPath],
   );
 
   const askDelete = useCallback(
@@ -414,6 +433,16 @@ export default function App() {
         `Переименовать ${entry.name} → ${name}`,
       );
     };
+    const confirmRename = (name: string, overwrite: boolean) => {
+      setDialog({
+        kind: 'confirm',
+        danger: overwrite,
+        title: 'Переименовать?',
+        message: `${entry.name} → ${name}. ${overwrite ? 'Существующий объект будет заменён.' : 'Новое имя должно быть свободно.'}`,
+        submitLabel: 'Переименовать',
+        onSubmit: () => runRename(name, overwrite),
+      });
+    };
     setDialog({
       kind: 'prompt',
       title: 'Переименовать',
@@ -440,8 +469,7 @@ export default function App() {
             return;
           }
           if (!preflight.exists) {
-            runRename(name, false);
-            setDialog(null);
+            confirmRename(name, false);
             return;
           }
           setDialog({
@@ -449,7 +477,12 @@ export default function App() {
             title: 'Имя уже занято',
             message: `${to} уже существует. Перезаписать этот объект?`,
             actions: [
-              { label: 'Перезаписать', danger: true, onSubmit: () => runRename(name, true) },
+              {
+                label: 'Перезаписать',
+                danger: true,
+                closeOnAction: false,
+                onSubmit: () => confirmRename(name, true),
+              },
             ],
           });
         } catch (error) {
@@ -483,11 +516,17 @@ export default function App() {
           try {
             const preflight = await prepareCreate(path, directory);
             if (!preflight.exists) {
-              void startTask(
-                directory ? { kind: 'mkdir', path } : { kind: 'touch', path, updateExisting: false },
-                `${directory ? 'Каталог' : 'Файл'} ${name}`,
-              );
-              setDialog(null);
+              setDialog({
+                kind: 'confirm',
+                title: directory ? 'Создать каталог?' : 'Создать файл?',
+                message: `${path} будет создан в активной панели.`,
+                submitLabel: 'Создать',
+                onSubmit: () =>
+                  void startTask(
+                    directory ? { kind: 'mkdir', path } : { kind: 'touch', path, updateExisting: false },
+                    `${directory ? 'Каталог' : 'Файл'} ${name}`,
+                  ),
+              });
               return;
             }
             if (directory) {

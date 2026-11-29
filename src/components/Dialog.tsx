@@ -26,7 +26,7 @@ export type DialogRequest =
       kind: 'choice';
       title: string;
       message: string;
-      actions: { label: string; danger?: boolean; onSubmit: () => void }[];
+      actions: { label: string; danger?: boolean; closeOnAction?: boolean; onSubmit: () => void }[];
     }
   | {
       /** Только чтение: сведения об объекте, ничего не меняем. */
@@ -43,7 +43,7 @@ export type DialogRequest =
       engine: string;
       plan: SyncPlan;
       checksum: boolean;
-      actions: { label: string; danger?: boolean; onSubmit: () => void }[];
+      actions: { label: string; danger?: boolean; closeOnAction?: boolean; onSubmit: () => void }[];
     };
 
 const ACTION_LABELS: Record<SyncPlan['entries'][number]['action'], { label: string; tone: string }> =
@@ -245,7 +245,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
                   type="button"
                   onClick={() => {
                     action.onSubmit();
-                    onClose();
+                    if (action.closeOnAction !== false) onClose();
                   }}
                   className={`rounded-md px-3 py-1 text-[11px] font-medium transition-colors ${
                     action.danger
