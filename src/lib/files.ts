@@ -51,6 +51,7 @@ function demoEntries(path: string): FileEntry[] {
     modified: now - age,
     readOnly: false,
     extension: null,
+    unavailable: false,
   });
   const file = (name: string, size: number, age: number): FileEntry => ({
     name,
@@ -60,6 +61,7 @@ function demoEntries(path: string): FileEntry[] {
     modified: now - age,
     readOnly: false,
     extension: name.includes('.') ? name.split('.').pop()?.toLowerCase() ?? null : null,
+    unavailable: false,
   });
 
   const normalized = path.toLowerCase();

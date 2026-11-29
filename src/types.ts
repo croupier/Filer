@@ -10,6 +10,7 @@ export interface FileEntry {
   modified: number | null;
   readOnly: boolean;
   extension: string | null;
+  unavailable: boolean;
 }
 
 export interface PanelSelection {

@@ -397,7 +397,7 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
                   key={entry.path}
                   role="option"
                   aria-selected={selected}
-                  title={entry.path}
+                  title={entry.unavailable ? `${entry.path} — метаданные недоступны` : entry.path}
                   onClick={(event) => selectEntry(event, entry)}
                   onDoubleClick={() => openEntry(entry)}
                   className={`grid h-[30px] cursor-default grid-cols-[minmax(0,1fr)_92px_138px] items-center px-3 text-[12px] transition-colors ${
@@ -406,7 +406,9 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
                     <FileGlyph entry={entry} />
-                    <span className={`truncate ${entry.name.startsWith('.') ? 'text-slate-500' : ''}`}>{entry.name}</span>
+                    <span className={`truncate ${entry.unavailable || entry.name.startsWith('.') ? 'text-slate-500' : ''}`}>
+                      {entry.name}
+                    </span>
                     {entry.readOnly && <LockKeyhole size={11} className="shrink-0 text-slate-600" />}
                   </div>
                   <span className="text-right tabular-nums text-slate-500">{entry.isDir ? '—' : formatBytes(entry.size)}</span>
@@ -464,6 +466,7 @@ function SortButton({ label, sortKey, sort, onSort, align = 'left' }: SortButton
 }
 
 function FileGlyph({ entry }: { entry: FileEntry }) {
+  if (entry.unavailable) return <AlertCircle size={16} className="shrink-0 text-red-400/70" />;
   if (entry.isDir) return <FolderClosed size={16} className="shrink-0 text-amber-300/90" fill="rgba(251,191,36,0.09)" />;
   const extension = entry.extension ?? '';
   if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(extension)) {
