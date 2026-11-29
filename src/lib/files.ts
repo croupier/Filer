@@ -1,0 +1,125 @@
+import { invoke } from '@tauri-apps/api/core';
+import type { FileEntry } from '../types';
+
+const isWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
+const demoHome = isWindows ? 'C:\\Users\\Demo' : '/home/demo';
+
+export function isTauri() {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export function joinPath(base: string, name: string) {
+  if (!base || base === '/') return `/${name}`;
+  if (/[\\/]$/.test(base)) return `${base}${name}`;
+  return `${base}${base.includes('\\') ? '\\' : '/'}${name}`;
+}
+
+export async function homeDirectory() {
+  if (isTauri()) return invoke<string>('home_directory');
+  await new Promise((resolve) => window.setTimeout(resolve, 80));
+  return demoHome;
+}
+
+export async function listDirectory(path: string): Promise<FileEntry[]> {
+  if (isTauri()) return invoke<FileEntry[]>('list_directory', { path });
+  await new Promise((resolve) => window.setTimeout(resolve, 120));
+  return demoEntries(path);
+}
+
+export async function parentDirectory(path: string) {
+  if (isTauri()) return invoke<string | null>('parent_directory', { path });
+  await new Promise((resolve) => window.setTimeout(resolve, 40));
+  return demoParent(path);
+}
+
+function demoParent(path: string) {
+  const normalized = path.replace(/[\\/]+$/, '');
+  if (!normalized || normalized === '/' || /^[A-Za-z]:$/.test(normalized)) return null;
+  const separator = Math.max(normalized.lastIndexOf('\\'), normalized.lastIndexOf('/'));
+  if (separator < 0) return null;
+  if (separator === 2 && /^[A-Za-z]:/.test(normalized)) return normalized.slice(0, 3);
+  return normalized.slice(0, separator) || '/';
+}
+
+function demoEntries(path: string): FileEntry[] {
+  const now = Date.now();
+  const folder = (name: string, age: number): FileEntry => ({
+    name,
+    path: joinPath(path, name),
+    isDir: true,
+    size: null,
+    modified: now - age,
+    readOnly: false,
+    extension: null,
+  });
+  const file = (name: string, size: number, age: number): FileEntry => ({
+    name,
+    path: joinPath(path, name),
+    isDir: false,
+    size,
+    modified: now - age,
+    readOnly: false,
+    extension: name.includes('.') ? name.split('.').pop()?.toLowerCase() ?? null : null,
+  });
+
+  const normalized = path.toLowerCase();
+  let entries: FileEntry[];
+
+  if (normalized.endsWith('документы')) {
+    entries = [
+      folder('Отчёты', 86_400_000),
+      folder('Договоры', 172_800_000),
+      file('План работы.docx', 48_320, 3_600_000),
+      file('Бюджет.xlsx', 182_400, 7_200_000),
+      file('Заметки.txt', 4_120, 86_400_000),
+    ];
+  } else if (normalized.endsWith('загрузки')) {
+    entries = [
+      folder('Установщики', 86_400_000),
+      folder('Архивы', 259_200_000),
+      file('filer-prototype.zip', 24_680_448, 1_800_000),
+      file('Руководство.pdf', 2_845_056, 7_200_000),
+      file('Образ.dmg', 986_120_192, 86_400_000),
+    ];
+  } else if (normalized.endsWith('проекты')) {
+    entries = [
+      folder('Filer', 600_000),
+      folder('landing', 3_600_000),
+      folder('scripts', 86_400_000),
+      file('README.md', 3_420, 1_200_000),
+      file('.gitignore', 284, 7_200_000),
+    ];
+  } else if (normalized.endsWith('filer')) {
+    entries = [
+      folder('src', 300_000),
+      folder('src-tauri', 420_000),
+      folder('node_modules', 60_000),
+      file('package.json', 824, 240_000),
+      file('vite.config.ts', 612, 360_000),
+      file('README.md', 2_840, 1_200_000),
+    ];
+  } else if (normalized.endsWith('изображения')) {
+    entries = [
+      folder('Скриншоты', 3_600_000),
+      folder('Фото', 86_400_000),
+      file('desktop.png', 1_284_096, 1_800_000),
+      file('interface.jpg', 842_560, 7_200_000),
+      file('icon.svg', 2_048, 86_400_000),
+    ];
+  } else {
+    entries = [
+      folder('Документы', 3_600_000),
+      folder('Загрузки', 7_200_000),
+      folder('Проекты', 1_800_000),
+      folder('Изображения', 86_400_000),
+      folder('Музыка', 172_800_000),
+      file('README.md', 3_420, 1_200_000),
+      file('Заметки.txt', 4_120, 86_400_000),
+      file('Архив.zip', 18_452_480, 259_200_000),
+      file('Скриншот.png', 1_284_096, 3_600_000),
+      file('Бюджет.xlsx', 182_400, 7_200_000),
+    ];
+  }
+
+  return entries.sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name, 'ru'));
+}

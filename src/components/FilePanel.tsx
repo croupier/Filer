@@ -1,0 +1,488 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+} from 'react';
+import {
+  AlertCircle,
+  ArrowUp,
+  ChevronDown,
+  ChevronUp,
+  File,
+  FileArchive,
+  FileCode2,
+  FileText,
+  Film,
+  Folder,
+  FolderClosed,
+  FolderOpen,
+  FolderUp,
+  HardDrive,
+  Image as ImageIcon,
+  LoaderCircle,
+  LockKeyhole,
+  Music2,
+  Plus,
+  RefreshCw,
+  Search,
+  X,
+} from 'lucide-react';
+import { homeDirectory, listDirectory, parentDirectory } from '../lib/files';
+import { baseName, formatBytes, formatCount, formatDateTime } from '../lib/format';
+import type { FileEntry, LogLevel, PanelSelection, PanelSide } from '../types';
+
+interface FilePanelProps {
+  side: PanelSide;
+  active: boolean;
+  onActivate: (side: PanelSide) => void;
+  onLog: (message: string, level?: LogLevel) => void;
+  onSelectionChange: (side: PanelSide, selection: PanelSelection) => void;
+}
+
+interface PanelTab {
+  id: string;
+  label: string;
+  path: string;
+}
+
+type SortKey = 'name' | 'size' | 'modified';
+type SortDirection = 'asc' | 'desc';
+
+function createId() {
+  return typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `tab-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function tabLabel(path: string) {
+  return baseName(path) || 'Корень';
+}
+
+export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }: FilePanelProps) {
+  const [tabs, setTabs] = useState<PanelTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState('');
+  const [currentPath, setCurrentPath] = useState('');
+  const [parentPath, setParentPath] = useState<string | null>(null);
+  const [pathDraft, setPathDraft] = useState('');
+  const [entries, setEntries] = useState<FileEntry[]>([]);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const [query, setQuery] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [sort, setSort] = useState<{ key: SortKey; direction: SortDirection }>({ key: 'name', direction: 'asc' });
+  const activeTabIdRef = useRef('');
+  const homeRef = useRef('');
+  const listRef = useRef<HTMLDivElement>(null);
+  const tabStripRef = useRef<HTMLDivElement>(null);
+  const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
+
+  const loadDirectory = useCallback(
+    async (path: string, tabId?: string) => {
+      const targetTabId = tabId ?? activeTabIdRef.current;
+      setLoading(true);
+      setError(null);
+      setParentPath(null);
+      try {
+        const nextEntries = await listDirectory(path);
+        const parent = await parentDirectory(path).catch(() => null);
+        setEntries(nextEntries);
+        setParentPath(parent);
+        setCurrentPath(path);
+        setPathDraft(path);
+        setSelectedPaths(new Set());
+        setQuery('');
+        setTabs((current) =>
+          current.map((tab) =>
+            tab.id === targetTabId
+              ? {
+                  ...tab,
+                  path,
+                  label: path === homeRef.current ? 'Домашняя' : tabLabel(path),
+                }
+              : tab,
+          ),
+        );
+      } catch (reason) {
+        const message = reason instanceof Error ? reason.message : String(reason);
+        setError(message);
+        onLog(`${panelName}: ${message}`, 'error');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [onLog, panelName],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const initialize = async () => {
+      try {
+        const home = await homeDirectory();
+        if (cancelled) return;
+        homeRef.current = home;
+        const parent = await parentDirectory(home);
+        if (cancelled) return;
+        const firstId = createId();
+        const initialTabs: PanelTab[] = [{ id: firstId, label: 'Домашняя', path: home }];
+        if (parent) initialTabs.push({ id: createId(), label: tabLabel(parent), path: parent });
+        activeTabIdRef.current = firstId;
+        setActiveTabId(firstId);
+        setTabs(initialTabs);
+        await loadDirectory(home, firstId);
+      } catch (reason) {
+        if (cancelled) return;
+        const message = reason instanceof Error ? reason.message : String(reason);
+        setError(message);
+        setLoading(false);
+        onLog(`${panelName}: ${message}`, 'error');
+      }
+    };
+    void initialize();
+    return () => {
+      cancelled = true;
+    };
+  }, [loadDirectory, onLog, panelName]);
+
+  useEffect(() => {
+    setPathDraft(currentPath);
+  }, [currentPath]);
+
+  useEffect(() => {
+    const activeTab = tabStripRef.current?.querySelector<HTMLElement>('[data-active="true"]');
+    activeTab?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [activeTabId]);
+
+  useEffect(() => {
+    onSelectionChange(side, {
+      path: currentPath,
+      entries: entries.filter((entry) => selectedPaths.has(entry.path)),
+    });
+  }, [currentPath, entries, onSelectionChange, selectedPaths, side]);
+
+  const visibleEntries = useMemo(() => {
+    const normalizedQuery = query.trim().toLocaleLowerCase('ru');
+    const filtered = normalizedQuery
+      ? entries.filter((entry) => entry.name.toLocaleLowerCase('ru').includes(normalizedQuery))
+      : entries;
+    return [...filtered].sort((a, b) => {
+      if (a.isDir !== b.isDir) return Number(b.isDir) - Number(a.isDir);
+      let comparison = 0;
+      if (sort.key === 'name') comparison = a.name.localeCompare(b.name, 'ru', { numeric: true });
+      if (sort.key === 'size') comparison = (a.size ?? 0) - (b.size ?? 0);
+      if (sort.key === 'modified') comparison = (a.modified ?? 0) - (b.modified ?? 0);
+      return sort.direction === 'asc' ? comparison : -comparison;
+    });
+  }, [entries, query, sort]);
+
+  const selectedEntries = entries.filter((entry) => selectedPaths.has(entry.path));
+  const selectedSize = selectedEntries.reduce((total, entry) => total + (entry.size ?? 0), 0);
+
+  const activateTab = (tab: PanelTab) => {
+    activeTabIdRef.current = tab.id;
+    setActiveTabId(tab.id);
+    void loadDirectory(tab.path, tab.id);
+  };
+
+  const addTab = () => {
+    if (!currentPath) return;
+    const tab: PanelTab = { id: createId(), label: `Копия ${tabs.length + 1}`, path: currentPath };
+    setTabs((current) => [...current, tab]);
+    activeTabIdRef.current = tab.id;
+    setActiveTabId(tab.id);
+    void loadDirectory(tab.path, tab.id);
+    onLog(`${panelName}: открыта новая вкладка`);
+  };
+
+  const closeTab = (tabId: string) => {
+    if (tabs.length === 1) return;
+    const index = tabs.findIndex((tab) => tab.id === tabId);
+    const nextTabs = tabs.filter((tab) => tab.id !== tabId);
+    setTabs(nextTabs);
+    if (activeTabId === tabId) {
+      const nextTab = nextTabs[Math.min(index, nextTabs.length - 1)];
+      activeTabIdRef.current = nextTab.id;
+      setActiveTabId(nextTab.id);
+      void loadDirectory(nextTab.path, nextTab.id);
+    }
+  };
+
+  const goUp = async () => {
+    if (!currentPath) return;
+    const parent = await parentDirectory(currentPath);
+    if (parent) await loadDirectory(parent);
+    else onLog(`${panelName}: уже открыт корневой каталог`);
+  };
+
+  const openEntry = (entry: FileEntry) => {
+    if (entry.isDir) void loadDirectory(entry.path);
+    else onLog(`${panelName}: выбран файл «${entry.name}»`);
+  };
+
+  const selectEntry = (event: MouseEvent, entry: FileEntry) => {
+    listRef.current?.focus();
+    onActivate(side);
+    setSelectedPaths((current) => {
+      const next = new Set(current);
+      if (event.ctrlKey || event.metaKey) {
+        if (next.has(entry.path)) next.delete(entry.path);
+        else next.add(entry.path);
+      } else {
+        next.clear();
+        next.add(entry.path);
+      }
+      return next;
+    });
+  };
+
+  const changeSort = (key: SortKey) => {
+    setSort((current) => ({
+      key,
+      direction: current.key === key && current.direction === 'asc' ? 'desc' : 'asc',
+    }));
+  };
+
+  const onListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+      event.preventDefault();
+      setSelectedPaths(new Set(visibleEntries.map((entry) => entry.path)));
+      return;
+    }
+    if (event.key === 'Backspace') {
+      event.preventDefault();
+      void goUp();
+      return;
+    }
+    if (event.key === 'Enter' && selectedEntries[0]) {
+      event.preventDefault();
+      openEntry(selectedEntries[0]);
+    }
+  };
+
+  return (
+    <section
+      data-file-panel={side}
+      onMouseDown={() => onActivate(side)}
+      onFocusCapture={() => onActivate(side)}
+      className={`flex min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border bg-[#121720] transition-colors ${
+        active ? 'border-blue-400/45 shadow-[0_0_0_1px_rgba(96,165,250,0.08)]' : 'border-white/9'
+      }`}
+      aria-label={panelName}
+    >
+      <div className="flex h-9 shrink-0 items-end gap-1 border-b border-white/7 bg-[#0f131b] px-1.5">
+        <div ref={tabStripRef} className="tab-scroll flex min-w-0 flex-1 items-end gap-1 overflow-x-auto pt-1">
+          {tabs.map((tab) => (
+            <div
+              key={tab.id}
+              data-active={tab.id === activeTabId}
+              className={`group flex h-8 w-40 shrink-0 items-center rounded-t-md border-x border-t px-2.5 text-[12px] transition-colors ${
+                tab.id === activeTabId
+                  ? 'border-white/10 bg-[#171d27] text-slate-100'
+                  : 'border-transparent bg-transparent text-slate-500 hover:bg-white/4 hover:text-slate-300'
+              }`}
+            >
+              <button type="button" onClick={() => activateTab(tab)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+                <Folder size={14} className={`shrink-0 ${tab.id === activeTabId ? 'text-amber-300' : 'text-slate-500'}`} />
+                <span className="truncate">{tab.label}</span>
+              </button>
+              {tabs.length > 1 && (
+                <button
+                  type="button"
+                  aria-label={`Закрыть вкладку ${tab.label}`}
+                  onClick={() => closeTab(tab.id)}
+                  className="ml-1 shrink-0 rounded p-0.5 text-slate-600 opacity-0 transition-opacity hover:bg-white/8 hover:text-slate-200 group-hover:opacity-100"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+        <button
+          type="button"
+          title="Новая вкладка"
+          aria-label="Новая вкладка"
+          onClick={addTab}
+          className="mb-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-500 hover:bg-white/6 hover:text-slate-200"
+        >
+          <Plus size={15} />
+        </button>
+      </div>
+
+      <div className="flex h-10 shrink-0 items-center gap-1.5 border-b border-white/7 px-2">
+        <button type="button" title="Наверх" aria-label="Наверх" onClick={() => void goUp()} className="panel-icon-button">
+          <ArrowUp size={15} />
+        </button>
+        <button type="button" title="Обновить" aria-label="Обновить" onClick={() => void loadDirectory(currentPath)} className="panel-icon-button">
+          <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+        </button>
+        <div className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md border border-white/8 bg-[#0d1118] px-2 focus-within:border-blue-400/45">
+          <HardDrive size={14} className="shrink-0 text-slate-500" />
+          <input
+            value={pathDraft}
+            onChange={(event) => setPathDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && pathDraft.trim()) void loadDirectory(pathDraft.trim());
+            }}
+            spellCheck={false}
+            aria-label="Путь"
+            className="min-w-0 flex-1 bg-transparent text-[12px] text-slate-300 outline-none placeholder:text-slate-600"
+          />
+        </div>
+        <div className="flex h-7 w-40 items-center gap-1.5 rounded-md border border-white/8 bg-[#0d1118] px-2 focus-within:border-blue-400/45 max-[1180px]:w-32">
+          <Search size={13} className="shrink-0 text-slate-500" />
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Поиск"
+            aria-label="Поиск в панели"
+            className="min-w-0 flex-1 bg-transparent text-[12px] text-slate-300 outline-none placeholder:text-slate-600"
+          />
+          {query && (
+            <button type="button" aria-label="Очистить поиск" onClick={() => setQuery('')} className="text-slate-600 hover:text-slate-200">
+              <X size={12} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="grid h-8 shrink-0 grid-cols-[minmax(0,1fr)_92px_138px] items-center border-b border-white/7 bg-[#151a23] px-3 text-[10px] font-medium uppercase tracking-[0.08em] text-slate-500">
+        <SortButton label="Имя" sortKey="name" sort={sort} onSort={changeSort} />
+        <SortButton label="Размер" sortKey="size" sort={sort} onSort={changeSort} align="right" />
+        <SortButton label="Изменён" sortKey="modified" sort={sort} onSort={changeSort} align="right" />
+      </div>
+
+      <div
+        ref={listRef}
+        data-panel-focus
+        tabIndex={0}
+        onKeyDown={onListKeyDown}
+        className="relative min-h-0 flex-1 overflow-auto bg-[#11161e] outline-none"
+      >
+        {error && (
+          <div className="sticky top-0 z-10 flex items-start gap-2 border-b border-red-400/15 bg-red-500/10 px-3 py-2 text-[12px] text-red-200">
+            <AlertCircle size={15} className="mt-0.5 shrink-0" />
+            <span className="break-words">{error}</span>
+          </div>
+        )}
+        {visibleEntries.length === 0 && !loading && !error && !parentPath ? (
+          <div className="flex h-full min-h-36 flex-col items-center justify-center gap-3 text-slate-600">
+            <FolderOpen size={34} strokeWidth={1.3} />
+            <span className="text-[13px]">{query ? 'Ничего не найдено' : 'Папка пуста'}</span>
+          </div>
+        ) : (
+          <div className="py-1">
+            {parentPath && (
+              <button
+                type="button"
+                title="На уровень вверх"
+                onClick={() => void loadDirectory(parentPath)}
+                className="grid h-[30px] w-full grid-cols-[minmax(0,1fr)_92px_138px] items-center px-3 text-left text-[12px] text-slate-400 transition-colors hover:bg-white/4 hover:text-white"
+              >
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <FolderUp size={16} className="shrink-0 text-sky-300/80" />
+                  <span>...</span>
+                </span>
+                <span className="text-right tabular-nums text-slate-600">—</span>
+                <span className="text-right tabular-nums text-slate-600">—</span>
+              </button>
+            )}
+            {visibleEntries.map((entry) => {
+              const selected = selectedPaths.has(entry.path);
+              return (
+                <div
+                  key={entry.path}
+                  role="option"
+                  aria-selected={selected}
+                  title={entry.path}
+                  onClick={(event) => selectEntry(event, entry)}
+                  onDoubleClick={() => openEntry(entry)}
+                  className={`grid h-[30px] cursor-default grid-cols-[minmax(0,1fr)_92px_138px] items-center px-3 text-[12px] transition-colors ${
+                    selected ? 'bg-blue-500/22 text-blue-50' : 'text-slate-300 hover:bg-white/4'
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <FileGlyph entry={entry} />
+                    <span className={`truncate ${entry.name.startsWith('.') ? 'text-slate-500' : ''}`}>{entry.name}</span>
+                    {entry.readOnly && <LockKeyhole size={11} className="shrink-0 text-slate-600" />}
+                  </div>
+                  <span className="text-right tabular-nums text-slate-500">{entry.isDir ? '—' : formatBytes(entry.size)}</span>
+                  <span className="text-right tabular-nums text-slate-500">{formatDateTime(entry.modified)}</span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {loading && (
+          <div className="pointer-events-none absolute right-3 top-2 flex items-center gap-2 rounded-full border border-white/8 bg-[#171d27]/95 px-2.5 py-1 text-[11px] text-slate-400 shadow-lg">
+            <LoaderCircle size={12} className="animate-spin text-blue-400" />
+            Загрузка
+          </div>
+        )}
+      </div>
+
+      <div className="flex h-7 shrink-0 items-center justify-between border-t border-white/7 bg-[#151a23] px-3 text-[10px] text-slate-500">
+        <span className="truncate">
+          {selectedEntries.length > 0 ? `Выделено: ${formatCount(selectedEntries.length)} · ${formatBytes(selectedSize)}` : 'Выделено: ничего'}
+        </span>
+        <span className="ml-3 shrink-0 tabular-nums">{selectedEntries.length} / {entries.length}</span>
+      </div>
+      <div className="flex h-7 shrink-0 items-center justify-between gap-3 border-t border-white/7 bg-[#0f131b] px-3 text-[10px] text-slate-500">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <HardDrive size={11} className="shrink-0 text-emerald-400/80" />
+          <span className="truncate">{currentPath || 'Загрузка…'}</span>
+        </span>
+        <span className="shrink-0">Локально · UTF-8</span>
+      </div>
+    </section>
+  );
+}
+
+interface SortButtonProps {
+  label: string;
+  sortKey: SortKey;
+  sort: { key: SortKey; direction: SortDirection };
+  onSort: (key: SortKey) => void;
+  align?: 'left' | 'right';
+}
+
+function SortButton({ label, sortKey, sort, onSort, align = 'left' }: SortButtonProps) {
+  const active = sort.key === sortKey;
+  return (
+    <button
+      type="button"
+      onClick={() => onSort(sortKey)}
+      className={`flex h-full items-center gap-1 hover:text-slate-200 ${align === 'right' ? 'justify-end' : 'justify-start'}`}
+    >
+      {label}
+      {active && (sort.direction === 'asc' ? <ChevronUp size={11} /> : <ChevronDown size={11} />)}
+    </button>
+  );
+}
+
+function FileGlyph({ entry }: { entry: FileEntry }) {
+  if (entry.isDir) return <FolderClosed size={16} className="shrink-0 text-amber-300/90" fill="rgba(251,191,36,0.09)" />;
+  const extension = entry.extension ?? '';
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(extension)) {
+    return <ImageIcon size={16} className="shrink-0 text-violet-300" />;
+  }
+  if (['zip', 'rar', '7z', 'tar', 'gz'].includes(extension)) {
+    return <FileArchive size={16} className="shrink-0 text-orange-300" />;
+  }
+  if (['ts', 'tsx', 'js', 'jsx', 'rs', 'py', 'json', 'html', 'css', 'toml'].includes(extension)) {
+    return <FileCode2 size={16} className="shrink-0 text-sky-300" />;
+  }
+  if (['md', 'txt', 'pdf', 'doc', 'docx', 'xls', 'xlsx'].includes(extension)) {
+    return <FileText size={16} className="shrink-0 text-blue-300" />;
+  }
+  if (['mp3', 'wav', 'flac', 'm4a'].includes(extension)) {
+    return <Music2 size={16} className="shrink-0 text-pink-300" />;
+  }
+  if (['mp4', 'mkv', 'avi', 'mov'].includes(extension)) {
+    return <Film size={16} className="shrink-0 text-fuchsia-300" />;
+  }
+  return <File size={16} className="shrink-0 text-slate-400" />;
+}

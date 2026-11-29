@@ -1,0 +1,46 @@
+export function baseName(path: string) {
+  const normalized = path.replace(/[\\/]+$/, '');
+  if (!normalized) return 'Корень';
+  if (/^[A-Za-z]:$/.test(normalized)) return normalized;
+  const separator = Math.max(normalized.lastIndexOf('\\'), normalized.lastIndexOf('/'));
+  return separator >= 0 ? normalized.slice(separator + 1) || 'Корень' : normalized;
+}
+
+function groupThousands(value: string) {
+  return value.replace(/\B(?=(\d{3})+(?!\d))/g, '\u202f');
+}
+
+export function formatBytes(bytes: number | null) {
+  if (bytes === null) return '—';
+  if (bytes < 1024) return `${groupThousands(String(bytes))} Б`;
+  const units = ['КБ', 'МБ', 'ГБ', 'ТБ'];
+  let value = bytes / 1024;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  const formatted = value >= 100 ? value.toFixed(0) : value >= 10 ? value.toFixed(1) : value.toFixed(2);
+  const [integer, fraction] = formatted.split('.');
+  return `${groupThousands(integer)}${fraction ? `.${fraction}` : ''} ${units[unitIndex]}`;
+}
+
+export function formatDateTime(timestamp: number | null) {
+  if (!timestamp) return '—';
+  const date = new Date(timestamp);
+  const day = String(date.getDate()).padStart(2, '0');
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const year = date.getFullYear();
+  const hours = String(date.getHours()).padStart(2, '0');
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  return `${day}.${month}.${year} ${hours}:${minutes}`;
+}
+
+export function formatCount(count: number) {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  let word = 'объектов';
+  if (mod10 === 1 && mod100 !== 11) word = 'объект';
+  else if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) word = 'объекта';
+  return `${groupThousands(String(count))} ${word}`;
+}
