@@ -465,6 +465,37 @@ fn summarize(
     plan
 }
 
+/// Зеркало не должно захватывать источник или его родителя: rsync --delete и
+/// Robocopy /MIR тогда могут удалить сам источник.
+pub(crate) fn sync_paths_overlap(source: &Endpoint, destination: &Endpoint) -> bool {
+    match (source, destination) {
+        (Endpoint::Local(from), Endpoint::Local(to)) => {
+            let (Ok(from), Ok(to)) = (fs::canonicalize(from), fs::canonicalize(to)) else {
+                return false;
+            };
+            from == to || from.starts_with(&to) || to.starts_with(&from)
+        }
+        (
+            Endpoint::Remote { host: from_host, path: from },
+            Endpoint::Remote { host: to_host, path: to },
+        ) if from_host == to_host => {
+            let from = normalized_sync_path(from);
+            let to = normalized_sync_path(to);
+            from == "/"
+                || to == "/"
+                || from == to
+                || from.starts_with(&format!("{to}/"))
+                || to.starts_with(&format!("{from}/"))
+        }
+        _ => false,
+    }
+}
+
+fn normalized_sync_path(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
+    if path.is_empty() { "/" } else { path }
+}
+
 /// Полный план: dry-run rsync либо обход деревьев.
 pub fn build_plan(
     source: &str,
@@ -474,6 +505,9 @@ pub fn build_plan(
 ) -> Result<Plan, String> {
     let from = Endpoint::parse(source);
     let to = Endpoint::parse(destination);
+    if sync_paths_overlap(&from, &to) {
+        return Err("источник и приёмник не должны совпадать или быть вложенными друг в друга".into());
+    }
     let caps = probe_capabilities(&to);
     let engine = choose_engine(&from, &to, &caps);
     if checksum && engine != Engine::Rsync {
@@ -750,6 +784,9 @@ pub fn apply_commands(
 ) -> Vec<ExternalCommand> {
     let from = Endpoint::parse(source);
     let to = Endpoint::parse(destination);
+    if sync_paths_overlap(&from, &to) {
+        return Vec::new();
+    }
     match engine {
         Engine::Rsync => {
             let mut args: Vec<String> = vec!["-a".to_string()];
@@ -1267,6 +1304,44 @@ mod tests {
                 .all(|command| !command.args.iter().any(|arg| arg.contains(" | "))),
             "конвейер через оболочку собирать нельзя: {local_pipe:?}"
         );
+    }
+
+    #[test]
+    fn sync_rejects_equal_and_nested_paths() {
+        let root = crate::test_sandbox("sync-overlap");
+        let _ = fs::remove_dir_all(&root);
+        let source = root.join("src");
+        let nested = source.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let error = build_plan(
+            &source.to_string_lossy(),
+            &nested.to_string_lossy(),
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("вложенными"));
+        assert!(apply_commands(
+            &source.to_string_lossy(),
+            &nested.to_string_lossy(),
+            true,
+            Engine::Rsync,
+            false,
+        )
+        .is_empty());
+        assert!(sync_paths_overlap(
+            &Endpoint::parse("host:/srv/src"),
+            &Endpoint::parse("host:/srv/src/out"),
+        ));
+        assert!(sync_paths_overlap(
+            &Endpoint::parse("host:/srv/src/out"),
+            &Endpoint::parse("host:/srv/src"),
+        ));
+        assert!(!sync_paths_overlap(
+            &Endpoint::parse("host:/srv/src"),
+            &Endpoint::parse("other:/srv/src/out"),
+        ));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
