@@ -246,6 +246,18 @@ pub fn parse_rsync_plan(output: &str) -> (Vec<PlanEntry>, Vec<String>) {
             }
             continue;
         }
+        // openrsync (macOS) печатает удаления без нашего --out-format: одна строка
+        // «*deleting путь». Для rsync это обычный itemize-код с теми же полями.
+        if let Some(path) = line.strip_prefix("*deleting ") {
+            let path = path.trim();
+            entries.push(PlanEntry {
+                action: Action::Delete,
+                path: path.to_string(),
+                is_dir: path.ends_with('/'),
+                size: None,
+            });
+            continue;
+        }
         let Some((itemize, rest)) = line.split_once('|') else {
             warnings.push(line.to_string());
             continue;
@@ -778,6 +790,22 @@ mod tests {
             choose_engine(&local, &remote, &caps(true, false, false)),
             Engine::TarPipe
         );
+    }
+
+    /// openrsync на macOS пишет удаления без `--out-format`: одна строка с
+    /// префиксом. Молча относить её к предупреждениям нельзя — план выглядел бы
+    /// пустым при трёх готовящихся удалениях.
+    #[test]
+    fn deleting_lines_without_the_format_still_count() {
+        let (entries, warnings) =
+            parse_rsync_plan("*deleting sub/c.txt\n*deleting sub/\n<f+++++++++ a.txt|4|a.txt\n");
+        assert_eq!(
+            entries.iter().map(|entry| entry.action).collect::<Vec<_>>(),
+            vec![Action::Delete, Action::Delete, Action::Add]
+        );
+        assert_eq!(entries[0].path, "sub/c.txt");
+        assert!(entries[1].is_dir);
+        assert!(warnings.is_empty());
     }
 
     #[test]
