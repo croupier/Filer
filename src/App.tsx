@@ -22,8 +22,8 @@ import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
 import { isRemotePath, joinPath, knownDirectory, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
 import { cancelJob, runTask, subscribeToJobs, syncPlan, type JobEvent } from './lib/jobs';
-import { formatBytes, formatCount, formatDateTime } from './lib/format';
-import type { FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task } from './types';
+import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
+import type { Bookmark, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task } from './types';
 
 const emptySelection: PanelSelection = { path: '', entries: [] };
 
@@ -46,6 +46,24 @@ function shortList(entries: FileEntry[]) {
 }
 
 const busy = (job: JobEvent | null) => job !== null && (job.status === 'started' || job.status === 'running');
+const BOOKMARK_KEY = 'filer.bookmarks.v1';
+
+function loadBookmarks(): Bookmark[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(BOOKMARK_KEY) ?? '[]');
+    if (!Array.isArray(value)) return [];
+    return value.filter(
+      (item): item is Bookmark =>
+        typeof item === 'object' &&
+        item !== null &&
+        typeof item.id === 'string' &&
+        typeof item.label === 'string' &&
+        typeof item.path === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
 
 export default function App() {
   const [activePanel, setActivePanel] = useState<PanelSide>('left');
@@ -79,6 +97,11 @@ export default function App() {
   });
   const [showHidden, setShowHidden] = useState(true);
   const [singlePanel, setSinglePanel] = useState(false);
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
+
+  useEffect(() => {
+    localStorage.setItem(BOOKMARK_KEY, JSON.stringify(bookmarks));
+  }, [bookmarks]);
 
   const addLog = useCallback((message: string, level: LogLevel = 'info') => {
     const entry: LogEntry = { id: logId.current++, time: currentTime(), level, message };
@@ -165,6 +188,26 @@ export default function App() {
     },
     [addLog, runPanelCommand],
   );
+
+  const askAddBookmark = useCallback(() => {
+    const path = selections[activePanel].path;
+    if (!path) {
+      addLog('Закладка: в активной панели не открыт каталог', 'warning');
+      return;
+    }
+    setDialog({
+      kind: 'prompt',
+      title: 'Добавить закладку',
+      label: 'Название',
+      initial: baseName(path),
+      submitLabel: 'Добавить',
+      onSubmit: (label) => {
+        const id = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `bookmark-${Date.now()}`;
+        setBookmarks((current) => [...current, { id, label, path }]);
+        addLog(`Закладка добавлена: ${label}`, 'success');
+      },
+    });
+  }, [activePanel, addLog, selections]);
 
   const openEntry = useCallback(
     (entry: FileEntry) => {
@@ -511,6 +554,9 @@ export default function App() {
         } else if (event.key.toLowerCase() === 'h') {
           event.preventDefault();
           setShowHidden((current) => !current);
+        } else if (event.key.toLowerCase() === 'd') {
+          event.preventDefault();
+          askAddBookmark();
         }
         return;
       }
@@ -553,11 +599,22 @@ export default function App() {
     };
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
-  }, [activePanel, askCreate, askDelete, askProperties, askRename, dialog, job, refreshPanels, transfer]);
+  }, [activePanel, askAddBookmark, askCreate, askDelete, askProperties, askRename, dialog, job, refreshPanels, transfer]);
 
   const handleMenuAction = useCallback(
     (action: string, path: string[]) => {
       addLog(`Меню: ${path.join(' → ')}`);
+      if (action.startsWith('bookmark.open:')) {
+        const id = action.slice('bookmark.open:'.length);
+        const bookmark = bookmarks.find((item) => item.id === id);
+        if (bookmark) runPanelCommand('open', bookmark.path);
+        return;
+      }
+      if (action.startsWith('bookmark.remove:')) {
+        const id = action.slice('bookmark.remove:'.length);
+        setBookmarks((current) => current.filter((item) => item.id !== id));
+        return;
+      }
       switch (action) {
         case 'new.folder':
           askCreate(true);
@@ -592,6 +649,9 @@ export default function App() {
         case 'bookmark.downloads':
           void openKnownDirectory('downloads', 'Загрузки');
           break;
+        case 'bookmark.add':
+          askAddBookmark();
+          break;
         case 'panel.refresh':
           refreshPanels();
           break;
@@ -618,7 +678,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, askCreate, askDelete, askOpen, askProperties, askRename, openKnownDirectory, refreshPanels, runPanelCommand, transfer],
+    [activePanel, addLog, askAddBookmark, askCreate, askDelete, askOpen, askProperties, askRename, bookmarks, openKnownDirectory, refreshPanels, runPanelCommand, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -757,7 +817,7 @@ export default function App() {
           </span>
           <span className="text-[12px] font-semibold tracking-wide text-slate-200">Filer</span>
         </div>
-        <MenuBar onAction={handleMenuAction} showHidden={showHidden} />
+        <MenuBar onAction={handleMenuAction} showHidden={showHidden} bookmarks={bookmarks} />
         <div className="ml-auto flex items-center gap-3">
           <span className="rounded-full border border-blue-400/15 bg-blue-500/8 px-2 py-0.5 text-[10px] font-medium text-blue-300">
             Прототип UI

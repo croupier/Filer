@@ -28,6 +28,12 @@ export interface PanelCommand {
   token: number;
 }
 
+export interface Bookmark {
+  id: string;
+  label: string;
+  path: string;
+}
+
 /// Имя, уже занятое в приёмнике: результат пред-проверки перед копированием.
 export interface Conflict {
   name: string;

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { Bookmark as BookmarkEntry } from '../types';
 import {
   Bookmark,
   Check,
@@ -147,9 +148,10 @@ const menus: MenuDefinition[] = [
 interface MenuBarProps {
   onAction: (action: string, path: string[]) => void;
   showHidden: boolean;
+  bookmarks: BookmarkEntry[];
 }
 
-export function MenuBar({ onAction, showHidden }: MenuBarProps) {
+export function MenuBar({ onAction, showHidden, bookmarks }: MenuBarProps) {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const hoverOpenedRef = useRef<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -182,6 +184,31 @@ export function MenuBar({ onAction, showHidden }: MenuBarProps) {
         const items = menu.items.map((item) =>
           item.action === 'view.hidden' ? { ...item, checked: showHidden } : item,
         );
+        const bookmarkItems = menu.label === 'Закладки'
+          ? [
+              ...items.slice(0, 3),
+              ...bookmarks.map((bookmark) => ({
+                label: bookmark.label,
+                icon: Bookmark,
+                action: `bookmark.open:${bookmark.id}`,
+              })),
+              ...items.slice(3).map((item) =>
+                item.label === 'Управление' && item.children
+                  ? {
+                      ...item,
+                      children: [
+                        ...bookmarks.map((bookmark) => ({
+                          label: `Удалить «${bookmark.label}»`,
+                          icon: Bookmark,
+                          action: `bookmark.remove:${bookmark.id}`,
+                        })),
+                        ...item.children,
+                      ],
+                    }
+                  : item,
+              ),
+            ]
+          : items;
         return (
           <div key={menu.label} className="relative h-full">
             <button
@@ -209,7 +236,7 @@ export function MenuBar({ onAction, showHidden }: MenuBarProps) {
             </button>
             {isOpen && (
               <MenuList
-                items={items}
+                items={bookmarkItems}
                 path={[menu.label]}
                 onAction={onAction}
                 onClose={() => {
