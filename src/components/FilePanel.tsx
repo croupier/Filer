@@ -41,6 +41,8 @@ interface FilePanelProps {
   onActivate: (side: PanelSide) => void;
   onLog: (message: string, level?: LogLevel) => void;
   onSelectionChange: (side: PanelSide, selection: PanelSelection) => void;
+  /** Счётчик внешних обновлений: Ctrl+R и завершение фоновой задачи. */
+  reloadToken?: number;
 }
 
 interface PanelTab {
@@ -82,7 +84,7 @@ interface LoadOptions {
   keepSelection?: boolean;
 }
 
-export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }: FilePanelProps) {
+export function FilePanel({ side, active, onActivate, onLog, onSelectionChange, reloadToken = 0 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
   const [activeTabId, setActiveTabId] = useState('');
   const [currentPath, setCurrentPath] = useState('');
@@ -99,6 +101,7 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
   const activeTabIdRef = useRef('');
   const requestSeqRef = useRef(0);
+  const currentPathRef = useRef('');
   const homeRef = useRef('');
   const listRef = useRef<HTMLDivElement>(null);
   const tabStripRef = useRef<HTMLDivElement>(null);
@@ -121,6 +124,7 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
         setEntries(nextEntries);
         setParentPath(parent);
         setCurrentPath(path);
+        currentPathRef.current = path;
         setPathDraft(path);
         if (options.keepSelection) {
           const available = new Set(nextEntries.map((entry) => entry.path));
@@ -186,6 +190,12 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
     const activeTab = tabStripRef.current?.querySelector<HTMLElement>('[data-active="true"]');
     activeTab?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [activeTabId]);
+
+  // Внешнее обновление (Ctrl+R, конец фоновой задачи): перечитываем ту же папку.
+  useEffect(() => {
+    if (!reloadToken || !currentPathRef.current) return;
+    void loadDirectory(currentPathRef.current, undefined, { keepSelection: true });
+  }, [reloadToken, loadDirectory]);
 
   useEffect(() => {
     onSelectionChange(side, {

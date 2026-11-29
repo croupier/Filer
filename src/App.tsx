@@ -17,16 +17,35 @@ import {
   XCircle,
 } from 'lucide-react';
 import { FilePanel } from './components/FilePanel';
+import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
+import { joinPath } from './lib/files';
+import { cancelJob, runTask, subscribeToJobs, type JobEvent } from './lib/jobs';
 import { formatCount } from './lib/format';
-import type { LogEntry, LogLevel, PanelSelection, PanelSide } from './types';
+import type { FileEntry, LogEntry, LogLevel, PanelSelection, PanelSide, Task } from './types';
 
 const emptySelection: PanelSelection = { path: '', entries: [] };
 
 function currentTime() {
   return new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
+
+/// Каталог, содержащий путь: нужен для переименования без лишнего IPC.
+function directoryOf(path: string) {
+  const index = Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/'));
+  if (index < 0) return '.';
+  if (index === 0) return path.slice(0, 1);
+  if (index === 2 && /^[A-Za-z]:/.test(path)) return path.slice(0, 3);
+  return path.slice(0, index);
+}
+
+function shortList(entries: FileEntry[]) {
+  const names = entries.slice(0, 2).map((entry) => entry.name).join(', ');
+  return entries.length > 2 ? `${names} и ещё ${entries.length - 2}` : names;
+}
+
+const busy = (job: JobEvent | null) => job !== null && (job.status === 'started' || job.status === 'running');
 
 export default function App() {
   const [activePanel, setActivePanel] = useState<PanelSide>('left');
@@ -44,6 +63,9 @@ export default function App() {
   ]);
   const logId = useRef(1);
   const logEndRef = useRef<HTMLDivElement>(null);
+  const [job, setJob] = useState<JobEvent | null>(null);
+  const [dialog, setDialog] = useState<DialogRequest | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
 
   const addLog = useCallback((message: string, level: LogLevel = 'info') => {
     const entry: LogEntry = { id: logId.current++, time: currentTime(), level, message };
@@ -85,38 +107,249 @@ export default function App() {
     });
   }, []);
 
-  const handleMenuAction = useCallback(
-    (_action: string, path: string[]) => {
-      addLog(`Меню: ${path.join(' → ')}`);
+  const otherSide: PanelSide = activePanel === 'left' ? 'right' : 'left';
+  const targetPath = selections[otherSide].path;
+  const selectedEntries = selections[activePanel].entries;
+
+  const refreshPanels = useCallback(() => setReloadToken((token) => token + 1), []);
+
+  const startTask = useCallback(
+    async (task: Task, description: string) => {
+      try {
+        await runTask(task);
+        addLog(`${description} · запущено`);
+      } catch (error) {
+        addLog(`${description}: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      }
     },
     [addLog],
   );
 
-  const handleToolbarAction = useCallback(
-    (_action: string, label: string) => {
-      addLog(`Панель действий: ${label}`);
+  useEffect(
+    () =>
+      subscribeToJobs((event) => {
+        setJob(event);
+        if (event.status === 'done') {
+          addLog(`${event.label}: готово, объектов ${event.total}`, 'success');
+          refreshPanels();
+        } else if (event.status === 'failed') {
+          event.errors.slice(0, 3).forEach((error) => addLog(error, 'error'));
+          addLog(`${event.label}: ошибки в ${formatCount(event.errors.length)}`, 'error');
+          refreshPanels();
+        } else if (event.status === 'cancelled') {
+          addLog(`${event.label}: отменено на объекте ${event.step} из ${event.total}`, 'warning');
+          refreshPanels();
+        }
+      }),
+    [addLog, refreshPanels],
+  );
+
+  const transfer = useCallback(
+    (move: boolean) => {
+      const label = move ? 'Переместить' : 'Скопировать';
+      if (selectedEntries.length === 0) {
+        addLog(`${label}: сначала выделите объект в активной панели`, 'warning');
+        return;
+      }
+      if (!targetPath) {
+        addLog(`${label}: во второй панели не открыт каталог`, 'warning');
+        return;
+      }
+      const sources = selectedEntries.map((entry) => entry.path);
+      void startTask(
+        { kind: move ? 'move' : 'copy', sources, destination: targetPath },
+        `${label}: ${shortList(selectedEntries)} → ${targetPath}`,
+      );
     },
-    [addLog],
+    [addLog, selectedEntries, startTask, targetPath],
+  );
+
+  const askDelete = useCallback(
+    (permanent: boolean) => {
+      if (selectedEntries.length === 0) {
+        addLog('Удалить: сначала выделите объект в активной панели', 'warning');
+        return;
+      }
+      const paths = selectedEntries.map((entry) => entry.path);
+      const summary = shortList(selectedEntries);
+      setDialog({
+        kind: 'confirm',
+        danger: true,
+        title: permanent ? 'Удалить с диска?' : 'Переместить в корзину?',
+        message: `${summary} · ${formatCount(paths.length)}. ${
+          permanent ? 'Объекты будут удалены безвозвратно.' : 'Объекты вернутся из корзины операционной системы.'
+        }`,
+        submitLabel: permanent ? 'Удалить' : 'В корзину',
+        onSubmit: () => void startTask({ kind: 'delete', paths, permanent }, `Удалить: ${summary}`),
+      });
+    },
+    [addLog, selectedEntries, startTask],
+  );
+
+  const askRename = useCallback(() => {
+    if (selectedEntries.length !== 1) {
+      addLog('Переименовать: выделите один объект', 'warning');
+      return;
+    }
+    const entry = selectedEntries[0];
+    const base = directoryOf(entry.path);
+    setDialog({
+      kind: 'prompt',
+      title: 'Переименовать',
+      label: `Новое имя для «${entry.name}»`,
+      initial: entry.name,
+      submitLabel: 'Переименовать',
+      onSubmit: (name) => {
+        if (/[\\/]/.test(name)) {
+          addLog('Имя не должно содержать путь', 'error');
+          return;
+        }
+        void startTask(
+          { kind: 'rename', from: entry.path, to: joinPath(base, name) },
+          `Переименовать ${entry.name} → ${name}`,
+        );
+      },
+    });
+  }, [addLog, selectedEntries, startTask]);
+
+  const askCreate = useCallback(
+    (directory: boolean) => {
+      const base = selections[activePanel].path;
+      if (!base) {
+        addLog('Создание: в активной панели не открыт каталог', 'warning');
+        return;
+      }
+      setDialog({
+        kind: 'prompt',
+        title: directory ? 'Новый каталог' : 'Новый файл',
+        label: 'Имя',
+        initial: directory ? 'Новый каталог' : 'новый.txt',
+        submitLabel: 'Создать',
+        onSubmit: (name) => {
+          if (/[\\/]/.test(name)) {
+            addLog('Имя не должно содержать путь', 'error');
+            return;
+          }
+          const path = joinPath(base, name);
+          void startTask(
+            directory ? { kind: 'mkdir', path } : { kind: 'touch', path },
+            `${directory ? 'Каталог' : 'Файл'} ${name}`,
+          );
+        },
+      });
+    },
+    [activePanel, addLog, selections, startTask],
+  );
+
+  useEffect(() => {
+    const onHotkey = (event: KeyboardEvent) => {
+      if (dialog) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && target.closest('input, textarea, [contenteditable="true"]')) return;
+      if (event.key === 'Escape' && job && busy(job)) {
+        void cancelJob(job.id);
+        return;
+      }
+      if (event.ctrlKey || event.metaKey) {
+        if (event.key.toLowerCase() === 'r') {
+          event.preventDefault();
+          refreshPanels();
+        }
+        return;
+      }
+      switch (event.key) {
+        case 'F2':
+          event.preventDefault();
+          askRename();
+          break;
+        case 'F4':
+          event.preventDefault();
+          askCreate(false);
+          break;
+        case 'F5':
+          event.preventDefault();
+          transfer(false);
+          break;
+        case 'F6':
+          event.preventDefault();
+          transfer(true);
+          break;
+        case 'F7':
+          event.preventDefault();
+          askCreate(!event.shiftKey);
+          break;
+        case 'Delete':
+          event.preventDefault();
+          askDelete(event.shiftKey);
+          break;
+      }
+    };
+    window.addEventListener('keydown', onHotkey);
+    return () => window.removeEventListener('keydown', onHotkey);
+  }, [askCreate, askDelete, askRename, dialog, job, refreshPanels, transfer]);
+
+  const handleMenuAction = useCallback(
+    (action: string, path: string[]) => {
+      addLog(`Меню: ${path.join(' → ')}`);
+      switch (action) {
+        case 'new.folder':
+          askCreate(true);
+          break;
+        case 'new.file':
+          askCreate(false);
+          break;
+        case 'file.rename':
+          askRename();
+          break;
+        case 'file.copy':
+          transfer(false);
+          break;
+        case 'file.move':
+          transfer(true);
+          break;
+        case 'file.delete':
+          askDelete(false);
+          break;
+        case 'panel.refresh':
+          refreshPanels();
+          break;
+      }
+    },
+    [addLog, askCreate, askDelete, askRename, refreshPanels, transfer],
+  );
+
+  const handleToolbarAction = useCallback(
+    (action: string, label: string) => {
+      addLog(`Панель действий: ${label}`);
+      switch (action) {
+        case 'toolbar.refresh':
+          refreshPanels();
+          break;
+        case 'toolbar.new-folder':
+          askCreate(true);
+          break;
+      }
+    },
+    [addLog, askCreate, refreshPanels],
   );
 
   const runQuickAction = useCallback(
     (label: string) => {
-      const sourceName = activePanel === 'left' ? 'левая' : 'правая';
-      const targetName = activePanel === 'left' ? 'правая' : 'левая';
-      const selected = selections[activePanel].entries;
-      if (selected.length === 0) {
-        addLog(`${label}: сначала выделите объект в ${sourceName} панели`, 'warning');
-        return;
-      }
-      const names = selected.slice(0, 2).map((entry) => entry.name).join(', ');
-      const suffix = selected.length > 2 ? ` и ещё ${selected.length - 2}` : '';
-      if (label === 'Удалить') {
-        addLog(`${label}: ${names}${suffix} — операция пока не выполняется`, 'warning');
-      } else {
-        addLog(`${label}: ${names}${suffix} · ${sourceName} → ${targetName}`);
+      switch (label) {
+        case 'Копировать':
+          transfer(false);
+          break;
+        case 'Переместить':
+          transfer(true);
+          break;
+        case 'Удалить':
+          askDelete(false);
+          break;
+        default:
+          addLog(`${label}: операция ещё не подключена`, 'warning');
       }
     },
-    [activePanel, addLog, selections],
+    [addLog, askDelete, transfer],
   );
 
   const activeSelection = selections[activePanel];
@@ -165,6 +398,7 @@ export default function App() {
           onActivate={setActivePanel}
           onLog={addLog}
           onSelectionChange={handleSelectionChange}
+          reloadToken={reloadToken}
         />
 
         <div className="flex flex-col items-center gap-1.5 pt-12">
@@ -185,6 +419,7 @@ export default function App() {
           onActivate={setActivePanel}
           onLog={addLog}
           onSelectionChange={handleSelectionChange}
+          reloadToken={reloadToken}
         />
       </main>
 
@@ -229,16 +464,38 @@ export default function App() {
       </section>
 
       <footer className="flex h-7 shrink-0 items-center gap-3 border-t border-white/8 bg-[#111720] px-3 text-[10px] text-slate-500">
-        <span className="flex items-center gap-1.5 text-emerald-400">
-          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-          Готово
+        <span className={`flex items-center gap-1.5 ${busy(job) ? 'text-blue-300' : 'text-emerald-400'}`}>
+          <span className={`h-1.5 w-1.5 rounded-full ${busy(job) ? 'animate-pulse bg-blue-400' : 'bg-emerald-400'}`} />
+          {busy(job) ? 'Выполняется' : 'Готово'}
         </span>
         <span className="h-3 w-px bg-white/8" />
         <span className="min-w-0 flex-1 truncate">{activeSelection.path || 'Локальная файловая система'}</span>
+        {job && busy(job) && (
+          <span className="flex items-center gap-2 text-blue-300">
+            <span className="tabular-nums">
+              {job.label} {job.step}/{job.total}
+            </span>
+            <span className="h-1 w-24 overflow-hidden rounded-full bg-white/10">
+              <span
+                className="block h-full rounded-full bg-blue-400/70 transition-[width] duration-200"
+                style={{ width: `${Math.round((job.step / Math.max(job.total, 1)) * 100)}%` }}
+              />
+            </span>
+            <button
+              type="button"
+              onClick={() => void cancelJob(job.id)}
+              className="rounded border border-red-400/25 px-1.5 py-0.5 text-red-300 transition-colors hover:bg-red-500/12"
+            >
+              Отменить (Esc)
+            </button>
+          </span>
+        )}
         <span className="flex items-center gap-1.5"><ChevronRight size={10} /> 2 панели</span>
         <span className="hidden sm:inline">UTF-8</span>
         <span className="text-slate-600">v0.1 prototype</span>
       </footer>
+
+      {dialog && <Dialog request={dialog} onClose={() => setDialog(null)} />}
     </div>
   );
 }

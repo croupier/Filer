@@ -24,3 +24,14 @@ export interface LogEntry {
   level: LogLevel;
   message: string;
 }
+
+/// Зеркало Rust-enum `Task`: сериализуется как {"kind": "...", ...полей}.
+export type Task =
+  | { kind: 'copy'; sources: string[]; destination: string }
+  | { kind: 'move'; sources: string[]; destination: string }
+  | { kind: 'rename'; from: string; to: string }
+  | { kind: 'mkdir'; path: string }
+  | { kind: 'touch'; path: string }
+  | { kind: 'delete'; paths: string[]; permanent: boolean }
+  | { kind: 'hash'; paths: string[]; algorithm: string }
+  | { kind: 'reveal'; path: string };
