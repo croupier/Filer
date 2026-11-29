@@ -150,14 +150,20 @@ interface MenuBarProps {
 
 export function MenuBar({ onAction }: MenuBarProps) {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const hoverOpenedRef = useRef<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpenMenu(null);
+      if (rootRef.current?.contains(event.target as Node)) return;
+      hoverOpenedRef.current = null;
+      setOpenMenu(null);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpenMenu(null);
+      if (event.key === 'Escape') {
+        hoverOpenedRef.current = null;
+        setOpenMenu(null);
+      }
     };
     document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
@@ -179,8 +185,17 @@ export function MenuBar({ onAction }: MenuBarProps) {
               role="menuitem"
               aria-haspopup="menu"
               aria-expanded={isOpen}
-              onClick={() => setOpenMenu(isOpen ? null : menu.label)}
-              onMouseEnter={() => openMenu && setOpenMenu(menu.label)}
+              onClick={() => {
+                // Наведение уже переключило меню — клик по такому пункту не должен его закрывать.
+                const openedByHover = hoverOpenedRef.current === menu.label;
+                hoverOpenedRef.current = null;
+                setOpenMenu(openMenu === menu.label && !openedByHover ? null : menu.label);
+              }}
+              onMouseEnter={() => {
+                if (!openMenu || openMenu === menu.label) return;
+                hoverOpenedRef.current = menu.label;
+                setOpenMenu(menu.label);
+              }}
               className={`flex h-8 items-center gap-2 rounded-md px-2.5 text-[13px] transition-colors ${
                 isOpen ? 'bg-blue-500/15 text-blue-200' : 'text-slate-300 hover:bg-white/6 hover:text-white'
               }`}
@@ -193,7 +208,10 @@ export function MenuBar({ onAction }: MenuBarProps) {
                 items={menu.items}
                 path={[menu.label]}
                 onAction={onAction}
-                onClose={() => setOpenMenu(null)}
+                onClose={() => {
+                  hoverOpenedRef.current = null;
+                  setOpenMenu(null);
+                }}
               />
             )}
           </div>
@@ -263,7 +281,7 @@ function MenuItem({ item, path, depth = 0, onAction, onClose }: MenuItemProps) {
         aria-expanded={item.children ? open : undefined}
         disabled={item.disabled}
         onClick={() => {
-          if (item.children) setOpen((value) => !value);
+          if (item.children) setOpen(true);
           else if (item.action) {
             onAction(item.action, nextPath);
             onClose();
