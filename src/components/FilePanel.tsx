@@ -31,7 +31,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { homeDirectory, listDirectory, parentDirectory } from '../lib/files';
+import { homeDirectory, isRemotePath, listDirectory, parentDirectory } from '../lib/files';
 import { baseName, formatBytes, formatCount, formatDateTime } from '../lib/format';
 import type { FileEntry, LogLevel, PanelCommand, PanelSelection, PanelSide } from '../types';
 
@@ -124,6 +124,7 @@ export function FilePanel({
   const appliedCommandRef = useRef(0);
   const appliedPanelCommandRef = useRef(0);
   const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
+  const remoteHost = isRemotePath(currentPath) ? currentPath.slice(0, currentPath.indexOf(':')) : null;
 
   const loadDirectory = useCallback(
     async (path: string, tabId?: string, options: LoadOptions = {}) => {
@@ -623,7 +624,7 @@ export function FilePanel({
           <HardDrive size={11} className="shrink-0 text-emerald-400/80" />
           <span className="truncate">{currentPath || 'Загрузка…'}</span>
         </span>
-        <span className="shrink-0">Локально · UTF-8</span>
+        <span className="shrink-0">{remoteHost ? `SSH · ${remoteHost}` : 'Локально · UTF-8'}</span>
       </div>
     </section>
   );

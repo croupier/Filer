@@ -682,7 +682,7 @@ fn remote_sibling(path: &str, name: &str) -> String {
 }
 
 /// Одиночные кавычки POSIX: их разбирает оболочка на той стороне ssh.
-fn sh_quote(value: &str) -> String {
+pub(crate) fn sh_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 

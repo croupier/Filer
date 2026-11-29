@@ -20,7 +20,7 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { joinPath, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
+import { isRemotePath, joinPath, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
 import { cancelJob, runTask, subscribeToJobs, syncPlan, type JobEvent } from './lib/jobs';
 import { formatBytes, formatCount, formatDateTime } from './lib/format';
 import type { FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task } from './types';
@@ -155,6 +155,10 @@ export default function App() {
         runPanelCommand('open', entry.path);
         return;
       }
+      if (isRemotePath(entry.path)) {
+        addLog(`Открыть: удалённые файлы пока только просматриваются`, 'warning');
+        return;
+      }
       void startTask({ kind: 'open', path: entry.path }, `Открыть: ${entry.name}`);
     },
     [runPanelCommand, startTask],
@@ -224,6 +228,10 @@ export default function App() {
         addLog(`${label}: во второй панели не открыт каталог`, 'warning');
         return;
       }
+      if (isRemotePath(targetPath) || selectedEntries.some((entry) => isRemotePath(entry.path))) {
+        addLog(`${label}: передача удалённых файлов пока не подключена`, 'warning');
+        return;
+      }
 
       let preflight: Awaited<ReturnType<typeof prepareTransfer>>;
       try {
@@ -286,6 +294,10 @@ export default function App() {
         addLog('Удалить: сначала выделите объект в активной панели', 'warning');
         return;
       }
+      if (selectedEntries.some((entry) => isRemotePath(entry.path))) {
+        addLog('Удалить: удалённые файлы пока только просматриваются', 'warning');
+        return;
+      }
       const paths = selectedEntries.map((entry) => entry.path);
       const summary = shortList(selectedEntries);
       setDialog({
@@ -308,6 +320,10 @@ export default function App() {
       return;
     }
     const entry = selectedEntries[0];
+    if (isRemotePath(entry.path)) {
+      addLog('Переименовать: удалённые файлы пока только просматриваются', 'warning');
+      return;
+    }
     const base = directoryOf(entry.path);
     const runRename = (name: string, overwrite: boolean) => {
       const to = joinPath(base, name);
@@ -367,6 +383,10 @@ export default function App() {
       const base = selections[activePanel].path;
       if (!base) {
         addLog('Создание: в активной панели не открыт каталог', 'warning');
+        return;
+      }
+      if (isRemotePath(base)) {
+        addLog('Создание: удалённые каталоги пока только просматриваются', 'warning');
         return;
       }
       setDialog({

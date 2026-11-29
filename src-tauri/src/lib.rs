@@ -1,6 +1,7 @@
 mod files;
 mod jobs;
 mod platform;
+mod remote;
 mod sync;
 
 /// Каталог для тестовых данных. Системный Temp лежит на C:, а тесты не должны
@@ -28,6 +29,9 @@ pub fn run() {
             files::prepare_transfer,
             files::prepare_rename,
             files::prepare_create,
+            remote::remote_home,
+            remote::list_remote_directory,
+            remote::remote_parent_directory,
             sync::sync_plan,
             jobs::run_task,
             jobs::cancel_job,

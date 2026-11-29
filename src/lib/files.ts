@@ -20,14 +20,29 @@ export async function homeDirectory() {
   return demoHome;
 }
 
+export function isRemotePath(path: string) {
+  const separator = path.indexOf(':');
+  if (separator <= 1 || path.slice(separator + 1).includes(':')) return false;
+  const host = path.slice(0, separator);
+  return !host.includes('/') && !host.includes('\\');
+}
+
 export async function listDirectory(path: string): Promise<FileEntry[]> {
-  if (isTauri()) return invoke<FileEntry[]>('list_directory', { path });
+  if (isTauri()) {
+    return isRemotePath(path)
+      ? invoke<FileEntry[]>('list_remote_directory', { path })
+      : invoke<FileEntry[]>('list_directory', { path });
+  }
   await new Promise((resolve) => window.setTimeout(resolve, 120));
   return demoEntries(path);
 }
 
 export async function parentDirectory(path: string) {
-  if (isTauri()) return invoke<string | null>('parent_directory', { path });
+  if (isTauri()) {
+    return isRemotePath(path)
+      ? invoke<string | null>('remote_parent_directory', { path })
+      : invoke<string | null>('parent_directory', { path });
+  }
   await new Promise((resolve) => window.setTimeout(resolve, 40));
   return demoParent(path);
 }
