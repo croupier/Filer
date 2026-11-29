@@ -693,6 +693,24 @@ mod tests {
         let conflict =
             find_remote_transfer(&[upload.to_string_lossy().into_owned()], &target, false).unwrap();
         assert_eq!(conflict.conflicts.len(), 1);
+        fs::write(&upload, b"changed").unwrap();
+        run_copy(crate::platform::Task::Copy {
+            sources: vec![upload.to_string_lossy().into_owned()],
+            destination: target.clone(),
+            overwrite: false,
+        });
+        assert_eq!(
+            ssh_output(
+                &host,
+                &format!(
+                    "cat {}",
+                    crate::sync::sh_quote(&format!("{path}/upload.txt"))
+                ),
+            )
+            .unwrap()
+            .trim(),
+            "local-data"
+        );
 
         let remote_file = format!("{path}/remote.txt");
         shell(&format!(

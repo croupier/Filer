@@ -7,7 +7,7 @@
 
 use crate::platform::{ExternalCommand, Task};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -55,6 +55,15 @@ impl Endpoint {
 
     pub fn is_remote(&self) -> bool {
         matches!(self, Self::Remote { .. })
+    }
+
+    /// Точный путь без завершающей косой черты: для копирования одного файла
+    /// `trailing()` не подходит, иначе rsync будет искать каталог.
+    pub fn raw(&self) -> String {
+        match self {
+            Self::Local(path) => path.to_string_lossy().into_owned(),
+            Self::Remote { host, path } => format!("{host}:{path}"),
+        }
     }
 }
 
@@ -590,14 +599,101 @@ pub fn remote_move_commands(task: &Task) -> Option<Vec<ExternalCommand>> {
 /// Команды копирования с хотя бы одним удалённым концом. Локальные copy/move
 /// остаются у платформенного слоя; здесь только нативный OpenSSH scp.
 pub fn remote_copy_commands(task: &Task) -> Option<Vec<ExternalCommand>> {
-    let Task::Copy { sources, destination, .. } = task else {
+    let use_rsync = match task {
+        Task::Copy { sources, destination, .. } => {
+            let to = Endpoint::parse(destination);
+            let froms = sources.iter().map(|source| Endpoint::parse(source)).collect::<Vec<_>>();
+            rsync_available_any(&froms, &to)
+        }
+        _ => false,
+    };
+    remote_copy_commands_with(task, use_rsync)
+}
+
+fn remote_copy_commands_with(task: &Task, use_rsync: bool) -> Option<Vec<ExternalCommand>> {
+    let Task::Copy { sources, destination, overwrite } = task else {
         return None;
     };
     let to = Endpoint::parse(destination);
     if !sources.iter().any(|source| Endpoint::parse(source).is_remote()) && !to.is_remote() {
         return None;
     }
-    Some(sources.iter().map(|source| scp_copy(&Endpoint::parse(source), &to)).collect())
+    Some(
+        sources
+            .iter()
+            .map(|source| {
+                let from = Endpoint::parse(source);
+                if use_rsync {
+                    rsync_copy_command(&from, &to, *overwrite)
+                } else {
+                    scp_copy(&from, &to)
+                }
+            })
+            .collect(),
+    )
+}
+
+fn rsync_available_any(sources: &[Endpoint], to: &Endpoint) -> bool {
+    if probe("rsync") == Detected::Missing || probe("ssh") == Detected::Missing {
+        return false;
+    }
+    let mut remote = HashMap::new();
+    sources
+        .iter()
+        .any(|from| rsync_available_cached(from, to, &mut remote))
+}
+
+fn rsync_available_cached(from: &Endpoint, to: &Endpoint, remote: &mut HashMap<String, bool>) -> bool {
+    match (from, to) {
+        (Endpoint::Remote { host, .. }, Endpoint::Remote { host: to_host, .. }) if host != to_host => {
+            remote_rsync_cached(host, remote) && remote_rsync_cached(to_host, remote)
+        }
+        (Endpoint::Remote { host, .. }, _) | (_, Endpoint::Remote { host, .. }) => {
+            remote_rsync_cached(host, remote)
+        }
+        _ => false,
+    }
+}
+
+fn remote_rsync_cached(host: &str, cache: &mut HashMap<String, bool>) -> bool {
+    if let Some(value) = cache.get(host) {
+        return *value;
+    }
+    let available = Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=8",
+            host,
+            "command -v rsync >/dev/null 2>&1 && echo yes",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).contains("yes"))
+        .unwrap_or(false);
+    cache.insert(host.to_string(), available);
+    available
+}
+
+fn rsync_copy_command(from: &Endpoint, to: &Endpoint, overwrite: bool) -> ExternalCommand {
+    let source = rsync_endpoint(from);
+    let destination = rsync_endpoint(to);
+    let mut args = vec!["-a", "-e", "ssh"];
+    if !overwrite {
+        args.push("--ignore-existing");
+    }
+    args.extend([source.as_str(), destination.as_str()]);
+    ExternalCommand::new("Скопировать", "rsync", &args)
+}
+
+fn rsync_endpoint(endpoint: &Endpoint) -> String {
+    match endpoint {
+        Endpoint::Local(path) => rsync_local(path),
+        Endpoint::Remote { .. } => endpoint.raw(),
+    }
 }
 
 fn scp_copy(from: &Endpoint, to: &Endpoint) -> ExternalCommand {
@@ -845,13 +941,13 @@ mod tests {
     }
 
     #[test]
-    fn remote_copy_uses_sftp_mode_and_preserves_spaces() {
+    fn remote_copy_fallback_uses_sftp_mode_and_preserves_spaces() {
         let task = crate::platform::Task::Copy {
             sources: vec!["/tmp/a b.txt".into()],
             destination: "macmini:/tmp/out dir".into(),
             overwrite: false,
         };
-        let commands = remote_copy_commands(&task).unwrap();
+        let commands = remote_copy_commands_with(&task, false).unwrap();
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].program, "scp");
         assert_eq!(commands[0].args[0], "-s");
@@ -865,7 +961,7 @@ mod tests {
             destination: "/tmp/out".into(),
             overwrite: false,
         };
-        let download_commands = remote_copy_commands(&download).unwrap();
+        let download_commands = remote_copy_commands_with(&download, false).unwrap();
         assert_eq!(download_commands[0].args[3], "macmini:/tmp/a b.txt");
         assert_eq!(download_commands[0].args[4], "/tmp/out");
 
@@ -874,7 +970,36 @@ mod tests {
             destination: "/tmp/out".into(),
             overwrite: false,
         };
-        assert!(remote_copy_commands(&local).is_none());
+        assert!(remote_copy_commands_with(&local, false).is_none());
+    }
+
+    #[test]
+    fn remote_copy_prefers_rsync_with_no_clobber_policy() {
+        let task = crate::platform::Task::Copy {
+            sources: vec!["/tmp/a b.txt".into()],
+            destination: "macmini:/tmp/out dir".into(),
+            overwrite: false,
+        };
+        let commands = remote_copy_commands_with(&task, true).unwrap();
+        assert_eq!(commands[0].program, "rsync");
+        assert_eq!(
+            commands[0].args,
+            vec![
+                "-a".to_string(),
+                "-e".to_string(),
+                "ssh".to_string(),
+                "--ignore-existing".to_string(),
+                "/tmp/a b.txt".to_string(),
+                "macmini:/tmp/out dir".to_string(),
+            ]
+        );
+        let overwrite = crate::platform::Task::Copy {
+            sources: vec!["/tmp/a b.txt".into()],
+            destination: "macmini:/tmp/out dir".into(),
+            overwrite: true,
+        };
+        let commands = remote_copy_commands_with(&overwrite, true).unwrap();
+        assert!(!commands[0].args.contains(&"--ignore-existing".to_string()));
     }
 
     #[test]
