@@ -120,6 +120,9 @@ impl Jobs {
 pub async fn run_task(app: AppHandle, task: Task) -> Result<String, String> {
     let commands = plan(&task);
     if commands.is_empty() {
+        if let Some(reason) = crate::sync::remote_transfer_error(&task) {
+            return Err(reason);
+        }
         return Err("Задача не содержит ни одной команды".to_string());
     }
 

@@ -700,7 +700,7 @@ mod tests {
         let preflight =
             find_remote_transfer(&[upload.to_string_lossy().into_owned()], &target, false).unwrap();
         assert!(preflight.conflicts.is_empty());
-        run_copy(false, upload_task);
+        run_copy(true, upload_task);
         assert_eq!(
             ssh_output(
                 &host,
@@ -742,38 +742,12 @@ mod tests {
             destination: target.clone(),
             overwrite: false,
         };
-        let mut previous_ok = true;
-        let mut install_failed = false;
-        for command in crate::sync::remote_copy_commands_with(&fallback_conflict, false).unwrap() {
-            if !previous_ok && command.requires_success {
-                continue;
-            }
-            let output = Command::new(command.program)
-                .args(command.args)
-                .output()
-                .unwrap();
-            previous_ok = output.status.success();
-            if command.label == "Завершить копирование" {
-                install_failed = !previous_ok;
-            }
-        }
         assert!(
-            install_failed,
-            "fallback не должен перезаписать занятую цель"
+            crate::sync::remote_copy_commands_with(&fallback_conflict, false)
+                .unwrap()
+                .is_empty()
         );
         assert!(upload.exists());
-        assert_eq!(
-            ssh_output(
-                &host,
-                &format!(
-                    "cat {}",
-                    crate::sync::sh_quote(&format!("{path}/upload.txt"))
-                ),
-            )
-            .unwrap()
-            .trim(),
-            "local-data"
-        );
 
         let remote_file = format!("{path}/remote.txt");
         shell(&format!(
@@ -785,7 +759,7 @@ mod tests {
             destination: download_dir.to_string_lossy().into_owned(),
             overwrite: false,
         };
-        run_copy(false, download_task);
+        run_copy(true, download_task);
         assert_eq!(
             fs::read(download_dir.join("remote.txt")).unwrap(),
             b"remote-data"
@@ -795,7 +769,7 @@ mod tests {
         fs::create_dir_all(tree.join("nested")).unwrap();
         fs::write(tree.join("nested/local.txt"), b"tree-local").unwrap();
         run_copy(
-            false,
+            true,
             crate::platform::Task::Copy {
                 sources: vec![tree.to_string_lossy().into_owned()],
                 destination: target.clone(),
@@ -820,7 +794,7 @@ mod tests {
             "mkdir -p {remote_tree_quoted} && printf tree-remote > {remote_tree_quoted}/deep.txt"
         ));
         run_copy(
-            false,
+            true,
             crate::platform::Task::Copy {
                 sources: vec![format!("{host}:{remote_tree}")],
                 destination: download_dir.to_string_lossy().into_owned(),

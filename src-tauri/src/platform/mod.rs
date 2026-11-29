@@ -293,60 +293,37 @@ pub fn posix_transfer_commands(
     commands
 }
 
-pub fn cleanup_temp_command(path: &str) -> ExternalCommand {
+/// После rsync --remove-source-files удаляются только пустые каталоги. Если
+/// что-то пропущено, источник остаётся и команда сообщает ошибку.
+pub fn cleanup_moved_source(path: &str) -> ExternalCommand {
     #[cfg(windows)]
     {
         let path = ps_quote(path);
         ExternalCommand::new(
-            "Убрать временный файл",
-            "powershell.exe",
-            &[
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!("if (Test-Path -LiteralPath {path}) {{ Remove-Item -LiteralPath {path} -Recurse -Force }}"),
-            ],
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        ExternalCommand::new("Убрать временный файл", "rm", &["-rf", "--", path])
-    }
-}
-
-/// Установка временного файла без перезаписи: цель могла появиться после
-/// пред-проверки. Проверка и rename выполняются одной командой ОС.
-pub fn install_temp_command(temporary: &str, target: &str) -> ExternalCommand {
-    #[cfg(windows)]
-    {
-        let temp = ps_quote(temporary);
-        let target = ps_quote(target);
-        ExternalCommand::new(
-            "Завершить копирование",
+            "Удалить источник после переноса",
             "powershell.exe",
             &[
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
                 &format!(
-                    "$ErrorActionPreference = 'Stop'; if (Test-Path -LiteralPath {target}) {{ Remove-Item -LiteralPath {temp} -Force; throw 'target exists' }} else {{ Move-Item -LiteralPath {temp} -Destination {target} }}"
+                    "$ErrorActionPreference = 'Stop'; if (Test-Path -LiteralPath {path}) {{ Get-ChildItem -LiteralPath {path} -Recurse -Force -Directory | Sort-Object -Property FullName -Descending | ForEach-Object {{ if (-not (Get-ChildItem -LiteralPath $_.FullName -Force)) {{ Remove-Item -LiteralPath $_.FullName -Force }} }}; if (Test-Path -LiteralPath {path}) {{ throw 'source remains' }} }}"
                 ),
             ],
         )
     }
     #[cfg(not(windows))]
     {
-        let temp = ps_quote(temporary);
-        let target = ps_quote(target);
+        let path = ps_quote(path);
         ExternalCommand::new(
-            "Завершить копирование",
+            "Удалить источник после переноса",
             "sh",
             &[
                 "-c",
                 &format!(
-                    "if [ -e {target} ] || [ -L {target} ]; then rm -rf -- {temp}; echo 'error: target exists' >&2; exit 1; fi; mv -- {temp} {target}"
+                    "find {path} -depth -type d -empty -delete 2>/dev/null; if [ -e {path} ] || [ -L {path} ]; then echo 'error: source remains' >&2; exit 1; fi"
                 ),
-                "filer-install",
+                "filer-move-cleanup",
             ],
         )
     }
