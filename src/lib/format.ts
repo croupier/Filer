@@ -13,7 +13,7 @@ function groupThousands(value: string) {
 export function formatBytes(bytes: number | null) {
   if (bytes === null) return '—';
   if (bytes < 1024) return `${groupThousands(String(bytes))} Б`;
-  const units = ['КБ', 'МБ', 'ГБ', 'ТБ'];
+  const units = ['КиБ', 'МиБ', 'ГиБ', 'ТиБ'];
   let value = bytes / 1024;
   let unitIndex = 0;
   while (value >= 1024 && unitIndex < units.length - 1) {
@@ -26,7 +26,7 @@ export function formatBytes(bytes: number | null) {
 }
 
 export function formatDateTime(timestamp: number | null) {
-  if (!timestamp) return '—';
+  if (timestamp === null) return '—';
   const date = new Date(timestamp);
   const day = String(date.getDate()).padStart(2, '0');
   const month = String(date.getMonth() + 1).padStart(2, '0');

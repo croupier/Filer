@@ -62,6 +62,23 @@ function tabLabel(path: string) {
   return baseName(path) || 'Корень';
 }
 
+/// Две вкладки одной папки иначе не отличить: к имени добавляется счётчик.
+function uniqueTabLabel(path: string, tabs: PanelTab[], ownId: string, home: string) {
+  const base = path === home ? 'Домашняя' : tabLabel(path);
+  let label = base;
+  let index = 2;
+  while (tabs.some((tab) => tab.id !== ownId && tab.label === label)) {
+    label = `${base} (${index})`;
+    index += 1;
+  }
+  return label;
+}
+
+interface LoadOptions {
+  /** Обновление той же папки: выделение и строку поиска сохраняем. */
+  keepSelection?: boolean;
+}
+
 export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
   const [activeTabId, setActiveTabId] = useState('');
@@ -75,43 +92,51 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
   const [error, setError] = useState<string | null>(null);
   const [sort, setSort] = useState<{ key: SortKey; direction: SortDirection }>({ key: 'name', direction: 'asc' });
   const activeTabIdRef = useRef('');
+  const requestSeqRef = useRef(0);
   const homeRef = useRef('');
   const listRef = useRef<HTMLDivElement>(null);
   const tabStripRef = useRef<HTMLDivElement>(null);
   const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
 
   const loadDirectory = useCallback(
-    async (path: string, tabId?: string) => {
+    async (path: string, tabId?: string, options: LoadOptions = {}) => {
+      const seq = requestSeqRef.current + 1;
+      requestSeqRef.current = seq;
       const targetTabId = tabId ?? activeTabIdRef.current;
       setLoading(true);
       setError(null);
-      setParentPath(null);
       try {
-        const nextEntries = await listDirectory(path);
-        const parent = await parentDirectory(path).catch(() => null);
+        const [nextEntries, parent] = await Promise.all([
+          listDirectory(path),
+          parentDirectory(path).catch(() => null),
+        ]);
+        // Быстрый двойной клик или переключение вкладок: отвечает только последний запрос.
+        if (seq !== requestSeqRef.current) return;
         setEntries(nextEntries);
         setParentPath(parent);
         setCurrentPath(path);
         setPathDraft(path);
-        setSelectedPaths(new Set());
-        setQuery('');
+        if (options.keepSelection) {
+          const available = new Set(nextEntries.map((entry) => entry.path));
+          setSelectedPaths((current) => new Set([...current].filter((item) => available.has(item))));
+        } else {
+          setSelectedPaths(new Set());
+          setQuery('');
+        }
         setTabs((current) =>
           current.map((tab) =>
             tab.id === targetTabId
-              ? {
-                  ...tab,
-                  path,
-                  label: path === homeRef.current ? 'Домашняя' : tabLabel(path),
-                }
+              ? { ...tab, path, label: uniqueTabLabel(path, current, tab.id, homeRef.current) }
               : tab,
           ),
         );
       } catch (reason) {
+        if (seq !== requestSeqRef.current) return;
         const message = reason instanceof Error ? reason.message : String(reason);
         setError(message);
         onLog(`${panelName}: ${message}`, 'error');
       } finally {
-        setLoading(false);
+        if (seq === requestSeqRef.current) setLoading(false);
       }
     },
     [onLog, panelName],
@@ -189,7 +214,12 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
 
   const addTab = () => {
     if (!currentPath) return;
-    const tab: PanelTab = { id: createId(), label: `Копия ${tabs.length + 1}`, path: currentPath };
+    const id = createId();
+    const tab: PanelTab = {
+      id,
+      path: currentPath,
+      label: uniqueTabLabel(currentPath, tabs, id, homeRef.current),
+    };
     setTabs((current) => [...current, tab]);
     activeTabIdRef.current = tab.id;
     setActiveTabId(tab.id);
@@ -316,7 +346,7 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
         <button type="button" title="Наверх" aria-label="Наверх" onClick={() => void goUp()} className="panel-icon-button">
           <ArrowUp size={15} />
         </button>
-        <button type="button" title="Обновить" aria-label="Обновить" onClick={() => void loadDirectory(currentPath)} className="panel-icon-button">
+        <button type="button" title="Обновить" aria-label="Обновить" onClick={() => void loadDirectory(currentPath, undefined, { keepSelection: true })} className="panel-icon-button">
           <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
         </button>
         <div className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md border border-white/8 bg-[#0d1118] px-2 focus-within:border-blue-400/45">
