@@ -992,6 +992,9 @@ pub fn apply_commands(
                     }));
                 }
             }
+            for command in commands.iter_mut().skip(1) {
+                command.requires_success = true;
+            }
             commands
         }
     }
@@ -1403,6 +1406,8 @@ mod tests {
                 .all(|command| !command.args.iter().any(|arg| arg.contains(" | "))),
             "конвейер через оболочку собирать нельзя: {local_pipe:?}"
         );
+        assert!(!local_pipe[0].requires_success);
+        assert!(local_pipe.iter().skip(1).all(|command| command.requires_success));
     }
 
     #[test]
