@@ -10,6 +10,7 @@ import {
 import {
   AlertCircle,
   ArrowUp,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -297,6 +298,20 @@ export function FilePanel({
   }, [currentPath, onSelectionChange, selectedEntries, side]);
 
   const visibleEntries = entries;
+
+  useEffect(() => {
+    if (showHidden) return;
+    setSelectedPaths((current) => {
+      const next = new Set<string>();
+      let changed = false;
+      current.forEach((path) => {
+        const entry = selectedEntryCacheRef.current.get(path);
+        if (entry?.hidden) changed = true;
+        else next.add(path);
+      });
+      return changed ? next : current;
+    });
+  }, [entries, showHidden]);
 
   useEffect(() => {
     if (!currentPathRef.current) return;
@@ -786,6 +801,12 @@ export function FilePanel({
         >
           <ChevronLeft size={12} />
           Назад
+          <span
+            title="Функция подключена"
+            className="flex h-3 w-3 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-300"
+          >
+            <Check size={8} strokeWidth={2.5} />
+          </span>
         </button>
         <span className="tabular-nums" title="Всего объектов в каталоге с учётом фильтра">
           Страница {currentPage} из {pageCount} · {formatCount(totalEntries)}
@@ -798,6 +819,12 @@ export function FilePanel({
           onClick={() => goToPage(pageOffset + pageLimit, 0)}
           className="flex h-6 items-center gap-1 rounded px-2 text-slate-400 hover:bg-white/5 hover:text-white disabled:cursor-default disabled:opacity-35"
         >
+          <span
+            title="Функция подключена"
+            className="flex h-3 w-3 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-300"
+          >
+            <Check size={8} strokeWidth={2.5} />
+          </span>
           Далее
           <ChevronRight size={12} />
         </button>
