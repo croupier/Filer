@@ -14,6 +14,25 @@ export interface FileEntry {
   unavailable: boolean;
 }
 
+export type DirectorySortKey = 'name' | 'size' | 'modified';
+export type DirectorySortDirection = 'asc' | 'desc';
+
+export interface DirectoryQuery {
+  offset: number;
+  limit: number;
+  sort: DirectorySortKey;
+  direction: DirectorySortDirection;
+  query: string;
+  showHidden: boolean;
+}
+
+export interface DirectoryPage {
+  entries: FileEntry[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
 export interface PanelSelection {
   path: string;
   entries: FileEntry[];

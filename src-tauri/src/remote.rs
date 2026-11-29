@@ -1,7 +1,8 @@
 //! Просмотр удалённых каталогов через нативный OpenSSH.
 
 use crate::files::{
-    Conflict, CreatePreflight, LocalEntry, RenamePreflight, TransferBlock, TransferPreflight,
+    Conflict, CreatePreflight, DirectoryPage, LocalEntry, RenamePreflight, TransferBlock,
+    TransferPreflight, DEFAULT_DIRECTORY_LIMIT, MAX_DIRECTORY_LIMIT,
 };
 use crate::platform::{ExternalCommand, Task};
 use crate::sync::Endpoint;
@@ -127,10 +128,28 @@ pub async fn remote_home(host: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn list_remote_directory(path: String) -> Result<Vec<LocalEntry>, String> {
-    spawn_blocking(move || list(&path))
-        .await
-        .map_err(|error| format!("SSH-запрос прерван: {error}"))?
+pub async fn list_remote_directory(
+    path: String,
+    offset: usize,
+    limit: usize,
+    sort: String,
+    direction: String,
+    query: String,
+    show_hidden: bool,
+) -> Result<DirectoryPage, String> {
+    spawn_blocking(move || {
+        list(
+            &path,
+            offset,
+            limit,
+            &sort,
+            &direction,
+            &query,
+            show_hidden,
+        )
+    })
+    .await
+    .map_err(|error| format!("SSH-запрос прерван: {error}"))?
 }
 
 #[tauri::command]
@@ -393,36 +412,101 @@ fn parent(path: &str) -> Option<String> {
     Some(format!("{host}:{parent}"))
 }
 
-fn list(path: &str) -> Result<Vec<LocalEntry>, String> {
+fn list(
+    path: &str,
+    offset: usize,
+    limit: usize,
+    sort: &str,
+    direction: &str,
+    query: &str,
+    show_hidden: bool,
+) -> Result<DirectoryPage, String> {
     let Endpoint::Remote { host, path } = Endpoint::parse(path) else {
         return Err(format!("{path}: это не удалённый путь host:/path"));
     };
     if path.contains(['\n', '\r']) {
         return Err("Удалённый путь не должен содержать перевод строки".into());
     }
+    if query.contains('\0') {
+        return Err("Поисковый запрос не должен содержать NUL".into());
+    }
+    let query = query.trim();
+    let limit = if limit == 0 {
+        DEFAULT_DIRECTORY_LIMIT
+    } else {
+        limit.clamp(1, MAX_DIRECTORY_LIMIT)
+    };
+    let sort = match sort {
+        "size" => "size",
+        "modified" => "modified",
+        _ => "name",
+    };
+    let direction = if direction == "desc" { "desc" } else { "asc" };
     let cd = if path.is_empty() {
         String::new()
     } else {
         format!("cd {} || exit 1;", crate::sync::sh_quote(&path))
     };
     let script = format!(
-        r#"{cd}
-printf '%s\0' "$(pwd)"
-find . -mindepth 1 -maxdepth 1 -print | while IFS= read -r item; do
+        r#"set -e
+if LC_ALL=ru_RU.UTF-8 locale charmap >/dev/null 2>&1; then
+  LC_ALL=ru_RU.UTF-8
+  export LC_ALL
+fi
+{cd}
+rows=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
+filtered=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
+sorted=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
+grouped=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
+trap 'rm -f "$rows" "$filtered" "$sorted" "$grouped"' 0 HUP INT TERM
+tab=$(printf '\t')
+find . -mindepth 1 -maxdepth 1 -exec sh -c '
+for item do
   name=${{item#./}}
-  if [ -d "$item" ] && [ ! -L "$item" ]; then
-    kind=d
-    size=0
-  else
-    kind=f
-    size=$(wc -c < "$item" 2>/dev/null || printf '0')
+  case "$name" in
+    *[[:cntrl:]]*) printf "%s\n" "unsafe control character in file name" >&2; exit 1 ;;
+  esac
+  if [ {show_hidden} -eq 0 ]; then
+    case "$name" in .*) continue ;; esac
   fi
-  mtime=$(stat -c %Y "$item" 2>/dev/null || stat -f %m "$item" 2>/dev/null || printf '0')
-  printf '%s\0%s\0%s\0%s\0' "$kind" "$size" "$mtime" "$name"
-done"#
+  if [ -d "$item" ] && [ ! -L "$item" ]; then
+    rank=0
+    kind=d
+  else
+    rank=1
+    kind=f
+  fi
+  info=$(stat -c "%s %Y" "$item" 2>/dev/null || stat -f "%z %m" "$item" 2>/dev/null || printf "0 0")
+  size=${{info% *}}
+  mtime=${{info#* }}
+  if [ "$kind" = d ]; then size=0; fi
+  printf "%s\t%s\t%s\t%s\t%s\n" "$rank" "$name" "$size" "$mtime" "$kind"
+done
+' sh {{}} + > "$rows"
+FILER_QUERY={query} awk -F "$tab" 'BEGIN {{ q=tolower(ENVIRON["FILER_QUERY"]) }} q == "" || index(tolower($2), q) > 0' "$rows" > "$filtered"
+total=$(awk 'END {{ print NR }}' "$filtered")
+case "{sort}:{direction}" in
+  name:asc) sort -f -t "$tab" -k2,2 "$filtered" ;;
+  name:desc) sort -f -r -t "$tab" -k2,2 "$filtered" ;;
+  size:asc) sort -n -t "$tab" -k3,3 "$filtered" ;;
+  size:desc) sort -n -r -t "$tab" -k3,3 "$filtered" ;;
+  modified:asc) sort -n -t "$tab" -k4,4 "$filtered" ;;
+  modified:desc) sort -n -r -t "$tab" -k4,4 "$filtered" ;;
+esac > "$sorted"
+sort -s -t "$tab" -k1,1n "$sorted" > "$grouped"
+printf "%s\0%s\0" "$(pwd)" "$total"
+awk -v offset={offset} -v limit={limit} 'NR > offset && NR <= offset + limit' "$grouped"
+"#,
+        cd = cd,
+        show_hidden = if show_hidden { 1 } else { 0 },
+        query = crate::sync::sh_quote(query),
+        sort = sort,
+        direction = direction,
+        offset = offset,
+        limit = limit,
     );
     let output = ssh_output(&host, &script)?;
-    parse_listing(&host, &output)
+    parse_listing_page(&host, &output, offset, limit)
 }
 
 fn ssh_output(host: &str, script: &str) -> Result<String, String> {
@@ -456,7 +540,12 @@ fn ssh_output(host: &str, script: &str) -> Result<String, String> {
     Ok(stdout)
 }
 
-fn parse_listing(host: &str, output: &str) -> Result<Vec<LocalEntry>, String> {
+fn parse_listing_page(
+    host: &str,
+    output: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<DirectoryPage, String> {
     let mut fields = output.split('\0');
     let resolved = fields
         .next()
@@ -467,17 +556,33 @@ fn parse_listing(host: &str, output: &str) -> Result<Vec<LocalEntry>, String> {
             "SSH {host}: не вернулся безопасный текущий каталог: {resolved:?}"
         ));
     }
+    let total = fields
+        .next()
+        .ok_or_else(|| format!("SSH {host}: нет общего числа объектов"))?
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("SSH {host}: некорректное общее число объектов"))?;
+    let rows = fields.next().unwrap_or_default();
+    if fields.next().is_some() {
+        return Err(format!("SSH {host}: лишние NUL-поля в ответе каталога"));
+    }
 
     let mut entries = Vec::new();
-    loop {
-        let kind = fields.next().unwrap_or_default();
-        if kind.is_empty() {
-            break;
+    for row in rows.lines().filter(|row| !row.is_empty()) {
+        let parts: Vec<&str> = row.split('\t').collect();
+        if parts.len() != 5 {
+            return Err(format!("SSH {host}: неразобрана запись списка"));
         }
-        let size = fields.next().unwrap_or_default();
-        let modified = fields.next().unwrap_or_default();
-        let name = fields.next().unwrap_or_default();
+        let rank = parts[0]
+            .parse::<u8>()
+            .map_err(|_| format!("SSH {host}: некорректный тип объекта"))?;
+        let name = parts[1];
+        let size = parts[2];
+        let modified = parts[3];
+        let kind = parts[4];
+        let is_dir = kind == "d";
         if !matches!(kind, "d" | "f")
+            || rank != if is_dir { 0 } else { 1 }
             || name.is_empty()
             || name == "."
             || name == ".."
@@ -487,7 +592,6 @@ fn parse_listing(host: &str, output: &str) -> Result<Vec<LocalEntry>, String> {
                 "SSH {host}: неразобрана или небезопасна запись списка"
             ));
         }
-        let is_dir = kind == "d";
         let base = format!("{host}:{}", resolved.trim_end_matches('/'));
         let full = if resolved == "/" {
             format!("{host}:/{name}")
@@ -513,12 +617,15 @@ fn parse_listing(host: &str, output: &str) -> Result<Vec<LocalEntry>, String> {
             unavailable: false,
         });
     }
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    Ok(entries)
+    if entries.len() > limit {
+        return Err(format!("SSH {host}: страница каталога превышает лимит"));
+    }
+    Ok(DirectoryPage {
+        entries,
+        total,
+        offset,
+        limit,
+    })
 }
 
 #[cfg(test)]
@@ -570,24 +677,24 @@ mod tests {
 
     #[test]
     fn parses_remote_rows_and_preserves_spaces() {
-        let output =
-            "/home/alex\n\0f\0 12 \0 1700000000 \0read me.txt\0d\0 0 \0 1700000001 \0folder\0";
-        let entries = parse_listing("macmini", output).unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].name, "folder");
-        assert_eq!(entries[0].path, "macmini:/home/alex/folder");
-        assert_eq!(entries[1].name, "read me.txt");
-        assert_eq!(entries[1].path, "macmini:/home/alex/read me.txt");
-        assert_eq!(entries[1].size, Some(12));
-        assert_eq!(entries[1].modified, Some(1_700_000_000_000));
+        let output = "/home/alex\n\x002\x00\n0\tfolder\t0\t1700000001\td\n1\tread me.txt\t12\t1700000000\tf\n";
+        let page = parse_listing_page("macmini", output, 0, 2).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].name, "folder");
+        assert_eq!(page.entries[0].path, "macmini:/home/alex/folder");
+        assert_eq!(page.entries[1].name, "read me.txt");
+        assert_eq!(page.entries[1].path, "macmini:/home/alex/read me.txt");
+        assert_eq!(page.entries[1].size, Some(12));
+        assert_eq!(page.entries[1].modified, Some(1_700_000_000_000));
     }
 
     #[test]
     fn ambiguous_remote_listing_is_rejected() {
-        let newline_name = "/home/alex\n\0f\0 1 \0 1700000000 \0x\n..\0";
-        assert!(parse_listing("macmini", newline_name).is_err());
-        let parent_name = "/home/alex\n\0f\0 1 \0 1700000000 \0..\0";
-        assert!(parse_listing("macmini", parent_name).is_err());
+        let newline_name = "/home/alex\n\x001\x00\n1\tx\n..\t1\t1700000000\tf\n";
+        assert!(parse_listing_page("macmini", newline_name, 0, 10).is_err());
+        let parent_name = "/home/alex\n\x001\x00\n1\t..\t1\t1700000000\tf\n";
+        assert!(parse_listing_page("macmini", parent_name, 0, 10).is_err());
     }
 
     #[test]
@@ -633,15 +740,37 @@ mod tests {
         let quoted = crate::sync::sh_quote(&path);
         let file = crate::sync::sh_quote(&format!("{path}/read me.txt"));
         let deep = crate::sync::sh_quote(&format!("{path}/sub/deep.txt"));
+        let hidden = crate::sync::sh_quote(&format!("{path}/.hidden"));
+        let cyrillic = crate::sync::sh_quote(&format!("{path}/Привет.txt"));
         shell(&format!(
-            "rm -rf {quoted} && mkdir -p {quoted}/sub && printf x > {file} && printf y > {deep}"
+            "rm -rf {quoted} && mkdir -p {quoted}/sub && printf x > {file} && printf y > {deep} && i=1; while [ \"$i\" -le 25 ]; do printf x > {quoted}/file-$i.txt; i=$((i+1)); done && printf h > {hidden} && printf x > {cyrillic}"
         ));
 
-        let entries = list(&target).unwrap();
-        assert!(entries.iter().any(|entry| entry.name == "read me.txt"));
-        assert!(entries
+        let first = list(&target, 0, 10, "name", "asc", "", false).unwrap();
+        assert_eq!(first.total, 28);
+        assert_eq!(first.entries.len(), 10);
+        assert_eq!(first.entries[0].name, "sub");
+        let second = list(&target, 10, 10, "name", "asc", "", false).unwrap();
+        assert_eq!(second.total, 28);
+        assert_eq!(second.entries.len(), 10);
+        assert!(first
+            .entries
             .iter()
-            .any(|entry| entry.name == "sub" && entry.is_dir));
+            .all(|entry| !second.entries.iter().any(|other| other.path == entry.path)));
+        let filtered = list(&target, 0, 10, "name", "asc", "file-2", false).unwrap();
+        assert_eq!(filtered.total, 7);
+        assert!(filtered.entries.iter().all(|entry| entry.name.contains("file-2")));
+        let cyrillic_match = list(&target, 0, 10, "name", "asc", "привет", false).unwrap();
+        assert_eq!(cyrillic_match.total, 1);
+        assert_eq!(cyrillic_match.entries[0].name, "Привет.txt");
+        let with_hidden = list(&target, 0, 50, "name", "asc", "", true).unwrap();
+        assert_eq!(with_hidden.total, 29);
+        assert!(with_hidden.entries.iter().any(|entry| entry.name == ".hidden"));
+        assert!(with_hidden.entries.iter().any(|entry| entry.name == "read me.txt"));
+        shell(&format!(
+            "bad=$(printf 'bad\\nname'); printf x > {quoted}/$bad"
+        ));
+        assert!(list(&target, 0, 10, "name", "asc", "", false).is_err());
         assert!(home(&host).unwrap().starts_with('/'));
         let expected_parent = Path::new(&path)
             .parent()
@@ -649,6 +778,45 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(parent(&target), Some(format!("{host}:{expected_parent}")));
+        shell(&format!("rm -rf {quoted}"));
+    }
+
+    #[test]
+    #[ignore = "нужен ssh-доступ к тестовой машине macOS"]
+    fn remote_large_page_is_bounded() {
+        use std::process::Command;
+        use std::time::Instant;
+
+        let Some(target) = std::env::var("FILER_MAC_SSH")
+            .ok()
+            .filter(|value| value.contains(':'))
+        else {
+            panic!("не задан FILER_MAC_SSH в виде host:/path");
+        };
+        let Endpoint::Remote { host, path } = Endpoint::parse(&target) else {
+            panic!("FILER_MAC_SSH должен быть host:/path");
+        };
+        let shell = |script: &str| {
+            let output = Command::new("ssh").arg(&host).arg(script).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let quoted = crate::sync::sh_quote(&path);
+        shell(&format!(
+            "rm -rf {quoted} && mkdir -p {quoted} && i=1; while [ \"$i\" -le 1000 ]; do name=$(printf '%04d' \"$i\"); printf x > {quoted}/file-$name.txt; i=$((i+1)); done"
+        ));
+
+        let started = Instant::now();
+        let page = list(&target, 0, 25, "name", "asc", "", false).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(page.total, 1000);
+        assert_eq!(page.entries.len(), 25);
+        assert_eq!(page.entries[0].name, "file-0001.txt");
+        assert_eq!(page.entries[24].name, "file-0025.txt");
+        eprintln!("remote page: 1000 objects, 25 rows, {elapsed:?}");
         shell(&format!("rm -rf {quoted}"));
     }
 

@@ -1,5 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { Bookmark, CreatePreflight, FileEntry, RenamePreflight, TransferPreflight } from '../types';
+import type {
+  Bookmark,
+  CreatePreflight,
+  DirectoryPage,
+  DirectoryQuery,
+  FileEntry,
+  RenamePreflight,
+  TransferPreflight,
+} from '../types';
 
 const isWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
 const demoHome = isWindows ? 'C:\\Users\\Demo' : '/home/demo';
@@ -49,14 +57,42 @@ export async function knownDirectory(kind: string) {
   return paths[kind] ?? null;
 }
 
-export async function listDirectory(path: string): Promise<FileEntry[]> {
+export const DIRECTORY_PAGE_SIZE = 200;
+
+export async function listDirectory(path: string, query: DirectoryQuery): Promise<DirectoryPage> {
   if (isTauri()) {
+    const args = {
+      path,
+      offset: query.offset,
+      limit: query.limit,
+      sort: query.sort,
+      direction: query.direction,
+      query: query.query,
+      showHidden: query.showHidden,
+    };
     return isRemotePath(path)
-      ? invoke<FileEntry[]>('list_remote_directory', { path })
-      : invoke<FileEntry[]>('list_directory', { path });
+      ? invoke<DirectoryPage>('list_remote_directory', args)
+      : invoke<DirectoryPage>('list_directory', args);
   }
   await new Promise((resolve) => window.setTimeout(resolve, 120));
-  return demoEntries(path);
+  const normalizedQuery = query.query.trim().toLocaleLowerCase('ru');
+  const filtered = demoEntries(path).filter((entry) =>
+    (query.showHidden || !entry.hidden)
+    && (!normalizedQuery || entry.name.toLocaleLowerCase('ru').includes(normalizedQuery)),
+  );
+  filtered.sort((a, b) => {
+    if (a.isDir !== b.isDir) return Number(b.isDir) - Number(a.isDir);
+    const left = query.sort === 'name' ? a.name.toLocaleLowerCase('ru') : a[query.sort] ?? 0;
+    const right = query.sort === 'name' ? b.name.toLocaleLowerCase('ru') : b[query.sort] ?? 0;
+    const comparison = typeof left === 'string' && typeof right === 'string'
+      ? left.localeCompare(right, 'ru')
+      : Number(left) - Number(right);
+    return (query.direction === 'desc' ? -comparison : comparison) || a.name.localeCompare(b.name, 'ru');
+  });
+  const total = filtered.length;
+  const offset = Math.min(query.offset, total);
+  const limit = Math.max(1, Math.min(query.limit || DIRECTORY_PAGE_SIZE, 1000));
+  return { entries: filtered.slice(offset, offset + limit), total, offset, limit };
 }
 
 export async function parentDirectory(path: string) {

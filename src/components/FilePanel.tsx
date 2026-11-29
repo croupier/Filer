@@ -11,6 +11,8 @@ import {
   AlertCircle,
   ArrowUp,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   File,
   FileArchive,
@@ -31,9 +33,17 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { homeDirectory, isRemotePath, listDirectory, parentDirectory } from '../lib/files';
+import { DIRECTORY_PAGE_SIZE, homeDirectory, isRemotePath, listDirectory, parentDirectory } from '../lib/files';
 import { baseName, formatBytes, formatCount, formatDateTime } from '../lib/format';
-import type { FileEntry, LogLevel, PanelCommand, PanelSelection, PanelSide } from '../types';
+import type {
+  DirectorySortDirection,
+  DirectorySortKey,
+  FileEntry,
+  LogLevel,
+  PanelCommand,
+  PanelSelection,
+  PanelSide,
+} from '../types';
 
 interface FilePanelProps {
   side: PanelSide;
@@ -57,11 +67,11 @@ interface PanelTab {
   path: string;
 }
 
-type SortKey = 'name' | 'size' | 'modified';
-type SortDirection = 'asc' | 'desc';
+type SortDirection = DirectorySortDirection;
 
 /// Высота строки списка — нужна, чтобы считать размер страницы для PageUp/PageDown.
 const ROW_HEIGHT = 30;
+const VIRTUAL_OVERSCAN = 6;
 
 function createId() {
   return typeof crypto.randomUUID === 'function'
@@ -88,6 +98,7 @@ function uniqueTabLabel(path: string, tabs: PanelTab[], ownId: string, home: str
 interface LoadOptions {
   /** Обновление той же папки: выделение и строку поиска сохраняем. */
   keepSelection?: boolean;
+  offset?: number;
 }
 
 export function FilePanel({
@@ -109,50 +120,101 @@ export function FilePanel({
   const [parentPath, setParentPath] = useState<string | null>(null);
   const [pathDraft, setPathDraft] = useState('');
   const [entries, setEntries] = useState<FileEntry[]>([]);
+  const [totalEntries, setTotalEntries] = useState(0);
+  const [pageOffset, setPageOffset] = useState(0);
+  const [pageLimit, setPageLimit] = useState(DIRECTORY_PAGE_SIZE);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [sort, setSort] = useState<{ key: SortKey; direction: SortDirection }>({ key: 'name', direction: 'asc' });
+  const [sort, setSort] = useState<{ key: DirectorySortKey; direction: SortDirection }>({ key: 'name', direction: 'asc' });
   const [cursor, setCursor] = useState(0);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(300);
   const anchorRef = useRef(0);
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
   const activeTabIdRef = useRef('');
   const requestSeqRef = useRef(0);
   const currentPathRef = useRef('');
+  const pageOffsetRef = useRef(0);
   const homeRef = useRef('');
+  const queryRef = useRef('');
+  const sortRef = useRef(sort);
+  const showHiddenRef = useRef(showHidden);
+  const selectedEntryCacheRef = useRef(new Map<string, FileEntry>());
+  const selectedPathsRef = useRef(selectedPaths);
   const listRef = useRef<HTMLDivElement>(null);
   const tabStripRef = useRef<HTMLDivElement>(null);
   const appliedCommandRef = useRef(0);
   const appliedPanelCommandRef = useRef(0);
+  const pendingCursorRef = useRef<number | null>(null);
   const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
   const remoteHost = isRemotePath(currentPath) ? currentPath.slice(0, currentPath.indexOf(':')) : null;
+  queryRef.current = query;
+  sortRef.current = sort;
+  showHiddenRef.current = showHidden;
+  selectedPathsRef.current = selectedPaths;
 
   const loadDirectory = useCallback(
     async (path: string, tabId?: string, options: LoadOptions = {}) => {
       const seq = requestSeqRef.current + 1;
       requestSeqRef.current = seq;
       const targetTabId = tabId ?? activeTabIdRef.current;
+      const requestedCursor = pendingCursorRef.current;
+      pendingCursorRef.current = null;
       setLoading(true);
       setError(null);
       try {
-        const [nextEntries, parent] = await Promise.all([
-          listDirectory(path),
+        const keepSelection = options.keepSelection === true;
+        const nextOffset = options.offset ?? (keepSelection ? pageOffsetRef.current : 0);
+        const [page, parent] = await Promise.all([
+          listDirectory(path, {
+            offset: nextOffset,
+            limit: DIRECTORY_PAGE_SIZE,
+            sort: sortRef.current.key,
+            direction: sortRef.current.direction,
+            query: keepSelection ? queryRef.current : '',
+            showHidden: showHiddenRef.current,
+          }),
           parentDirectory(path).catch(() => null),
         ]);
         // Быстрый двойной клик или переключение вкладок: отвечает только последний запрос.
         if (seq !== requestSeqRef.current) return;
+        const nextEntries = page.entries;
+        const previousOffset = pageOffsetRef.current;
+        const previousPath = currentPathRef.current;
+        if (!keepSelection) selectedEntryCacheRef.current.clear();
+        nextEntries.forEach((entry) => selectedEntryCacheRef.current.set(entry.path, entry));
+        const available = new Set(nextEntries.map((entry) => entry.path));
+        const retained = keepSelection ? selectedPathsRef.current : new Set<string>();
+        selectedEntryCacheRef.current.forEach((_entry, path) => {
+          if (!available.has(path) && !retained.has(path)) selectedEntryCacheRef.current.delete(path);
+        });
         setEntries(nextEntries);
+        if (requestedCursor !== null) {
+          const index = Math.min(requestedCursor, Math.max(0, nextEntries.length - 1));
+          setCursor(index);
+          anchorRef.current = index;
+        } else if (page.offset !== previousOffset) {
+          setCursor(0);
+          anchorRef.current = 0;
+        }
+        setTotalEntries(page.total);
+        setPageOffset(page.offset);
+        pageOffsetRef.current = page.offset;
+        setPageLimit(page.limit);
         setParentPath(parent);
         setCurrentPath(path);
         currentPathRef.current = path;
         setPathDraft(path);
-        if (options.keepSelection) {
-          const available = new Set(nextEntries.map((entry) => entry.path));
-          setSelectedPaths((current) => new Set([...current].filter((item) => available.has(item))));
-        } else {
+        if (page.offset !== previousOffset || path !== previousPath) {
+          setScrollTop(0);
+          listRef.current?.scrollTo({ top: 0 });
+        }
+        if (!keepSelection) {
           setSelectedPaths(new Set());
           setQuery('');
+          queryRef.current = '';
         }
         setTabs((current) =>
           current.map((tab) =>
@@ -218,39 +280,33 @@ export function FilePanel({
     void loadDirectory(currentPathRef.current, undefined, { keepSelection: true });
   }, [reloadToken, loadDirectory]);
 
+  const selectedEntries = useMemo(() => {
+    const selected: FileEntry[] = [];
+    selectedPaths.forEach((path) => {
+      const entry = selectedEntryCacheRef.current.get(path);
+      if (entry) selected.push(entry);
+    });
+    return selected;
+  }, [entries, selectedPaths]);
+
   useEffect(() => {
     onSelectionChange(side, {
       path: currentPath,
-      entries: entries.filter((entry) => selectedPaths.has(entry.path)),
+      entries: selectedEntries,
     });
-  }, [currentPath, entries, onSelectionChange, selectedPaths, side]);
+  }, [currentPath, onSelectionChange, selectedEntries, side]);
 
-  const visibleEntries = useMemo(() => {
-    const normalizedQuery = query.trim().toLocaleLowerCase('ru');
-    let filtered = normalizedQuery
-      ? entries.filter((entry) => entry.name.toLocaleLowerCase('ru').includes(normalizedQuery))
-      : entries;
-    if (!showHidden) filtered = filtered.filter((entry) => !entry.hidden);
-    return [...filtered].sort((a, b) => {
-      if (a.isDir !== b.isDir) return Number(b.isDir) - Number(a.isDir);
-      let comparison = 0;
-      if (sort.key === 'name') comparison = a.name.localeCompare(b.name, 'ru', { numeric: true });
-      if (sort.key === 'size') comparison = (a.size ?? 0) - (b.size ?? 0);
-      if (sort.key === 'modified') comparison = (a.modified ?? 0) - (b.modified ?? 0);
-      return sort.direction === 'asc' ? comparison : -comparison;
-    });
-  }, [entries, query, showHidden, sort]);
+  const visibleEntries = entries;
 
   useEffect(() => {
-    if (showHidden) return;
-    const visible = new Set(entries.filter((entry) => !entry.hidden).map((entry) => entry.path));
-    setSelectedPaths((current) => {
-      const next = new Set([...current].filter((path) => visible.has(path)));
-      return next.size === current.size ? current : next;
-    });
-  }, [entries, showHidden]);
+    if (!currentPathRef.current) return;
+    const delay = query.trim() ? 180 : 0;
+    const timer = window.setTimeout(() => {
+      void loadDirectory(currentPathRef.current, undefined, { keepSelection: true, offset: 0 });
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [loadDirectory, query, showHidden, sort]);
 
-  const selectedEntries = entries.filter((entry) => selectedPaths.has(entry.path));
   const selectedSize = selectedEntries.reduce((total, entry) => total + (entry.size ?? 0), 0);
 
   // Команда глобального тулбара: берём то, что видно прямо сейчас (поиск учитывается).
@@ -258,11 +314,34 @@ export function FilePanel({
     const command = selectionCommand;
     if (!command || command.side !== side || command.token === appliedCommandRef.current) return;
     appliedCommandRef.current = command.token;
-    setSelectedPaths(command.kind === 'all' ? new Set(visibleEntries.map((entry) => entry.path)) : new Set());
-  }, [selectionCommand, side, visibleEntries]);
+    if (command.kind === 'all') {
+      setSelectedPaths(new Set(visibleEntries.map((entry) => entry.path)));
+      if (totalEntries > visibleEntries.length) {
+        onLog(
+          `${panelName}: выделена текущая страница — ${formatCount(visibleEntries.length)} из ${formatCount(totalEntries)}`,
+          'warning',
+        );
+      }
+    } else {
+      setSelectedPaths(new Set());
+    }
+  }, [onLog, panelName, selectionCommand, side, totalEntries, visibleEntries]);
 
   const cursorIndex = Math.min(cursor, Math.max(visibleEntries.length - 1, 0));
   const cursorEntry = visibleEntries[cursorIndex];
+  const pageCount = Math.max(1, Math.ceil(totalEntries / pageLimit));
+  const currentPage = Math.floor(pageOffset / pageLimit) + 1;
+  const hasPreviousPage = pageOffset > 0;
+  const hasNextPage = pageOffset + entries.length < totalEntries;
+
+  const goToPage = (offset: number, cursor?: number) => {
+    if (!currentPathRef.current) return;
+    pendingCursorRef.current = cursor ?? null;
+    void loadDirectory(currentPathRef.current, undefined, {
+      keepSelection: true,
+      offset: Math.max(0, Math.min(offset, Math.max(0, totalEntries - 1))),
+    });
+  };
 
   useEffect(() => {
     setCursor(0);
@@ -270,8 +349,28 @@ export function FilePanel({
   }, [currentPath, query, sort]);
 
   useEffect(() => {
-    if (cursorEntry) rowRefs.current.get(cursorEntry.path)?.scrollIntoView({ block: 'nearest' });
-  }, [cursorEntry]);
+    if (!cursorEntry) return;
+    const list = listRef.current;
+    if (list) {
+      const rowTop = 4 + (parentPath ? ROW_HEIGHT : 0) + cursorIndex * ROW_HEIGHT;
+      const rowBottom = rowTop + ROW_HEIGHT;
+      if (rowTop < list.scrollTop) list.scrollTop = Math.max(0, rowTop - 4);
+      else if (rowBottom > list.scrollTop + list.clientHeight) {
+        list.scrollTop = rowBottom - list.clientHeight + 4;
+      }
+    }
+    rowRefs.current.get(cursorEntry.path)?.scrollIntoView({ block: 'nearest' });
+  }, [cursorEntry, cursorIndex, parentPath]);
+
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const update = () => setViewportHeight(list.clientHeight);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, []);
 
   const moveCursor = (nextIndex: number, extend: boolean) => {
     if (visibleEntries.length === 0) return;
@@ -279,6 +378,15 @@ export function FilePanel({
     setCursor(index);
     const entry = visibleEntries[index];
     if (!entry) return;
+    const list = listRef.current;
+    if (list) {
+      const rowTop = 4 + (parentPath ? ROW_HEIGHT : 0) + index * ROW_HEIGHT;
+      const rowBottom = rowTop + ROW_HEIGHT;
+      if (rowTop < list.scrollTop) list.scrollTop = Math.max(0, rowTop - 4);
+      else if (rowBottom > list.scrollTop + list.clientHeight) {
+        list.scrollTop = rowBottom - list.clientHeight + 4;
+      }
+    }
     if (extend) {
       const from = Math.min(anchorRef.current, index, visibleEntries.length - 1);
       const to = Math.max(anchorRef.current, index);
@@ -348,7 +456,7 @@ export function FilePanel({
       input?.select();
     } else if (command.kind === 'sort') {
       setSort((current) => {
-        const key: SortKey = current.key === 'name' ? 'size' : current.key === 'size' ? 'modified' : 'name';
+        const key: DirectorySortKey = current.key === 'name' ? 'size' : current.key === 'size' ? 'modified' : 'name';
         return { key, direction: 'asc' };
       });
     } else if (command.kind === 'open' && command.path) {
@@ -383,7 +491,7 @@ export function FilePanel({
     });
   };
 
-  const changeSort = (key: SortKey) => {
+  const changeSort = (key: DirectorySortKey) => {
     setSort((current) => ({
       key,
       direction: current.key === key && current.direction === 'asc' ? 'desc' : 'asc',
@@ -394,6 +502,12 @@ export function FilePanel({
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
       event.preventDefault();
       setSelectedPaths(new Set(visibleEntries.map((entry) => entry.path)));
+      if (totalEntries > visibleEntries.length) {
+        onLog(
+          `${panelName}: выделена текущая страница — ${formatCount(visibleEntries.length)} из ${formatCount(totalEntries)}`,
+          'warning',
+        );
+      }
       return;
     }
     if (event.key === 'Backspace') {
@@ -422,30 +536,63 @@ export function FilePanel({
     switch (event.key) {
       case 'ArrowDown':
         event.preventDefault();
-        moveCursor(cursorIndex + 1, event.shiftKey);
+        if (cursorIndex === visibleEntries.length - 1 && hasNextPage && !loading && !event.shiftKey) {
+          goToPage(pageOffset + pageLimit, 0);
+        } else {
+          moveCursor(cursorIndex + 1, event.shiftKey);
+        }
         break;
       case 'ArrowUp':
         event.preventDefault();
-        moveCursor(cursorIndex - 1, event.shiftKey);
+        if (cursorIndex === 0 && hasPreviousPage && !loading && !event.shiftKey) {
+          goToPage(pageOffset - pageLimit, Number.MAX_SAFE_INTEGER);
+        } else {
+          moveCursor(cursorIndex - 1, event.shiftKey);
+        }
         break;
       case 'PageDown':
         event.preventDefault();
-        moveCursor(cursorIndex + page, event.shiftKey);
+        if (cursorIndex + page >= visibleEntries.length && hasNextPage && !loading && !event.shiftKey) {
+          goToPage(pageOffset + pageLimit, 0);
+        } else {
+          moveCursor(cursorIndex + page, event.shiftKey);
+        }
         break;
       case 'PageUp':
         event.preventDefault();
-        moveCursor(cursorIndex - page, event.shiftKey);
+        if (cursorIndex - page < 0 && hasPreviousPage && !loading && !event.shiftKey) {
+          goToPage(pageOffset - pageLimit, Number.MAX_SAFE_INTEGER);
+        } else {
+          moveCursor(cursorIndex - page, event.shiftKey);
+        }
         break;
       case 'Home':
         event.preventDefault();
-        moveCursor(0, event.shiftKey);
+        if (hasPreviousPage && !loading && !event.shiftKey) goToPage(0, 0);
+        else moveCursor(0, event.shiftKey);
         break;
       case 'End':
         event.preventDefault();
-        moveCursor(visibleEntries.length - 1, event.shiftKey);
+        if (hasNextPage && !loading && !event.shiftKey) {
+          goToPage((pageCount - 1) * pageLimit, Number.MAX_SAFE_INTEGER);
+        } else {
+          moveCursor(visibleEntries.length - 1, event.shiftKey);
+        }
         break;
     }
   };
+
+  const virtualContentTop = 4 + (parentPath ? ROW_HEIGHT : 0);
+  const virtualScrollTop = Math.max(0, scrollTop - virtualContentTop);
+  const virtualStart = Math.max(
+    0,
+    Math.floor(virtualScrollTop / ROW_HEIGHT) - VIRTUAL_OVERSCAN,
+  );
+  const virtualEnd = Math.min(
+    visibleEntries.length,
+    Math.ceil((virtualScrollTop + viewportHeight) / ROW_HEIGHT) + VIRTUAL_OVERSCAN,
+  );
+  const renderedEntries = visibleEntries.slice(virtualStart, virtualEnd);
 
   return (
     <section
@@ -549,6 +696,7 @@ export function FilePanel({
         aria-multiselectable="true"
         aria-label={`Содержимое каталога ${currentPath || 'загружается'}`}
         onKeyDown={onListKeyDown}
+        onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
         className="relative min-h-0 flex-1 overflow-auto bg-[#11161e] outline-none"
       >
         {error && (
@@ -579,38 +727,44 @@ export function FilePanel({
                 <span className="text-right tabular-nums text-slate-600">—</span>
               </button>
             )}
-            {visibleEntries.map((entry, index) => {
-              const selected = selectedPaths.has(entry.path);
-              const isCursor = index === cursorIndex;
-              return (
-                <div
-                  key={entry.path}
-                  ref={(node) => {
-                    if (node) rowRefs.current.set(entry.path, node);
-                    else rowRefs.current.delete(entry.path);
-                  }}
-                  role="option"
-                  aria-selected={selected}
-                  data-cursor={isCursor || undefined}
-                  title={entry.unavailable ? `${entry.path} — метаданные недоступны` : entry.path}
-                  onClick={(event) => selectEntry(event, entry)}
-                  onDoubleClick={() => openEntry(entry)}
-                  className={`grid h-[30px] cursor-default grid-cols-[minmax(0,1fr)_92px_138px] items-center px-3 text-[12px] transition-colors ${
-                    selected ? 'bg-blue-500/22 text-blue-50' : 'text-slate-300 hover:bg-white/4'
-                  } ${isCursor && !selected ? 'bg-white/6' : ''}`}
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <FileGlyph entry={entry} />
-                    <span className={`truncate ${entry.unavailable || entry.name.startsWith('.') ? 'text-slate-500' : ''}`}>
-                      {entry.name}
-                    </span>
-                    {entry.readOnly && <LockKeyhole size={11} className="shrink-0 text-slate-600" />}
+            <div className="relative" style={{ height: visibleEntries.length * ROW_HEIGHT }}>
+              {renderedEntries.map((entry, renderedIndex) => {
+                const index = virtualStart + renderedIndex;
+                const selected = selectedPaths.has(entry.path);
+                const isCursor = index === cursorIndex;
+                return (
+                  <div
+                    key={entry.path}
+                    ref={(node) => {
+                      if (node) rowRefs.current.set(entry.path, node);
+                      else rowRefs.current.delete(entry.path);
+                    }}
+                    role="option"
+                    aria-selected={selected}
+                    aria-posinset={pageOffset + index + 1}
+                    aria-setsize={totalEntries}
+                    data-cursor={isCursor || undefined}
+                    title={entry.unavailable ? `${entry.path} — метаданные недоступны` : entry.path}
+                    onClick={(event) => selectEntry(event, entry)}
+                    onDoubleClick={() => openEntry(entry)}
+                    style={{ position: 'absolute', top: index * ROW_HEIGHT, height: ROW_HEIGHT }}
+                    className={`grid w-full cursor-default grid-cols-[minmax(0,1fr)_92px_138px] items-center px-3 text-[12px] transition-colors ${
+                      selected ? 'bg-blue-500/22 text-blue-50' : 'text-slate-300 hover:bg-white/4'
+                    } ${isCursor && !selected ? 'bg-white/6' : ''}`}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <FileGlyph entry={entry} />
+                      <span className={`truncate ${entry.unavailable || entry.name.startsWith('.') ? 'text-slate-500' : ''}`}>
+                        {entry.name}
+                      </span>
+                      {entry.readOnly && <LockKeyhole size={11} className="shrink-0 text-slate-600" />}
+                    </div>
+                    <span className="text-right tabular-nums text-slate-500">{entry.isDir ? '—' : formatBytes(entry.size)}</span>
+                    <span className="text-right tabular-nums text-slate-500">{formatDateTime(entry.modified)}</span>
                   </div>
-                  <span className="text-right tabular-nums text-slate-500">{entry.isDir ? '—' : formatBytes(entry.size)}</span>
-                  <span className="text-right tabular-nums text-slate-500">{formatDateTime(entry.modified)}</span>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
         )}
         {loading && (
@@ -621,11 +775,39 @@ export function FilePanel({
         )}
       </div>
 
+      <div className="flex h-8 shrink-0 items-center justify-between border-t border-white/7 bg-[#11161e] px-2 text-[10px] text-slate-500">
+        <button
+          type="button"
+          aria-label="Предыдущая страница"
+          title="Предыдущая страница"
+          disabled={!hasPreviousPage || loading}
+          onClick={() => goToPage(pageOffset - pageLimit, Number.MAX_SAFE_INTEGER)}
+          className="flex h-6 items-center gap-1 rounded px-2 text-slate-400 hover:bg-white/5 hover:text-white disabled:cursor-default disabled:opacity-35"
+        >
+          <ChevronLeft size={12} />
+          Назад
+        </button>
+        <span className="tabular-nums" title="Всего объектов в каталоге с учётом фильтра">
+          Страница {currentPage} из {pageCount} · {formatCount(totalEntries)}
+        </span>
+        <button
+          type="button"
+          aria-label="Следующая страница"
+          title="Следующая страница"
+          disabled={!hasNextPage || loading}
+          onClick={() => goToPage(pageOffset + pageLimit, 0)}
+          className="flex h-6 items-center gap-1 rounded px-2 text-slate-400 hover:bg-white/5 hover:text-white disabled:cursor-default disabled:opacity-35"
+        >
+          Далее
+          <ChevronRight size={12} />
+        </button>
+      </div>
+
       <div className="flex h-7 shrink-0 items-center justify-between border-t border-white/7 bg-[#151a23] px-3 text-[10px] text-slate-500">
         <span className="truncate">
           {selectedEntries.length > 0 ? `Выделено: ${formatCount(selectedEntries.length)} · ${formatBytes(selectedSize)}` : 'Выделено: ничего'}
         </span>
-        <span className="ml-3 shrink-0 tabular-nums">{selectedEntries.length} / {entries.length}</span>
+        <span className="ml-3 shrink-0 tabular-nums">{selectedEntries.length} / {totalEntries}</span>
       </div>
       <div className="flex h-7 shrink-0 items-center justify-between gap-3 border-t border-white/7 bg-[#0f131b] px-3 text-[10px] text-slate-500">
         <span className="flex min-w-0 items-center gap-1.5">
@@ -640,9 +822,9 @@ export function FilePanel({
 
 interface SortButtonProps {
   label: string;
-  sortKey: SortKey;
-  sort: { key: SortKey; direction: SortDirection };
-  onSort: (key: SortKey) => void;
+  sortKey: DirectorySortKey;
+  sort: { key: DirectorySortKey; direction: SortDirection };
+  onSort: (key: DirectorySortKey) => void;
   align?: 'left' | 'right';
 }
 

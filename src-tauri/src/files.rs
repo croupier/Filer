@@ -126,9 +126,31 @@ pub fn import_bookmarks(path: String) -> Result<Vec<Bookmark>, String> {
 /// Чтение каталога дорогое (на System32 это тысячи записей), поэтому команда
 /// асинхронная и уходит в spawn_blocking: синхронные команды Tauri выполняются
 /// на main thread и подмораживают окно.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryPage {
+    pub entries: Vec<LocalEntry>,
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+pub(crate) const DEFAULT_DIRECTORY_LIMIT: usize = 200;
+pub(crate) const MAX_DIRECTORY_LIMIT: usize = 1000;
+
 #[tauri::command]
-pub async fn list_directory(path: String) -> Result<Vec<LocalEntry>, String> {
-    spawn_blocking(move || read_directory(&path))
+pub async fn list_directory(
+    path: String,
+    offset: usize,
+    limit: usize,
+    sort: String,
+    direction: String,
+    query: String,
+    show_hidden: bool,
+) -> Result<DirectoryPage, String> {
+    spawn_blocking(move || {
+        read_directory_page(&path, offset, limit, &sort, &direction, &query, show_hidden)
+    })
         .await
         .map_err(|error| format!("Чтение каталога прервано: {error}"))?
 }
@@ -196,12 +218,53 @@ fn read_directory(path: &str) -> Result<Vec<LocalEntry>, String> {
         result.push(item);
     }
 
-    result.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
     Ok(result)
+}
+
+fn read_directory_page(
+    path: &str,
+    offset: usize,
+    limit: usize,
+    sort: &str,
+    direction: &str,
+    query: &str,
+    show_hidden: bool,
+) -> Result<DirectoryPage, String> {
+    let mut entries = read_directory(path)?;
+    let query = query.trim().to_lowercase();
+    entries.retain(|entry| {
+        (show_hidden || !entry.hidden)
+            && (query.is_empty() || entry.name.to_lowercase().contains(&query))
+    });
+    entries.sort_by(|a, b| {
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            let comparison = match sort {
+                "size" => a.size.unwrap_or(0).cmp(&b.size.unwrap_or(0)),
+                "modified" => a.modified.unwrap_or(0).cmp(&b.modified.unwrap_or(0)),
+                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            };
+            let directed = if direction == "desc" {
+                comparison.reverse()
+            } else {
+                comparison
+            };
+            directed.then_with(|| a.name.cmp(&b.name))
+        })
+    });
+    let total = entries.len();
+    let offset = offset.min(total);
+    let limit = if limit == 0 {
+        DEFAULT_DIRECTORY_LIMIT
+    } else {
+        limit.clamp(1, MAX_DIRECTORY_LIMIT)
+    };
+    let end = offset.saturating_add(limit).min(total);
+    Ok(DirectoryPage {
+        entries: entries.drain(offset..end).collect(),
+        total,
+        offset,
+        limit,
+    })
 }
 
 #[tauri::command(async)]
@@ -560,6 +623,99 @@ mod tests {
             .unwrap();
         assert!(dot.hidden);
         assert!(!visible.hidden);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn directory_pages_filter_sort_and_count_before_slicing() {
+        let root = crate::test_sandbox("directory-pages");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("folder")).unwrap();
+        fs::write(root.join("alpha.txt"), b"a").unwrap();
+        fs::write(root.join("beta.txt"), b"bbb").unwrap();
+        fs::write(root.join("gamma.txt"), b"gg").unwrap();
+        fs::write(root.join(".hidden"), b"h").unwrap();
+
+        let first = super::read_directory_page(
+            &root.to_string_lossy(),
+            0,
+            2,
+            "name",
+            "asc",
+            "",
+            false,
+        )
+        .unwrap();
+        assert_eq!(first.total, 4);
+        assert_eq!(first.offset, 0);
+        assert_eq!(first.limit, 2);
+        assert_eq!(
+            first
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["folder", "alpha.txt"]
+        );
+
+        let second = super::read_directory_page(
+            &root.to_string_lossy(),
+            2,
+            2,
+            "name",
+            "asc",
+            "",
+            false,
+        )
+        .unwrap();
+        assert_eq!(second.total, 4);
+        assert_eq!(
+            second
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["beta.txt", "gamma.txt"]
+        );
+
+        let filtered = super::read_directory_page(
+            &root.to_string_lossy(),
+            0,
+            10,
+            "size",
+            "desc",
+            "mm",
+            true,
+        )
+        .unwrap();
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.entries[0].name, "gamma.txt");
+
+        let with_hidden = super::read_directory_page(
+            &root.to_string_lossy(),
+            0,
+            10,
+            "name",
+            "asc",
+            "",
+            true,
+        )
+        .unwrap();
+        assert_eq!(with_hidden.total, 5);
+        assert!(with_hidden.entries.iter().any(|entry| entry.name == ".hidden"));
+
+        let past_end = super::read_directory_page(
+            &root.to_string_lossy(),
+            999,
+            2,
+            "name",
+            "asc",
+            "",
+            false,
+        )
+        .unwrap();
+        assert_eq!(past_end.offset, 4);
+        assert!(past_end.entries.is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
 

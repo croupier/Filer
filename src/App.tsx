@@ -628,7 +628,7 @@ export default function App() {
             { label: 'Enter', value: 'Открыть' },
             { label: 'Backspace', value: 'На уровень вверх' },
             { label: 'Tab', value: 'Сменить активную панель' },
-            { label: 'Ctrl+A', value: 'Выделить всё' },
+            { label: 'Ctrl+A', value: 'Выделить текущую страницу' },
             { label: 'Ctrl+F', value: 'Поиск в панели' },
             { label: 'Ctrl+R', value: 'Обновить' },
             { label: 'Ctrl+H', value: 'Скрытые файлы' },
@@ -639,6 +639,7 @@ export default function App() {
         : [
             { label: 'Локально', value: 'Откройте каталог в адресной строке' },
             { label: 'SSH', value: 'Введите host:/path или user@host:/path' },
+            { label: 'Большие каталоги', value: 'Список открывается постранично; Ctrl+A выделяет текущую страницу' },
             { label: 'Перенос', value: 'Выделите объект и нажмите F5 или F6' },
             { label: 'Синхронизация', value: 'Alt+S показывает план до применения' },
             { label: 'Безопасность', value: 'Перезапись и удаление требуют подтверждения' },
