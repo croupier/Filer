@@ -236,6 +236,41 @@ pub fn ps_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+pub const TRANSFER_BATCH_SIZE: usize = 64;
+
+/// POSIX-утилиты принимают несколько источников за один запуск. Пакет снижает
+/// стоимость старта процессов, а `-n` сохраняет безопасную политику конфликтов.
+pub fn posix_transfer_commands(
+    sources: &[String],
+    destination: &str,
+    move_files: bool,
+    overwrite: bool,
+) -> Vec<ExternalCommand> {
+    let label = if move_files {
+        "Переместить"
+    } else {
+        "Скопировать"
+    };
+    let program = if move_files { "mv" } else { "cp" };
+    let mut commands = Vec::new();
+    for batch in sources.chunks(TRANSFER_BATCH_SIZE) {
+        let mut args = Vec::new();
+        if move_files {
+            args.push(if overwrite { "-f" } else { "-n" });
+        } else {
+            args.push("-a");
+            if !overwrite {
+                args.push("-n");
+            }
+        }
+        args.push("--");
+        args.extend(batch.iter().map(String::as_str));
+        args.push(destination);
+        commands.push(ExternalCommand::new(label, program, &args));
+    }
+    commands
+}
+
 /// POSIX `mv -n` при занятом имени возвращает успех, хотя источник остаётся на
 /// месте. Обёртка проверяет исходник после mv и превращает пропуск в ошибку.
 pub fn posix_rename(from: &str, to: &str, overwrite: bool) -> ExternalCommand {
@@ -327,6 +362,24 @@ mod tests {
     fn splits_paths_for_robocopy_style_calls() {
         assert_eq!(parent(r"C:\Users\a\notes.txt"), r"C:\Users\a");
         assert_eq!(file_name(r"C:\Users\a\notes.txt"), "notes.txt");
+    }
+
+    #[test]
+    fn posix_transfer_batches_sources_and_keeps_policy() {
+        let sources = (0..70)
+            .map(|index| format!("/tmp/f{index}.txt"))
+            .collect::<Vec<_>>();
+        let commands = posix_transfer_commands(&sources, "/tmp/out", false, false);
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].program, "cp");
+        assert_eq!(commands[0].args[0], "-a");
+        assert_eq!(commands[0].args[1], "-n");
+        assert_eq!(commands[0].args.len(), 4 + TRANSFER_BATCH_SIZE);
+        let overwrite = posix_transfer_commands(&sources[..1], "/tmp/out", true, true);
+        assert_eq!(
+            overwrite[0].args,
+            vec!["-f", "--", "/tmp/f0.txt", "/tmp/out"]
+        );
     }
 
     #[test]

@@ -11,18 +11,12 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             sources,
             destination,
             overwrite,
-        } => sources
-            .iter()
-            .map(|src| robocopy(src, destination, false, *overwrite))
-            .collect(),
+        } => transfer_commands(sources, destination, false, *overwrite),
         Task::Move {
             sources,
             destination,
             overwrite,
-        } => sources
-            .iter()
-            .map(|src| robocopy(src, destination, true, *overwrite))
-            .collect(),
+        } => transfer_commands(sources, destination, true, *overwrite),
         Task::Rename {
             from,
             to,
@@ -80,17 +74,76 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
 /// раскладывается на каталог и имя.
 fn robocopy(source: &str, destination: &str, move_files: bool, overwrite: bool) -> ExternalCommand {
     let directory = super::is_directory(source);
-    let mut args: Vec<&str> = Vec::new();
     let from = parent(source);
     let name = file_name(source);
-    args.push(from.as_str());
+    robocopy_command(
+        &from,
+        destination,
+        std::slice::from_ref(&name),
+        directory,
+        move_files,
+        overwrite,
+    )
+}
+
+fn transfer_commands(
+    sources: &[String],
+    destination: &str,
+    move_files: bool,
+    overwrite: bool,
+) -> Vec<ExternalCommand> {
+    let mut commands = Vec::new();
+    let mut index = 0;
+    while index < sources.len() {
+        let source = &sources[index];
+        if super::is_directory(source) {
+            commands.push(robocopy(source, destination, move_files, overwrite));
+            index += 1;
+            continue;
+        }
+        let from = parent(source);
+        let mut names = vec![file_name(source)];
+        index += 1;
+        while index < sources.len()
+            && names.len() < super::TRANSFER_BATCH_SIZE
+            && !super::is_directory(&sources[index])
+            && parent(&sources[index]) == from
+        {
+            names.push(file_name(&sources[index]));
+            index += 1;
+        }
+        commands.push(robocopy_command(
+            &from,
+            destination,
+            &names,
+            false,
+            move_files,
+            overwrite,
+        ));
+    }
+    commands
+}
+
+fn robocopy_command(
+    from: &str,
+    destination: &str,
+    names: &[String],
+    directory: bool,
+    move_files: bool,
+    overwrite: bool,
+) -> ExternalCommand {
+    let mut args: Vec<&str> = Vec::new();
+    args.push(from);
     args.push(destination);
     if directory {
         args.push("/E");
     } else {
-        args.push(name.as_str());
+        args.extend(names.iter().map(String::as_str));
     }
     args.extend(["/R:1", "/W:1", "/XJ", "/NDL", "/NFL", "/NP", "/NJH"]);
+    if directory || names.len() > 1 {
+        args.push("/MT:8");
+    }
     if !overwrite {
         // Защита от гонки: файл мог появиться в приёмнике после пред-проверки.
         // /XX нужен для одинаковых файлов, остальные флаги покрывают все
@@ -247,7 +300,51 @@ mod tests {
         let command = robocopy(&dir.to_string_lossy(), "D:\\out", true, false);
         assert!(command.args.contains(&"/E".to_string()));
         assert!(command.args.contains(&"/MOVE".to_string()));
+        assert!(command.args.contains(&"/MT:8".to_string()));
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn batches_small_files_instead_of_starting_one_process_each() {
+        let root = crate::test_sandbox("win-batch");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let sources = (0..70)
+            .map(|index| {
+                root.join(format!("f{index}.txt"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        for source in &sources {
+            std::fs::write(source, b"x").unwrap();
+        }
+
+        let commands = plan(&Task::Copy {
+            sources,
+            destination: root.join("out").to_string_lossy().into_owned(),
+            overwrite: false,
+        });
+
+        assert_eq!(commands.len(), 2);
+        assert_eq!(
+            commands[0]
+                .args
+                .iter()
+                .filter(|value| value.ends_with(".txt"))
+                .count(),
+            64
+        );
+        assert_eq!(
+            commands[1]
+                .args
+                .iter()
+                .filter(|value| value.ends_with(".txt"))
+                .count(),
+            6
+        );
+        assert!(commands[0].args.contains(&"/MT:8".to_string()));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(windows)]
@@ -489,6 +586,50 @@ mod tests {
         .success());
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
         assert!(std::fs::metadata(&file).unwrap().modified().unwrap() > before);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batched_copy_runs_against_real_robocopy() {
+        use std::process::Command;
+
+        let root = crate::test_sandbox("win-batch-live");
+        let _ = std::fs::remove_dir_all(&root);
+        let source = root.join("src");
+        let destination = root.join("dst");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        let sources = (0..70)
+            .map(|index| {
+                source
+                    .join(format!("f{index}.txt"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        for (index, path) in sources.iter().enumerate() {
+            std::fs::write(path, format!("{index}")).unwrap();
+        }
+        let commands = plan(&Task::Copy {
+            sources,
+            destination: destination.to_string_lossy().into_owned(),
+            overwrite: false,
+        });
+        assert_eq!(commands.len(), 2);
+        for command in commands {
+            let output = Command::new(&command.program)
+                .args(&command.args)
+                .output()
+                .unwrap();
+            assert!(command.succeeded(output.status.code()));
+        }
+        for index in 0..70 {
+            assert_eq!(
+                std::fs::read(destination.join(format!("f{index}.txt"))).unwrap(),
+                format!("{index}").as_bytes()
+            );
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

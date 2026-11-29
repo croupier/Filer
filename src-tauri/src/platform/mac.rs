@@ -8,28 +8,12 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             sources,
             destination,
             overwrite,
-        } => sources
-            .iter()
-            .map(|src| {
-                let mut args = vec!["-a"];
-                if !*overwrite {
-                    args.push("-n");
-                }
-                args.extend(["--", src, destination]);
-                ExternalCommand::new("Скопировать", "cp", &args)
-            })
-            .collect(),
+        } => super::posix_transfer_commands(sources, destination, false, *overwrite),
         Task::Move {
             sources,
             destination,
             overwrite,
-        } => sources
-            .iter()
-            .map(|src| {
-                let policy = if *overwrite { "-f" } else { "-n" };
-                ExternalCommand::new("Переместить", "mv", &[policy, "--", src, destination])
-            })
-            .collect(),
+        } => super::posix_transfer_commands(sources, destination, true, *overwrite),
         Task::Rename {
             from,
             to,
