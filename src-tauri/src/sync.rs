@@ -162,6 +162,8 @@ pub struct Plan {
     pub bytes: u64,
     /// Проблемные места: недоступные каталоги, обрыв чтения. Их нельзя молчать.
     pub warnings: Vec<String>,
+    /// false — план неполный, применять его нельзя.
+    pub can_apply: bool,
 }
 
 /// Решение «чем синхронизируем». Приоритет у rsync: он умеет и план, и удаление.
@@ -394,14 +396,20 @@ fn walk(root: &Path, warnings: &mut Vec<String>) -> BTreeMap<String, Item> {
         let read = match fs::read_dir(&directory) {
             Ok(read) => read,
             Err(error) => {
-                if directory != root {
-                    warnings.push(format!("{}: {error}", directory.display()));
-                }
+                warnings.push(format!("{}: {error}", directory.display()));
                 continue;
             }
         };
-        for entry in read.flatten() {
+        for entry in read {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    warnings.push(format!("{}: {error}", directory.display()));
+                    continue;
+                }
+            };
             let Ok(metadata) = entry.path().symlink_metadata() else {
+                warnings.push(format!("{}: метаданные недоступны", entry.path().display()));
                 continue;
             };
             if metadata.file_type().is_symlink() {
@@ -443,6 +451,16 @@ fn summarize(
     truncated: bool,
     warnings: Vec<String>,
 ) -> Plan {
+    summarize_with_apply(engine, entries, truncated, warnings, true)
+}
+
+fn summarize_with_apply(
+    engine: Engine,
+    entries: Vec<PlanEntry>,
+    truncated: bool,
+    warnings: Vec<String>,
+    can_apply: bool,
+) -> Plan {
     let mut plan = Plan {
         engine,
         entries,
@@ -453,6 +471,7 @@ fn summarize(
         extra: 0,
         bytes: 0,
         warnings,
+        can_apply,
     };
     for entry in &plan.entries {
         match entry.action {
@@ -578,6 +597,7 @@ pub fn build_plan(
             }
             let mut warnings = Vec::new();
             let (mut entries, walk_warnings) = plan_by_walk(from, to, delete);
+            let can_apply = walk_warnings.is_empty();
             warnings.extend(walk_warnings);
             // Удаления в tar-плане не показываем: применить их этим движком нельзя.
             if engine == Engine::TarPipe {
@@ -592,7 +612,13 @@ pub fn build_plan(
                         .to_string(),
                 );
             }
-            Ok(summarize(engine, entries, truncated, warnings))
+            Ok(summarize_with_apply(
+                engine,
+                entries,
+                truncated,
+                warnings,
+                can_apply,
+            ))
         }
     }
 }
@@ -1323,6 +1349,22 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_walk_cannot_be_applied() {
+        let missing = crate::test_sandbox("sync-missing-root").join("missing");
+        let mut warnings = Vec::new();
+        let _ = walk(&missing, &mut warnings);
+        assert!(!warnings.is_empty());
+        let plan = summarize_with_apply(
+            Engine::Robocopy,
+            Vec::new(),
+            false,
+            warnings,
+            false,
+        );
+        assert!(!plan.can_apply);
+    }
+
+    #[test]
     fn plan_walk_marks_new_and_changed_files() {
         let root = crate::test_sandbox("sync-plan");
         let from = root.join("src");
@@ -1513,6 +1555,7 @@ mod tests {
         assert_eq!(value["entries"][0]["action"], "add");
         assert_eq!(value["entries"][0]["isDir"], false);
         assert_eq!(value["warnings"][0], "предупреждение");
+        assert_eq!(value["canApply"], true);
     }
 
     /// Относительные пути файлов внутри каталога, через слэш.

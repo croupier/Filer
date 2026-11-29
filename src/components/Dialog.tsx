@@ -207,7 +207,10 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
               </div>
             )}
 
-            {request.plan.entries.length === 0 && request.plan.deleted === 0 && (
+            {!request.plan.canApply && (
+              <p className="text-amber-300">План неполный: применение заблокировано.</p>
+            )}
+            {request.plan.canApply && request.plan.entries.length === 0 && request.plan.deleted === 0 && (
               <p className="text-slate-400">Различий нет: каталоги уже синхронизированы.</p>
             )}
           </div>

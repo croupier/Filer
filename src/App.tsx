@@ -866,6 +866,7 @@ export default function App() {
                 ? [{ label: 'Сравнить содержимое', onSubmit: () => void syncFlowRef.current(false, true) }]
                 : []),
             ];
+        if (!plan.canApply) actions.length = 0;
         setDialog({
           kind: 'plan',
           title: deleteFiles ? 'Зеркальная синхронизация' : 'Синхронизация каталогов',
@@ -881,6 +882,7 @@ export default function App() {
             plan.added + plan.updated + plan.deleted,
           )}`,
         );
+        if (!plan.canApply) addLog('Синхронизация: план неполный, применение заблокировано', 'warning');
       } catch (error) {
         addLog(`Синхронизация: ${error instanceof Error ? error.message : String(error)}`, 'error');
       }

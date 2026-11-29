@@ -104,4 +104,5 @@ export interface SyncPlan {
   extra: number;
   bytes: number;
   warnings: string[];
+  canApply: boolean;
 }
