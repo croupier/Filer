@@ -905,6 +905,27 @@ mod tests {
         assert_eq!(plan.bytes, 15);
     }
 
+    #[test]
+    fn plan_json_matches_frontend_shape() {
+        let plan = summarize(
+            Engine::TarPipe,
+            vec![PlanEntry {
+                action: Action::Add,
+                path: "sub/a.txt".to_string(),
+                is_dir: false,
+                size: Some(3),
+            }],
+            true,
+            vec!["предупреждение".to_string()],
+        );
+        let value = serde_json::to_value(&plan).unwrap();
+        assert_eq!(value["engine"], "tar_pipe");
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["entries"][0]["action"], "add");
+        assert_eq!(value["entries"][0]["isDir"], false);
+        assert_eq!(value["warnings"][0], "предупреждение");
+    }
+
     /// Относительные пути файлов внутри каталога, через слэш.
     fn tree(dir: &Path) -> Vec<String> {
         let mut found = Vec::new();
