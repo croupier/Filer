@@ -125,14 +125,17 @@ pub fn is_error_line(line: &str) -> bool {
     }
 }
 
-/// Разбор отпечатка из вывода хеш-утилиты: ищем самую длинную строку из hex.
+/// Разбор отпечатка из вывода хеш-утилиты. Форматы разные: POSIX-версии печатают
+/// «отпечаток  путь», BSD — «SHA256 (файл) = отпечаток», certutil разбивает hex
+/// пробелами. Берём токен длиной ровно в известный отпечаток: произвольная
+/// hex-последовательность в имени файла не должна сойти за отпечаток.
 pub fn parse_hash(output: &str) -> Option<String> {
     output
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.len() >= 32 && line.chars().all(|ch| ch.is_ascii_hexdigit()))
-        .max_by_key(|line| line.len())
-        .map(|line| line.to_ascii_lowercase())
+        .split_whitespace()
+        .filter(|token| matches!(token.len(), 32 | 40 | 64 | 128))
+        .filter(|token| token.chars().all(|ch| ch.is_ascii_hexdigit()))
+        .max_by_key(|token| token.len())
+        .map(str::to_ascii_lowercase)
 }
 
 /// Утилиты POSIX печатают ошибки префиксом «имя_программы: текст». Одного
@@ -203,6 +206,11 @@ mod tests {
             Some("0123456789abcdef0123456789abcdef".into())
         );
         assert_eq!(parse_hash(certutil), None);
+        // shasum/md5sum печатают отпечаток и путь через два пробела.
+        assert_eq!(
+            parse_hash("e3b0c44298fc1c149afbf4c8996fb924  /tmp/a\n"),
+            Some("e3b0c44298fc1c149afbf4c8996fb924".into())
+        );
     }
 
     #[test]
