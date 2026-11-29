@@ -559,6 +559,54 @@ export default function App() {
     setDialog({ kind: 'info', title: 'Свойства', rows });
   }, [addLog, selectedEntries]);
 
+  const showHelp = useCallback((kind: 'start' | 'files' | 'navigation' | 'about') => {
+    if (kind === 'about') {
+      setDialog({
+        kind: 'info',
+        title: 'О программе',
+        rows: [
+          { label: 'Версия', value: '0.1 prototype' },
+          { label: 'Основа', value: 'Tauri 2 · Rust · React 19' },
+          { label: 'Файлы', value: 'Нативные команды ОС' },
+          { label: 'Сеть', value: 'SSH/SFTP через OpenSSH и rsync' },
+        ],
+      });
+      return;
+    }
+    const rows = kind === 'files'
+      ? [
+          { label: 'F2', value: 'Переименовать' },
+          { label: 'F5', value: 'Копировать' },
+          { label: 'F6', value: 'Переместить' },
+          { label: 'F7', value: 'Новый каталог' },
+          { label: 'F4', value: 'Новый файл' },
+          { label: 'Delete', value: 'В корзину' },
+          { label: 'Shift+Delete', value: 'Удалить безвозвратно' },
+          { label: 'Alt+Enter', value: 'Свойства' },
+        ]
+      : kind === 'navigation'
+        ? [
+            { label: 'Enter', value: 'Открыть' },
+            { label: 'Backspace', value: 'На уровень вверх' },
+            { label: 'Tab', value: 'Сменить активную панель' },
+            { label: 'Ctrl+A', value: 'Выделить всё' },
+            { label: 'Ctrl+F', value: 'Поиск в панели' },
+            { label: 'Ctrl+R', value: 'Обновить' },
+            { label: 'Ctrl+H', value: 'Скрытые файлы' },
+            { label: 'Ctrl+D', value: 'Добавить закладку' },
+            { label: 'Alt+S', value: 'Синхронизация' },
+            { label: 'Esc', value: 'Отменить задачу' },
+          ]
+        : [
+            { label: 'Локально', value: 'Откройте каталог в адресной строке' },
+            { label: 'SSH', value: 'Введите host:/path или user@host:/path' },
+            { label: 'Перенос', value: 'Выделите объект и нажмите F5 или F6' },
+            { label: 'Синхронизация', value: 'Alt+S показывает план до применения' },
+            { label: 'Безопасность', value: 'Перезапись и удаление требуют подтверждения' },
+          ];
+    setDialog({ kind: 'info', title: kind === 'start' ? 'Быстрый старт' : 'Горячие клавиши', rows });
+  }, []);
+
   useEffect(() => {
     const onHotkey = (event: KeyboardEvent) => {
       if (dialog) return;
@@ -685,6 +733,16 @@ export default function App() {
         case 'bookmark.export':
           askBookmarkFile(false);
           break;
+        case 'help.start':
+          showHelp('start');
+          break;
+        case 'help.keys.files':
+        case 'help.keys.navigation':
+          showHelp(action === 'help.keys.files' ? 'files' : 'navigation');
+          break;
+        case 'help.about':
+          showHelp('about');
+          break;
         case 'panel.refresh':
           refreshPanels();
           break;
@@ -711,7 +769,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, askAddBookmark, askBookmarkFile, askCreate, askDelete, askOpen, askProperties, askRename, bookmarks, openKnownDirectory, refreshPanels, runPanelCommand, transfer],
+    [activePanel, addLog, askAddBookmark, askBookmarkFile, askCreate, askDelete, askOpen, askProperties, askRename, bookmarks, openKnownDirectory, refreshPanels, runPanelCommand, showHelp, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -859,7 +917,7 @@ export default function App() {
             type="button"
             title="Справка"
             aria-label="Справка"
-            onClick={() => addLog('Справка: нажмите на элементы интерфейса — они пока только фиксируют действие')}
+            onClick={() => showHelp('start')}
             className="text-slate-500 transition-colors hover:text-slate-200"
           >
             <CircleHelp size={15} />
