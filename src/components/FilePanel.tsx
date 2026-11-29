@@ -39,6 +39,7 @@ interface FilePanelProps {
   side: PanelSide;
   active: boolean;
   showHidden: boolean;
+  hidden?: boolean;
   onActivate: (side: PanelSide) => void;
   onLog: (message: string, level?: LogLevel) => void;
   onOpenEntry: (entry: FileEntry) => void;
@@ -93,6 +94,7 @@ export function FilePanel({
   side,
   active,
   showHidden,
+  hidden = false,
   onActivate,
   onLog,
   onOpenEntry,
@@ -339,10 +341,16 @@ export function FilePanel({
       void goUp();
     } else if (command.kind === 'refresh') {
       void loadDirectory(currentPathRef.current, undefined, { keepSelection: true });
-    } else if (command.kind === 'search') {
+    } else if (command.kind === 'search' || command.kind === 'filter') {
+      if (command.kind === 'filter') setQuery('');
       const input = document.querySelector<HTMLInputElement>(`[data-search-input="${side}"]`);
       input?.focus();
       input?.select();
+    } else if (command.kind === 'sort') {
+      setSort((current) => {
+        const key: SortKey = current.key === 'name' ? 'size' : current.key === 'size' ? 'modified' : 'name';
+        return { key, direction: 'asc' };
+      });
     } else if (command.kind === 'open' && command.path) {
       void loadDirectory(command.path);
     }
@@ -444,7 +452,7 @@ export function FilePanel({
       data-file-panel={side}
       onMouseDown={() => onActivate(side)}
       onFocusCapture={() => onActivate(side)}
-      className={`flex min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border bg-[#121720] transition-colors ${
+      className={`${hidden ? 'hidden' : 'flex'} min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border bg-[#121720] transition-colors ${
         active ? 'border-blue-400/45 shadow-[0_0_0_1px_rgba(96,165,250,0.08)]' : 'border-white/9'
       }`}
       aria-label={panelName}

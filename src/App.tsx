@@ -78,6 +78,7 @@ export default function App() {
     token: 0,
   });
   const [showHidden, setShowHidden] = useState(true);
+  const [singlePanel, setSinglePanel] = useState(false);
 
   const addLog = useCallback((message: string, level: LogLevel = 'info') => {
     const entry: LogEntry = { id: logId.current++, time: currentTime(), level, message };
@@ -220,6 +221,10 @@ export default function App() {
   const transfer = useCallback(
     async (move: boolean) => {
       const label = move ? 'Переместить' : 'Скопировать';
+      if (singlePanel) {
+        addLog(`${label}: включите две панели`, 'warning');
+        return;
+      }
       if (selectedEntries.length === 0) {
         addLog(`${label}: сначала выделите объект в активной панели`, 'warning');
         return;
@@ -280,7 +285,7 @@ export default function App() {
         ],
       });
     },
-    [addLog, runTransfer, selectedEntries, targetPath],
+    [addLog, runTransfer, selectedEntries, singlePanel, targetPath],
   );
 
   const askDelete = useCallback(
@@ -582,6 +587,10 @@ export default function App() {
         case 'view.hidden':
           setShowHidden((current) => !current);
           break;
+        case 'view.equal':
+        case 'view.horizontal':
+          setSinglePanel(false);
+          break;
       }
     },
     [activePanel, addLog, askCreate, askDelete, askOpen, askProperties, askRename, refreshPanels, runPanelCommand, transfer],
@@ -599,6 +608,18 @@ export default function App() {
           break;
         case 'toolbar.search':
           runPanelCommand('search');
+          break;
+        case 'toolbar.filter':
+          runPanelCommand('filter');
+          break;
+        case 'toolbar.sort':
+          runPanelCommand('sort');
+          break;
+        case 'toolbar.panels':
+          setSinglePanel(false);
+          break;
+        case 'toolbar.single-panel':
+          setSinglePanel(true);
           break;
         case 'toolbar.new-folder':
           askCreate(true);
@@ -620,6 +641,10 @@ export default function App() {
 
   const syncFlow = useCallback(
     async (deleteFiles: boolean) => {
+      if (singlePanel) {
+        addLog('Синхронизация: включите две панели', 'warning');
+        return;
+      }
       const source = selections[activePanel].path;
       const destination = targetPath;
       if (!source || !destination) {
@@ -667,7 +692,7 @@ export default function App() {
         addLog(`Синхронизация: ${error instanceof Error ? error.message : String(error)}`, 'error');
       }
     },
-    [activePanel, addLog, selections, startTask, targetPath],
+    [activePanel, addLog, selections, singlePanel, startTask, targetPath],
   );
 
   useEffect(() => {
@@ -735,11 +760,12 @@ export default function App() {
 
       <Toolbar onAction={handleToolbarAction} />
 
-      <main className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_46px_minmax(0,1fr)] gap-2 p-2">
+      <main className={`grid min-h-0 flex-1 gap-2 p-2 ${singlePanel ? 'grid-cols-[minmax(0,1fr)]' : 'grid-cols-[minmax(0,1fr)_46px_minmax(0,1fr)]'}`}>
         <FilePanel
           side="left"
           active={activePanel === 'left'}
           showHidden={showHidden}
+          hidden={singlePanel && activePanel !== 'left'}
           onActivate={setActivePanel}
           onLog={addLog}
           onOpenEntry={openEntry}
@@ -749,7 +775,7 @@ export default function App() {
           panelCommand={panelCommand}
         />
 
-        <div className="flex flex-col items-center gap-1.5 pt-12">
+        <div className={`${singlePanel ? 'hidden' : 'flex'} flex-col items-center gap-1.5 pt-12`}>
           <QuickAction icon={Copy} label="Копировать" onClick={() => runQuickAction('Копировать')} />
           <QuickAction icon={Move} label="Переместить" onClick={() => runQuickAction('Переместить')} />
           <QuickAction icon={RefreshCw} label="Синхронизировать" onClick={() => runQuickAction('Синхронизировать')} />
@@ -765,6 +791,7 @@ export default function App() {
           side="right"
           active={activePanel === 'right'}
           showHidden={showHidden}
+          hidden={singlePanel && activePanel !== 'right'}
           onActivate={setActivePanel}
           onLog={addLog}
           onOpenEntry={openEntry}
