@@ -22,7 +22,7 @@ import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
 import { joinPath, statConflicts } from './lib/files';
 import { cancelJob, runTask, subscribeToJobs, type JobEvent } from './lib/jobs';
-import { formatCount } from './lib/format';
+import { formatBytes, formatCount, formatDateTime } from './lib/format';
 import type { FileEntry, LogEntry, LogLevel, PanelSelection, PanelSide, Task } from './types';
 
 const emptySelection: PanelSelection = { path: '', entries: [] };
@@ -279,6 +279,44 @@ export default function App() {
     [activePanel, addLog, selections, startTask],
   );
 
+  const askProperties = useCallback(() => {
+    if (selectedEntries.length === 0) {
+      addLog('Свойства: сначала выделите объект в активной панели', 'warning');
+      return;
+    }
+
+    if (selectedEntries.length > 1) {
+      const filesSize = selectedEntries.reduce((total, entry) => total + (entry.size ?? 0), 0);
+      setDialog({
+        kind: 'info',
+        title: 'Свойства выделения',
+        rows: [
+          { label: 'Объектов', value: formatCount(selectedEntries.length) },
+          { label: 'Каталог', value: directoryOf(selectedEntries[0].path) },
+          { label: 'Размер файлов', value: formatBytes(filesSize) },
+        ],
+      });
+      return;
+    }
+
+    const entry = selectedEntries[0];
+    const rows = [
+      { label: 'Имя', value: entry.name },
+      { label: 'Полный путь', value: entry.path },
+      {
+        label: 'Тип',
+        value: entry.isDir ? 'Каталог' : entry.extension ? `Файл, .${entry.extension}` : 'Файл без расширения',
+      },
+      // Размер каталога — это рекурсивный обход; в диалоге оставляем прочерк,
+      // панель обязана открываться мгновенно.
+      { label: 'Размер', value: entry.isDir ? '—' : formatBytes(entry.size) },
+      { label: 'Изменён', value: formatDateTime(entry.modified) },
+      { label: 'Только чтение', value: entry.readOnly ? 'да' : 'нет' },
+    ];
+    if (entry.unavailable) rows.push({ label: 'Доступ', value: 'свойства недоступны' });
+    setDialog({ kind: 'info', title: 'Свойства', rows });
+  }, [addLog, selectedEntries]);
+
   useEffect(() => {
     const onHotkey = (event: KeyboardEvent) => {
       if (dialog) return;
@@ -302,6 +340,11 @@ export default function App() {
         return;
       }
       switch (event.key) {
+        case 'Enter':
+          if (!event.altKey) return;
+          event.preventDefault();
+          askProperties();
+          break;
         case 'F2':
           event.preventDefault();
           askRename();
@@ -316,7 +359,7 @@ export default function App() {
           break;
         case 'F6':
           event.preventDefault();
-          transfer(true);
+          void transfer(true);
           break;
         case 'F7':
           event.preventDefault();
@@ -330,7 +373,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
-  }, [activePanel, askCreate, askDelete, askRename, dialog, job, refreshPanels, transfer]);
+  }, [activePanel, askCreate, askDelete, askProperties, askRename, dialog, job, refreshPanels, transfer]);
 
   const handleMenuAction = useCallback(
     (action: string, path: string[]) => {
@@ -349,17 +392,20 @@ export default function App() {
           void transfer(false);
           break;
         case 'file.move':
-          transfer(true);
+          void transfer(true);
           break;
         case 'file.delete':
           askDelete(false);
+          break;
+        case 'file.properties':
+          askProperties();
           break;
         case 'panel.refresh':
           refreshPanels();
           break;
       }
     },
-    [addLog, askCreate, askDelete, askRename, refreshPanels, transfer],
+    [addLog, askCreate, askDelete, askProperties, askRename, refreshPanels, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -390,7 +436,7 @@ export default function App() {
           void transfer(false);
           break;
         case 'Переместить':
-          transfer(true);
+          void transfer(true);
           break;
         case 'Удалить':
           askDelete(false);

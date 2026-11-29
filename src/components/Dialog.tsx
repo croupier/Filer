@@ -24,6 +24,12 @@ export type DialogRequest =
       title: string;
       message: string;
       actions: { label: string; danger?: boolean; onSubmit: () => void }[];
+    }
+  | {
+      /** Только чтение: сведения об объекте, ничего не меняем. */
+      kind: 'info';
+      title: string;
+      rows: { label: string; value: string }[];
     };
 
 export function Dialog({ request, onClose }: { request: DialogRequest; onClose: () => void }) {
@@ -102,18 +108,39 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
               className="mt-1 w-full rounded-md border border-white/10 bg-[#0e1219] px-2 py-1.5 text-[12px] text-slate-100 outline-none focus:border-blue-400/50"
             />
           </label>
+        ) : request.kind === 'info' ? (
+          <div className="space-y-1 text-[12px]">
+            {request.rows.map((row) => (
+              <div key={row.label} className="grid grid-cols-[110px_minmax(0,1fr)] gap-2">
+                <span className="text-slate-500">{row.label}</span>
+                <span className="break-all text-slate-200">{row.value}</span>
+              </div>
+            ))}
+          </div>
         ) : (
           <p className="text-[12px] leading-5 text-slate-300">{request.message}</p>
         )}
 
         <div className="mt-4 flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-md border border-white/10 px-3 py-1 text-[11px] text-slate-400 transition-colors hover:bg-white/5 hover:text-slate-200"
-          >
-            Отмена
-          </button>
+          {request.kind !== 'info' && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md border border-white/10 px-3 py-1 text-[11px] text-slate-400 transition-colors hover:bg-white/5 hover:text-slate-200"
+            >
+              Отмена
+            </button>
+          )}
+          {request.kind === 'info' && (
+            <button
+              type="button"
+              autoFocus
+              onClick={onClose}
+              className="rounded-md bg-blue-500/85 px-3 py-1 text-[11px] font-medium text-white transition-colors hover:bg-blue-500"
+            >
+              Закрыть
+            </button>
+          )}
           {request.kind === 'choice'
             ? request.actions.map((action) => (
                 <button
@@ -132,7 +159,9 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
                   {action.label}
                 </button>
               ))
-            : (
+            : request.kind === 'info'
+              ? null
+              : (
                 <button
                   type="button"
                   onClick={submit}
