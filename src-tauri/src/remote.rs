@@ -407,7 +407,7 @@ fn list(path: &str) -> Result<Vec<LocalEntry>, String> {
     };
     let script = format!(
         r#"{cd}
-pwd
+printf '%s\0' "$(pwd)"
 find . -mindepth 1 -maxdepth 1 -print | while IFS= read -r item; do
   name=${{item#./}}
   if [ -d "$item" ] && [ ! -L "$item" ]; then
@@ -418,7 +418,7 @@ find . -mindepth 1 -maxdepth 1 -print | while IFS= read -r item; do
     size=$(wc -c < "$item" 2>/dev/null || printf '0')
   fi
   mtime=$(stat -c %Y "$item" 2>/dev/null || stat -f %m "$item" 2>/dev/null || printf '0')
-  printf '%s\t%s\t%s\t%s\n' "$kind" "$size" "$mtime" "$name"
+  printf '%s\0%s\0%s\0%s\0' "$kind" "$size" "$mtime" "$name"
 done"#
     );
     let output = ssh_output(&host, &script)?;
@@ -457,28 +457,35 @@ fn ssh_output(host: &str, script: &str) -> Result<String, String> {
 }
 
 fn parse_listing(host: &str, output: &str) -> Result<Vec<LocalEntry>, String> {
-    let mut lines = output.lines();
-    let resolved = lines
+    let mut fields = output.split('\0');
+    let resolved = fields
         .next()
         .ok_or_else(|| format!("SSH {host}: пустой ответ каталога"))?
-        .trim_end_matches('\r');
-    if resolved.is_empty() {
-        return Err(format!("SSH {host}: не вернулся текущий каталог"));
+        .trim_end_matches(['\r', '\n']);
+    if resolved.is_empty() || resolved.chars().any(char::is_control) {
+        return Err(format!(
+            "SSH {host}: не вернулся безопасный текущий каталог: {resolved:?}"
+        ));
     }
 
     let mut entries = Vec::new();
-    for line in lines {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        let mut fields = line.splitn(4, '\t');
+    loop {
         let kind = fields.next().unwrap_or_default();
+        if kind.is_empty() {
+            break;
+        }
         let size = fields.next().unwrap_or_default();
         let modified = fields.next().unwrap_or_default();
         let name = fields.next().unwrap_or_default();
-        if !matches!(kind, "d" | "f") || name.is_empty() {
-            return Err(format!("SSH {host}: неразобрана строка списка: {line}"));
+        if !matches!(kind, "d" | "f")
+            || name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.chars().any(char::is_control)
+        {
+            return Err(format!(
+                "SSH {host}: неразобрана или небезопасна запись списка"
+            ));
         }
         let is_dir = kind == "d";
         let base = format!("{host}:{}", resolved.trim_end_matches('/'));
@@ -563,7 +570,8 @@ mod tests {
 
     #[test]
     fn parses_remote_rows_and_preserves_spaces() {
-        let output = "/home/alex\nf\t12\t1700000000\tread me.txt\nd\t0\t1700000001\tfolder\n";
+        let output =
+            "/home/alex\n\0f\0 12 \0 1700000000 \0read me.txt\0d\0 0 \0 1700000001 \0folder\0";
         let entries = parse_listing("macmini", output).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].name, "folder");
@@ -576,8 +584,10 @@ mod tests {
 
     #[test]
     fn ambiguous_remote_listing_is_rejected() {
-        let output = "/home/alex\nf\t1\t1700000000\tgood.txt\nf\t1\t1700000000\n";
-        assert!(parse_listing("macmini", output).is_err());
+        let newline_name = "/home/alex\n\0f\0 1 \0 1700000000 \0x\n..\0";
+        assert!(parse_listing("macmini", newline_name).is_err());
+        let parent_name = "/home/alex\n\0f\0 1 \0 1700000000 \0..\0";
+        assert!(parse_listing("macmini", parent_name).is_err());
     }
 
     #[test]
