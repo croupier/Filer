@@ -874,7 +874,7 @@ fn remote_rsync_cached(host: &str, cache: &mut HashMap<String, bool>) -> bool {
 fn rsync_copy_command(from: &Endpoint, to: &Endpoint, overwrite: bool) -> ExternalCommand {
     let source = rsync_endpoint(from);
     let destination = rsync_endpoint(to);
-    let mut args = vec!["-a", "-e", "ssh"];
+    let mut args = vec!["-a", "--stats", "-e", "ssh"];
     if !overwrite {
         args.push("--ignore-existing");
     }
@@ -905,6 +905,7 @@ fn rsync_move_command(from: &Endpoint, to: &Endpoint) -> ExternalCommand {
         "rsync",
         &[
             "-a",
+            "--stats",
             "-e",
             "ssh",
             "--ignore-existing",
@@ -952,7 +953,7 @@ pub fn apply_commands(
     }
     match engine {
         Engine::Rsync => {
-            let mut args: Vec<String> = vec!["-a".to_string()];
+            let mut args: Vec<String> = vec!["-a".to_string(), "--stats".to_string()];
             if checksum {
                 args.push("-c".to_string());
             }
@@ -990,7 +991,6 @@ pub fn apply_commands(
                 "/NDL".to_string(),
                 "/NFL".to_string(),
                 "/NJH".to_string(),
-                "/NJS".to_string(),
             ];
             // Имена файлов robocopy печатает только без /NFL, и нам они нужны для
             // журнала: при зеркалировании пользователь видит, что именно ушло.
@@ -1233,6 +1233,7 @@ mod tests {
             commands[0].args,
             vec![
                 "-a".to_string(),
+                "--stats".to_string(),
                 "-e".to_string(),
                 "ssh".to_string(),
                 "--ignore-existing".to_string(),
@@ -1582,6 +1583,7 @@ mod tests {
     fn rsync_checksum_mode_is_used_for_plan_and_apply() {
         let commands = apply_commands("host:/srv/src", "host:/srv/dst", false, Engine::Rsync, true);
         assert!(commands[0].args.contains(&"-c".to_string()));
+        assert!(commands[0].args.contains(&"--stats".to_string()));
         let quick = apply_commands("host:/srv/src", "host:/srv/dst", false, Engine::Rsync, false);
         assert!(!quick[0].args.contains(&"-c".to_string()));
     }
@@ -1592,6 +1594,7 @@ mod tests {
         assert_eq!(commands.len(), 1);
         assert!(commands[0].args.contains(&"/MIR".to_string()));
         assert!(!commands[0].args.contains(&"/NFL".to_string()));
+        assert!(!commands[0].args.contains(&"/NJS".to_string()));
         let plain = apply_commands("D:\\a", "D:\\b", false, Engine::Robocopy, false);
         assert!(plain[0].args.contains(&"/E".to_string()));
         assert!(plain[0].args.contains(&"/NFL".to_string()));

@@ -17,6 +17,10 @@ export interface JobEvent {
   output: string[];
   succeeded: number;
   failed: number;
+  activeMs: number;
+  pausedMs: number;
+  bytesDone: number | null;
+  bytesTotal: number | null;
   createdAt: number;
   startedAt: number | null;
   finishedAt: number | null;

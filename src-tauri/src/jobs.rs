@@ -63,6 +63,10 @@ pub struct JobEvent {
     pub output: Vec<String>,
     pub succeeded: usize,
     pub failed: usize,
+    pub active_ms: u64,
+    pub paused_ms: u64,
+    pub bytes_done: Option<u64>,
+    pub bytes_total: Option<u64>,
     pub created_at: u64,
     pub started_at: Option<u64>,
     pub finished_at: Option<u64>,
@@ -82,11 +86,22 @@ struct CommandOutput {
     warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TransferStats {
+    done: u64,
+    total: Option<u64>,
+}
+
 #[derive(Default)]
 struct Slot {
     cancelled: bool,
     pause_requested: bool,
     paused: bool,
+    pause_started: Option<Instant>,
+    paused_ms: u64,
+    bytes_done: u64,
+    bytes_total: u64,
+    has_stats: bool,
     pid: Option<u32>,
 }
 
@@ -115,12 +130,14 @@ impl SlotState {
         if !slot.cancelled {
             slot.paused = true;
             slot.pause_requested = false;
+            slot.pause_started.get_or_insert_with(Instant::now);
         }
         self.changed.notify_all();
     }
 
     fn resume(&self) {
         let mut slot = self.lock();
+        Self::finish_pause(&mut slot);
         slot.paused = false;
         slot.pause_requested = false;
         self.changed.notify_all();
@@ -128,10 +145,45 @@ impl SlotState {
 
     fn cancel(&self) -> Option<u32> {
         let mut slot = self.lock();
+        Self::finish_pause(&mut slot);
         slot.cancelled = true;
         slot.pause_requested = false;
         self.changed.notify_all();
         slot.pid
+    }
+
+    fn finish_pause(slot: &mut Slot) {
+        if let Some(started) = slot.pause_started.take() {
+            slot.paused_ms = slot
+                .paused_ms
+                .saturating_add(started.elapsed().as_millis() as u64);
+        }
+    }
+
+    fn paused_millis(&self) -> u64 {
+        let slot = self.lock();
+        slot.paused_ms.saturating_add(
+            slot.pause_started
+                .map(|started| started.elapsed().as_millis() as u64)
+                .unwrap_or(0),
+        )
+    }
+
+    fn add_stats(&self, stats: TransferStats) {
+        let mut slot = self.lock();
+        slot.has_stats = true;
+        slot.bytes_done = slot.bytes_done.saturating_add(stats.done);
+        if let Some(total) = stats.total {
+            slot.bytes_total = slot.bytes_total.saturating_add(total);
+        }
+    }
+
+    fn stats(&self) -> (Option<u64>, Option<u64>) {
+        let slot = self.lock();
+        (
+            slot.has_stats.then_some(slot.bytes_done),
+            (slot.has_stats && slot.bytes_total > 0).then_some(slot.bytes_total),
+        )
     }
 
     fn wait_while_paused(&self) -> bool {
@@ -194,6 +246,10 @@ impl Jobs {
             output: Vec::new(),
             succeeded: 0,
             failed: 0,
+            active_ms: 0,
+            paused_ms: 0,
+            bytes_done: None,
+            bytes_total: None,
             created_at: now_millis(),
             started_at: None,
             finished_at: None,
@@ -231,15 +287,30 @@ impl Jobs {
             let mut state = self.lock(&self.state);
             state.revision += 1;
             let revision = state.revision;
+            let (paused_ms, bytes_done, bytes_total) = state
+                .slots
+                .get(id)
+                .map(|slot| {
+                    let (bytes_done, bytes_total) = slot.stats();
+                    (slot.paused_millis(), bytes_done, bytes_total)
+                })
+                .unwrap_or((0, None, None));
             let Some(event) = state.records.iter_mut().find(|event| event.id == id) else {
                 return;
             };
             update(event);
+            let now = now_millis();
             if event.status == JobStatus::Started && event.started_at.is_none() {
-                event.started_at = Some(now_millis());
+                event.started_at = Some(now);
+            }
+            event.paused_ms = paused_ms;
+            event.bytes_done = bytes_done;
+            event.bytes_total = bytes_total;
+            if let Some(started_at) = event.started_at {
+                event.active_ms = now.saturating_sub(started_at).saturating_sub(paused_ms);
             }
             if is_terminal(event.status) {
-                event.finished_at = Some(now_millis());
+                event.finished_at = Some(now);
             }
             event.revision = revision;
             event.clone()
@@ -690,6 +761,10 @@ fn run_one_inner(
         ));
     }
 
+    if let Some(stats) = parse_transfer_stats(&lines) {
+        slot.add_stats(stats);
+    }
+
     let status = status.map_err(|error| error.to_string())?;
     if command.succeeded(status.code()) {
         let warnings = if command.report_skipped {
@@ -852,20 +927,24 @@ fn terminate(pid: u32) {
 
 /// Сводка Robocopy состоит из трёх строк по шесть чисел: каталоги, файлы,
 /// байты. Названия строк локализованы, поэтому разбираем только структуру.
-fn skipped_transfer_warning(label: &str, lines: &[String]) -> Vec<String> {
-    let rows: Vec<Vec<usize>> = lines
+fn numeric_summary_rows(lines: &[String]) -> Vec<Vec<u64>> {
+    lines
         .iter()
         .rev()
         .filter_map(|line| {
             let (_, values) = line.split_once(':')?;
-            let numbers: Vec<usize> = values
+            let numbers: Vec<u64> = values
                 .split_whitespace()
                 .filter_map(|value| value.parse().ok())
                 .collect();
             (numbers.len() == 6).then_some(numbers)
         })
         .take(3)
-        .collect();
+        .collect()
+}
+
+fn skipped_transfer_warning(label: &str, lines: &[String]) -> Vec<String> {
+    let rows = numeric_summary_rows(lines);
     if rows.len() < 3 {
         return Vec::new();
     }
@@ -887,6 +966,48 @@ fn skipped_transfer_warning(label: &str, lines: &[String]) -> Vec<String> {
     vec![format!(
         "{label}: Robocopy пропустил {kind}: {skipped}; они не были изменены"
     )]
+}
+
+fn parse_transfer_stats(lines: &[String]) -> Option<TransferStats> {
+    if let Some(bytes) = numeric_summary_rows(lines).first() {
+        return Some(TransferStats {
+            done: bytes.get(1).copied().unwrap_or(0),
+            total: bytes.first().copied(),
+        });
+    }
+    let total = rsync_stat(lines, "Total file size:");
+    let done = rsync_stat(lines, "Total transferred file size:")?;
+    Some(TransferStats { done, total })
+}
+
+fn rsync_stat(lines: &[String], prefix: &str) -> Option<u64> {
+    lines
+        .iter()
+        .find_map(|line| parse_byte_count(line.trim().strip_prefix(prefix)?.trim()))
+}
+
+fn parse_byte_count(value: &str) -> Option<u64> {
+    let mut parts = value.split_whitespace();
+    let token = parts.next()?.replace(',', "");
+    let split = token
+        .find(|ch: char| ch.is_ascii_alphabetic())
+        .unwrap_or(token.len());
+    let (number, attached_unit) = token.split_at(split);
+    let value: f64 = number.parse().ok()?;
+    let unit = if attached_unit.is_empty() {
+        parts.next().unwrap_or("bytes")
+    } else {
+        attached_unit
+    };
+    let multiplier = match unit.to_ascii_lowercase().as_str() {
+        "b" | "byte" | "bytes" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((value * multiplier).round() as u64)
 }
 
 fn emit_event(app: &AppHandle, event: &JobEvent) {
@@ -1085,6 +1206,39 @@ mod tests {
 
         assert!(error.contains("отменена"));
         assert!(slot.lock().pid.is_none());
+    }
+
+    #[test]
+    fn transfer_stats_come_from_native_summaries() {
+        let robocopy = [
+            "Dirs : 1 1 0 0 0 0",
+            "Files : 1 1 0 0 0 0",
+            "Bytes : 0 0 0 0 0 0",
+        ]
+        .map(str::to_string);
+        let stats = parse_transfer_stats(&robocopy).unwrap();
+        assert_eq!(stats.done, 0);
+        assert_eq!(stats.total, Some(0));
+
+        let robocopy = [
+            "Dirs : 1 1 0 0 0 0",
+            "Files : 1 1 0 0 0 0",
+            "Bytes : 1536 1024 512 0 0 0",
+        ]
+        .map(str::to_string);
+        let stats = parse_transfer_stats(&robocopy).unwrap();
+        assert_eq!(stats.done, 1024);
+        assert_eq!(stats.total, Some(1536));
+
+        let rsync = [
+            "Total file size: 1.50K bytes",
+            "Total transferred file size: 1.00K bytes",
+        ]
+        .map(str::to_string);
+        let stats = parse_transfer_stats(&rsync).unwrap();
+        assert_eq!(stats.done, 1024);
+        assert_eq!(stats.total, Some(1536));
+        assert!(parse_transfer_stats(&["progress".to_string()]).is_none());
     }
 
     #[test]
