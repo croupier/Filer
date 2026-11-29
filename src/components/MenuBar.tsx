@@ -299,6 +299,14 @@ function MenuItem({ item, path, depth = 0, onAction, onClose }: MenuItemProps) {
         {item.checked ? <Check size={15} className="text-blue-400" /> : Icon ? <Icon size={15} /> : null}
       </span>
       <span className="min-w-0 flex-1 truncate text-left">{item.label}</span>
+      {!item.disabled && (item.action || item.children) && (
+        <span
+          title="Функция подключена"
+          className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-300"
+        >
+          <Check size={9} strokeWidth={2.5} />
+        </span>
+      )}
       {item.shortcut && <span className="ml-4 text-[11px] tabular-nums text-slate-500">{item.shortcut}</span>}
       {item.children && <ChevronRight size={14} className="ml-2 text-slate-500" />}
     </>

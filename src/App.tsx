@@ -1088,13 +1088,19 @@ function QuickAction({ icon: Icon, label, danger, onClick }: QuickActionProps) {
       title={label}
       aria-label={label}
       onClick={onClick}
-      className={`flex h-8 w-8 items-center justify-center rounded-md border transition-colors ${
+      className={`relative flex h-8 w-8 items-center justify-center rounded-md border transition-colors ${
         danger
           ? 'border-transparent text-slate-500 hover:border-red-400/20 hover:bg-red-500/10 hover:text-red-300'
           : 'border-white/8 bg-[#151b24] text-slate-400 shadow-sm hover:border-blue-400/25 hover:bg-blue-500/12 hover:text-blue-300'
       }`}
     >
       <Icon size={15} strokeWidth={1.8} />
+      <span
+        title="Функция подключена"
+        className="absolute -right-0.5 -top-0.5 flex h-3 w-3 items-center justify-center rounded-full bg-emerald-500 text-white shadow"
+      >
+        <CheckCircle2 size={9} strokeWidth={2.5} />
+      </span>
     </button>
   );
 }
@@ -1120,6 +1126,7 @@ function CommandButton({ icon: Icon, label, shortcut, danger, onClick }: Command
     >
       <Icon size={13} />
       <span>{label}</span>
+      <CheckCircle2 size={10} className="text-emerald-400" aria-label="Функция подключена" />
       <span className="ml-1 text-[9px] text-slate-600">{shortcut}</span>
     </button>
   );

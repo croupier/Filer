@@ -1,6 +1,7 @@
 import {
   ArrowDownAZ,
   ArrowUp,
+  Check,
   CheckCheck,
   Columns2,
   FolderPlus,
@@ -55,12 +56,18 @@ function ToolbarButton({ icon: Icon, label, shortcut, withText, onClick }: Toolb
       title={shortcut ? `${label} · ${shortcut}` : label}
       aria-label={label}
       onClick={onClick}
-      className={`flex h-8 items-center justify-center gap-2 rounded-md text-[12px] text-slate-300 transition-colors hover:bg-white/7 hover:text-white active:bg-blue-500/20 ${
+      className={`relative flex h-8 items-center justify-center gap-2 rounded-md text-[12px] text-slate-300 transition-colors hover:bg-white/7 hover:text-white active:bg-blue-500/20 ${
         withText ? 'px-2.5' : 'w-8'
       }`}
     >
       <Icon size={16} strokeWidth={1.8} />
       {withText && <span>{label}</span>}
+      <span
+        title="Функция подключена"
+        className="absolute -right-0.5 -top-0.5 flex h-3 w-3 items-center justify-center rounded-full bg-emerald-500 text-white shadow"
+      >
+        <Check size={8} strokeWidth={3} />
+      </span>
     </button>
   );
 }
