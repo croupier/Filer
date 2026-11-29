@@ -17,6 +17,13 @@ export type DialogRequest =
       submitLabel: string;
       danger?: boolean;
       onSubmit: () => void;
+    }
+  | {
+      /** Выбор варианта, после которого диалог закрыт: «перезаписать / пропустить». */
+      kind: 'choice';
+      title: string;
+      message: string;
+      actions: { label: string; danger?: boolean; onSubmit: () => void }[];
     };
 
 export function Dialog({ request, onClose }: { request: DialogRequest; onClose: () => void }) {
@@ -38,7 +45,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
       const trimmed = value.trim();
       if (!trimmed) return;
       request.onSubmit(trimmed);
-    } else {
+    } else if (request.kind === 'confirm') {
       request.onSubmit();
     }
     onClose();
@@ -107,18 +114,38 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
           >
             Отмена
           </button>
-          <button
-            type="button"
-            onClick={submit}
-            autoFocus={request.kind === 'confirm'}
-            className={`rounded-md px-3 py-1 text-[11px] font-medium transition-colors ${
-              request.kind === 'confirm' && request.danger
-                ? 'bg-red-500/85 text-white hover:bg-red-500'
-                : 'bg-blue-500/85 text-white hover:bg-blue-500'
-            }`}
-          >
-            {request.submitLabel}
-          </button>
+          {request.kind === 'choice'
+            ? request.actions.map((action) => (
+                <button
+                  key={action.label}
+                  type="button"
+                  onClick={() => {
+                    action.onSubmit();
+                    onClose();
+                  }}
+                  className={`rounded-md px-3 py-1 text-[11px] font-medium transition-colors ${
+                    action.danger
+                      ? 'bg-red-500/85 text-white hover:bg-red-500'
+                      : 'bg-blue-500/85 text-white hover:bg-blue-500'
+                  }`}
+                >
+                  {action.label}
+                </button>
+              ))
+            : (
+                <button
+                  type="button"
+                  onClick={submit}
+                  autoFocus={request.kind === 'confirm'}
+                  className={`rounded-md px-3 py-1 text-[11px] font-medium transition-colors ${
+                    request.kind === 'confirm' && request.danger
+                      ? 'bg-red-500/85 text-white hover:bg-red-500'
+                      : 'bg-blue-500/85 text-white hover:bg-blue-500'
+                  }`}
+                >
+                  {request.submitLabel}
+                </button>
+              )}
         </div>
       </div>
     </div>

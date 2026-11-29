@@ -20,7 +20,7 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { joinPath } from './lib/files';
+import { joinPath, statConflicts } from './lib/files';
 import { cancelJob, runTask, subscribeToJobs, type JobEvent } from './lib/jobs';
 import { formatCount } from './lib/format';
 import type { FileEntry, LogEntry, LogLevel, PanelSelection, PanelSide, Task } from './types';
@@ -144,8 +144,19 @@ export default function App() {
     [addLog, refreshPanels],
   );
 
+  const runTransfer = useCallback(
+    (entries: FileEntry[], destination: string, move: boolean) => {
+      const sources = entries.map((entry) => entry.path);
+      void startTask(
+        { kind: move ? 'move' : 'copy', sources, destination },
+        `${move ? 'Переместить' : 'Скопировать'}: ${shortList(entries)} → ${destination}`,
+      );
+    },
+    [startTask],
+  );
+
   const transfer = useCallback(
-    (move: boolean) => {
+    async (move: boolean) => {
       const label = move ? 'Переместить' : 'Скопировать';
       if (selectedEntries.length === 0) {
         addLog(`${label}: сначала выделите объект в активной панели`, 'warning');
@@ -155,13 +166,35 @@ export default function App() {
         addLog(`${label}: во второй панели не открыт каталог`, 'warning');
         return;
       }
-      const sources = selectedEntries.map((entry) => entry.path);
-      void startTask(
-        { kind: move ? 'move' : 'copy', sources, destination: targetPath },
-        `${label}: ${shortList(selectedEntries)} → ${targetPath}`,
-      );
+
+      const conflicts = await statConflicts(selectedEntries.map((entry) => entry.path), targetPath);
+      if (conflicts.length === 0) {
+        runTransfer(selectedEntries, targetPath, move);
+        return;
+      }
+
+      const taken = new Set(conflicts.map((conflict) => conflict.source));
+      const rest = selectedEntries.filter((entry) => !taken.has(entry.path));
+      const names = conflicts.slice(0, 3).map((conflict) => conflict.name).join(', ');
+      setDialog({
+        kind: 'choice',
+        title: 'Имена уже заняты',
+        message: `${formatCount(conflicts.length)} уже есть в ${targetPath}: ${names}${
+          conflicts.length > 3 ? ' и ещё' : ''
+        }. Перезаписать их или пропустить?`,
+        actions: [
+          { label: 'Перезаписать', danger: true, onSubmit: () => runTransfer(selectedEntries, targetPath, move) },
+          {
+            label: 'Пропустить',
+            onSubmit: () =>
+              rest.length > 0
+                ? runTransfer(rest, targetPath, move)
+                : addLog(`${label}: все выбранные объекты уже в приёмнике`, 'warning'),
+          },
+        ],
+      });
     },
-    [addLog, selectedEntries, startTask, targetPath],
+    [addLog, runTransfer, selectedEntries, targetPath],
   );
 
   const askDelete = useCallback(
@@ -268,7 +301,7 @@ export default function App() {
           break;
         case 'F5':
           event.preventDefault();
-          transfer(false);
+          void transfer(false);
           break;
         case 'F6':
           event.preventDefault();
@@ -302,7 +335,7 @@ export default function App() {
           askRename();
           break;
         case 'file.copy':
-          transfer(false);
+          void transfer(false);
           break;
         case 'file.move':
           transfer(true);
@@ -337,7 +370,7 @@ export default function App() {
     (label: string) => {
       switch (label) {
         case 'Копировать':
-          transfer(false);
+          void transfer(false);
           break;
         case 'Переместить':
           transfer(true);

@@ -9,6 +9,7 @@ pub fn run() {
             files::home_directory,
             files::list_directory,
             files::parent_directory,
+            files::stat_conflicts,
             jobs::run_task,
             jobs::cancel_job,
         ])

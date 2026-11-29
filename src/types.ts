@@ -18,6 +18,14 @@ export interface PanelSelection {
   entries: FileEntry[];
 }
 
+/// Имя, уже занятое в приёмнике: результат пред-проверки перед копированием.
+export interface Conflict {
+  name: string;
+  source: string;
+  target: string;
+  targetIsDir: boolean;
+}
+
 export interface LogEntry {
   id: number;
   time: string;

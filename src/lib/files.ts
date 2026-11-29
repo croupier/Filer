@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { FileEntry } from '../types';
+import type { Conflict, FileEntry } from '../types';
 
 const isWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
 const demoHome = isWindows ? 'C:\\Users\\Demo' : '/home/demo';
@@ -30,6 +30,12 @@ export async function parentDirectory(path: string) {
   if (isTauri()) return invoke<string | null>('parent_directory', { path });
   await new Promise((resolve) => window.setTimeout(resolve, 40));
   return demoParent(path);
+}
+
+/// Какие имена уже заняты в приёмнике. В демо-режиме конфликта быть не может.
+export async function statConflicts(sources: string[], destination: string): Promise<Conflict[]> {
+  if (isTauri()) return invoke<Conflict[]>('stat_conflicts', { sources, destination });
+  return [];
 }
 
 function demoParent(path: string) {
