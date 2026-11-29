@@ -11,7 +11,7 @@ use std::io::{BufRead, Read};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const JOB_EVENT: &str = "job://progress";
@@ -34,10 +34,12 @@ const WATCHDOG_TICK: Duration = Duration::from_millis(250);
 /// Через минуту тишины предупреждаем пользователя и повторяем раз в 5 минут.
 const IDLE_WARNING: Duration = Duration::from_secs(60);
 const IDLE_REPEAT: Duration = Duration::from_secs(300);
+const MAX_JOB_HISTORY: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
+    Queued,
     Started,
     Running,
     Done,
@@ -49,6 +51,7 @@ pub enum JobStatus {
 #[serde(rename_all = "camelCase")]
 pub struct JobEvent {
     pub id: String,
+    pub revision: u64,
     pub status: JobStatus,
     pub label: String,
     pub step: usize,
@@ -58,6 +61,9 @@ pub struct JobEvent {
     pub output: Vec<String>,
     pub succeeded: usize,
     pub failed: usize,
+    pub created_at: u64,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,11 +89,21 @@ struct Slot {
 type SharedSlot = Arc<Mutex<Slot>>;
 type IdleCallback = Arc<dyn Fn(u64) + Send + Sync + 'static>;
 
-/// Реестр живых задач. Ключ — идентификатор, выданный фронтенду.
+#[derive(Default)]
+struct QueueState {
+    counter: u64,
+    revision: u64,
+    queue: VecDeque<(String, Task)>,
+    active: Option<String>,
+    worker_active: bool,
+    slots: HashMap<String, SharedSlot>,
+    records: VecDeque<JobEvent>,
+}
+
+/// Единый реестр очереди, активного исполнителя и истории задач.
 #[derive(Default)]
 pub struct Jobs {
-    slots: Mutex<HashMap<String, SharedSlot>>,
-    counter: Mutex<u64>,
+    state: Mutex<QueueState>,
 }
 
 impl Jobs {
@@ -97,115 +113,252 @@ impl Jobs {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn next_id(&self) -> String {
-        let mut counter = self.lock(&self.counter);
-        *counter += 1;
-        format!("job-{counter}")
+    fn enqueue(&self, task: Task) -> (String, bool) {
+        let mut state = self.lock(&self.state);
+        state.counter += 1;
+        state.revision += 1;
+        let id = format!("job-{}", state.counter);
+        let label = task_label(&task).to_string();
+        let slot = Arc::new(Mutex::new(Slot::default()));
+        state.slots.insert(id.clone(), slot);
+        let revision = state.revision;
+        state.records.push_back(JobEvent {
+            id: id.clone(),
+            revision,
+            status: JobStatus::Queued,
+            label,
+            step: 0,
+            total: 0,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            output: Vec::new(),
+            succeeded: 0,
+            failed: 0,
+            created_at: now_millis(),
+            started_at: None,
+            finished_at: None,
+        });
+        trim_history(&mut state.records);
+        state.queue.push_back((id.clone(), task));
+        let start_worker = !state.worker_active;
+        if start_worker {
+            state.worker_active = true;
+        }
+        (id, start_worker)
     }
 
-    fn insert(&self, id: &str, slot: SharedSlot) {
-        self.lock(&self.slots).insert(id.to_string(), slot);
+    fn snapshots(&self) -> Vec<JobEvent> {
+        self.lock(&self.state).records.iter().cloned().collect()
     }
 
-    fn remove(&self, id: &str) {
-        self.lock(&self.slots).remove(id);
+    fn slot(&self, id: &str) -> Option<SharedSlot> {
+        self.lock(&self.state).slots.get(id).cloned()
     }
 
-    fn get(&self, id: &str) -> Option<SharedSlot> {
-        self.lock(&self.slots).get(id).cloned()
+    fn status(&self, id: &str) -> Option<JobStatus> {
+        self.lock(&self.state)
+            .records
+            .iter()
+            .find(|event| event.id == id)
+            .map(|event| event.status)
+    }
+
+    fn publish<F>(&self, app: &AppHandle, id: &str, update: F)
+    where
+        F: FnOnce(&mut JobEvent),
+    {
+        let event = {
+            let mut state = self.lock(&self.state);
+            state.revision += 1;
+            let revision = state.revision;
+            let Some(event) = state.records.iter_mut().find(|event| event.id == id) else {
+                return;
+            };
+            update(event);
+            if event.status == JobStatus::Started && event.started_at.is_none() {
+                event.started_at = Some(now_millis());
+            }
+            if is_terminal(event.status) {
+                event.finished_at = Some(now_millis());
+            }
+            event.revision = revision;
+            event.clone()
+        };
+        emit_event(app, &event);
+    }
+
+    fn finish_active(&self, id: &str) {
+        let mut state = self.lock(&self.state);
+        if state.active.as_deref() == Some(id) {
+            state.active = None;
+        }
+        state.slots.remove(id);
     }
 }
 
 #[tauri::command]
 pub async fn run_task(app: AppHandle, task: Task) -> Result<String, String> {
-    let commands = plan(&task);
-    if commands.is_empty() {
-        if let Some(reason) = crate::sync::remote_transfer_error(&task) {
-            return Err(reason);
-        }
-        return Err("Задача не содержит ни одной команды".to_string());
-    }
-
-    let id = {
+    let (id, start_worker, event) = {
         let jobs = app.state::<Jobs>();
-        let id = jobs.next_id();
-        jobs.insert(&id, Arc::new(Mutex::new(Slot::default())));
-        id
+        let (id, start_worker) = jobs.enqueue(task);
+        let event = jobs
+            .snapshots()
+            .into_iter()
+            .find(|event| event.id == id)
+            .ok_or_else(|| "Задача не зарегистрирована".to_string())?;
+        (id, start_worker, event)
     };
-    let slot = app
-        .state::<Jobs>()
-        .get(&id)
-        .ok_or_else(|| "Задача не зарегистрирована".to_string())?;
-
-    emit(
-        &app,
-        &id,
-        JobStatus::Started,
-        &commands[0].label,
-        0,
-        commands.len(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        0,
-        0,
-    );
-
-    let runner = app.clone();
-    let finished_id = id.clone();
-    tauri::async_runtime::spawn(async move {
-        let blocking_app = runner.clone();
-        let blocking_id = finished_id.clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            execute(&blocking_app, &blocking_id, &commands, &slot);
-        })
-        .await;
-        runner.state::<Jobs>().remove(&finished_id);
-    });
-
+    emit_event(&app, &event);
+    if start_worker {
+        let runner = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || worker_loop(runner));
+    }
     Ok(id)
 }
 
 #[tauri::command]
+pub fn list_jobs(app: AppHandle) -> Vec<JobEvent> {
+    app.state::<Jobs>().snapshots()
+}
+
+#[tauri::command]
 pub fn cancel_job(app: AppHandle, id: String) -> Result<(), String> {
-    let Some(slot) = app.state::<Jobs>().get(&id) else {
+    let jobs = app.state::<Jobs>();
+    let Some(status) = jobs.status(&id) else {
         return Ok(());
     };
-    let pid = {
+    if is_terminal(status) {
+        return Ok(());
+    }
+    let (pid, queued) = {
+        let mut state = jobs.lock(&jobs.state);
+        let queued = state.queue.iter().any(|(queued_id, _)| queued_id == &id);
+        if queued {
+            state.queue.retain(|(queued_id, _)| queued_id != &id);
+        }
+        let slot = state
+            .slots
+            .get(&id)
+            .cloned()
+            .ok_or("Задача не зарегистрирована")?;
         let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         slot.cancelled = true;
-        slot.pid
+        if queued {
+            state.slots.remove(&id);
+        }
+        (slot.pid, queued)
     };
     if let Some(pid) = pid {
         terminate(pid);
     }
+    if queued {
+        jobs.publish(&app, &id, |event| event.status = JobStatus::Cancelled);
+    }
     Ok(())
 }
 
+fn worker_loop(app: AppHandle) {
+    loop {
+        let (id, task) = {
+            let jobs = app.state::<Jobs>();
+            let mut state = jobs.lock(&jobs.state);
+            let Some(next) = state.queue.pop_front() else {
+                state.worker_active = false;
+                return;
+            };
+            state.active = Some(next.0.clone());
+            next
+        };
+        let jobs = app.state::<Jobs>();
+        let Some(slot) = jobs.slot(&id) else {
+            jobs.finish_active(&id);
+            continue;
+        };
+        if is_cancelled(&slot) {
+            jobs.publish(&app, &id, |event| event.status = JobStatus::Cancelled);
+            jobs.finish_active(&id);
+            continue;
+        }
+        let commands = plan(&task);
+        if commands.is_empty() {
+            let reason = crate::sync::remote_transfer_error(&task)
+                .unwrap_or_else(|| "Задача не содержит ни одной команды".to_string());
+            jobs.publish(&app, &id, |event| {
+                event.status = JobStatus::Failed;
+                event.errors.push(reason);
+            });
+            jobs.finish_active(&id);
+            continue;
+        }
+        jobs.publish(&app, &id, |event| {
+            event.status = JobStatus::Started;
+            event.label = commands[0].label.clone();
+            event.total = commands.len();
+        });
+        execute(&app, &id, &commands, &slot);
+        jobs.finish_active(&id);
+    }
+}
+
+fn task_label(task: &Task) -> &'static str {
+    match task {
+        Task::Copy { .. } => "Копирование",
+        Task::Move { .. } => "Перемещение",
+        Task::Rename { .. } => "Переименование",
+        Task::Mkdir { .. } => "Создание каталога",
+        Task::Touch { .. } => "Создание файла",
+        Task::Delete { .. } => "Удаление",
+        Task::Hash { .. } => "Хеширование",
+        Task::Reveal { .. } => "Показ",
+        Task::Open { .. } => "Открытие",
+        Task::Sync { .. } => "Синхронизация",
+    }
+}
+
+fn is_terminal(status: JobStatus) -> bool {
+    matches!(
+        status,
+        JobStatus::Done | JobStatus::Failed | JobStatus::Cancelled
+    )
+}
+
+fn trim_history(records: &mut VecDeque<JobEvent>) {
+    while records.len() > MAX_JOB_HISTORY {
+        let Some(index) = records.iter().position(|event| is_terminal(event.status)) else {
+            break;
+        };
+        records.remove(index);
+    }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &SharedSlot) {
-    let total = commands.len();
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut output: Vec<String> = Vec::new();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut previous_failed = false;
+    let jobs = app.state::<Jobs>();
 
     for (index, command) in commands.iter().enumerate() {
         if is_cancelled(slot) {
-            emit(
-                app,
-                id,
-                JobStatus::Cancelled,
-                &command.label,
-                index,
-                total,
-                errors,
-                warnings,
-                output,
-                succeeded,
-                failed,
-            );
+            jobs.publish(app, id, |event| {
+                event.status = JobStatus::Cancelled;
+                event.label = command.label.clone();
+                event.step = index;
+                event.errors = errors;
+                event.warnings = warnings;
+                event.output = output;
+                event.succeeded = succeeded;
+                event.failed = failed;
+            });
             return;
         }
         if !command_allowed(command, previous_failed) {
@@ -259,19 +412,16 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
         cap_lines(&mut errors);
         cap_lines(&mut warnings);
         cap_lines(&mut output);
-        emit(
-            app,
-            id,
-            JobStatus::Running,
-            &command.label,
-            index + 1,
-            total,
-            errors.clone(),
-            warnings.clone(),
-            output.clone(),
-            succeeded,
-            failed,
-        );
+        jobs.publish(app, id, |event| {
+            event.status = JobStatus::Running;
+            event.label = command.label.clone();
+            event.step = index + 1;
+            event.errors = errors.clone();
+            event.warnings = warnings.clone();
+            event.output = output.clone();
+            event.succeeded = succeeded;
+            event.failed = failed;
+        });
     }
 
     let status = if is_cancelled(slot) {
@@ -285,9 +435,15 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
         .last()
         .map(|command| command.label.clone())
         .unwrap_or_default();
-    emit(
-        app, id, status, &label, total, total, errors, warnings, output, succeeded, failed,
-    );
+    jobs.publish(app, id, |event| {
+        event.status = status;
+        event.label = label;
+        event.errors = errors;
+        event.warnings = warnings;
+        event.output = output;
+        event.succeeded = succeeded;
+        event.failed = failed;
+    });
 }
 
 fn run_one(command: &ExternalCommand, slot: &SharedSlot) -> Result<CommandOutput, String> {
@@ -575,35 +731,10 @@ fn skipped_transfer_warning(label: &str, lines: &[String]) -> Vec<String> {
     )]
 }
 
-fn emit(
-    app: &AppHandle,
-    id: &str,
-    status: JobStatus,
-    label: &str,
-    step: usize,
-    total: usize,
-    errors: Vec<String>,
-    warnings: Vec<String>,
-    output: Vec<String>,
-    succeeded: usize,
-    failed: usize,
-) {
-    let _ = app.emit(
-        JOB_EVENT,
-        JobEvent {
-            id: id.to_string(),
-            status,
-            label: label.to_string(),
-            step,
-            total,
-            errors,
-            warnings,
-            output,
-            succeeded,
-            failed,
-        },
-    );
+fn emit_event(app: &AppHandle, event: &JobEvent) {
+    let _ = app.emit(JOB_EVENT, event.clone());
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,6 +760,30 @@ mod tests {
                 &["-c", "printf '%s\\n' \"$1\"", "filer-echo", text],
             )
         }
+    }
+
+    #[test]
+    fn queue_keeps_order_and_snapshot_revisions() {
+        let jobs = Jobs::default();
+        let (first, start_worker) = jobs.enqueue(Task::Touch {
+            path: "/tmp/first.txt".into(),
+            update_existing: false,
+        });
+        let (second, start_second) = jobs.enqueue(Task::Touch {
+            path: "/tmp/second.txt".into(),
+            update_existing: false,
+        });
+
+        assert!(start_worker);
+        assert!(!start_second);
+        let snapshots = jobs.snapshots();
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[0].id, first);
+        assert_eq!(snapshots[1].id, second);
+        assert_eq!(snapshots[0].status, JobStatus::Queued);
+        assert_eq!(snapshots[1].status, JobStatus::Queued);
+        assert!(snapshots[1].revision > snapshots[0].revision);
+        assert_eq!(snapshots[0].label, "Создание файла");
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub fn run() {
             remote::prepare_remote_create,
             sync::sync_plan,
             jobs::run_task,
+            jobs::list_jobs,
             jobs::cancel_job,
         ])
         .run(tauri::generate_context!())
