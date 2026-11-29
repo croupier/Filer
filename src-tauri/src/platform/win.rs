@@ -165,19 +165,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copies_a_single_file_by_parent_and_name() {
+    fn copies_a_single_file_with_robocopy_flags() {
         let commands = plan(&Task::Copy {
             sources: vec!["C:\\a\\b.txt".into()],
             destination: "D:\\out".into(),
         });
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].program, "Robocopy.exe");
-        assert_eq!(commands[0].args[0], "C:\\a");
-        assert_eq!(commands[0].args[1], "D:\\out");
-        assert_eq!(commands[0].args[2], "b.txt");
         assert!(commands[0].args.contains(&"/COPY:DAT".to_string()));
         assert!(commands[0].succeeded(Some(1)));
         assert!(!commands[0].succeeded(Some(8)));
+    }
+
+    /// Источник делят на каталог и имя хелперы текущей площадки, поэтому позиции
+    /// аргументов Robocopy осмысленны только в Windows.
+    #[cfg(windows)]
+    #[test]
+    fn copy_splits_source_into_directory_and_file_name() {
+        let commands = plan(&Task::Copy {
+            sources: vec!["C:\\a\\b.txt".into()],
+            destination: "D:\\out".into(),
+        });
+        assert_eq!(commands[0].args[0], "C:\\a");
+        assert_eq!(commands[0].args[1], "D:\\out");
+        assert_eq!(commands[0].args[2], "b.txt");
     }
 
     #[test]

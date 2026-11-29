@@ -226,10 +226,18 @@ mod tests {
     }
 
     #[test]
+    fn relative_path_without_directory_has_current_as_parent() {
+        assert_eq!(parent("notes.txt"), ".");
+        assert_eq!(file_name("notes.txt"), "notes.txt");
+    }
+
+    /// Обратная косая черта разделитель только в Windows: в POSIX это легальный
+    /// символ имени файла, поэтому разбор путей проверяется на своей площадке.
+    #[cfg(windows)]
+    #[test]
     fn splits_paths_for_robocopy_style_calls() {
         assert_eq!(parent(r"C:\Users\a\notes.txt"), r"C:\Users\a");
         assert_eq!(file_name(r"C:\Users\a\notes.txt"), "notes.txt");
-        assert_eq!(parent("notes.txt"), ".");
     }
 
     #[test]
