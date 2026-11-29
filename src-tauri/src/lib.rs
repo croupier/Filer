@@ -40,6 +40,8 @@ pub fn run() {
             sync::sync_plan,
             jobs::run_task,
             jobs::list_jobs,
+            jobs::pause_job,
+            jobs::resume_job,
             jobs::cancel_job,
         ])
         .run(tauri::generate_context!())

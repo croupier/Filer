@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { isTauri } from './files';
 import type { SyncPlan, Task } from '../types';
 
-export type JobStatus = 'queued' | 'started' | 'running' | 'done' | 'failed' | 'cancelled';
+export type JobStatus = 'queued' | 'started' | 'running' | 'pausing' | 'paused' | 'done' | 'failed' | 'cancelled';
 
 export interface JobEvent {
   id: string;
@@ -36,6 +36,16 @@ export async function runTask(task: Task): Promise<string> {
 export async function listJobs(): Promise<JobEvent[]> {
   if (!isTauri()) return [];
   return invoke<JobEvent[]>('list_jobs');
+}
+
+export async function pauseJob(id: string) {
+  if (!isTauri()) return;
+  await invoke('pause_job', { id });
+}
+
+export async function resumeJob(id: string) {
+  if (!isTauri()) return;
+  await invoke('resume_job', { id });
 }
 
 export async function cancelJob(id: string) {

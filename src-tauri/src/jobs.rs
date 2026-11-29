@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -42,6 +42,8 @@ pub enum JobStatus {
     Queued,
     Started,
     Running,
+    Pausing,
+    Paused,
     Done,
     Failed,
     Cancelled,
@@ -83,10 +85,68 @@ struct CommandOutput {
 #[derive(Default)]
 struct Slot {
     cancelled: bool,
+    pause_requested: bool,
+    paused: bool,
     pid: Option<u32>,
 }
 
-type SharedSlot = Arc<Mutex<Slot>>;
+#[derive(Default)]
+struct SlotState {
+    value: Mutex<Slot>,
+    changed: Condvar,
+}
+
+impl SlotState {
+    fn lock(&self) -> MutexGuard<'_, Slot> {
+        self.value
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn request_pause(&self) {
+        let mut slot = self.lock();
+        if !slot.cancelled {
+            slot.pause_requested = true;
+        }
+    }
+
+    fn begin_pause(&self) {
+        let mut slot = self.lock();
+        if !slot.cancelled {
+            slot.paused = true;
+            slot.pause_requested = false;
+        }
+        self.changed.notify_all();
+    }
+
+    fn resume(&self) {
+        let mut slot = self.lock();
+        slot.paused = false;
+        slot.pause_requested = false;
+        self.changed.notify_all();
+    }
+
+    fn cancel(&self) -> Option<u32> {
+        let mut slot = self.lock();
+        slot.cancelled = true;
+        slot.pause_requested = false;
+        self.changed.notify_all();
+        slot.pid
+    }
+
+    fn wait_while_paused(&self) -> bool {
+        let mut slot = self.lock();
+        while slot.paused && !slot.cancelled {
+            slot = self
+                .changed
+                .wait(slot)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        !slot.cancelled
+    }
+}
+
+type SharedSlot = Arc<SlotState>;
 type IdleCallback = Arc<dyn Fn(u64) + Send + Sync + 'static>;
 
 #[derive(Default)]
@@ -119,7 +179,7 @@ impl Jobs {
         state.revision += 1;
         let id = format!("job-{}", state.counter);
         let label = task_label(&task).to_string();
-        let slot = Arc::new(Mutex::new(Slot::default()));
+        let slot = Arc::new(SlotState::default());
         state.slots.insert(id.clone(), slot);
         let revision = state.revision;
         state.records.push_back(JobEvent {
@@ -222,6 +282,46 @@ pub fn list_jobs(app: AppHandle) -> Vec<JobEvent> {
 }
 
 #[tauri::command]
+pub fn pause_job(app: AppHandle, id: String) -> Result<(), String> {
+    let jobs = app.state::<Jobs>();
+    let Some(status) = jobs.status(&id) else {
+        return Ok(());
+    };
+    if is_terminal(status) || status == JobStatus::Queued || status == JobStatus::Paused {
+        return Ok(());
+    }
+    let Some(slot) = jobs.slot(&id) else {
+        return Ok(());
+    };
+    slot.request_pause();
+    jobs.publish(&app, &id, |event| event.status = JobStatus::Pausing);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn resume_job(app: AppHandle, id: String) -> Result<(), String> {
+    let jobs = app.state::<Jobs>();
+    let Some(status) = jobs.status(&id) else {
+        return Ok(());
+    };
+    if is_terminal(status) || status == JobStatus::Queued {
+        return Ok(());
+    }
+    let Some(slot) = jobs.slot(&id) else {
+        return Ok(());
+    };
+    slot.resume();
+    jobs.publish(&app, &id, |event| {
+        event.status = if event.step == 0 {
+            JobStatus::Started
+        } else {
+            JobStatus::Running
+        };
+    });
+    Ok(())
+}
+
+#[tauri::command]
 pub fn cancel_job(app: AppHandle, id: String) -> Result<(), String> {
     let jobs = app.state::<Jobs>();
     let Some(status) = jobs.status(&id) else {
@@ -241,12 +341,11 @@ pub fn cancel_job(app: AppHandle, id: String) -> Result<(), String> {
             .get(&id)
             .cloned()
             .ok_or("Задача не зарегистрирована")?;
-        let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        slot.cancelled = true;
+        let pid = slot.cancel();
         if queued {
             state.slots.remove(&id);
         }
-        (slot.pid, queued)
+        (pid, queued)
     };
     if let Some(pid) = pid {
         terminate(pid);
@@ -361,6 +460,31 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
             });
             return;
         }
+        let pause_requested = slot.lock().pause_requested;
+        if pause_requested {
+            slot.begin_pause();
+            jobs.publish(app, id, |event| {
+                event.status = JobStatus::Paused;
+                event.label = command.label.clone();
+                event.step = index;
+                event.errors = errors.clone();
+                event.warnings = warnings.clone();
+                event.output = output.clone();
+                event.succeeded = succeeded;
+                event.failed = failed;
+            });
+            if !slot.wait_while_paused() {
+                jobs.publish(app, id, |event| {
+                    event.status = JobStatus::Cancelled;
+                    event.errors = errors;
+                    event.warnings = warnings;
+                    event.output = output;
+                    event.succeeded = succeeded;
+                    event.failed = failed;
+                });
+                return;
+            }
+        }
         if !command_allowed(command, previous_failed) {
             warnings.push(format!(
                 "{}: пропущено после ошибки предыдущего шага",
@@ -409,9 +533,47 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 }
             }
         }
+        if is_cancelled(slot) {
+            jobs.publish(app, id, |event| {
+                event.status = JobStatus::Cancelled;
+                event.label = command.label.clone();
+                event.step = index + 1;
+                event.errors = errors;
+                event.warnings = warnings;
+                event.output = output;
+                event.succeeded = succeeded;
+                event.failed = failed;
+            });
+            return;
+        }
         cap_lines(&mut errors);
         cap_lines(&mut warnings);
         cap_lines(&mut output);
+        let pause_requested = index + 1 < commands.len() && slot.lock().pause_requested;
+        if pause_requested {
+            slot.begin_pause();
+            jobs.publish(app, id, |event| {
+                event.status = JobStatus::Paused;
+                event.label = command.label.clone();
+                event.step = index + 1;
+                event.errors = errors.clone();
+                event.warnings = warnings.clone();
+                event.output = output.clone();
+                event.succeeded = succeeded;
+                event.failed = failed;
+            });
+            if !slot.wait_while_paused() {
+                jobs.publish(app, id, |event| {
+                    event.status = JobStatus::Cancelled;
+                    event.errors = errors;
+                    event.warnings = warnings;
+                    event.output = output;
+                    event.succeeded = succeeded;
+                    event.failed = failed;
+                });
+                return;
+            }
+        }
         jobs.publish(app, id, |event| {
             event.status = JobStatus::Running;
             event.label = command.label.clone();
@@ -465,7 +627,7 @@ fn run_one_inner(
 
     let pid = child.id();
     {
-        let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut slot = slot.lock();
         if slot.cancelled {
             let _ = child.kill();
             let _ = child.wait();
@@ -519,9 +681,7 @@ fn run_one_inner(
     readers_done.store(true, Ordering::Release);
     watchdog.thread().unpark();
     let _ = watchdog.join();
-    slot.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .pid = None;
+    slot.lock().pid = None;
 
     if orphaned.load(Ordering::Relaxed) {
         return Err(format!(
@@ -664,9 +824,7 @@ fn collect_lines<R: Read>(pipe: R, activity: Arc<AtomicU64>, started: Instant) -
 }
 
 fn is_cancelled(slot: &SharedSlot) -> bool {
-    slot.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .cancelled
+    slot.lock().cancelled
 }
 
 /// Убиваем всё дерево процессов: cmd и PowerShell оставляют живых детей.
@@ -787,6 +945,39 @@ mod tests {
     }
 
     #[test]
+    fn paused_worker_wakes_on_resume_or_cancel() {
+        use std::sync::mpsc;
+
+        let slot = Arc::new(SlotState::default());
+        slot.request_pause();
+        assert!(slot.lock().pause_requested);
+        slot.begin_pause();
+        assert!(slot.lock().paused);
+
+        let (sender, receiver) = mpsc::channel();
+        let waiter = slot.clone();
+        let thread = std::thread::spawn(move || {
+            let _ = sender.send(waiter.wait_while_paused());
+        });
+        assert!(receiver.recv_timeout(Duration::from_millis(50)).is_err());
+        slot.resume();
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(1)), Ok(true));
+        thread.join().unwrap();
+
+        slot.request_pause();
+        slot.begin_pause();
+        let (sender, receiver) = mpsc::channel();
+        let waiter = slot.clone();
+        let thread = std::thread::spawn(move || {
+            let _ = sender.send(waiter.wait_while_paused());
+        });
+        assert!(receiver.recv_timeout(Duration::from_millis(50)).is_err());
+        assert!(slot.cancel().is_none());
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(1)), Ok(false));
+        thread.join().unwrap();
+    }
+
+    #[test]
     fn dependent_cleanup_is_skipped_after_failed_copy() {
         let cleanup = ExternalCommand::new("Удалить источник", "rm", &["-rf", "a"]).after_success();
         let independent = ExternalCommand::new("Скопировать", "scp", &["a", "b"]);
@@ -875,27 +1066,25 @@ mod tests {
     /// должен удерживать читателей, иначе задача висела бы после каждой команды.
     #[test]
     fn finished_process_returns_without_waiting_for_a_hang() {
-        let slot = Arc::new(Mutex::new(Slot::default()));
+        let slot = Arc::new(SlotState::default());
         let command = echo_command("FILER-ECHO");
         let start = Instant::now();
         let result = run_one(&command, &slot).expect("процесс должен завершиться успешно");
         assert!(result.lines.iter().any(|line| line.contains("FILER-ECHO")));
         assert!(start.elapsed() < EXIT_PIPE_GRACE);
-        assert!(slot.lock().unwrap().pid.is_none());
+        assert!(slot.lock().pid.is_none());
     }
 
     #[test]
     fn cancelled_task_does_not_start_another_command() {
-        let slot = Arc::new(Mutex::new(Slot {
-            cancelled: true,
-            pid: None,
-        }));
+        let slot = Arc::new(SlotState::default());
+        slot.lock().cancelled = true;
         let command = echo_command("MUST-NOT-RUN");
 
         let error = run_one(&command, &slot).expect_err("отменённая задача не должна запускаться");
 
         assert!(error.contains("отменена"));
-        assert!(slot.lock().unwrap().pid.is_none());
+        assert!(slot.lock().pid.is_none());
     }
 
     #[test]
