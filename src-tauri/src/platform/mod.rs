@@ -1,0 +1,181 @@
+//! Ядро платформенного слоя.
+//!
+//! Filer сам ничего не копирует и не удаляет: он превращает задачу в цепочку
+//! готовых к запуску консольных команд нативной ОС, а затем разбирает их вывод.
+//! Поэтому здесь только описание задач, планировщик и разбор ответа площадок.
+
+pub mod linux;
+pub mod mac;
+pub mod win;
+
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Одна команда внешней программы вместе со способом понять её успех.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalCommand {
+    pub label: String,
+    pub program: String,
+    pub args: Vec<String>,
+    /// Robocopy, certutil и `explorer` сообщают об успехе ненулевым кодом.
+    pub success: Vec<i32>,
+}
+
+impl ExternalCommand {
+    pub fn new(label: &str, program: &str, args: &[&str]) -> Self {
+        Self {
+            label: label.to_string(),
+            program: program.to_string(),
+            args: args.iter().map(|value| value.to_string()).collect(),
+            success: vec![0],
+        }
+    }
+
+    #[must_use]
+    pub fn with_success(mut self, codes: &[i32]) -> Self {
+        self.success = codes.to_vec();
+        self
+    }
+
+    pub fn succeeded(&self, code: Option<i32>) -> bool {
+        code.is_some_and(|code| self.success.contains(&code))
+    }
+}
+
+/// Задача, которую умеют все площадки. Фронтенд присылает её тем же JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum Task {
+    Copy {
+        sources: Vec<String>,
+        destination: String,
+    },
+    Move {
+        sources: Vec<String>,
+        destination: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Mkdir {
+        path: String,
+    },
+    Touch {
+        path: String,
+    },
+    Delete {
+        paths: Vec<String>,
+        /// false — в корзину, true — сразу с диска.
+        permanent: bool,
+    },
+    Hash {
+        paths: Vec<String>,
+        /// md5 | sha1 | sha256
+        algorithm: String,
+    },
+    Reveal {
+        path: String,
+    },
+}
+
+/// План задачи для текущей ОС. Команд всегда несколько: по одной на объект,
+/// чтобы прогресс и отмена были на уровне файла, а не всего выделения.
+pub fn plan(task: &Task) -> Vec<ExternalCommand> {
+    match std::env::consts::OS {
+        "windows" => win::plan(task),
+        "macos" => mac::plan(task),
+        _ => linux::plan(task),
+    }
+}
+
+/// Принадлежит ли строка вывода ошибке, а не обычному прогрессу.
+pub fn is_error_line(line: &str) -> bool {
+    match std::env::consts::OS {
+        "windows" => win::is_error_line(line),
+        "macos" => mac::is_error_line(line),
+        _ => linux::is_error_line(line),
+    }
+}
+
+/// Разбор отпечатка из вывода хеш-утилиты: ищем самую длинную строку из hex.
+pub fn parse_hash(output: &str) -> Option<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.len() >= 32 && line.chars().all(|ch| ch.is_ascii_hexdigit()))
+        .max_by_key(|line| line.len())
+        .map(|line| line.to_ascii_lowercase())
+}
+
+/// Утилиты POSIX печатают ошибки префиксом «имя_программы: текст».
+pub fn unix_error_line(tools: &[&str], line: &str) -> bool {
+    let trimmed = line.trim_start();
+    tools
+        .iter()
+        .any(|tool| trimmed.starts_with(&format!("{tool}: ")))
+}
+
+pub fn parent(path: &str) -> String {
+    Path::new(path)
+        .parent()
+        .map(|value| value.to_string_lossy().into_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| ".".to_string())
+}
+
+pub fn file_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+pub fn is_directory(path: &str) -> bool {
+    Path::new(path).is_dir()
+}
+
+/// Одинарные кавычки PowerShell удваиваются: путь не должен развернуться в код.
+pub fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_ignores_surrounding_text() {
+        let certutil = "Certutil Error: SHA256\r\n7b 22 a9 c1\r\ndone";
+        assert_eq!(
+            parse_hash("SHA256 (file)\n  0123456789abcdef0123456789abcdef\n"),
+            Some("0123456789abcdef0123456789abcdef".into())
+        );
+        assert_eq!(parse_hash(certutil), None);
+    }
+
+    #[test]
+    fn powershell_quotes_embedded_apostrophes() {
+        assert_eq!(ps_quote(r"C:\it's a file.txt"), r"'C:\it''s a file.txt'");
+    }
+
+    #[test]
+    fn splits_paths_for_robocopy_style_calls() {
+        assert_eq!(parent(r"C:\Users\a\notes.txt"), r"C:\Users\a");
+        assert_eq!(file_name(r"C:\Users\a\notes.txt"), "notes.txt");
+        assert_eq!(parent("notes.txt"), ".");
+    }
+
+    #[test]
+    fn task_json_matches_frontend_shape() {
+        let task: Task =
+            serde_json::from_str(r#"{"kind":"copy","sources":["a"],"destination":"b"}"#).unwrap();
+        assert_eq!(
+            task,
+            Task::Copy {
+                sources: vec!["a".into()],
+                destination: "b".into()
+            }
+        );
+    }
+}
