@@ -23,14 +23,11 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             .iter()
             .map(|src| robocopy(src, destination, true, *overwrite))
             .collect(),
-        Task::Rename { from, to } => vec![powershell(
-            "Переименовать",
-            &format!(
-                "Rename-Item -LiteralPath {} -NewName {}",
-                ps_quote(from),
-                ps_quote(&file_name(to))
-            ),
-        )],
+        Task::Rename {
+            from,
+            to,
+            overwrite,
+        } => vec![rename(from, to, *overwrite)],
         Task::Mkdir { path } => vec![powershell(
             "Создать каталог",
             &format!(
@@ -100,6 +97,23 @@ fn robocopy(source: &str, destination: &str, move_files: bool, overwrite: bool) 
     ExternalCommand::new(label, "Robocopy.exe", &args)
         .with_success(ROBOCOPY_SUCCESS)
         .report_skipped()
+}
+
+fn rename(from: &str, to: &str, overwrite: bool) -> ExternalCommand {
+    let script = if overwrite {
+        format!(
+            "$ErrorActionPreference = 'Stop'; Move-Item -LiteralPath {} -Destination {} -Force",
+            ps_quote(from),
+            ps_quote(to)
+        )
+    } else {
+        format!(
+            "$ErrorActionPreference = 'Stop'; Rename-Item -LiteralPath {} -NewName {}",
+            ps_quote(from),
+            ps_quote(&file_name(to))
+        )
+    };
+    powershell("Переименовать", &script)
 }
 
 /// Touch: создать, только если файла нет; иначе обновить время. `New-Item
@@ -317,6 +331,58 @@ mod tests {
         );
         assert!(File::open(source.join("same-metadata.txt")).is_ok());
 
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rename_policy_uses_no_clobber_or_forced_move() {
+        let safe = rename(r"C:\a\b.txt", r"C:\a\c.txt", false);
+        let script = safe.args.last().unwrap();
+        assert!(script.contains("Rename-Item"));
+        assert!(script.contains("-NewName 'c.txt'"));
+        assert!(script.contains("$ErrorActionPreference = 'Stop'"));
+
+        let overwrite = rename(r"C:\a\b.txt", r"C:\a\c.txt", true);
+        let script = overwrite.args.last().unwrap();
+        assert!(script.contains("Move-Item"));
+        assert!(script.contains("-Destination 'C:\\a\\c.txt'"));
+        assert!(script.contains("-Force"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_policy_runs_against_real_powershell() {
+        use std::process::Command;
+
+        let root = crate::test_sandbox("win-rename-policy");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("a.txt");
+        let target = root.join("b.txt");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&target, b"target").unwrap();
+
+        let run = |overwrite: bool| {
+            let commands = plan(&Task::Rename {
+                from: source.to_string_lossy().into_owned(),
+                to: target.to_string_lossy().into_owned(),
+                overwrite,
+            });
+            Command::new(&commands[0].program)
+                .args(&commands[0].args)
+                .output()
+                .unwrap()
+        };
+
+        let refused = run(false);
+        assert!(!refused.status.success());
+        assert!(source.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"target");
+
+        let replaced = run(true);
+        assert!(replaced.status.success());
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"source");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

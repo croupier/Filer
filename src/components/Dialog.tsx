@@ -10,7 +10,8 @@ export type DialogRequest =
       label: string;
       initial: string;
       submitLabel: string;
-      onSubmit: (value: string) => void;
+      closeOnSubmit?: boolean;
+      onSubmit: (value: string) => void | Promise<void>;
     }
   | {
       kind: 'confirm';
@@ -62,6 +63,7 @@ function engineLabel(engine: string) {
 
 export function Dialog({ request, onClose }: { request: DialogRequest; onClose: () => void }) {
   const [value, setValue] = useState(request.kind === 'prompt' ? request.initial : '');
+  const [submitting, setSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const titleId = useRef(`dialog-${Math.random().toString(36).slice(2)}`);
 
@@ -74,15 +76,21 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
     }
   }, [request]);
 
-  const submit = () => {
+  const submit = async () => {
     if (request.kind === 'prompt') {
       const trimmed = value.trim();
-      if (!trimmed) return;
-      request.onSubmit(trimmed);
+      if (!trimmed || submitting) return;
+      setSubmitting(true);
+      try {
+        await request.onSubmit(trimmed);
+        if (request.closeOnSubmit !== false) onClose();
+      } finally {
+        setSubmitting(false);
+      }
     } else if (request.kind === 'confirm') {
       request.onSubmit();
+      onClose();
     }
-    onClose();
   };
 
   return (
@@ -123,11 +131,12 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
             <input
               ref={inputRef}
               value={value}
+              disabled={submitting}
               onChange={(event) => setValue(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === 'Enter') {
                   event.preventDefault();
-                  submit();
+                  void submit();
                 } else if (event.key === 'Escape') {
                   event.preventDefault();
                   onClose();
@@ -247,6 +256,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
                 <button
                   type="button"
                   onClick={submit}
+                  disabled={submitting}
                   autoFocus={request.kind === 'confirm'}
                   className={`rounded-md px-3 py-1 text-[11px] font-medium transition-colors ${
                     request.kind === 'confirm' && request.danger

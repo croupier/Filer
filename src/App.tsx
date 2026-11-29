@@ -20,7 +20,7 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { joinPath, prepareTransfer } from './lib/files';
+import { joinPath, prepareRename, prepareTransfer } from './lib/files';
 import { cancelJob, runTask, subscribeToJobs, syncPlan, type JobEvent } from './lib/jobs';
 import { formatBytes, formatCount, formatDateTime } from './lib/format';
 import type { FileEntry, LogEntry, LogLevel, PanelSelection, PanelSide, Task } from './types';
@@ -272,21 +272,55 @@ export default function App() {
     }
     const entry = selectedEntries[0];
     const base = directoryOf(entry.path);
+    const runRename = (name: string, overwrite: boolean) => {
+      const to = joinPath(base, name);
+      void startTask(
+        { kind: 'rename', from: entry.path, to, overwrite },
+        `Переименовать ${entry.name} → ${name}`,
+      );
+    };
     setDialog({
       kind: 'prompt',
       title: 'Переименовать',
       label: `Новое имя для «${entry.name}»`,
       initial: entry.name,
       submitLabel: 'Переименовать',
-      onSubmit: (name) => {
+      closeOnSubmit: false,
+      onSubmit: async (name) => {
         if (/[\\/]/.test(name)) {
           addLog('Имя не должно содержать путь', 'error');
           return;
         }
-        void startTask(
-          { kind: 'rename', from: entry.path, to: joinPath(base, name) },
-          `Переименовать ${entry.name} → ${name}`,
-        );
+        const to = joinPath(base, name);
+        try {
+          const preflight = await prepareRename(entry.path, to);
+          if (preflight.same) {
+            addLog('Переименовать: имя не изменилось', 'warning');
+            setDialog(null);
+            return;
+          }
+          if (!preflight.compatible) {
+            addLog('Переименовать: в назначении объект другого типа', 'error');
+            setDialog(null);
+            return;
+          }
+          if (!preflight.exists) {
+            runRename(name, false);
+            setDialog(null);
+            return;
+          }
+          setDialog({
+            kind: 'choice',
+            title: 'Имя уже занято',
+            message: `${to} уже существует. Перезаписать этот объект?`,
+            actions: [
+              { label: 'Перезаписать', danger: true, onSubmit: () => runRename(name, true) },
+            ],
+          });
+        } catch (error) {
+          addLog(`Переименовать: ${error instanceof Error ? error.message : String(error)}`, 'error');
+          setDialog(null);
+        }
       },
     });
   }, [addLog, selectedEntries, startTask]);

@@ -37,6 +37,12 @@ export interface TransferPreflight {
   blocked: TransferBlock[];
 }
 
+export interface RenamePreflight {
+  exists: boolean;
+  same: boolean;
+  compatible: boolean;
+}
+
 export interface LogEntry {
   id: number;
   time: string;
@@ -48,7 +54,7 @@ export interface LogEntry {
 export type Task =
   | { kind: 'copy'; sources: string[]; destination: string; overwrite: boolean }
   | { kind: 'move'; sources: string[]; destination: string; overwrite: boolean }
-  | { kind: 'rename'; from: string; to: string }
+  | { kind: 'rename'; from: string; to: string; overwrite: boolean }
   | { kind: 'mkdir'; path: string }
   | { kind: 'touch'; path: string }
   | { kind: 'delete'; paths: string[]; permanent: boolean }

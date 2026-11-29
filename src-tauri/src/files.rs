@@ -128,6 +128,77 @@ pub struct TransferPreflight {
     pub blocked: Vec<TransferBlock>,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenamePreflight {
+    pub exists: bool,
+    pub same: bool,
+    pub compatible: bool,
+}
+
+#[tauri::command]
+pub async fn prepare_rename(from: String, to: String) -> Result<RenamePreflight, String> {
+    spawn_blocking(move || check_rename(&from, &to))
+        .await
+        .map_err(|error| format!("Пред-проверка прервана: {error}"))?
+}
+
+fn check_rename(from: &str, to: &str) -> Result<RenamePreflight, String> {
+    let source = PathBuf::from(from);
+    let target = PathBuf::from(to);
+    let source_metadata =
+        fs::symlink_metadata(&source).map_err(|error| format!("{}: {error}", source.display()))?;
+    let source_real =
+        fs::canonicalize(&source).map_err(|error| format!("{}: {error}", source.display()))?;
+    if source.file_name().is_none() || target.file_name().is_none() {
+        return Err("У источника и назначения должно быть имя".into());
+    }
+
+    let parent_of = |path: &PathBuf| {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    let source_parent = parent_of(&source);
+    let target_parent = parent_of(&target);
+    let source_parent_metadata = fs::metadata(&source_parent)
+        .map_err(|error| format!("{}: {error}", source_parent.display()))?;
+    let target_parent_metadata = fs::metadata(&target_parent)
+        .map_err(|error| format!("{}: {error}", target_parent.display()))?;
+    if !source_parent_metadata.is_dir() || !target_parent_metadata.is_dir() {
+        return Err("Переименование возможно только внутри каталога".into());
+    }
+    let source_parent_real = fs::canonicalize(&source_parent)
+        .map_err(|error| format!("{}: {error}", source_parent.display()))?;
+    let target_parent_real = fs::canonicalize(&target_parent)
+        .map_err(|error| format!("{}: {error}", target_parent.display()))?;
+    if source_parent_real != target_parent_real {
+        return Err("Переименование возможно только внутри одного каталога".into());
+    }
+
+    match fs::symlink_metadata(&target) {
+        Ok(target_metadata) => {
+            let target_real = fs::canonicalize(&target)
+                .map_err(|error| format!("{}: {error}", target.display()))?;
+            Ok(RenamePreflight {
+                exists: true,
+                same: target_real == source_real,
+                compatible: source_metadata.is_dir() == target_metadata.is_dir(),
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(RenamePreflight {
+            exists: false,
+            same: false,
+            compatible: true,
+        }),
+        Err(error) => Err(format!(
+            "{}: не удалось проверить имя: {error}",
+            target.display()
+        )),
+    }
+}
+
 #[tauri::command]
 pub async fn prepare_transfer(
     sources: Vec<String>,
@@ -227,7 +298,7 @@ fn find_transfer(
 
 #[cfg(test)]
 mod tests {
-    use super::{find_transfer, TransferPreflight};
+    use super::{check_rename, find_transfer, TransferPreflight};
     use std::fs;
 
     fn paths(root: &std::path::Path, names: &[&str]) -> Vec<String> {
@@ -376,6 +447,65 @@ mod tests {
         .unwrap_err();
 
         assert!(error.contains("missing.txt"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rename_checks_free_name_conflict_same_path_and_type(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = crate::test_sandbox("rename-preflight");
+        let _ = fs::remove_dir_all(&root);
+        let directory = root.join("files");
+        fs::create_dir_all(&directory)?;
+        let source = directory.join("a.txt");
+        let target = directory.join("b.txt");
+        fs::write(&source, b"source")?;
+
+        let free = check_rename(&source.to_string_lossy(), &target.to_string_lossy())?;
+        assert_eq!(
+            free,
+            super::RenamePreflight {
+                exists: false,
+                same: false,
+                compatible: true
+            }
+        );
+
+        fs::write(&target, b"target")?;
+        let conflict = check_rename(&source.to_string_lossy(), &target.to_string_lossy())?;
+        assert_eq!(
+            conflict,
+            super::RenamePreflight {
+                exists: true,
+                same: false,
+                compatible: true
+            }
+        );
+
+        let same = check_rename(&source.to_string_lossy(), &source.to_string_lossy())?;
+        assert!(same.exists && same.same && same.compatible);
+
+        fs::remove_file(&target)?;
+        fs::create_dir(&target)?;
+        let mismatch = check_rename(&source.to_string_lossy(), &target.to_string_lossy())?;
+        assert!(mismatch.exists && !mismatch.compatible);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rename_must_stay_in_one_directory() {
+        let root = crate::test_sandbox("rename-parent");
+        let _ = fs::remove_dir_all(&root);
+        let source = root.join("src/a.txt");
+        let target = root.join("dst/b.txt");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&source, b"x").unwrap();
+
+        let error = check_rename(&source.to_string_lossy(), &target.to_string_lossy()).unwrap_err();
+
+        assert!(error.contains("внутри одного каталога"));
         fs::remove_dir_all(&root).unwrap();
     }
 

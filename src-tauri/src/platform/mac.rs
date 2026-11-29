@@ -30,13 +30,11 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
                 ExternalCommand::new("Переместить", "mv", &[policy, "--", src, destination])
             })
             .collect(),
-        Task::Rename { from, to } => {
-            vec![ExternalCommand::new(
-                "Переименовать",
-                "mv",
-                &["-f", "--", from, to],
-            )]
-        }
+        Task::Rename {
+            from,
+            to,
+            overwrite,
+        } => vec![super::posix_rename(from, to, *overwrite)],
         Task::Mkdir { path } => vec![ExternalCommand::new(
             "Создать каталог",
             "mkdir",
@@ -149,6 +147,16 @@ mod tests {
             overwrite: false,
         });
         assert_eq!(moved[0].args, vec!["-n", "--", "/tmp/a", "/tmp/b"]);
+        let renamed = plan(&Task::Rename {
+            from: "/tmp/a".into(),
+            to: "/tmp/b".into(),
+            overwrite: false,
+        });
+        assert_eq!(renamed[0].program, "sh");
+        assert_eq!(renamed[0].args[0], "-c");
+        assert!(renamed[0].args[1].contains("mv -n"));
+        assert_eq!(renamed[0].args[3], "/tmp/a");
+        assert_eq!(renamed[0].args[4], "/tmp/b");
     }
 
     /// Живая проверка на тестовой машине macOS: команды, которые собирает этот
@@ -246,6 +254,7 @@ mod tests {
         step(Task::Rename {
             from: inside("in/a.txt"),
             to: inside("in/c.txt"),
+            overwrite: false,
         });
         assert!(exists(&inside("in/c.txt")), "переименование не сработало");
         let hashed = plan(&Task::Hash {

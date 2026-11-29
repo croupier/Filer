@@ -30,13 +30,11 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
                 ExternalCommand::new("Переместить", "mv", &[policy, "--", src, destination])
             })
             .collect(),
-        Task::Rename { from, to } => {
-            vec![ExternalCommand::new(
-                "Переименовать",
-                "mv",
-                &["-f", "--", from, to],
-            )]
-        }
+        Task::Rename {
+            from,
+            to,
+            overwrite,
+        } => vec![super::posix_rename(from, to, *overwrite)],
         Task::Mkdir { path } => vec![ExternalCommand::new(
             "Создать каталог",
             "mkdir",
@@ -155,6 +153,15 @@ mod tests {
             overwrite: true,
         });
         assert_eq!(overwrite[0].args, vec!["-f", "--", "/tmp/a", "/srv/b/"]);
+        let renamed = plan(&Task::Rename {
+            from: "/tmp/a".into(),
+            to: "/tmp/b".into(),
+            overwrite: false,
+        });
+        assert_eq!(renamed[0].program, "sh");
+        assert!(renamed[0].args[1].contains("mv -n"));
+        assert_eq!(renamed[0].args[3], "/tmp/a");
+        assert_eq!(renamed[0].args[4], "/tmp/b");
     }
 
     #[test]

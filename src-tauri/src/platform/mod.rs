@@ -72,6 +72,8 @@ pub enum Task {
     Rename {
         from: String,
         to: String,
+        #[serde(default)]
+        overwrite: bool,
     },
     Mkdir {
         path: String,
@@ -209,6 +211,25 @@ pub fn ps_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// POSIX `mv -n` при занятом имени возвращает успех, хотя источник остаётся на
+/// месте. Обёртка проверяет исходник после mv и превращает пропуск в ошибку.
+pub fn posix_rename(from: &str, to: &str, overwrite: bool) -> ExternalCommand {
+    if overwrite {
+        return ExternalCommand::new("Переименовать", "mv", &["-f", "--", from, to]);
+    }
+    ExternalCommand::new(
+        "Переименовать",
+        "sh",
+        &[
+            "-c",
+            r#"mv -n -- "$1" "$2" || exit $?; if [ -e "$1" ] || [ -L "$1" ]; then echo 'error: target exists' >&2; exit 1; fi"#,
+            "filer-rename",
+            from,
+            to,
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,6 +310,17 @@ mod tests {
                 sources: vec!["a".into()],
                 destination: "b".into(),
                 overwrite: true,
+            }
+        );
+
+        let rename: Task =
+            serde_json::from_str(r#"{"kind":"rename","from":"a","to":"b"}"#).unwrap();
+        assert_eq!(
+            rename,
+            Task::Rename {
+                from: "a".into(),
+                to: "b".into(),
+                overwrite: false,
             }
         );
 
