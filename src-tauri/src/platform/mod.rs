@@ -259,9 +259,26 @@ pub fn posix_transfer_commands(
     let program = if move_files { "mv" } else { "cp" };
     let mut commands = Vec::new();
     for batch in sources.chunks(TRANSFER_BATCH_SIZE) {
+        if move_files && !overwrite {
+            let quoted = batch
+                .iter()
+                .map(|source| ps_quote(source))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let script = format!(
+                "mv -n -- {quoted} {} || exit $?; for source in {quoted}; do if [ -e \"$source\" ] || [ -L \"$source\" ]; then echo 'error: source remains' >&2; exit 1; fi; done",
+                ps_quote(destination)
+            );
+            commands.push(ExternalCommand::new(
+                label,
+                "sh",
+                &["-c", &script, "filer-move"],
+            ));
+            continue;
+        }
         let mut args = Vec::new();
         if move_files {
-            args.push(if overwrite { "-f" } else { "-n" });
+            args.push("-f");
         } else {
             args.push("-a");
             if !overwrite {
@@ -444,6 +461,9 @@ mod tests {
             overwrite[0].args,
             vec!["-f", "--", "/tmp/f0.txt", "/tmp/out"]
         );
+        let safe_move = posix_transfer_commands(&sources[..1], "/tmp/out", true, false);
+        assert_eq!(safe_move[0].program, "sh");
+        assert!(safe_move[0].args[1].contains("source remains"));
     }
 
     #[test]

@@ -170,7 +170,9 @@ mod tests {
             destination: "/tmp/b".into(),
             overwrite: false,
         });
-        assert_eq!(moved[0].args, vec!["-n", "--", "/tmp/a", "/tmp/b"]);
+        assert_eq!(moved[0].program, "sh");
+        assert!(moved[0].args[1].contains("mv -n"));
+        assert!(moved[0].args[1].contains("source remains"));
         let renamed = plan(&Task::Rename {
             from: "/tmp/a".into(),
             to: "/tmp/b".into(),

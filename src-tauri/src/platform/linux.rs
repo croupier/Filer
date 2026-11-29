@@ -170,7 +170,9 @@ mod tests {
             destination: "/srv/b/".into(),
             overwrite: false,
         });
-        assert_eq!(commands[0].args, vec!["-n", "--", "/tmp/a", "/srv/b/"]);
+        assert_eq!(commands[0].program, "sh");
+        assert!(commands[0].args[1].contains("mv -n"));
+        assert!(commands[0].args[1].contains("source remains"));
         let overwrite = plan(&Task::Move {
             sources: vec!["/tmp/a".into()],
             destination: "/srv/b/".into(),
