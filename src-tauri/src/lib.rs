@@ -3,6 +3,21 @@ mod jobs;
 mod platform;
 mod sync;
 
+/// Каталог для тестовых данных. Системный Temp лежит на C:, а тесты не должны
+/// писать на системный диск: песочница проекта на D: и в git не попадает.
+#[cfg(test)]
+pub(crate) fn test_sandbox(tag: &str) -> std::path::PathBuf {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join(".sandbox")
+        .join("filer-x-check")
+        .join("tests");
+    let dir = root.join(format!("{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(jobs::Jobs::default())

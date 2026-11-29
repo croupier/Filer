@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn reports_only_occupied_names() {
-        let root = std::env::temp_dir().join(format!("filer-conflict-{}", std::process::id()));
+        let root = crate::test_sandbox("conflict");
         let source = root.join("src");
         let destination = root.join("dst");
         let _ = fs::remove_dir_all(&root);

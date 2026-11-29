@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn moves_a_directory_with_move_flag() {
-        let dir = std::env::temp_dir().join(format!("filer-win-plan-{}", std::process::id()));
+        let dir = crate::test_sandbox("win-plan");
         std::fs::create_dir_all(&dir).unwrap();
         let command = robocopy(&dir.to_string_lossy(), "D:\\out", true);
         assert!(command.args.contains(&"/E".to_string()));

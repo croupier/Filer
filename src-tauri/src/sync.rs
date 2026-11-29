@@ -46,8 +46,8 @@ impl Endpoint {
     pub fn trailing(&self) -> String {
         match self {
             Self::Local(path) => {
-                let text = path.to_string_lossy().into_owned();
-                format!("{}{}", text.trim_end_matches(['/', '\\']), "/")
+                let text = rsync_local(path);
+                format!("{}{}", text.trim_end_matches('/'), "/")
             }
             Self::Remote { host, path } => format!("{host}:{}/", path.trim_end_matches('/')),
         }
@@ -56,6 +56,28 @@ impl Endpoint {
     pub fn is_remote(&self) -> bool {
         matches!(self, Self::Remote { .. })
     }
+}
+
+/// Cygwin-сборка rsync считает символом до двоеточия именем машины, поэтому
+/// `D:\каталог` для неё «удалённый хост D», а не локальный путь. Форму диска
+/// меняем на монтирование cygwin: `D:\a\b` → `/d/a/b`. UNC-пути уже выглядят
+/// как `//server/share`, остальное достаточно перевести в косые черты.
+fn rsync_local(path: &Path) -> String {
+    // Обратная косая черта — легальный символ в имени файла POSIX, трогаем только Windows.
+    let text = if cfg!(windows) {
+        path.to_string_lossy().replace('\\', "/")
+    } else {
+        path.to_string_lossy().into_owned()
+    };
+    let bytes = text.as_bytes();
+    if !cfg!(windows) || text.starts_with("//") {
+        return text;
+    }
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        return format!("/{drive}/{}", &text[3..]);
+    }
+    text
 }
 
 /// Чем именно синхронизируем. Фронтенд получает его в плане и возвращает при
@@ -139,10 +161,15 @@ pub enum Detected {
     Missing,
 }
 
-/// Версия/наличие программы: быстрый запуск с заглушённым выводом.
+/// Есть ли утилита. Ориентируемся на сам запуск, а не на код возврата:
+/// `ssh --version` у OpenSSH возвращает 255, хотя ssh установлен.
 fn probe(program: &str) -> Detected {
+    probe_with(program, if program == "ssh" { "-V" } else { "--version" })
+}
+
+fn probe_with(program: &str, flag: &str) -> Detected {
     let Ok(mut child) = Command::new(program)
-        .arg("--version")
+        .arg(flag)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -154,12 +181,9 @@ fn probe(program: &str) -> Detected {
     if let Some(mut stdout) = child.stdout.take() {
         let _ = stdout.read_to_end(&mut sink);
     }
-    match child.wait() {
-        Ok(status) if status.success() => {
-            Detected::Program(String::from_utf8_lossy(&sink).to_string())
-        }
-        _ => Detected::Missing,
-    }
+    // Дожидаемся обязательно: иначе остаётся живой процесс с незакрытой трубой.
+    let _ = child.wait();
+    Detected::Program(String::from_utf8_lossy(&sink).to_string())
 }
 
 /// Проверка окружения: локальные утилиты и, для сетевого конца, удалённые.
@@ -170,7 +194,7 @@ pub fn probe_capabilities(destination: &Endpoint) -> Capabilities {
     if let Endpoint::Remote { host, path } = destination {
         if caps.ssh {
             // Проверка идёт на том же соединении, что и передача: `which` дешевле,
-            // чемdry-run, и не зависит от прав на каталог.
+            // чем dry-run, и не зависит от прав на каталог.
             let output = Command::new("ssh")
                 .arg("-o")
                 .arg("BatchMode=yes")
@@ -482,7 +506,9 @@ pub fn build_plan(source: &str, destination: &str, delete: bool) -> Result<Plan,
             entries.truncate(MAX_PLAN_ENTRIES);
             if engine == Engine::TarPipe {
                 warnings.push(
-                    "tar перезапишет все отмеченные файлы целиком, дельты не будет".to_string(),
+                    "tar: файлы перезаписываются целиком, дельты не будет; рядом с источником \
+                     нужен свободный объём размером с передачу"
+                        .to_string(),
                 );
             }
             Ok(summarize(engine, entries, truncated, warnings))
@@ -571,28 +597,79 @@ pub fn apply_commands(
             let Endpoint::Local(from) = &from else {
                 return Vec::new();
             };
-            let script = match &to {
-                Endpoint::Local(to) => format!(
-                    "tar -C {} -cf - . | tar -C {} -xf -",
-                    shell_quote(&from.to_string_lossy()),
-                    shell_quote(&to.to_string_lossy())
-                ),
-                Endpoint::Remote { host, path } => format!(
-                    "{} -C {} -cf - . | ssh {} {}",
-                    tar_program(),
-                    shell_quote(&from.to_string_lossy()),
-                    shell_quote(host),
-                    shell_quote(&format!("tar -xf - -C {}", shell_quote(path)))
-                ),
-            };
-            vec![ExternalCommand {
-                label: "Синхронизировать (tar + ssh)".to_string(),
-                program: pipe_shell(),
-                args: pipe_args(&script),
-                success: vec![0],
-            }]
+            let tar = tar_program();
+            let source = from.to_string_lossy().into_owned();
+            // Пайп «tar | tar» через оболочку брать нельзя: cmd.exe съедает
+            // кавычки в путях, Windows PowerShell 5.1 портит бинарный поток, а
+            // код возврата у конвейера берётся от последней стадии — частичная
+            // передача выглядела бы успехом. Поэтому шаги по отдельности.
+            let archive = Path::new(&crate::platform::parent(&source))
+                .join(format!(".filer-sync-{}.tar", std::process::id()))
+                .to_string_lossy()
+                .into_owned();
+            let mut commands = vec![ExternalCommand::new(
+                "Синхронизировать (tar: архив)",
+                &tar,
+                &["-cf", &archive, "-C", &source, "."],
+            )];
+            match &to {
+                Endpoint::Local(to) => {
+                    let destination = to.to_string_lossy().into_owned();
+                    commands.push(ExternalCommand::new(
+                        "Синхронизировать (tar: распаковка)",
+                        &tar,
+                        &["-xf", &archive, "-C", &destination],
+                    ));
+                    commands.extend(crate::platform::plan(&crate::platform::Task::Delete {
+                        paths: vec![archive],
+                        permanent: true,
+                    }));
+                }
+                Endpoint::Remote { host, path } => {
+                    let staged =
+                        remote_sibling(path, &format!(".filer-sync-{}.tar", std::process::id()));
+                    commands.push(ExternalCommand::new(
+                        "Синхронизировать (tar: доставка)",
+                        "scp",
+                        &["-q", &archive, &format!("{host}:{staged}")],
+                    ));
+                    // Эти кавычки разбирает оболочка на той стороне ssh, поэтому
+                    // они POSIX-одиночные.
+                    let script = format!(
+                        "tar -xf {} -C {} && rm -f {}",
+                        sh_quote(&staged),
+                        sh_quote(path),
+                        sh_quote(&staged)
+                    );
+                    commands.push(ExternalCommand::new(
+                        "Синхронизировать (tar: распаковка)",
+                        "ssh",
+                        &[host, &script],
+                    ));
+                    commands.extend(crate::platform::plan(&crate::platform::Task::Delete {
+                        paths: vec![archive],
+                        permanent: true,
+                    }));
+                }
+            }
+            commands
         }
     }
+}
+
+/// Куда кладём временный архив на приёмнике: рядом с каталогом назначения, чтобы
+/// не зависеть от того, та же ли файловая система у /tmp.
+fn remote_sibling(path: &str, name: &str) -> String {
+    let directory = path.trim_end_matches('/');
+    match directory.rsplit_once('/') {
+        Some((_, "")) | None => format!("/{name}"),
+        Some((head, _)) => format!("{head}/{name}"),
+    }
+}
+
+/// Одиночные кавычки POSIX: их разбирает оболочка на той стороне ssh.
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Программы с именем `tar` в PATH на Windows — это cygwin-версия из Git, она
@@ -605,29 +682,8 @@ fn tar_program() -> String {
     "tar".to_string()
 }
 
-fn pipe_shell() -> String {
-    if cfg!(windows) {
-        "cmd.exe".to_string()
-    } else {
-        "/bin/sh".to_string()
-    }
-}
 
-fn pipe_args(script: &str) -> Vec<String> {
-    if cfg!(windows) {
-        vec!["/c".to_string(), script.to_string()]
-    } else {
-        vec!["-c".to_string(), script.to_string()]
-    }
-}
 
-fn shell_quote(value: &str) -> String {
-    if cfg!(windows) {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -727,7 +783,7 @@ mod tests {
 
     #[test]
     fn plan_walk_marks_new_and_changed_files() {
-        let root = std::env::temp_dir().join(format!("filer-sync-plan-{}", std::process::id()));
+        let root = crate::test_sandbox("sync-plan");
         let from = root.join("src");
         let to = root.join("dst");
         let _ = fs::remove_dir_all(&root);
@@ -771,17 +827,43 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn drive_paths_are_not_hosts_for_rsync() {
+        // Без этого rsync из Git для Windows отвечает «both remote» на локальную пару путей.
+        let drive = Endpoint::parse("/mnt/d/a/b");
+        assert_eq!(drive.trailing(), "/mnt/d/a/b/");
+        if cfg!(windows) {
+            assert_eq!(Endpoint::parse(r"D:\a\b").trailing(), "/d/a/b/");
+            assert_eq!(Endpoint::parse(r"\\server\share\a").trailing(), "//server/share/a/");
+            assert_eq!(Endpoint::parse("D:\\").trailing(), "/d/");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_tar_pipe_uses_system_tar() {
         let local = Endpoint::parse("D:\\___Dev\\src");
         let remote = Endpoint::parse("host:/srv/dst");
-        assert_eq!(local.trailing(), "D:\\___Dev\\src/");
+        assert_eq!(local.trailing(), "/d/___Dev/src/");
         assert_eq!(remote.trailing(), "host:/srv/dst/");
         let commands = apply_commands("host:/srv/src", "host:/srv/dst", false, Engine::TarPipe);
         assert!(
             commands.is_empty(),
             "tar-пайп между двумя серверами не строится"
+        );
+        let local_pipe = apply_commands("D:\\a", "D:\\b", false, Engine::TarPipe);
+        assert!(
+            local_pipe
+                .iter()
+                .take(2)
+                .all(|command| command.program.ends_with(r"\System32\tar.exe")),
+            "обе половины передачи должны звать bsdtar по полному пути: {local_pipe:?}"
+        );
+        assert!(
+            local_pipe
+                .iter()
+                .all(|command| !command.args.iter().any(|arg| arg.contains(" | "))),
+            "конвейер через оболочку собирать нельзя: {local_pipe:?}"
         );
     }
 
@@ -821,5 +903,167 @@ mod tests {
         let plan = summarize(Engine::Rsync, entries, false, Vec::new());
         assert_eq!((plan.added, plan.updated, plan.deleted), (1, 1, 1));
         assert_eq!(plan.bytes, 15);
+    }
+
+    /// Относительные пути файлов внутри каталога, через слэш.
+    fn tree(dir: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            for entry in fs::read_dir(&current).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(relative) = path.strip_prefix(dir) {
+                    found.push(relative.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    fn apply(commands: &[ExternalCommand]) {
+        for command in commands {
+            let status = Command::new(&command.program)
+                .args(&command.args)
+                .stdin(Stdio::null())
+                .status()
+                .unwrap_or_else(|error| panic!("{}: {error}", command.program));
+            assert!(
+                command.succeeded(status.code()),
+                "шаг {:?} завершился кодом {:?}",
+                command.label,
+                status.code()
+            );
+        }
+    }
+
+    fn capture(command: &ExternalCommand) -> String {
+        let output = Command::new(&command.program)
+            .args(&command.args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|error| panic!("{}: {error}", command.program));
+        assert!(
+            command.succeeded(output.status.code()),
+            "шаг {:?}: {}",
+            command.label,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Живая проверка на песочнице проекта: то, что показал план, и есть результат
+    /// применения. Тест создаёт и удаляет файлы, поэтому запускается явно:
+    /// `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "реальные файловые операции в .sandbox на D:"]
+    fn plan_and_apply_agree_in_the_sandbox() {
+        for engine in [Engine::Rsync, Engine::Robocopy, Engine::TarPipe] {
+            if engine == Engine::Robocopy && !cfg!(windows) {
+                continue;
+            }
+            let root = crate::test_sandbox(&format!("sync-e2e-{}", format!("{engine:?}").to_lowercase()));
+            let from = root.join("src");
+            let to = root.join("dst");
+            fs::create_dir_all(from.join("sub")).unwrap();
+            fs::create_dir_all(&to).unwrap();
+            fs::write(from.join("new.txt"), b"new").unwrap();
+            fs::write(from.join("sub/deep.txt"), b"deep").unwrap();
+            fs::write(to.join("only-dst.txt"), b"gone").unwrap();
+            let source = from.to_string_lossy().into_owned();
+            let destination = to.to_string_lossy().into_owned();
+
+            let plan = build_plan(&source, &destination, false).unwrap();
+            let paths: Vec<String> = plan.entries.iter().map(|entry| entry.path.clone()).collect();
+            assert!(
+                paths.contains(&"new.txt".to_string()) && paths.contains(&"sub/deep.txt".to_string()),
+                "{engine:?}: план не увидел новые файлы: {paths:?}"
+            );
+            apply(&apply_commands(&source, &destination, false, engine));
+            assert_eq!(
+                tree(&to),
+                vec!["new.txt".to_string(), "only-dst.txt".to_string(), "sub/deep.txt".to_string()],
+                "{engine:?}: копирование без зеркала затронуло лишнее"
+            );
+            let after = build_plan(&source, &destination, false).unwrap();
+            assert_eq!(
+                (after.added, after.updated),
+                (0, 0),
+                "{engine:?}: повторный план должен быть пустым, а он {after:?}"
+            );
+
+            apply(&apply_commands(&source, &destination, true, engine));
+            if engine == Engine::TarPipe {
+                assert!(tree(&to).contains(&"only-dst.txt".to_string()));
+            } else {
+                assert_eq!(
+                    tree(&to),
+                    vec!["new.txt".to_string(), "sub/deep.txt".to_string()],
+                    "{engine:?}: зеркало не удалило лишний файл"
+                );
+            }
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// Сетевая ветка того же сценария. Обычный прогон не должен зависеть от
+    /// доступности тестовой машины, поэтому адрес задаётся явно:
+    /// `FILER_SYNC_REMOTE='macmini:/tmp/filer-x-check/e2e' cargo test -- --ignored remote`.
+    #[test]
+    #[ignore = "нужен ssh-доступ к тестовой машине"]
+    fn plan_and_apply_over_ssh_in_the_sandbox() {
+        let Some(target) = std::env::var("FILER_SYNC_REMOTE")
+            .ok()
+            .filter(|value| value.contains(':'))
+        else {
+            panic!("не задан FILER_SYNC_REMOTE в виде host:/path");
+        };
+        let Endpoint::Remote { host, path } = Endpoint::parse(&target) else {
+            panic!("в FILER_SYNC_REMOTE нужен адрес host:/path");
+        };
+        let ssh = |label: &str, script: String| ExternalCommand::new(label, "ssh", &[&host, &script]);
+        // Песочница на той стороне пересоздаётся: leftovers от прошлого прогона
+        // сделали бы план пустым, и проверка ничего не проверяла бы.
+        apply(&[ssh(
+            "Prepare",
+            format!("rm -rf {dir} && mkdir -p {dir}", dir = sh_quote(&path)),
+        )]);
+
+        let root = crate::test_sandbox("sync-e2e-remote");
+        let from = root.join("src");
+        fs::create_dir_all(from.join("sub")).unwrap();
+        fs::write(from.join("new.txt"), b"new").unwrap();
+        fs::write(from.join("sub/deep.txt"), b"deep").unwrap();
+        let source = from.to_string_lossy().into_owned();
+
+        let plan = build_plan(&source, &target, false).unwrap();
+        let paths: Vec<String> = plan
+            .entries
+            .iter()
+            .map(|entry| entry.path.replace('\\', "/"))
+            .collect();
+        assert!(
+            paths.contains(&"new.txt".to_string()) && paths.contains(&"sub/deep.txt".to_string()),
+            "{:?}: план по сети не увидел файлы: {paths:?}",
+            plan.engine
+        );
+        apply(&apply_commands(&source, &target, false, plan.engine));
+        let listing = capture(&ssh(
+            "Проверка",
+            format!("find {} -type f | sort", sh_quote(&path)),
+        ));
+        for name in ["new.txt", "sub/deep.txt"] {
+            assert!(listing.contains(name), "на сервере нет {name}: {listing}");
+        }
+
+        let after = build_plan(&source, &target, false).unwrap();
+        assert_eq!(
+            (after.added, after.updated),
+            (0, 0),
+            "повторный план по сети должен быть пустым: {after:?}"
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 }
