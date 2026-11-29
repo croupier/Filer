@@ -135,14 +135,16 @@ export default function App() {
       subscribeToJobs((event) => {
         setJob(event);
         if (event.status === 'done') {
-          addLog(`${event.label}: готово, объектов ${event.total}`, 'success');
+          // total — число внешних команд, а не файлов: rsync идёт одной командой
+          // на тысячу объектов, и «объектов 1» вводило бы в заблуждение.
+          addLog(`${event.label}: готово, шагов ${event.total}`, 'success');
           refreshPanels();
         } else if (event.status === 'failed') {
           event.errors.slice(0, 3).forEach((error) => addLog(error, 'error'));
-          addLog(`${event.label}: ошибки в ${formatCount(event.errors.length)}`, 'error');
+          addLog(`${event.label}: ошибки — ${event.errors.length}`, 'error');
           refreshPanels();
         } else if (event.status === 'cancelled') {
-          addLog(`${event.label}: отменено на объекте ${event.step} из ${event.total}`, 'warning');
+          addLog(`${event.label}: отменено на шаге ${event.step} из ${event.total}`, 'warning');
           refreshPanels();
         }
       }),
