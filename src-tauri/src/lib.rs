@@ -1,6 +1,7 @@
 mod files;
 mod jobs;
 mod platform;
+mod sync;
 
 pub fn run() {
     tauri::Builder::default()
