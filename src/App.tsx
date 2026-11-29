@@ -193,6 +193,11 @@ export default function App() {
           );
           refreshPanels();
         }
+      }, (idle) => {
+        addLog(
+          `${idle.label}: нет вывода ${idle.quietSeconds} с; задача продолжает работать, отмена — Esc`,
+          'warning',
+        );
       }),
     [addLog, refreshPanels],
   );

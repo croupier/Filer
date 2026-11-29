@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const JOB_EVENT: &str = "job://progress";
+pub const JOB_IDLE_EVENT: &str = "job://idle";
 
 /// Строк вывода на одну команду: лог robocopy на дереве из тысяч файлов съедает
 /// память, а полезны ошибки и последние строки.
@@ -28,6 +29,11 @@ const EXIT_PIPE_GRACE: Duration = Duration::from_secs(10);
 /// Интервал опроса watchdog'а: с такой задержкой замечаются и выход процесса, и
 /// отмена задачи.
 const WATCHDOG_TICK: Duration = Duration::from_millis(250);
+
+/// Живой процесс не убиваем: большая копия может честно молчать дольше.
+/// Через минуту тишины предупреждаем пользователя и повторяем раз в 5 минут.
+const IDLE_WARNING: Duration = Duration::from_secs(60);
+const IDLE_REPEAT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,6 +60,14 @@ pub struct JobEvent {
     pub failed: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobIdleEvent {
+    pub id: String,
+    pub label: String,
+    pub quiet_seconds: u64,
+}
+
 #[derive(Debug)]
 struct CommandOutput {
     lines: Vec<String>,
@@ -67,6 +81,7 @@ struct Slot {
 }
 
 type SharedSlot = Arc<Mutex<Slot>>;
+type IdleCallback = Arc<dyn Fn(u64) + Send + Sync + 'static>;
 
 /// Реестр живых задач. Ключ — идентификатор, выданный фронтенду.
 #[derive(Default)]
@@ -189,7 +204,20 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
             );
             return;
         }
-        match run_one(command, slot) {
+        let idle_app = app.clone();
+        let idle_id = id.to_string();
+        let idle_label = command.label.clone();
+        let on_idle: IdleCallback = Arc::new(move |quiet_seconds| {
+            let _ = idle_app.emit(
+                JOB_IDLE_EVENT,
+                JobIdleEvent {
+                    id: idle_id.clone(),
+                    label: idle_label.clone(),
+                    quiet_seconds,
+                },
+            );
+        });
+        match run_one_inner(command, slot, Some(on_idle)) {
             Ok(result) => {
                 let command_errors: Vec<String> = result
                     .lines
@@ -248,6 +276,14 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
 }
 
 fn run_one(command: &ExternalCommand, slot: &SharedSlot) -> Result<CommandOutput, String> {
+    run_one_inner(command, slot, None)
+}
+
+fn run_one_inner(
+    command: &ExternalCommand,
+    slot: &SharedSlot,
+    on_idle: Option<IdleCallback>,
+) -> Result<CommandOutput, String> {
     let mut child = Command::new(&command.program)
         .args(&command.args)
         .stdin(Stdio::null())
@@ -283,7 +319,15 @@ fn run_one(command: &ExternalCommand, slot: &SharedSlot) -> Result<CommandOutput
         waiter_exit.store(true, Ordering::Release);
         status
     });
-    let watchdog = watch_pipes(pid, started, &activity, &exited, &readers_done, &orphaned);
+    let watchdog = watch_pipes(
+        pid,
+        started,
+        &activity,
+        &exited,
+        &readers_done,
+        &orphaned,
+        on_idle,
+    );
 
     // stderr читается отдельным потоком: иначе процесс, заполнивший обе трубы,
     // дожидается читателя, а читатель — процесса.
@@ -342,6 +386,7 @@ fn watch_pipes(
     exited: &Arc<AtomicBool>,
     readers_done: &Arc<AtomicBool>,
     orphaned: &Arc<AtomicBool>,
+    on_idle: Option<IdleCallback>,
 ) -> std::thread::JoinHandle<()> {
     let (activity, exited, readers_done, orphaned) = (
         Arc::clone(activity),
@@ -349,6 +394,7 @@ fn watch_pipes(
         Arc::clone(readers_done),
         Arc::clone(orphaned),
     );
+    let mut last_idle_report = None;
     std::thread::spawn(move || loop {
         if readers_done.load(Ordering::Acquire) {
             return;
@@ -361,8 +407,29 @@ fn watch_pipes(
             terminate(pid);
             return;
         }
+        if !exited.load(Ordering::Acquire)
+            && idle_report_due(quiet, last_idle_report, IDLE_WARNING, IDLE_REPEAT)
+        {
+            last_idle_report = Some(quiet);
+            if let Some(callback) = &on_idle {
+                callback(quiet.as_secs());
+            }
+        }
         std::thread::park_timeout(WATCHDOG_TICK);
     })
+}
+
+fn idle_report_due(
+    quiet: Duration,
+    last_report: Option<Duration>,
+    warning: Duration,
+    repeat: Duration,
+) -> bool {
+    quiet >= warning
+        && match last_report {
+            Some(last) => quiet.saturating_sub(last) >= repeat,
+            None => true,
+        }
 }
 
 /// Суммарный вывод задачи тоже ограничен: тысяча файлов — это тысяча отдельных
@@ -528,6 +595,36 @@ mod tests {
 
     fn collect(text: &str) -> Vec<String> {
         collect_bytes(text.as_bytes())
+    }
+
+    #[test]
+    fn idle_warning_waits_for_threshold_and_repeats_after_interval() {
+        let warning = Duration::from_secs(60);
+        let repeat = Duration::from_secs(300);
+        assert!(!idle_report_due(
+            Duration::from_secs(59),
+            None,
+            warning,
+            repeat
+        ));
+        assert!(idle_report_due(
+            Duration::from_secs(60),
+            None,
+            warning,
+            repeat
+        ));
+        assert!(!idle_report_due(
+            Duration::from_secs(200),
+            Some(Duration::from_secs(60)),
+            warning,
+            repeat
+        ));
+        assert!(idle_report_due(
+            Duration::from_secs(360),
+            Some(Duration::from_secs(60)),
+            warning,
+            repeat
+        ));
     }
 
     #[test]

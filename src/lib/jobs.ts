@@ -18,6 +18,12 @@ export interface JobEvent {
   failed: number;
 }
 
+export interface JobIdleEvent {
+  id: string;
+  label: string;
+  quietSeconds: number;
+}
+
 export async function runTask(task: Task): Promise<string> {
   if (!isTauri()) throw new Error('В демо-режиме файловые операции отключены');
   return invoke<string>('run_task', { task });
@@ -40,21 +46,33 @@ export async function syncPlan(
 }
 
 /// Подписка на прогресс задач. Возвращает функцию отписки, как в useEffect.
-export function subscribeToJobs(handler: (event: JobEvent) => void) {
+export function subscribeToJobs(
+  handler: (event: JobEvent) => void,
+  idleHandler?: (event: JobIdleEvent) => void,
+) {
   if (!isTauri()) return () => {};
 
   let disposed = false;
-  let unlisten: (() => void) | null = null;
+  const unlisteners: (() => void)[] = [];
 
   void listen<JobEvent>('job://progress', ({ payload }) => {
     if (!disposed) handler(payload);
   }).then((dispose) => {
     if (disposed) dispose();
-    else unlisten = dispose;
+    else unlisteners.push(dispose);
   });
+
+  if (idleHandler) {
+    void listen<JobIdleEvent>('job://idle', ({ payload }) => {
+      if (!disposed) idleHandler(payload);
+    }).then((dispose) => {
+      if (disposed) dispose();
+      else unlisteners.push(dispose);
+    });
+  }
 
   return () => {
     disposed = true;
-    unlisten?.();
+    unlisteners.forEach((dispose) => dispose());
   };
 }
