@@ -31,7 +31,7 @@ impl Endpoint {
     pub fn parse(value: &str) -> Self {
         if let Some((head, tail)) = value.split_once(':') {
             let looks_like_drive = head.len() == 1 && head.as_bytes()[0].is_ascii_alphabetic();
-            if !looks_like_drive && !head.is_empty() && !tail.contains(':') {
+            if !looks_like_drive && !head.is_empty() && !tail.contains(':') && valid_ssh_host(head) {
                 return Self::Remote {
                     host: head.to_string(),
                     path: tail.trim_start().to_string(),
@@ -65,6 +65,18 @@ impl Endpoint {
             Self::Remote { host, path } => format!("{host}:{path}"),
         }
     }
+}
+
+pub(crate) fn valid_ssh_host(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('-') || host.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let hostname = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    !hostname.is_empty()
+        && !hostname.starts_with('-')
+        && hostname
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
 }
 
 /// Cygwin-сборка rsync считает символом до двоеточия именем машины, поэтому
@@ -915,6 +927,22 @@ mod tests {
             rsync_remote: remote,
             ssh,
         }
+    }
+
+    #[test]
+    fn option_like_and_malformed_ssh_hosts_are_not_remote_endpoints() {
+        assert!(matches!(
+            Endpoint::parse("-oProxyCommand=whoami:/tmp"),
+            Endpoint::Local(_)
+        ));
+        assert!(matches!(
+            Endpoint::parse("bad host:/tmp"),
+            Endpoint::Local(_)
+        ));
+        assert!(valid_ssh_host("macmini-files"));
+        assert!(valid_ssh_host("alexey@192.168.31.253"));
+        assert!(!valid_ssh_host("-host"));
+        assert!(!valid_ssh_host("user@-host"));
     }
 
     #[test]

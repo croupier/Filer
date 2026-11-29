@@ -424,6 +424,9 @@ done"#
 }
 
 fn ssh_output(host: &str, script: &str) -> Result<String, String> {
+    if !crate::sync::valid_ssh_host(host) {
+        return Err(format!("Недопустимый SSH-хост: {host}"));
+    }
     let output = Command::new("ssh")
         .args([
             "-o",
@@ -510,6 +513,11 @@ fn parse_listing(host: &str, output: &str) -> Result<Vec<LocalEntry>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_home_rejects_option_like_host_before_spawning_ssh() {
+        assert!(home("-oProxyCommand=whoami").is_err());
+    }
 
     #[test]
     fn remote_task_planner_uses_literal_ssh_paths() {
