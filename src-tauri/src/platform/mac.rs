@@ -108,4 +108,129 @@ mod tests {
         assert_eq!(commands[0].program, "shasum");
         assert_eq!(commands[0].args, vec!["-a", "256", "/tmp/a"]);
     }
+
+    /// Живая проверка на тестовой машине macOS: команды, которые собирает этот
+    /// планировщик, действительно исполняются на Darwin. Обычный прогон не должен
+    /// зависеть от сети, поэтому адрес задаётся явно:
+    /// `FILER_MAC_SSH='macmini-files:/tmp/filer-x-check/mac' cargo test -- --ignored macos_plan`
+    #[test]
+    #[ignore = "нужен ssh-доступ к тестовой машине macOS"]
+    fn macos_plan_runs_on_the_test_machine() {
+        use crate::sync::Endpoint;
+
+        let Some(target) = std::env::var("FILER_MAC_SSH")
+            .ok()
+            .filter(|value| value.contains(':'))
+        else {
+            panic!("не задан FILER_MAC_SSH в виде host:/path");
+        };
+        let Endpoint::Remote { host, path } = Endpoint::parse(&target) else {
+            panic!("в FILER_MAC_SSH нужен адрес host:/path");
+        };
+        // Отдельная подпапка на pid: прошлый прогон не должен влиять на этот.
+        let root = format!("{}-{}", path.trim_end_matches('/'), std::process::id());
+        // Путь подставляется в remote-скрипты как есть: пробелы здесь означали бы
+        // распад команды, а не ошибку в планировщике.
+        assert!(
+            !root.contains(char::is_whitespace),
+            "песочница на macOS не должна содержать пробелов: {root}"
+        );
+        let inside = |name: &str| format!("{root}/{name}");
+
+        let shell = |script: &str| {
+            let output = std::process::Command::new("ssh")
+                .arg(&host)
+                .arg(script)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("ssh не запускается");
+            (
+                output.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&output.stdout).into_owned()
+                    + &String::from_utf8_lossy(&output.stderr),
+            )
+        };
+        let step = |task: Task| {
+            for command in plan(&task) {
+                let wrapped = crate::sync::ssh_wrap(&host, &command);
+                let output = std::process::Command::new(&wrapped.program)
+                    .args(&wrapped.args)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap_or_else(|error| panic!("{}: {error}", wrapped.program));
+                assert!(
+                    wrapped.succeeded(output.status.code()),
+                    "шаг {:?}: код {:?}, вывод {}",
+                    command.label,
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+        };
+        let exists = |what: &str| shell(&format!("test -e {what} && echo yes")).1.contains("yes");
+
+        let (_, _) = shell(&format!("rm -rf {root} && mkdir -p {root}"));
+        step(Task::Mkdir { path: inside("in") });
+        assert!(exists(&inside("in")), "mkdir не создал каталог");
+        step(Task::Touch {
+            path: inside("in/a.txt"),
+        });
+        assert!(exists(&inside("in/a.txt")), "touch не создал файл");
+        step(Task::Copy {
+            sources: vec![inside("in/a.txt")],
+            destination: inside("in/b.txt").into(),
+        });
+        assert!(exists(&inside("in/b.txt")), "cp -a не скопировал");
+        step(Task::Mkdir {
+            path: inside("out"),
+        });
+        step(Task::Move {
+            sources: vec![inside("in/b.txt")],
+            destination: inside("out").into(),
+        });
+        assert!(
+            exists(&inside("out/b.txt")) && !exists(&inside("in/b.txt")),
+            "mv -f не переместил файл"
+        );
+        step(Task::Rename {
+            from: inside("in/a.txt"),
+            to: inside("in/c.txt"),
+        });
+        assert!(exists(&inside("in/c.txt")), "переименование не сработало");
+        let hashed = plan(&Task::Hash {
+            paths: vec![inside("in/c.txt")],
+            algorithm: "sha256".into(),
+        });
+        let wrapped = crate::sync::ssh_wrap(&host, &hashed[0]);
+        let output = std::process::Command::new(&wrapped.program)
+            .args(&wrapped.args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("shasum не запустился");
+        let digest = super::super::parse_hash(&String::from_utf8_lossy(&output.stdout));
+        assert!(
+            digest.is_some_and(|value| value.len() == 64),
+            "shasum -a 256 не дал отпечаток: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        step(Task::Delete {
+            paths: vec![inside("out/b.txt")],
+            permanent: true,
+        });
+        assert!(
+            !exists(&inside("out/b.txt")),
+            "rm -rf не удалил файл с диска"
+        );
+        // Корзина на macOS идёт через Finder: если Apple Events из-под ssh не
+        // проходят, это увидим здесь как падение шага, а не как молчание.
+        step(Task::Delete {
+            paths: vec![inside("in/c.txt")],
+            permanent: false,
+        });
+        assert!(
+            !exists(&inside("in/c.txt")),
+            "osascript не убрал файл из каталога"
+        );
+        shell(&format!("rm -rf {root}"));
+    }
 }

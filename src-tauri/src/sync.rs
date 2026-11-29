@@ -672,6 +672,23 @@ fn sh_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Оборачивает готовую команду в `ssh host '…'` — для проверок на другой
+/// площадке. Кавычки ставим здесь, потому что на той стороне строку разбирает
+/// оболочка, а коды успеха остаются у исходной команды.
+pub(crate) fn ssh_wrap(host: &str, command: &ExternalCommand) -> ExternalCommand {
+    let script = std::iter::once(command.program.as_str())
+        .chain(command.args.iter().map(String::as_str))
+        .map(sh_quote)
+        .collect::<Vec<_>>()
+        .join(" ");
+    ExternalCommand {
+        label: command.label.clone(),
+        program: "ssh".to_string(),
+        args: vec![host.to_string(), script],
+        success: command.success.clone(),
+    }
+}
+
 /// Программы с именем `tar` в PATH на Windows — это cygwin-версия из Git, она
 /// принимает `D:` за удалённый архив. Системный bsdtar вызывается по полному пути.
 fn tar_program() -> String {
