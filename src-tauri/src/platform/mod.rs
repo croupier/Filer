@@ -94,6 +94,10 @@ pub enum Task {
     Reveal {
         path: String,
     },
+    /// Открыть файл связанной программой ОС или каталог в файловом менеджере.
+    Open {
+        path: String,
+    },
     /// Синхронизация каталога в каталог. Движок приходит из плана: пользователь
     /// подтверждает именно то, чем считались изменения.
     Sync {
@@ -323,6 +327,9 @@ mod tests {
                 overwrite: false,
             }
         );
+
+        let open: Task = serde_json::from_str(r#"{"kind":"open","path":"a"}"#).unwrap();
+        assert_eq!(open, Task::Open { path: "a".into() });
 
         let sync: Task = serde_json::from_str(
             r#"{"kind":"sync","source":"a","destination":"b","delete":true,"engine":"rsync"}"#,

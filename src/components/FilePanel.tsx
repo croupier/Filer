@@ -33,18 +33,20 @@ import {
 } from 'lucide-react';
 import { homeDirectory, listDirectory, parentDirectory } from '../lib/files';
 import { baseName, formatBytes, formatCount, formatDateTime } from '../lib/format';
-import type { FileEntry, LogLevel, PanelSelection, PanelSide } from '../types';
+import type { FileEntry, LogLevel, PanelCommand, PanelSelection, PanelSide } from '../types';
 
 interface FilePanelProps {
   side: PanelSide;
   active: boolean;
   onActivate: (side: PanelSide) => void;
   onLog: (message: string, level?: LogLevel) => void;
+  onOpenEntry: (entry: FileEntry) => void;
   onSelectionChange: (side: PanelSide, selection: PanelSelection) => void;
   /** Счётчик внешних обновлений: Ctrl+R и завершение фоновой задачи. */
   reloadToken?: number;
   /** Команда глобального тулбара: применяется только панелью, указанной в side. */
   selectionCommand?: { side: PanelSide; kind: 'all' | 'none'; token: number };
+  panelCommand?: PanelCommand;
 }
 
 interface PanelTab {
@@ -91,9 +93,11 @@ export function FilePanel({
   active,
   onActivate,
   onLog,
+  onOpenEntry,
   onSelectionChange,
   reloadToken = 0,
   selectionCommand,
+  panelCommand,
 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
   const [activeTabId, setActiveTabId] = useState('');
@@ -116,6 +120,7 @@ export function FilePanel({
   const listRef = useRef<HTMLDivElement>(null);
   const tabStripRef = useRef<HTMLDivElement>(null);
   const appliedCommandRef = useRef(0);
+  const appliedPanelCommandRef = useRef(0);
   const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
 
   const loadDirectory = useCallback(
@@ -247,7 +252,7 @@ export function FilePanel({
   useEffect(() => {
     setCursor(0);
     anchorRef.current = 0;
-  }, [currentPath]);
+  }, [currentPath, query, sort]);
 
   useEffect(() => {
     if (cursorEntry) rowRefs.current.get(cursorEntry.path)?.scrollIntoView({ block: 'nearest' });
@@ -260,7 +265,7 @@ export function FilePanel({
     const entry = visibleEntries[index];
     if (!entry) return;
     if (extend) {
-      const from = Math.min(anchorRef.current, index);
+      const from = Math.min(anchorRef.current, index, visibleEntries.length - 1);
       const to = Math.max(anchorRef.current, index);
       setSelectedPaths(new Set(visibleEntries.slice(from, to + 1).map((item) => item.path)));
     } else {
@@ -303,15 +308,32 @@ export function FilePanel({
     }
   };
 
-  const goUp = async () => {
+  const goUp = useCallback(async () => {
     if (parentPath) await loadDirectory(parentPath);
     else if (currentPath) onLog(`${panelName}: уже открыт корневой каталог`);
-  };
+  }, [currentPath, loadDirectory, onLog, panelName, parentPath]);
 
   const openEntry = (entry: FileEntry) => {
     if (entry.isDir) void loadDirectory(entry.path);
-    else onLog(`${panelName}: выбран файл «${entry.name}»`);
+    else onOpenEntry(entry);
   };
+
+  useEffect(() => {
+    const command = panelCommand;
+    if (!command || command.side !== side || command.token === appliedPanelCommandRef.current) return;
+    appliedPanelCommandRef.current = command.token;
+    if (command.kind === 'up') {
+      void goUp();
+    } else if (command.kind === 'refresh') {
+      void loadDirectory(currentPathRef.current, undefined, { keepSelection: true });
+    } else if (command.kind === 'search') {
+      const input = document.querySelector<HTMLInputElement>(`[data-search-input="${side}"]`);
+      input?.focus();
+      input?.select();
+    } else if (command.kind === 'open' && command.path) {
+      void loadDirectory(command.path);
+    }
+  }, [goUp, loadDirectory, panelCommand, side]);
 
   const selectEntry = (event: MouseEvent, entry: FileEntry) => {
     listRef.current?.focus();
@@ -319,11 +341,17 @@ export function FilePanel({
     const index = visibleEntries.findIndex((item) => item.path === entry.path);
     if (index >= 0) {
       setCursor(index);
-      anchorRef.current = index;
+      if (!event.shiftKey) anchorRef.current = index;
     }
     setSelectedPaths((current) => {
       const next = new Set(current);
-      if (event.ctrlKey || event.metaKey) {
+      if (event.shiftKey && index >= 0) {
+        const from = Math.min(anchorRef.current, index);
+        const to = Math.max(anchorRef.current, index);
+        const range = visibleEntries.slice(from, to + 1).map((item) => item.path);
+        if (event.ctrlKey || event.metaKey) range.forEach((path) => next.add(path));
+        else return new Set(range);
+      } else if (event.ctrlKey || event.metaKey) {
         if (next.has(entry.path)) next.delete(entry.path);
         else next.add(entry.path);
       } else {

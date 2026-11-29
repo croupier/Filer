@@ -18,6 +18,15 @@ export interface PanelSelection {
   entries: FileEntry[];
 }
 
+export type PanelCommandKind = 'up' | 'refresh' | 'search' | 'open';
+
+export interface PanelCommand {
+  side: PanelSide;
+  kind: PanelCommandKind;
+  path?: string;
+  token: number;
+}
+
 /// Имя, уже занятое в приёмнике: результат пред-проверки перед копированием.
 export interface Conflict {
   name: string;
@@ -60,6 +69,7 @@ export type Task =
   | { kind: 'delete'; paths: string[]; permanent: boolean }
   | { kind: 'hash'; paths: string[]; algorithm: string }
   | { kind: 'reveal'; path: string }
+  | { kind: 'open'; path: string }
   | { kind: 'sync'; source: string; destination: string; delete: boolean; engine: SyncEngine };
 
 export type SyncEngine = 'robocopy' | 'rsync' | 'tar_pipe';

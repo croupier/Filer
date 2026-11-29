@@ -70,6 +70,11 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             })
             .collect(),
         Task::Reveal { path } => vec![ExternalCommand::new("Показать", "open", &["-R", path])],
+        Task::Open { path } => vec![ExternalCommand::new(
+            "Открыть",
+            "open",
+            [path.as_str()].as_slice(),
+        )],
         Task::Sync { .. } => super::plan_sync(task).unwrap_or_default(),
     }
 }
@@ -131,6 +136,15 @@ mod tests {
         });
         assert_eq!(commands[0].program, "shasum");
         assert_eq!(commands[0].args, vec!["-a", "256", "/tmp/a"]);
+    }
+
+    #[test]
+    fn open_uses_native_open() {
+        let commands = plan(&Task::Open {
+            path: "/tmp/a b.txt".into(),
+        });
+        assert_eq!(commands[0].program, "open");
+        assert_eq!(commands[0].args, vec!["/tmp/a b.txt"]);
     }
 
     #[test]

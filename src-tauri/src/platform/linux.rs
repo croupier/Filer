@@ -66,6 +66,11 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             "xdg-open",
             [path.as_str()].as_slice(),
         )],
+        Task::Open { path } => vec![ExternalCommand::new(
+            "Открыть",
+            "xdg-open",
+            [path.as_str()].as_slice(),
+        )],
         Task::Sync { .. } => super::plan_sync(task).unwrap_or_default(),
     }
 }
@@ -137,6 +142,15 @@ mod tests {
             algorithm: "sha256".into(),
         });
         assert_eq!(commands[0].program, "sha256sum");
+    }
+
+    #[test]
+    fn open_file_uses_xdg_open() {
+        let commands = plan(&Task::Open {
+            path: "/tmp/a b.txt".into(),
+        });
+        assert_eq!(commands[0].program, "xdg-open");
+        assert_eq!(commands[0].args, vec!["/tmp/a b.txt"]);
     }
 
     #[test]

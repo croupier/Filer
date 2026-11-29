@@ -23,7 +23,7 @@ import { Toolbar } from './components/Toolbar';
 import { joinPath, prepareRename, prepareTransfer } from './lib/files';
 import { cancelJob, runTask, subscribeToJobs, syncPlan, type JobEvent } from './lib/jobs';
 import { formatBytes, formatCount, formatDateTime } from './lib/format';
-import type { FileEntry, LogEntry, LogLevel, PanelSelection, PanelSide, Task } from './types';
+import type { FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task } from './types';
 
 const emptySelection: PanelSelection = { path: '', entries: [] };
 
@@ -72,6 +72,11 @@ export default function App() {
     kind: 'all' | 'none';
     token: number;
   }>({ side: 'left', kind: 'none', token: 0 });
+  const [panelCommand, setPanelCommand] = useState<PanelCommand>({
+    side: 'left',
+    kind: 'refresh',
+    token: 0,
+  });
 
   const addLog = useCallback((message: string, level: LogLevel = 'info') => {
     const entry: LogEntry = { id: logId.current++, time: currentTime(), level, message };
@@ -119,6 +124,13 @@ export default function App() {
 
   const refreshPanels = useCallback(() => setReloadToken((token) => token + 1), []);
 
+  const runPanelCommand = useCallback(
+    (kind: PanelCommand['kind'], path?: string) => {
+      setPanelCommand((current) => ({ side: activePanel, kind, path, token: current.token + 1 }));
+    },
+    [activePanel],
+  );
+
   const startTask = useCallback(
     async (task: Task, description: string) => {
       const current = jobRef.current;
@@ -135,6 +147,25 @@ export default function App() {
     },
     [addLog],
   );
+
+  const openEntry = useCallback(
+    (entry: FileEntry) => {
+      if (entry.isDir) {
+        runPanelCommand('open', entry.path);
+        return;
+      }
+      void startTask({ kind: 'open', path: entry.path }, `Открыть: ${entry.name}`);
+    },
+    [runPanelCommand, startTask],
+  );
+
+  const askOpen = useCallback(() => {
+    if (selectedEntries.length !== 1) {
+      addLog('Открыть: выделите один объект', 'warning');
+      return;
+    }
+    openEntry(selectedEntries[0]);
+  }, [addLog, openEntry, selectedEntries]);
 
   useEffect(
     () =>
@@ -465,6 +496,9 @@ export default function App() {
         case 'new.file':
           askCreate(false);
           break;
+        case 'file.open':
+          askOpen();
+          break;
         case 'file.rename':
           askRename();
           break;
@@ -483,20 +517,37 @@ export default function App() {
         case 'panel.refresh':
           refreshPanels();
           break;
+        case 'panel.search':
+          runPanelCommand('search');
+          break;
+        case 'selection.all':
+        case 'selection.none':
+          setSelectionCommand((current) => ({
+            side: activePanel,
+            kind: action === 'selection.all' ? 'all' : 'none',
+            token: current.token + 1,
+          }));
+          break;
         case 'panel.sync':
           void syncFlowRef.current(false);
           break;
       }
     },
-    [addLog, askCreate, askDelete, askProperties, askRename, refreshPanels, transfer],
+    [activePanel, addLog, askCreate, askDelete, askOpen, askProperties, askRename, refreshPanels, runPanelCommand, transfer],
   );
 
   const handleToolbarAction = useCallback(
     (action: string, label: string) => {
       addLog(`Панель действий: ${label}`);
       switch (action) {
+        case 'toolbar.up':
+          runPanelCommand('up');
+          break;
         case 'toolbar.refresh':
           refreshPanels();
+          break;
+        case 'toolbar.search':
+          runPanelCommand('search');
           break;
         case 'toolbar.new-folder':
           askCreate(true);
@@ -509,7 +560,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, askCreate, refreshPanels],
+    [activePanel, addLog, askCreate, refreshPanels, runPanelCommand],
   );
 
   /// Диалог плана открывается до применения, а «зеркалировать с удалением»
@@ -639,9 +690,11 @@ export default function App() {
           active={activePanel === 'left'}
           onActivate={setActivePanel}
           onLog={addLog}
+          onOpenEntry={openEntry}
           onSelectionChange={handleSelectionChange}
           reloadToken={reloadToken}
           selectionCommand={selectionCommand}
+          panelCommand={panelCommand}
         />
 
         <div className="flex flex-col items-center gap-1.5 pt-12">
@@ -661,9 +714,11 @@ export default function App() {
           active={activePanel === 'right'}
           onActivate={setActivePanel}
           onLog={addLog}
+          onOpenEntry={openEntry}
           onSelectionChange={handleSelectionChange}
           reloadToken={reloadToken}
           selectionCommand={selectionCommand}
+          panelCommand={panelCommand}
         />
       </main>
 

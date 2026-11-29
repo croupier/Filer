@@ -56,6 +56,13 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
                     .with_success(EXPLORER_SUCCESS),
             ]
         }
+        Task::Open { path } => vec![powershell(
+            "Открыть",
+            &format!(
+                "$ErrorActionPreference = 'Stop'; Start-Process -LiteralPath {}",
+                ps_quote(path)
+            ),
+        )],
         Task::Sync { .. } => super::plan_sync(task).unwrap_or_default(),
     }
 }
@@ -332,6 +339,19 @@ mod tests {
         assert!(File::open(source.join("same-metadata.txt")).is_ok());
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn open_uses_powershell_start_process() {
+        let commands = plan(&Task::Open {
+            path: r"C:\a\b.txt".into(),
+        });
+        assert_eq!(commands[0].program, "powershell.exe");
+        assert!(commands[0]
+            .args
+            .last()
+            .unwrap()
+            .contains("Start-Process -LiteralPath 'C:\\a\\b.txt'"));
     }
 
     #[test]
