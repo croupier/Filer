@@ -63,6 +63,19 @@ pub fn export_bookmarks(path: String, bookmarks: Vec<Bookmark>) -> Result<(), St
             parent.display()
         ));
     }
+    let target_exists = match fs::symlink_metadata(&target) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                return Err(format!(
+                    "{}: назначение не является обычным файлом",
+                    target.display()
+                ));
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("{}: {error}", target.display())),
+    };
     let json = serde_json::to_vec_pretty(&bookmarks).map_err(|error| error.to_string())?;
     let stem = target
         .file_name()
@@ -76,15 +89,27 @@ pub fn export_bookmarks(path: String, bookmarks: Vec<Bookmark>) -> Result<(), St
     let temporary = parent.join(format!(".filer-{stem}-{}-{nonce}.tmp", std::process::id()));
     let backup = parent.join(format!(".filer-{stem}-{}-{nonce}.bak", std::process::id()));
     fs::write(&temporary, json).map_err(|error| format!("{}: {error}", temporary.display()))?;
-    if target.exists() {
+    if target_exists {
         fs::rename(&target, &backup).map_err(|error| format!("{}: {error}", target.display()))?;
     }
     if let Err(error) = fs::rename(&temporary, &target) {
-        if backup.exists() {
-            let _ = fs::rename(&backup, &target);
+        let mut details = vec![format!("{}: {error}", target.display())];
+        if target_exists {
+            match fs::rename(&backup, &target) {
+                Ok(()) => {}
+                Err(restore) => details.push(format!(
+                    "не удалось восстановить исходный файл из {}: {restore}",
+                    backup.display()
+                )),
+            }
         }
-        let _ = fs::remove_file(&temporary);
-        return Err(format!("{}: {error}", target.display()));
+        if let Err(cleanup) = fs::remove_file(&temporary) {
+            details.push(format!(
+                "не удалось убрать {}: {cleanup}",
+                temporary.display()
+            ));
+        }
+        return Err(details.join("; "));
     }
     if backup.exists() {
         fs::remove_file(&backup).map_err(|error| format!("{}: {error}", backup.display()))?;
@@ -492,6 +517,11 @@ mod tests {
         );
         fs::write(&path, b"not-json")?;
         assert!(super::import_bookmarks(path.to_string_lossy().into_owned()).is_err());
+        let directory = root.join("folder");
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("keep.txt"), b"keep")?;
+        assert!(super::export_bookmarks(directory.to_string_lossy().into_owned(), vec![]).is_err());
+        assert_eq!(fs::read(directory.join("keep.txt"))?, b"keep");
         fs::remove_dir_all(&root)?;
         Ok(())
     }
