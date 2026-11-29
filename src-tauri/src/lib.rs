@@ -24,6 +24,7 @@ pub fn run() {
         .manage(jobs::Jobs::default())
         .invoke_handler(tauri::generate_handler![
             files::home_directory,
+            files::known_directory,
             files::list_directory,
             files::parent_directory,
             files::prepare_transfer,

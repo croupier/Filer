@@ -27,6 +27,18 @@ export function isRemotePath(path: string) {
   return !host.includes('/') && !host.includes('\\');
 }
 
+export async function knownDirectory(kind: string) {
+  if (isTauri()) return invoke<string | null>('known_directory', { kind });
+  const paths: Record<string, string> = {
+    home: demoHome,
+    projects: `${demoHome}\\Проекты`,
+    downloads: `${demoHome}\\Загрузки`,
+    documents: `${demoHome}\\Документы`,
+  };
+  await new Promise((resolve) => window.setTimeout(resolve, 40));
+  return paths[kind] ?? null;
+}
+
 export async function listDirectory(path: string): Promise<FileEntry[]> {
   if (isTauri()) {
     return isRemotePath(path)

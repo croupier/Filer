@@ -20,7 +20,7 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { isRemotePath, joinPath, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
+import { isRemotePath, joinPath, knownDirectory, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
 import { cancelJob, runTask, subscribeToJobs, syncPlan, type JobEvent } from './lib/jobs';
 import { formatBytes, formatCount, formatDateTime } from './lib/format';
 import type { FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task } from './types';
@@ -148,6 +148,22 @@ export default function App() {
       }
     },
     [addLog],
+  );
+
+  const openKnownDirectory = useCallback(
+    async (kind: string, label: string) => {
+      try {
+        const path = await knownDirectory(kind);
+        if (!path) {
+          addLog(`Закладка ${label}: каталог не найден`, 'warning');
+          return;
+        }
+        runPanelCommand('open', path);
+      } catch (error) {
+        addLog(`Закладка ${label}: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      }
+    },
+    [addLog, runPanelCommand],
   );
 
   const openEntry = useCallback(
@@ -567,6 +583,15 @@ export default function App() {
         case 'file.properties':
           askProperties();
           break;
+        case 'bookmark.home':
+          void openKnownDirectory('home', 'Домашняя папка');
+          break;
+        case 'bookmark.projects':
+          void openKnownDirectory('projects', 'Проекты');
+          break;
+        case 'bookmark.downloads':
+          void openKnownDirectory('downloads', 'Загрузки');
+          break;
         case 'panel.refresh':
           refreshPanels();
           break;
@@ -593,7 +618,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, askCreate, askDelete, askOpen, askProperties, askRename, refreshPanels, runPanelCommand, transfer],
+    [activePanel, addLog, askCreate, askDelete, askOpen, askProperties, askRename, openKnownDirectory, refreshPanels, runPanelCommand, transfer],
   );
 
   const handleToolbarAction = useCallback(

@@ -23,6 +23,24 @@ pub fn home_directory() -> Result<String, String> {
         .ok_or_else(|| "Не удалось определить домашнюю папку".to_string())
 }
 
+#[tauri::command]
+pub fn known_directory(kind: String) -> Result<Option<String>, String> {
+    let path = match kind.as_str() {
+        "home" => dirs::home_dir(),
+        "downloads" => dirs::download_dir(),
+        "documents" => dirs::document_dir(),
+        "projects" => dirs::home_dir().and_then(|home| {
+            [home.join("Projects"), home.join("Проекты")]
+                .into_iter()
+                .find(|path| path.is_dir())
+        }),
+        _ => return Err(format!("Неизвестная закладка: {kind}")),
+    };
+    Ok(path
+        .filter(|path| path.is_dir())
+        .map(|path| path.to_string_lossy().into_owned()))
+}
+
 /// Чтение каталога дорогое (на System32 это тысячи записей), поэтому команда
 /// асинхронная и уходит в spawn_blocking: синхронные команды Tauri выполняются
 /// на main thread и подмораживают окно.
@@ -384,6 +402,13 @@ mod tests {
             .iter()
             .map(|name| root.join(name).to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn known_directory_returns_existing_home_and_rejects_unknown_kind() {
+        let home = super::known_directory("home".into()).unwrap().unwrap();
+        assert!(fs::metadata(home).unwrap().is_dir());
+        assert!(super::known_directory("unknown".into()).is_err());
     }
 
     #[cfg(windows)]
