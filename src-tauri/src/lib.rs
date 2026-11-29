@@ -25,6 +25,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             files::home_directory,
             files::known_directory,
+            files::export_bookmarks,
+            files::import_bookmarks,
             files::list_directory,
             files::parent_directory,
             files::prepare_transfer,

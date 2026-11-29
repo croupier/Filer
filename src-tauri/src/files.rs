@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, time::UNIX_EPOCH};
 use tauri::async_runtime::spawn_blocking;
 
@@ -39,6 +39,63 @@ pub fn known_directory(kind: String) -> Result<Option<String>, String> {
     Ok(path
         .filter(|path| path.is_dir())
         .map(|path| path.to_string_lossy().into_owned()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bookmark {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+}
+
+#[tauri::command]
+pub fn export_bookmarks(path: String, bookmarks: Vec<Bookmark>) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    if !parent.is_dir() {
+        return Err(format!(
+            "{}: родитель не является каталогом",
+            parent.display()
+        ));
+    }
+    let json = serde_json::to_vec_pretty(&bookmarks).map_err(|error| error.to_string())?;
+    let stem = target
+        .file_name()
+        .ok_or_else(|| "У файла закладок должно быть имя".to_string())?
+        .to_string_lossy()
+        .into_owned();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = parent.join(format!(".filer-{stem}-{}-{nonce}.tmp", std::process::id()));
+    let backup = parent.join(format!(".filer-{stem}-{}-{nonce}.bak", std::process::id()));
+    fs::write(&temporary, json).map_err(|error| format!("{}: {error}", temporary.display()))?;
+    if target.exists() {
+        fs::rename(&target, &backup).map_err(|error| format!("{}: {error}", target.display()))?;
+    }
+    if let Err(error) = fs::rename(&temporary, &target) {
+        if backup.exists() {
+            let _ = fs::rename(&backup, &target);
+        }
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("{}: {error}", target.display()));
+    }
+    if backup.exists() {
+        fs::remove_file(&backup).map_err(|error| format!("{}: {error}", backup.display()))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn import_bookmarks(path: String) -> Result<Vec<Bookmark>, String> {
+    let data = fs::read(&path).map_err(|error| format!("{path}: {error}"))?;
+    serde_json::from_slice(&data).map_err(|error| format!("{path}: неверный JSON: {error}"))
 }
 
 /// Чтение каталога дорогое (на System32 это тысячи записей), поэтому команда
@@ -402,6 +459,41 @@ mod tests {
             .iter()
             .map(|name| root.join(name).to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn bookmarks_round_trip_and_overwrite_atomically() -> Result<(), Box<dyn std::error::Error>> {
+        let root = crate::test_sandbox("bookmarks-json");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        let path = root.join("bookmarks.json");
+        let bookmarks = vec![
+            super::Bookmark {
+                id: "1".into(),
+                label: "Дом".into(),
+                path: "C:\\Users\\a".into(),
+            },
+            super::Bookmark {
+                id: "2".into(),
+                label: "Mac".into(),
+                path: "macmini:/tmp".into(),
+            },
+        ];
+        super::export_bookmarks(path.to_string_lossy().into_owned(), bookmarks.clone())?;
+        assert_eq!(
+            super::import_bookmarks(path.to_string_lossy().into_owned())?,
+            bookmarks
+        );
+        let replacement = vec![bookmarks[1].clone()];
+        super::export_bookmarks(path.to_string_lossy().into_owned(), replacement.clone())?;
+        assert_eq!(
+            super::import_bookmarks(path.to_string_lossy().into_owned())?,
+            replacement
+        );
+        fs::write(&path, b"not-json")?;
+        assert!(super::import_bookmarks(path.to_string_lossy().into_owned()).is_err());
+        fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]

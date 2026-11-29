@@ -20,7 +20,7 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { isRemotePath, joinPath, knownDirectory, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
+import { exportBookmarks, importBookmarks, isRemotePath, joinPath, knownDirectory, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
 import { cancelJob, runTask, subscribeToJobs, syncPlan, type JobEvent } from './lib/jobs';
 import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
 import type { Bookmark, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task } from './types';
@@ -208,6 +208,33 @@ export default function App() {
       },
     });
   }, [activePanel, addLog, selections]);
+
+  const askBookmarkFile = useCallback(
+    (importing: boolean) => {
+      setDialog({
+        kind: 'prompt',
+        title: importing ? 'Импорт закладок' : 'Экспорт закладок',
+        label: importing ? 'Путь к JSON-файлу' : 'Путь к JSON-файлу (существующий файл будет заменён)',
+        initial: importing ? '' : 'bookmarks.json',
+        submitLabel: importing ? 'Импортировать' : 'Экспортировать',
+        onSubmit: async (path) => {
+          try {
+            if (importing) {
+              const imported = await importBookmarks(path);
+              setBookmarks(imported);
+              addLog(`Закладки импортированы: ${imported.length}`, 'success');
+            } else {
+              await exportBookmarks(path, bookmarks);
+              addLog(`Закладки экспортированы: ${bookmarks.length}`, 'success');
+            }
+          } catch (error) {
+            addLog(`Закладки: ${error instanceof Error ? error.message : String(error)}`, 'error');
+          }
+        },
+      });
+    },
+    [addLog, bookmarks],
+  );
 
   const openEntry = useCallback(
     (entry: FileEntry) => {
@@ -652,6 +679,12 @@ export default function App() {
         case 'bookmark.add':
           askAddBookmark();
           break;
+        case 'bookmark.import':
+          askBookmarkFile(true);
+          break;
+        case 'bookmark.export':
+          askBookmarkFile(false);
+          break;
         case 'panel.refresh':
           refreshPanels();
           break;
@@ -678,7 +711,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, askAddBookmark, askCreate, askDelete, askOpen, askProperties, askRename, bookmarks, openKnownDirectory, refreshPanels, runPanelCommand, transfer],
+    [activePanel, addLog, askAddBookmark, askBookmarkFile, askCreate, askDelete, askOpen, askProperties, askRename, bookmarks, openKnownDirectory, refreshPanels, runPanelCommand, transfer],
   );
 
   const handleToolbarAction = useCallback(

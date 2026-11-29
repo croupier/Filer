@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { CreatePreflight, FileEntry, RenamePreflight, TransferPreflight } from '../types';
+import type { Bookmark, CreatePreflight, FileEntry, RenamePreflight, TransferPreflight } from '../types';
 
 const isWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
 const demoHome = isWindows ? 'C:\\Users\\Demo' : '/home/demo';
@@ -25,6 +25,16 @@ export function isRemotePath(path: string) {
   if (separator <= 1 || path.slice(separator + 1).includes(':')) return false;
   const host = path.slice(0, separator);
   return !host.includes('/') && !host.includes('\\');
+}
+
+export async function exportBookmarks(path: string, bookmarks: Bookmark[]) {
+  if (!isTauri()) throw new Error('В демо-режиме экспорт закладок отключён');
+  await invoke('export_bookmarks', { path, bookmarks });
+}
+
+export async function importBookmarks(path: string): Promise<Bookmark[]> {
+  if (!isTauri()) throw new Error('В демо-режиме импорт закладок отключён');
+  return invoke<Bookmark[]>('import_bookmarks', { path });
 }
 
 export async function knownDirectory(kind: string) {
