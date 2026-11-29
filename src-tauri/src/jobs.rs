@@ -6,13 +6,28 @@
 
 use crate::platform::{is_error_line, plan, ExternalCommand, Task};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const JOB_EVENT: &str = "job://progress";
+
+/// Строк вывода на одну команду: лог robocopy на дереве из тысяч файлов съедает
+/// память, а полезны ошибки и последние строки.
+const MAX_OUTPUT_LINES: usize = 2000;
+
+/// Сколько процесс молчит после своего выхода, прежде чем считаем, что трубы
+/// держит наследник. Самого копирования это не касается: ждём закрытия вывода уже
+/// завершившегося процесса, поэтому живой долгий файл не пострадает.
+const EXIT_PIPE_GRACE: Duration = Duration::from_secs(10);
+
+/// Интервал опроса watchdog'а: с такой задержкой замечаются и выход процесса, и
+/// отмена задачи.
+const WATCHDOG_TICK: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,9 +180,11 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                         .map(|line| format!("{}: {line}", command.label)),
                 );
                 output.extend(lines);
+                cap_lines(&mut output);
             }
             Err(reason) => errors.push(format!("{}: {reason}", command.label)),
         }
+        cap_lines(&mut errors);
         emit(
             app,
             id,
@@ -203,29 +220,66 @@ fn run_one(command: &ExternalCommand, slot: &SharedSlot) -> Result<Vec<String>, 
         .spawn()
         .map_err(|error| format!("не удалось запустить {}: {error}", command.program))?;
 
+    let pid = child.id();
     {
         let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if slot.cancelled {
             let _ = child.kill();
+            let _ = child.wait();
             return Err("задача отменена".to_string());
         }
-        slot.pid = Some(child.id());
+        slot.pid = Some(pid);
     }
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let started = Instant::now();
+    let activity = Arc::new(AtomicU64::new(0));
+    let exited = Arc::new(AtomicBool::new(false));
+    let readers_done = Arc::new(AtomicBool::new(false));
+    let orphaned = Arc::new(AtomicBool::new(false));
+
+    // Ожидание вынесено из потока чтения: `wait()` не зависит от труб, поэтому
+    // выход процесса виден, даже когда читатель всё ещё блокирован выводом.
+    let waiter_exit = Arc::clone(&exited);
+    let waiter = std::thread::spawn(move || {
+        let status = child.wait();
+        waiter_exit.store(true, Ordering::Release);
+        status
+    });
+    let watchdog = watch_pipes(pid, started, &activity, &exited, &readers_done, &orphaned);
 
     // stderr читается отдельным потоком: иначе процесс, заполнивший обе трубы,
     // дожидается читателя, а читатель — процесса.
-    let stderr = child.stderr.take();
-    let stderr_thread = std::thread::spawn(move || stderr.map(collect_lines).unwrap_or_default());
-    let stdout = child.stdout.take().map(collect_lines).unwrap_or_default();
+    let stderr_activity = Arc::clone(&activity);
+    let stderr_thread = std::thread::spawn(move || {
+        stderr
+            .map(|pipe| collect_lines(pipe, stderr_activity, started))
+            .unwrap_or_default()
+    });
+    let mut lines = stdout
+        .map(|pipe| collect_lines(pipe, Arc::clone(&activity), started))
+        .unwrap_or_default();
 
-    let status = child.wait().map_err(|error| error.to_string())?;
+    let status = waiter
+        .join()
+        .map_err(|_| format!("ожидание {} паниковало", command.program))?;
+    lines.extend(stderr_thread.join().unwrap_or_default());
+    readers_done.store(true, Ordering::Release);
+    watchdog.thread().unpark();
+    let _ = watchdog.join();
     slot.lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .pid = None;
 
-    let mut lines = stdout;
-    lines.extend(stderr_thread.join().unwrap_or_default());
+    if orphaned.load(Ordering::Relaxed) {
+        return Err(format!(
+            "процесс завершился, но трубы держали потомки — дерево прервано через {} с",
+            EXIT_PIPE_GRACE.as_secs()
+        ));
+    }
 
+    let status = status.map_err(|error| error.to_string())?;
     if command.succeeded(status.code()) {
         Ok(lines)
     } else {
@@ -238,12 +292,92 @@ fn run_one(command: &ExternalCommand, slot: &SharedSlot) -> Result<Vec<String>, 
     }
 }
 
-fn collect_lines<R: Read>(pipe: R) -> Vec<String> {
-    std::io::BufReader::new(pipe)
-        .lines()
-        .map_while(Result::ok)
-        .filter(|line| !line.trim().is_empty())
-        .collect()
+/// Обрывает вечное чтение чужих труб: как только процесс вышел и с этого момента
+/// в выводе тишина дольше `EXIT_PIPE_GRACE`, убиваем дерево процессов.
+fn watch_pipes(
+    pid: u32,
+    started: Instant,
+    activity: &Arc<AtomicU64>,
+    exited: &Arc<AtomicBool>,
+    readers_done: &Arc<AtomicBool>,
+    orphaned: &Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let (activity, exited, readers_done, orphaned) = (
+        Arc::clone(activity),
+        Arc::clone(exited),
+        Arc::clone(readers_done),
+        Arc::clone(orphaned),
+    );
+    std::thread::spawn(move || loop {
+        if readers_done.load(Ordering::Acquire) {
+            return;
+        }
+        let quiet = started
+            .elapsed()
+            .saturating_sub(Duration::from_millis(activity.load(Ordering::Relaxed)));
+        if exited.load(Ordering::Acquire) && quiet >= EXIT_PIPE_GRACE {
+            orphaned.store(true, Ordering::Relaxed);
+            terminate(pid);
+            return;
+        }
+        std::thread::park_timeout(WATCHDOG_TICK);
+    })
+}
+
+/// Суммарный вывод задачи тоже ограничен: тысяча файлов — это тысяча отдельных
+/// команд, и без среза список разрастался бы на каждом шаге прогресса. Полезнее
+/// последние строки, поэтому срезаем начало.
+fn cap_lines(lines: &mut Vec<String>) {
+    if lines.len() > MAX_OUTPUT_LINES {
+        lines.drain(..lines.len() - MAX_OUTPUT_LINES);
+    }
+}
+
+/// Построчный разбор трубы: отмечаем время последней строки для watchdog'а и
+/// держим хвост объёма. Из отброшенного сохраняем первую ошибку, иначе обрезанный
+/// лог превратился бы в молчаливый успех.
+fn collect_lines<R: Read>(pipe: R, activity: Arc<AtomicU64>, started: Instant) -> Vec<String> {
+    let mut reader = std::io::BufReader::new(pipe);
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut kept: VecDeque<String> = VecDeque::with_capacity(MAX_OUTPUT_LINES);
+    let mut first_error: Option<String> = None;
+    let mut dropped = 0usize;
+
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                activity.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                // Консольные утилиты Windows пишут в OEM-кодировке, поэтому биты
+                // декодируем с потерями: иначе кириллица в пути оборвала бы разбор
+                // всего остального лога вместе с его ошибками.
+                let decoded = String::from_utf8_lossy(&buffer);
+                let line = decoded.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if first_error.is_none() && is_error_line(line) {
+                    first_error = Some(line.to_string());
+                }
+                if kept.len() == MAX_OUTPUT_LINES {
+                    kept.pop_front();
+                    dropped += 1;
+                }
+                kept.push_back(line.to_string());
+            }
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::with_capacity(kept.len() + 2);
+    if dropped > 0 {
+        lines.push(format!("пропущено строк вывода: {dropped}"));
+        if !kept.iter().any(|line| is_error_line(line)) {
+            lines.extend(first_error);
+        }
+    }
+    lines.extend(kept);
+    lines
 }
 
 fn is_cancelled(slot: &SharedSlot) -> bool {
@@ -262,12 +396,17 @@ fn terminate(pid: u32) {
     } else {
         vec!["-TERM", &text]
     };
-    let _ = Command::new(program)
+    let Ok(mut killer) = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    else {
+        return;
+    };
+    // Ждём саму утилиту: иначе на POSIX каждая отмена оставляла бы зомби.
+    let _ = killer.wait();
 }
 
 fn emit(
@@ -292,4 +431,76 @@ fn emit(
             output,
         },
     );
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_bytes(bytes: &[u8]) -> Vec<String> {
+        collect_lines(bytes, Arc::new(AtomicU64::new(0)), Instant::now())
+    }
+
+    fn collect(text: &str) -> Vec<String> {
+        collect_bytes(text.as_bytes())
+    }
+
+    #[test]
+    fn short_output_is_kept_as_is() {
+        assert_eq!(collect("готово\n\n"), vec!["готово".to_string()]);
+    }
+
+    #[test]
+    fn long_output_keeps_tail_and_first_error() {
+        let total = MAX_OUTPUT_LINES + 500;
+        let mut text = String::from("ERROR: диск недоступен\n");
+        for index in 0..total {
+            text.push_str(&format!("строка {index}\n"));
+        }
+        let lines = collect(&text);
+        assert!(lines.len() <= MAX_OUTPUT_LINES + 2);
+        assert_eq!(lines.last().unwrap(), &format!("строка {}", total - 1));
+        assert!(lines.iter().any(|line| line.starts_with("ERROR:")));
+        assert!(lines
+            .iter()
+            .any(|line| line.starts_with("пропущено строк вывода:")));
+    }
+
+    #[test]
+    fn aggregate_is_capped_to_tail() {
+        let mut lines: Vec<String> = (0..MAX_OUTPUT_LINES + 10)
+            .map(|index| index.to_string())
+            .collect();
+        cap_lines(&mut lines);
+        assert_eq!(lines.len(), MAX_OUTPUT_LINES);
+        assert_eq!(lines.first().unwrap(), "10");
+    }
+
+    /// Консоль Windows пишет в OEM-кодировке: байты вне UTF-8 не должны обрывать
+    /// разбор, иначе хвост лога и его ошибки пропали бы молча.
+    #[test]
+    fn undecodable_bytes_do_not_stop_the_reader() {
+        let bytes = [
+            b"ok\n".as_slice(),
+            &[0xE3, 0xE0, 0x0A],
+            b"ERROR: fatal\n".as_slice(),
+        ]
+        .concat();
+        let lines = collect_bytes(&bytes);
+        assert!(lines.iter().any(|line| line == "ok"));
+        assert!(lines.iter().any(|line| line.starts_with("ERROR:")));
+    }
+
+    /// Живой процесс проверяет порядок потоков: `wait()` в отдельном потоке не
+    /// должен удерживать читателей, иначе задача висела бы после каждой команды.
+    #[cfg(windows)]
+    #[test]
+    fn finished_process_returns_without_waiting_for_a_hang() {
+        let slot = Arc::new(Mutex::new(Slot::default()));
+        let command = ExternalCommand::new("эхо", "cmd.exe", &["/c", "echo", "FILER-ECHO"]);
+        let start = Instant::now();
+        let lines = run_one(&command, &slot).expect("процесс должен завершиться успешно");
+        assert!(lines.iter().any(|line| line.contains("FILER-ECHO")));
+        assert!(start.elapsed() < EXIT_PIPE_GRACE);
+        assert!(slot.lock().unwrap().pid.is_none());
+    }
 }
