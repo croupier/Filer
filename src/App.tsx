@@ -292,6 +292,12 @@ export default function App() {
         if (event.key.toLowerCase() === 'r') {
           event.preventDefault();
           refreshPanels();
+        } else if (event.key.toLowerCase() === 'f') {
+          event.preventDefault();
+          // Поиск принадлежит панели, поэтому ищем её поле, а не заводим новое состояние.
+          const input = document.querySelector<HTMLInputElement>(`[data-search-input="${activePanel}"]`);
+          input?.focus();
+          input?.select();
         }
         return;
       }
@@ -324,7 +330,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
-  }, [askCreate, askDelete, askRename, dialog, job, refreshPanels, transfer]);
+  }, [activePanel, askCreate, askDelete, askRename, dialog, job, refreshPanels, transfer]);
 
   const handleMenuAction = useCallback(
     (action: string, path: string[]) => {

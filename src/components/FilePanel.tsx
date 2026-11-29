@@ -475,6 +475,7 @@ export function FilePanel({
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Поиск"
             aria-label="Поиск в панели"
+            data-search-input={side}
             className="min-w-0 flex-1 bg-transparent text-[12px] text-slate-300 outline-none placeholder:text-slate-600"
           />
           {query && (
