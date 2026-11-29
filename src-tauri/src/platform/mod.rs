@@ -77,6 +77,15 @@ pub enum Task {
     Reveal {
         path: String,
     },
+    /// Синхронизация каталога в каталог. Движок приходит из плана: пользователь
+    /// подтверждает именно то, чем считались изменения.
+    Sync {
+        source: String,
+        destination: String,
+        /// true — приёмник становится точной копией источника, лишнее удаляется.
+        delete: bool,
+        engine: crate::sync::Engine,
+    },
 }
 
 /// План задачи для текущей ОС. Команд всегда несколько: по одной на объект,
@@ -86,6 +95,24 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
         "windows" => win::plan(task),
         "macos" => mac::plan(task),
         _ => linux::plan(task),
+    }
+}
+
+/// Команды синхронизации: движок уже выбран планом, здесь только сборка запуска.
+pub fn plan_sync(task: &Task) -> Option<Vec<ExternalCommand>> {
+    match task {
+        Task::Sync {
+            source,
+            destination,
+            delete,
+            engine,
+        } => Some(crate::sync::apply_commands(
+            source,
+            destination,
+            *delete,
+            *engine,
+        )),
+        _ => None,
     }
 }
 
@@ -177,5 +204,14 @@ mod tests {
                 destination: "b".into()
             }
         );
+
+        let sync: Task = serde_json::from_str(
+            r#"{"kind":"sync","source":"a","destination":"b","delete":true,"engine":"rsync"}"#,
+        )
+        .unwrap();
+        let commands = plan(&sync);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].program, "rsync");
+        assert!(commands[0].args.contains(&"--delete".to_string()));
     }
 }

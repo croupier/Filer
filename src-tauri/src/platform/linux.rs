@@ -56,6 +56,7 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             "xdg-open",
             [path.as_str()].as_slice(),
         )],
+        Task::Sync { .. } => super::plan_sync(task).unwrap_or_default(),
     }
 }
 

@@ -57,6 +57,7 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
                     .with_success(EXPLORER_SUCCESS),
             ]
         }
+        Task::Sync { .. } => super::plan_sync(task).unwrap_or_default(),
     }
 }
 

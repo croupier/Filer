@@ -60,6 +60,7 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             })
             .collect(),
         Task::Reveal { path } => vec![ExternalCommand::new("Показать", "open", &["-R", path])],
+        Task::Sync { .. } => super::plan_sync(task).unwrap_or_default(),
     }
 }
 
