@@ -100,7 +100,7 @@ pub fn plan_task(task: &Task) -> Option<Vec<ExternalCommand>> {
     }
 }
 
-fn ssh_command(label: &str, host: &str, script: &str) -> ExternalCommand {
+pub(crate) fn ssh_command(label: &str, host: &str, script: &str) -> ExternalCommand {
     ExternalCommand::new(
         label,
         "ssh",
@@ -654,8 +654,13 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         };
-        let run_copy = |task: crate::platform::Task| {
-            for command in crate::sync::remote_copy_commands(&task).unwrap() {
+        let run_copy = |use_rsync: bool, task: crate::platform::Task| {
+            let commands = if use_rsync {
+                crate::sync::remote_copy_commands(&task).unwrap()
+            } else {
+                crate::sync::remote_copy_commands_with(&task, false).unwrap()
+            };
+            for command in commands {
                 let output = Command::new(command.program)
                     .args(command.args)
                     .output()
@@ -685,7 +690,7 @@ mod tests {
         let preflight =
             find_remote_transfer(&[upload.to_string_lossy().into_owned()], &target, false).unwrap();
         assert!(preflight.conflicts.is_empty());
-        run_copy(upload_task);
+        run_copy(false, upload_task);
         assert_eq!(
             ssh_output(
                 &host,
@@ -702,11 +707,51 @@ mod tests {
             find_remote_transfer(&[upload.to_string_lossy().into_owned()], &target, false).unwrap();
         assert_eq!(conflict.conflicts.len(), 1);
         fs::write(&upload, b"changed").unwrap();
-        run_copy(crate::platform::Task::Copy {
+        run_copy(
+            true,
+            crate::platform::Task::Copy {
+                sources: vec![upload.to_string_lossy().into_owned()],
+                destination: target.clone(),
+                overwrite: false,
+            },
+        );
+        assert_eq!(
+            ssh_output(
+                &host,
+                &format!(
+                    "cat {}",
+                    crate::sync::sh_quote(&format!("{path}/upload.txt"))
+                ),
+            )
+            .unwrap()
+            .trim(),
+            "local-data"
+        );
+        let fallback_conflict = crate::platform::Task::Copy {
             sources: vec![upload.to_string_lossy().into_owned()],
             destination: target.clone(),
             overwrite: false,
-        });
+        };
+        let mut previous_ok = true;
+        let mut install_failed = false;
+        for command in crate::sync::remote_copy_commands_with(&fallback_conflict, false).unwrap() {
+            if !previous_ok && command.requires_success {
+                continue;
+            }
+            let output = Command::new(command.program)
+                .args(command.args)
+                .output()
+                .unwrap();
+            previous_ok = output.status.success();
+            if command.label == "Завершить копирование" {
+                install_failed = !previous_ok;
+            }
+        }
+        assert!(
+            install_failed,
+            "fallback не должен перезаписать занятую цель"
+        );
+        assert!(upload.exists());
         assert_eq!(
             ssh_output(
                 &host,
@@ -730,7 +775,7 @@ mod tests {
             destination: download_dir.to_string_lossy().into_owned(),
             overwrite: false,
         };
-        run_copy(download_task);
+        run_copy(false, download_task);
         assert_eq!(
             fs::read(download_dir.join("remote.txt")).unwrap(),
             b"remote-data"
@@ -739,11 +784,14 @@ mod tests {
         let tree = root.join("tree");
         fs::create_dir_all(tree.join("nested")).unwrap();
         fs::write(tree.join("nested/local.txt"), b"tree-local").unwrap();
-        run_copy(crate::platform::Task::Copy {
-            sources: vec![tree.to_string_lossy().into_owned()],
-            destination: target.clone(),
-            overwrite: false,
-        });
+        run_copy(
+            false,
+            crate::platform::Task::Copy {
+                sources: vec![tree.to_string_lossy().into_owned()],
+                destination: target.clone(),
+                overwrite: false,
+            },
+        );
         assert_eq!(
             ssh_output(
                 &host,
@@ -761,11 +809,14 @@ mod tests {
         shell(&format!(
             "mkdir -p {remote_tree_quoted} && printf tree-remote > {remote_tree_quoted}/deep.txt"
         ));
-        run_copy(crate::platform::Task::Copy {
-            sources: vec![format!("{host}:{remote_tree}")],
-            destination: download_dir.to_string_lossy().into_owned(),
-            overwrite: false,
-        });
+        run_copy(
+            false,
+            crate::platform::Task::Copy {
+                sources: vec![format!("{host}:{remote_tree}")],
+                destination: download_dir.to_string_lossy().into_owned(),
+                overwrite: false,
+            },
+        );
         assert_eq!(
             fs::read(download_dir.join("remote-tree/deep.txt")).unwrap(),
             b"tree-remote"

@@ -276,6 +276,65 @@ pub fn posix_transfer_commands(
     commands
 }
 
+pub fn cleanup_temp_command(path: &str) -> ExternalCommand {
+    #[cfg(windows)]
+    {
+        let path = ps_quote(path);
+        ExternalCommand::new(
+            "Убрать временный файл",
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("if (Test-Path -LiteralPath {path}) {{ Remove-Item -LiteralPath {path} -Recurse -Force }}"),
+            ],
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        ExternalCommand::new("Убрать временный файл", "rm", &["-rf", "--", path])
+    }
+}
+
+/// Установка временного файла без перезаписи: цель могла появиться после
+/// пред-проверки. Проверка и rename выполняются одной командой ОС.
+pub fn install_temp_command(temporary: &str, target: &str) -> ExternalCommand {
+    #[cfg(windows)]
+    {
+        let temp = ps_quote(temporary);
+        let target = ps_quote(target);
+        ExternalCommand::new(
+            "Завершить копирование",
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "$ErrorActionPreference = 'Stop'; if (Test-Path -LiteralPath {target}) {{ Remove-Item -LiteralPath {temp} -Force; throw 'target exists' }} else {{ Move-Item -LiteralPath {temp} -Destination {target} }}"
+                ),
+            ],
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let temp = ps_quote(temporary);
+        let target = ps_quote(target);
+        ExternalCommand::new(
+            "Завершить копирование",
+            "sh",
+            &[
+                "-c",
+                &format!(
+                    "if [ -e {target} ] || [ -L {target} ]; then rm -rf -- {temp}; echo 'error: target exists' >&2; exit 1; fi; mv -- {temp} {target}"
+                ),
+                "filer-install",
+            ],
+        )
+    }
+}
+
 /// POSIX `mv -n` при занятом имени возвращает успех, хотя источник остаётся на
 /// месте. Обёртка проверяет исходник после mv и превращает пропуск в ошибку.
 pub fn posix_rename(from: &str, to: &str, overwrite: bool) -> ExternalCommand {
