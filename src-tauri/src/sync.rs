@@ -546,6 +546,47 @@ pub async fn sync_plan(source: String, destination: String, delete: bool) -> Res
         .map_err(|error| format!("План прерван: {error}"))?
 }
 
+/// Перемещение с удалённым концом: сначала копирование, затем удаление
+/// источника. Удаление помечено зависимым и не запускается после ошибки copy.
+pub fn remote_move_commands(task: &Task) -> Option<Vec<ExternalCommand>> {
+    let Task::Move { sources, destination, .. } = task else {
+        return None;
+    };
+    let to = Endpoint::parse(destination);
+    if !sources.iter().any(|source| Endpoint::parse(source).is_remote()) && !to.is_remote() {
+        return None;
+    }
+    let mut commands = Vec::with_capacity(sources.len() * 2);
+    for source in sources {
+        let from = Endpoint::parse(source);
+        commands.push(scp_copy(&from, &to));
+        let mut cleanup = match &from {
+            Endpoint::Local(path) => crate::platform::plan(&Task::Delete {
+                paths: vec![path.to_string_lossy().into_owned()],
+                permanent: true,
+            })
+            .into_iter()
+            .next()
+            .expect("локальное удаление всегда даёт одну команду"),
+            Endpoint::Remote { host, path } => ExternalCommand::new(
+                "Удалить источник после переноса",
+                "ssh",
+                &[
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=8",
+                    host,
+                    &format!("rm -rf -- {}", sh_quote(path)),
+                ],
+            ),
+        };
+        cleanup.label = "Удалить источник после переноса".into();
+        commands.push(cleanup.after_success());
+    }
+    Some(commands)
+}
+
 /// Команды копирования с хотя бы одним удалённым концом. Локальные copy/move
 /// остаются у платформенного слоя; здесь только нативный OpenSSH scp.
 pub fn remote_copy_commands(task: &Task) -> Option<Vec<ExternalCommand>> {
@@ -556,18 +597,14 @@ pub fn remote_copy_commands(task: &Task) -> Option<Vec<ExternalCommand>> {
     if !sources.iter().any(|source| Endpoint::parse(source).is_remote()) && !to.is_remote() {
         return None;
     }
-    Some(
-        sources
-            .iter()
-            .map(|source| {
-                let from = Endpoint::parse(source);
-                ExternalCommand::new(
-                    "Скопировать",
-                    "scp",
-                    &["-s", "-r", "-p", &scp_endpoint(&from), &scp_endpoint(&to)],
-                )
-            })
-            .collect(),
+    Some(sources.iter().map(|source| scp_copy(&Endpoint::parse(source), &to)).collect())
+}
+
+fn scp_copy(from: &Endpoint, to: &Endpoint) -> ExternalCommand {
+    ExternalCommand::new(
+        "Скопировать",
+        "scp",
+        &["-s", "-r", "-p", &scp_endpoint(from), &scp_endpoint(to)],
     )
 }
 
@@ -605,6 +642,7 @@ pub fn apply_commands(
                 args,
                 success: vec![0],
                 report_skipped: false,
+                requires_success: false,
             }]
         }
         Engine::Robocopy => {
@@ -637,6 +675,7 @@ pub fn apply_commands(
                 args,
                 success: vec![0, 1, 2, 3],
                 report_skipped: false,
+                requires_success: false,
             }]
         }
         Engine::TarPipe => {
@@ -733,6 +772,7 @@ pub(crate) fn ssh_wrap(host: &str, command: &ExternalCommand) -> ExternalCommand
         args: vec![host.to_string(), script],
         success: command.success.clone(),
         report_skipped: command.report_skipped,
+        requires_success: command.requires_success,
     }
 }
 
@@ -835,6 +875,31 @@ mod tests {
             overwrite: false,
         };
         assert!(remote_copy_commands(&local).is_none());
+    }
+
+    #[test]
+    fn remote_move_deletes_source_only_after_successful_copy() {
+        let upload = crate::platform::Task::Move {
+            sources: vec!["/tmp/a.txt".into()],
+            destination: "macmini:/tmp/out".into(),
+            overwrite: false,
+        };
+        let commands = remote_move_commands(&upload).unwrap();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].program, "scp");
+        assert!(!commands[0].requires_success);
+        assert_eq!(commands[1].label, "Удалить источник после переноса");
+        assert!(commands[1].requires_success);
+
+        let download = crate::platform::Task::Move {
+            sources: vec!["macmini:/tmp/a.txt".into()],
+            destination: "/tmp/out".into(),
+            overwrite: false,
+        };
+        let commands = remote_move_commands(&download).unwrap();
+        assert_eq!(commands[1].program, "ssh");
+        assert!(commands[1].args.last().unwrap().contains("rm -rf -- '/tmp/a.txt'"));
+        assert!(commands[1].requires_success);
     }
 
     #[test]

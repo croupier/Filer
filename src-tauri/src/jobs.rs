@@ -186,6 +186,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
     let mut output: Vec<String> = Vec::new();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
+    let mut previous_failed = false;
 
     for (index, command) in commands.iter().enumerate() {
         if is_cancelled(slot) {
@@ -203,6 +204,14 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 failed,
             );
             return;
+        }
+        if !command_allowed(command, previous_failed) {
+            warnings.push(format!(
+                "{}: пропущено после ошибки предыдущего шага",
+                command.label
+            ));
+            cap_lines(&mut warnings);
+            continue;
         }
         let idle_app = app.clone();
         let idle_id = id.to_string();
@@ -227,8 +236,10 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                     .collect();
                 if command_errors.is_empty() {
                     succeeded += 1;
+                    previous_failed = false;
                 } else {
                     failed += 1;
+                    previous_failed = true;
                 }
                 warnings.extend(result.warnings);
                 errors.extend(command_errors);
@@ -237,6 +248,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
             Err(reason) => {
                 if !is_cancelled(slot) {
                     failed += 1;
+                    previous_failed = true;
                     errors.push(format!("{}: {reason}", command.label));
                 }
             }
@@ -419,6 +431,10 @@ fn watch_pipes(
     })
 }
 
+fn command_allowed(command: &ExternalCommand, previous_failed: bool) -> bool {
+    !previous_failed || !command.requires_success
+}
+
 fn idle_report_due(
     quiet: Duration,
     last_report: Option<Duration>,
@@ -595,6 +611,15 @@ mod tests {
 
     fn collect(text: &str) -> Vec<String> {
         collect_bytes(text.as_bytes())
+    }
+
+    #[test]
+    fn dependent_cleanup_is_skipped_after_failed_copy() {
+        let cleanup = ExternalCommand::new("Удалить источник", "rm", &["-rf", "a"]).after_success();
+        let independent = ExternalCommand::new("Скопировать", "scp", &["a", "b"]);
+        assert!(!command_allowed(&cleanup, true));
+        assert!(command_allowed(&cleanup, false));
+        assert!(command_allowed(&independent, true));
     }
 
     #[test]

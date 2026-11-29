@@ -522,4 +522,100 @@ mod tests {
         shell(&format!("rm -rf {quoted}"));
         fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    #[ignore = "нужен ssh-доступ к тестовой машине macOS"]
+    fn remote_move_runs_between_local_sandbox_and_mac() {
+        use std::process::Command;
+
+        let Some(target) = std::env::var("FILER_MAC_SSH")
+            .ok()
+            .filter(|value| value.contains(':'))
+        else {
+            panic!("не задан FILER_MAC_SSH в виде host:/path");
+        };
+        let Endpoint::Remote { host, path } = Endpoint::parse(&target) else {
+            panic!("FILER_MAC_SSH должен быть host:/path");
+        };
+        let shell = |script: &str| {
+            let output = Command::new("ssh").arg(&host).arg(script).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let run_task = |task: crate::platform::Task| {
+            let mut previous_ok = true;
+            for command in crate::platform::plan(&task) {
+                if !previous_ok && command.requires_success {
+                    continue;
+                }
+                let output = Command::new(command.program)
+                    .args(command.args)
+                    .output()
+                    .unwrap();
+                previous_ok = output.status.success();
+                assert!(previous_ok, "{}", String::from_utf8_lossy(&output.stderr));
+            }
+        };
+
+        let root = crate::test_sandbox("remote-move-local");
+        let _ = fs::remove_dir_all(&root);
+        let upload = root.join("upload.txt");
+        let download_dir = root.join("download");
+        fs::create_dir_all(&download_dir).unwrap();
+        fs::write(&upload, b"move-local").unwrap();
+        let quoted = crate::sync::sh_quote(&path);
+        shell(&format!("rm -rf {quoted} && mkdir -p {quoted}"));
+
+        run_task(crate::platform::Task::Move {
+            sources: vec![upload.to_string_lossy().into_owned()],
+            destination: target.clone(),
+            overwrite: false,
+        });
+        assert!(!upload.exists());
+        assert_eq!(
+            ssh_output(
+                &host,
+                &format!(
+                    "cat {}",
+                    crate::sync::sh_quote(&format!("{path}/upload.txt"))
+                ),
+            )
+            .unwrap()
+            .trim(),
+            "move-local"
+        );
+
+        let remote_file = format!("{path}/remote.txt");
+        shell(&format!(
+            "printf move-remote > {}",
+            crate::sync::sh_quote(&remote_file)
+        ));
+        run_task(crate::platform::Task::Move {
+            sources: vec![format!("{host}:{remote_file}")],
+            destination: download_dir.to_string_lossy().into_owned(),
+            overwrite: false,
+        });
+        assert_eq!(
+            fs::read(download_dir.join("remote.txt")).unwrap(),
+            b"move-remote"
+        );
+        assert_eq!(
+            ssh_output(
+                &host,
+                &format!(
+                    "if [ -e {} ]; then echo yes; fi",
+                    crate::sync::sh_quote(&remote_file)
+                ),
+            )
+            .unwrap()
+            .trim(),
+            ""
+        );
+
+        shell(&format!("rm -rf {quoted}"));
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

@@ -22,6 +22,8 @@ pub struct ExternalCommand {
     /// Для copy/move сводка Robocopy нужна, чтобы пропуск файла не выглядел
     /// успешной перезаписью. У остальных команд столько строк не требуется.
     pub report_skipped: bool,
+    /// Шаг удаления источника после переноса: не запускать, если copy failed.
+    pub requires_success: bool,
 }
 
 impl ExternalCommand {
@@ -32,6 +34,7 @@ impl ExternalCommand {
             args: args.iter().map(|value| value.to_string()).collect(),
             success: vec![0],
             report_skipped: false,
+            requires_success: false,
         }
     }
 
@@ -44,6 +47,12 @@ impl ExternalCommand {
     #[must_use]
     pub fn report_skipped(mut self) -> Self {
         self.report_skipped = true;
+        self
+    }
+
+    #[must_use]
+    pub fn after_success(mut self) -> Self {
+        self.requires_success = true;
         self
     }
 
@@ -115,6 +124,9 @@ pub enum Task {
 /// План задачи для текущей ОС. Команд всегда несколько: по одной на объект,
 /// чтобы прогресс и отмена были на уровне файла, а не всего выделения.
 pub fn plan(task: &Task) -> Vec<ExternalCommand> {
+    if let Some(commands) = crate::sync::remote_move_commands(task) {
+        return commands;
+    }
     if let Some(commands) = crate::sync::remote_copy_commands(task) {
         return commands;
     }

@@ -228,11 +228,6 @@ export default function App() {
         addLog(`${label}: во второй панели не открыт каталог`, 'warning');
         return;
       }
-      if (move && (isRemotePath(targetPath) || selectedEntries.some((entry) => isRemotePath(entry.path)))) {
-        addLog('Переместить: перемещение удалённых файлов пока не подключено', 'warning');
-        return;
-      }
-
       let preflight: Awaited<ReturnType<typeof prepareTransfer>>;
       try {
         preflight = await prepareTransfer(
