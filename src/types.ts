@@ -42,4 +42,27 @@ export type Task =
   | { kind: 'touch'; path: string }
   | { kind: 'delete'; paths: string[]; permanent: boolean }
   | { kind: 'hash'; paths: string[]; algorithm: string }
-  | { kind: 'reveal'; path: string };
+  | { kind: 'reveal'; path: string }
+  | { kind: 'sync'; source: string; destination: string; delete: boolean; engine: SyncEngine };
+
+export type SyncEngine = 'robocopy' | 'rsync' | 'tar_pipe';
+
+export interface SyncPlanEntry {
+  action: 'add' | 'update' | 'delete' | 'extra';
+  path: string;
+  isDir: boolean;
+  size: number | null;
+}
+
+/// Результат dry-run: что именно изменится на приёмнике.
+export interface SyncPlan {
+  engine: SyncEngine;
+  entries: SyncPlanEntry[];
+  truncated: boolean;
+  added: number;
+  updated: number;
+  deleted: number;
+  extra: number;
+  bytes: number;
+  warnings: string[];
+}

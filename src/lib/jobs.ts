@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { isTauri } from './files';
-import type { Task } from '../types';
+import type { SyncPlan, Task } from '../types';
 
 export type JobStatus = 'started' | 'running' | 'done' | 'failed' | 'cancelled';
 
@@ -23,6 +23,17 @@ export async function runTask(task: Task): Promise<string> {
 export async function cancelJob(id: string) {
   if (!isTauri()) return;
   await invoke('cancel_job', { id });
+}
+
+/// План синхронизации считается в Rust: dry-run rsync или обход двух деревьев,
+/// во фронтенд приходит уже разобранный список.
+export async function syncPlan(
+  source: string,
+  destination: string,
+  deleteFiles: boolean,
+): Promise<SyncPlan> {
+  if (!isTauri()) throw new Error('В демо-режиме план синхронизации недоступен');
+  return invoke<SyncPlan>('sync_plan', { source, destination, delete: deleteFiles });
 }
 
 /// Подписка на прогресс задач. Возвращает функцию отписки, как в useEffect.

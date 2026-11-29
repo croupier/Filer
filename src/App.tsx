@@ -21,7 +21,7 @@ import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
 import { joinPath, statConflicts } from './lib/files';
-import { cancelJob, runTask, subscribeToJobs, type JobEvent } from './lib/jobs';
+import { cancelJob, runTask, subscribeToJobs, syncPlan, type JobEvent } from './lib/jobs';
 import { formatBytes, formatCount, formatDateTime } from './lib/format';
 import type { FileEntry, LogEntry, LogLevel, PanelSelection, PanelSide, Task } from './types';
 
@@ -339,6 +339,11 @@ export default function App() {
         }
         return;
       }
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyS') {
+        event.preventDefault();
+        void syncFlowRef.current(false);
+        return;
+      }
       switch (event.key) {
         case 'Enter':
           if (!event.altKey) return;
@@ -403,6 +408,9 @@ export default function App() {
         case 'panel.refresh':
           refreshPanels();
           break;
+        case 'panel.sync':
+          void syncFlowRef.current(false);
+          break;
       }
     },
     [addLog, askCreate, askDelete, askProperties, askRename, refreshPanels, transfer],
@@ -429,6 +437,66 @@ export default function App() {
     [activePanel, addLog, askCreate, refreshPanels],
   );
 
+  /// Диалог плана открывается до применения, а «зеркалировать с удалением»
+  /// пересчитывает тот же план в разрушающем режиме — отсюда ref вместо рекурсии.
+  const syncFlowRef = useRef<(deleteFiles: boolean) => Promise<void>>(async () => {});
+
+  const syncFlow = useCallback(
+    async (deleteFiles: boolean) => {
+      const source = selections[activePanel].path;
+      const destination = targetPath;
+      if (!source || !destination) {
+        addLog('Синхронизация: в обеих панелях должны быть открыты каталоги', 'warning');
+        return;
+      }
+      if (source === destination) {
+        addLog('Синхронизация: источник и приёмник — один и тот же каталог', 'warning');
+        return;
+      }
+      try {
+        const plan = await syncPlan(source, destination, deleteFiles);
+        const task: Task = {
+          kind: 'sync',
+          source,
+          destination,
+          delete: deleteFiles,
+          engine: plan.engine,
+        };
+        const description = `Синхронизация${deleteFiles ? ' (зеркало)' : ''}: ${source} → ${destination}`;
+        setDialog({
+          kind: 'plan',
+          title: deleteFiles ? 'Зеркальная синхронизация' : 'Синхронизация каталогов',
+          source,
+          destination,
+          engine: plan.engine,
+          plan,
+          actions: deleteFiles
+            ? [{ label: 'Применить зеркало', danger: true, onSubmit: () => void startTask(task, description) }]
+            : [
+                { label: 'Синхронизировать', onSubmit: () => void startTask(task, description) },
+                {
+                  label: 'Зеркалировать с удалением',
+                  danger: true,
+                  onSubmit: () => void syncFlowRef.current(true),
+                },
+              ],
+        });
+        addLog(
+          `Синхронизация: план готов (${plan.engine}), затронется ${formatCount(
+            plan.added + plan.updated + plan.deleted,
+          )}`,
+        );
+      } catch (error) {
+        addLog(`Синхронизация: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      }
+    },
+    [activePanel, addLog, selections, startTask, targetPath],
+  );
+
+  useEffect(() => {
+    syncFlowRef.current = syncFlow;
+  }, [syncFlow]);
+
   const runQuickAction = useCallback(
     (label: string) => {
       switch (label) {
@@ -437,6 +505,9 @@ export default function App() {
           break;
         case 'Переместить':
           void transfer(true);
+          break;
+        case 'Синхронизировать':
+          void syncFlowRef.current(false);
           break;
         case 'Удалить':
           askDelete(false);

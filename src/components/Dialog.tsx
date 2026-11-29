@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
+import type { SyncPlan } from '../types';
+import { formatBytes } from '../lib/format';
 
 export type DialogRequest =
   | {
@@ -30,7 +32,33 @@ export type DialogRequest =
       kind: 'info';
       title: string;
       rows: { label: string; value: string }[];
+    }
+  | {
+      /** План синхронизации: dry-run уже выполнен, показываем последствия до применения. */
+      kind: 'plan';
+      title: string;
+      source: string;
+      destination: string;
+      engine: string;
+      plan: SyncPlan;
+      actions: { label: string; danger?: boolean; onSubmit: () => void }[];
     };
+
+const ACTION_LABELS: Record<SyncPlan['entries'][number]['action'], { label: string; tone: string }> =
+  {
+    add: { label: 'новый', tone: 'text-emerald-300' },
+    update: { label: 'изменится', tone: 'text-sky-300' },
+    delete: { label: 'удалится', tone: 'text-red-300' },
+    extra: { label: 'лишний', tone: 'text-slate-500' },
+  };
+
+/// Название движка для пользователя: он должен видеть, чем именно считаются
+/// изменения, потому что от этого зависит наличие дельты и удалений.
+function engineLabel(engine: string) {
+  if (engine === 'robocopy') return 'Robocopy (Windows)';
+  if (engine === 'tar_pipe') return 'tar + ssh';
+  return 'rsync';
+}
 
 export function Dialog({ request, onClose }: { request: DialogRequest; onClose: () => void }) {
   const [value, setValue] = useState(request.kind === 'prompt' ? request.initial : '');
@@ -117,6 +145,60 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
               </div>
             ))}
           </div>
+        ) : request.kind === 'plan' ? (
+          <div className="space-y-2 text-[12px]">
+            <div className="grid grid-cols-[110px_minmax(0,1fr)] gap-1">
+              <span className="text-slate-500">Источник</span>
+              <span className="break-all text-slate-200">{request.source}</span>
+              <span className="text-slate-500">Приёмник</span>
+              <span className="break-all text-slate-200">{request.destination}</span>
+              <span className="text-slate-500">Движок</span>
+              <span className="text-slate-300">{engineLabel(request.engine)}</span>
+            </div>
+
+            <div className="flex flex-wrap gap-x-4 gap-y-1 rounded-md border border-white/8 bg-[#0e1219] px-2 py-1.5">
+              <span className="text-slate-300">новых: {request.plan.added}</span>
+              <span className="text-slate-300">обновляется: {request.plan.updated}</span>
+              {request.plan.deleted > 0 && (
+                <span className="text-red-300">удалится: {request.plan.deleted}</span>
+              )}
+              {request.plan.extra > 0 && (
+                <span className="text-slate-500">лишних: {request.plan.extra}</span>
+              )}
+              <span className="ml-auto text-slate-400">{formatBytes(request.plan.bytes)}</span>
+            </div>
+
+            {request.plan.entries.length > 0 && (
+              <div className="max-h-40 overflow-y-auto rounded-md border border-white/8 bg-[#0e1219] p-1">
+                {request.plan.entries.map((entry) => (
+                  <div key={`${entry.action}:${entry.path}`} className="flex gap-2 px-1 py-0.5">
+                    <span className={`w-16 shrink-0 ${ACTION_LABELS[entry.action].tone}`}>
+                      {ACTION_LABELS[entry.action].label}
+                    </span>
+                    <span className="truncate text-slate-300">{entry.path}</span>
+                    <span className="ml-auto shrink-0 text-slate-500">
+                      {entry.isDir ? '' : formatBytes(entry.size)}
+                    </span>
+                  </div>
+                ))}
+                {request.plan.truncated && (
+                  <div className="px-1 py-0.5 text-slate-500">…и дальше по списку</div>
+                )}
+              </div>
+            )}
+
+            {request.plan.warnings.length > 0 && (
+              <div className="space-y-0.5 text-[11px] text-amber-300">
+                {request.plan.warnings.slice(0, 4).map((warning) => (
+                  <div key={warning}>{warning}</div>
+                ))}
+              </div>
+            )}
+
+            {request.plan.entries.length === 0 && request.plan.deleted === 0 && (
+              <p className="text-slate-400">Различий нет: каталоги уже синхронизированы.</p>
+            )}
+          </div>
         ) : (
           <p className="text-[12px] leading-5 text-slate-300">{request.message}</p>
         )}
@@ -141,7 +223,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
               Закрыть
             </button>
           )}
-          {request.kind === 'choice'
+          {request.kind === 'choice' || request.kind === 'plan'
             ? request.actions.map((action) => (
                 <button
                   key={action.label}
