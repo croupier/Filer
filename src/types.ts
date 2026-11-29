@@ -82,7 +82,7 @@ export type Task =
   | { kind: 'hash'; paths: string[]; algorithm: string }
   | { kind: 'reveal'; path: string }
   | { kind: 'open'; path: string }
-  | { kind: 'sync'; source: string; destination: string; delete: boolean; engine: SyncEngine };
+  | { kind: 'sync'; source: string; destination: string; delete: boolean; engine: SyncEngine; checksum: boolean };
 
 export type SyncEngine = 'robocopy' | 'rsync' | 'tar_pipe';
 

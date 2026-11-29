@@ -819,10 +819,10 @@ export default function App() {
 
   /// Диалог плана открывается до применения, а «зеркалировать с удалением»
   /// пересчитывает тот же план в разрушающем режиме — отсюда ref вместо рекурсии.
-  const syncFlowRef = useRef<(deleteFiles: boolean) => Promise<void>>(async () => {});
+  const syncFlowRef = useRef<(deleteFiles: boolean, checksum?: boolean) => Promise<void>>(async () => {});
 
   const syncFlow = useCallback(
-    async (deleteFiles: boolean) => {
+    async (deleteFiles: boolean, checksum = false) => {
       if (singlePanel) {
         addLog('Синхронизация: включите две панели', 'warning');
         return;
@@ -838,15 +838,34 @@ export default function App() {
         return;
       }
       try {
-        const plan = await syncPlan(source, destination, deleteFiles);
+        const plan = await syncPlan(source, destination, deleteFiles, checksum);
         const task: Task = {
           kind: 'sync',
           source,
           destination,
           delete: deleteFiles,
           engine: plan.engine,
+          checksum,
         };
-        const description = `Синхронизация${deleteFiles ? ' (зеркало)' : ''}: ${source} → ${destination}`;
+        const description = `Синхронизация${deleteFiles ? ' (зеркало)' : ''}${checksum ? ' (по содержимому)' : ''}: ${source} → ${destination}`;
+        const actions = deleteFiles
+          ? [
+              { label: 'Применить зеркало', danger: true, onSubmit: () => void startTask(task, description) },
+              ...(!checksum && plan.engine === 'rsync'
+                ? [{ label: 'Сравнить содержимое', onSubmit: () => void syncFlowRef.current(true, true) }]
+                : []),
+            ]
+          : [
+              { label: 'Синхронизировать', onSubmit: () => void startTask(task, description) },
+              {
+                label: 'Зеркалировать с удалением',
+                danger: true,
+                onSubmit: () => void syncFlowRef.current(true),
+              },
+              ...(!checksum && plan.engine === 'rsync'
+                ? [{ label: 'Сравнить содержимое', onSubmit: () => void syncFlowRef.current(false, true) }]
+                : []),
+            ];
         setDialog({
           kind: 'plan',
           title: deleteFiles ? 'Зеркальная синхронизация' : 'Синхронизация каталогов',
@@ -854,19 +873,11 @@ export default function App() {
           destination,
           engine: plan.engine,
           plan,
-          actions: deleteFiles
-            ? [{ label: 'Применить зеркало', danger: true, onSubmit: () => void startTask(task, description) }]
-            : [
-                { label: 'Синхронизировать', onSubmit: () => void startTask(task, description) },
-                {
-                  label: 'Зеркалировать с удалением',
-                  danger: true,
-                  onSubmit: () => void syncFlowRef.current(true),
-                },
-              ],
+          checksum,
+          actions,
         });
         addLog(
-          `Синхронизация: план готов (${plan.engine}), затронется ${formatCount(
+          `Синхронизация: план готов (${plan.engine}${checksum ? ', по содержимому' : ''}), затронется ${formatCount(
             plan.added + plan.updated + plan.deleted,
           )}`,
         );

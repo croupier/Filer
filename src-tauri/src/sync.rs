@@ -454,16 +454,27 @@ fn summarize(
 }
 
 /// Полный план: dry-run rsync либо обход деревьев.
-pub fn build_plan(source: &str, destination: &str, delete: bool) -> Result<Plan, String> {
+pub fn build_plan(
+    source: &str,
+    destination: &str,
+    delete: bool,
+    checksum: bool,
+) -> Result<Plan, String> {
     let from = Endpoint::parse(source);
     let to = Endpoint::parse(destination);
     let caps = probe_capabilities(&to);
     let engine = choose_engine(&from, &to, &caps);
+    if checksum && engine != Engine::Rsync {
+        return Err("сравнение по содержимому доступно только для rsync".into());
+    }
 
     match engine {
         Engine::Rsync => {
             let mut command = Command::new("rsync");
             command.args(["-an", "-i", "--out-format=%i|%l|%n"]);
+            if checksum {
+                command.arg("-c");
+            }
             if delete {
                 command.arg("--delete");
             }
@@ -549,8 +560,13 @@ fn check_stderr_rsync(text: &str) -> Vec<String> {
 /// Команда плана: вызывается из фронтенда перед показом диалога. Обход дерева и
 /// dry-run могут занимать секунды на сетевом диске, поэтому уходим из main thread.
 #[tauri::command]
-pub async fn sync_plan(source: String, destination: String, delete: bool) -> Result<Plan, String> {
-    tauri::async_runtime::spawn_blocking(move || build_plan(&source, &destination, delete))
+pub async fn sync_plan(
+    source: String,
+    destination: String,
+    delete: bool,
+    checksum: bool,
+) -> Result<Plan, String> {
+    tauri::async_runtime::spawn_blocking(move || build_plan(&source, &destination, delete, checksum))
         .await
         .map_err(|error| format!("План прерван: {error}"))?
 }
@@ -718,12 +734,16 @@ pub fn apply_commands(
     destination: &str,
     delete: bool,
     engine: Engine,
+    checksum: bool,
 ) -> Vec<ExternalCommand> {
     let from = Endpoint::parse(source);
     let to = Endpoint::parse(destination);
     match engine {
         Engine::Rsync => {
             let mut args: Vec<String> = vec!["-a".to_string()];
+            if checksum {
+                args.push("-c".to_string());
+            }
             if from.is_remote() || to.is_remote() {
                 args.extend(["-e".to_string(), "ssh".to_string()]);
             }
@@ -1028,6 +1048,57 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "нужен установленный rsync"]
+    fn checksum_plan_detects_same_size_and_mtime_with_different_content() {
+        use std::fs::{FileTimes, OpenOptions};
+        use std::time::Duration;
+
+        let root = crate::test_sandbox("sync-checksum");
+        let _ = fs::remove_dir_all(&root);
+        let source = root.join("src");
+        let destination = root.join("dst");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(source.join("a.txt"), b"old").unwrap();
+        fs::write(destination.join("a.txt"), b"new").unwrap();
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+        for path in [source.join("a.txt"), destination.join("a.txt")] {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(modified))
+                .unwrap();
+        }
+
+        let quick = build_plan(
+            &source.to_string_lossy(),
+            &destination.to_string_lossy(),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(quick.updated, 0);
+        let checksum = build_plan(
+            &source.to_string_lossy(),
+            &destination.to_string_lossy(),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(checksum.updated, 1);
+        apply(&apply_commands(
+            &source.to_string_lossy(),
+            &destination.to_string_lossy(),
+            false,
+            checksum.engine,
+            true,
+        ));
+        assert_eq!(fs::read(destination.join("a.txt")).unwrap(), b"old");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn remote_without_rsync_falls_back_to_tar() {
         let local = Endpoint::Local(PathBuf::from("/srv/a"));
         let remote = Endpoint::Remote {
@@ -1149,12 +1220,12 @@ mod tests {
         let remote = Endpoint::parse("host:/srv/dst");
         assert_eq!(local.trailing(), "/d/___Dev/src/");
         assert_eq!(remote.trailing(), "host:/srv/dst/");
-        let commands = apply_commands("host:/srv/src", "host:/srv/dst", false, Engine::TarPipe);
+        let commands = apply_commands("host:/srv/src", "host:/srv/dst", false, Engine::TarPipe, false);
         assert!(
             commands.is_empty(),
             "tar-пайп между двумя серверами не строится"
         );
-        let local_pipe = apply_commands("D:\\a", "D:\\b", false, Engine::TarPipe);
+        let local_pipe = apply_commands("D:\\a", "D:\\b", false, Engine::TarPipe, false);
         assert!(
             local_pipe
                 .iter()
@@ -1171,12 +1242,20 @@ mod tests {
     }
 
     #[test]
+    fn rsync_checksum_mode_is_used_for_plan_and_apply() {
+        let commands = apply_commands("host:/srv/src", "host:/srv/dst", false, Engine::Rsync, true);
+        assert!(commands[0].args.contains(&"-c".to_string()));
+        let quick = apply_commands("host:/srv/src", "host:/srv/dst", false, Engine::Rsync, false);
+        assert!(!quick[0].args.contains(&"-c".to_string()));
+    }
+
+    #[test]
     fn robocopy_mirror_keeps_file_names_in_output() {
-        let commands = apply_commands("D:\\a", "D:\\b", true, Engine::Robocopy);
+        let commands = apply_commands("D:\\a", "D:\\b", true, Engine::Robocopy, false);
         assert_eq!(commands.len(), 1);
         assert!(commands[0].args.contains(&"/MIR".to_string()));
         assert!(!commands[0].args.contains(&"/NFL".to_string()));
-        let plain = apply_commands("D:\\a", "D:\\b", false, Engine::Robocopy);
+        let plain = apply_commands("D:\\a", "D:\\b", false, Engine::Robocopy, false);
         assert!(plain[0].args.contains(&"/E".to_string()));
         assert!(plain[0].args.contains(&"/NFL".to_string()));
     }
@@ -1299,26 +1378,26 @@ mod tests {
             let source = from.to_string_lossy().into_owned();
             let destination = to.to_string_lossy().into_owned();
 
-            let plan = build_plan(&source, &destination, false).unwrap();
+            let plan = build_plan(&source, &destination, false, false).unwrap();
             let paths: Vec<String> = plan.entries.iter().map(|entry| entry.path.clone()).collect();
             assert!(
                 paths.contains(&"new.txt".to_string()) && paths.contains(&"sub/deep.txt".to_string()),
                 "{engine:?}: план не увидел новые файлы: {paths:?}"
             );
-            apply(&apply_commands(&source, &destination, false, engine));
+            apply(&apply_commands(&source, &destination, false, engine, false));
             assert_eq!(
                 tree(&to),
                 vec!["new.txt".to_string(), "only-dst.txt".to_string(), "sub/deep.txt".to_string()],
                 "{engine:?}: копирование без зеркала затронуло лишнее"
             );
-            let after = build_plan(&source, &destination, false).unwrap();
+            let after = build_plan(&source, &destination, false, false).unwrap();
             assert_eq!(
                 (after.added, after.updated),
                 (0, 0),
                 "{engine:?}: повторный план должен быть пустым, а он {after:?}"
             );
 
-            apply(&apply_commands(&source, &destination, true, engine));
+            apply(&apply_commands(&source, &destination, true, engine, false));
             if engine == Engine::TarPipe {
                 assert!(tree(&to).contains(&"only-dst.txt".to_string()));
             } else {
@@ -1362,7 +1441,7 @@ mod tests {
         fs::write(from.join("sub/deep.txt"), b"deep").unwrap();
         let source = from.to_string_lossy().into_owned();
 
-        let plan = build_plan(&source, &target, false).unwrap();
+        let plan = build_plan(&source, &target, false, false).unwrap();
         let paths: Vec<String> = plan
             .entries
             .iter()
@@ -1373,7 +1452,7 @@ mod tests {
             "{:?}: план по сети не увидел файлы: {paths:?}",
             plan.engine
         );
-        apply(&apply_commands(&source, &target, false, plan.engine));
+        apply(&apply_commands(&source, &target, false, plan.engine, false));
         let listing = capture(&ssh(
             "Проверка",
             format!("find {} -type f | sort", sh_quote(&path)),
@@ -1382,7 +1461,7 @@ mod tests {
             assert!(listing.contains(name), "на сервере нет {name}: {listing}");
         }
 
-        let after = build_plan(&source, &target, false).unwrap();
+        let after = build_plan(&source, &target, false, false).unwrap();
         assert_eq!(
             (after.added, after.updated),
             (0, 0),

@@ -42,6 +42,7 @@ export type DialogRequest =
       destination: string;
       engine: string;
       plan: SyncPlan;
+      checksum: boolean;
       actions: { label: string; danger?: boolean; onSubmit: () => void }[];
     };
 
@@ -163,6 +164,8 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
               <span className="break-all text-slate-200">{request.destination}</span>
               <span className="text-slate-500">Движок</span>
               <span className="text-slate-300">{engineLabel(request.engine)}</span>
+              <span className="text-slate-500">Сравнение</span>
+              <span className="text-slate-300">{request.checksum ? 'по содержимому' : 'размер и дата'}</span>
             </div>
 
             <div className="flex flex-wrap gap-x-4 gap-y-1 rounded-md border border-white/8 bg-[#0e1219] px-2 py-1.5">

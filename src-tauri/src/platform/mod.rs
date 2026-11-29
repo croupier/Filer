@@ -118,6 +118,9 @@ pub enum Task {
         /// true — приёмник становится точной копией источника, лишнее удаляется.
         delete: bool,
         engine: crate::sync::Engine,
+        /// true — rsync сравнивает содержимое, а не только размер и mtime.
+        #[serde(default)]
+        checksum: bool,
     },
 }
 
@@ -148,11 +151,13 @@ pub fn plan_sync(task: &Task) -> Option<Vec<ExternalCommand>> {
             destination,
             delete,
             engine,
+            checksum,
         } => Some(crate::sync::apply_commands(
             source,
             destination,
             *delete,
             *engine,
+            *checksum,
         )),
         _ => None,
     }
@@ -439,5 +444,13 @@ mod tests {
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].program, "rsync");
         assert!(commands[0].args.contains(&"--delete".to_string()));
+        assert!(!commands[0].args.contains(&"-c".to_string()));
+
+        let checksum: Task = serde_json::from_str(
+            r#"{"kind":"sync","source":"a","destination":"b","delete":false,"engine":"rsync","checksum":true}"#,
+        )
+        .unwrap();
+        let commands = plan(&checksum);
+        assert!(commands[0].args.contains(&"-c".to_string()));
     }
 }

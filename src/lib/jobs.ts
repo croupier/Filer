@@ -40,9 +40,10 @@ export async function syncPlan(
   source: string,
   destination: string,
   deleteFiles: boolean,
+  checksum: boolean,
 ): Promise<SyncPlan> {
   if (!isTauri()) throw new Error('В демо-режиме план синхронизации недоступен');
-  return invoke<SyncPlan>('sync_plan', { source, destination, delete: deleteFiles });
+  return invoke<SyncPlan>('sync_plan', { source, destination, delete: deleteFiles, checksum });
 }
 
 /// Подписка на прогресс задач. Возвращает функцию отписки, как в useEffect.
