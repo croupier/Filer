@@ -185,6 +185,205 @@ mod tests {
         assert_eq!(renamed[0].args[4], "/tmp/b");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn local_policies_run_against_real_macos_tools() {
+        use std::fs::{self, FileTimes, OpenOptions};
+        use std::process::{Command, Output};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let root = crate::test_sandbox("mac-local-policy");
+        let _ = fs::remove_dir_all(&root);
+        let source = root.join("src");
+        let destination = root.join("dst");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+
+        let run = |task: Task| {
+            let commands = plan(&task);
+            assert_eq!(commands.len(), 1, "{task:?}");
+            let command = &commands[0];
+            Command::new(&command.program)
+                .args(&command.args)
+                .output()
+                .unwrap_or_else(|error| panic!("{}: {error}", command.program))
+        };
+        let succeeded = |output: &Output| {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let failed = |output: &Output| assert!(!output.status.success());
+
+        let directory = root.join("new folder");
+        succeeded(&run(Task::Mkdir {
+            path: directory.to_string_lossy().into_owned(),
+        }));
+        assert!(directory.is_dir());
+        failed(&run(Task::Mkdir {
+            path: directory.to_string_lossy().into_owned(),
+        }));
+
+        let touched = source.join("touch me.txt");
+        succeeded(&run(Task::Touch {
+            path: touched.to_string_lossy().into_owned(),
+            update_existing: false,
+        }));
+        fs::write(&touched, b"keep").unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+        OpenOptions::new()
+            .write(true)
+            .open(&touched)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old))
+            .unwrap();
+        let before = fs::metadata(&touched).unwrap().modified().unwrap();
+        failed(&run(Task::Touch {
+            path: touched.to_string_lossy().into_owned(),
+            update_existing: false,
+        }));
+        assert_eq!(fs::read(&touched).unwrap(), b"keep");
+        assert_eq!(fs::metadata(&touched).unwrap().modified().unwrap(), before);
+        succeeded(&run(Task::Touch {
+            path: touched.to_string_lossy().into_owned(),
+            update_existing: true,
+        }));
+        assert_eq!(fs::read(&touched).unwrap(), b"keep");
+        assert!(fs::metadata(&touched).unwrap().modified().unwrap() > before);
+
+        fs::write(source.join("copy skip.txt"), b"source").unwrap();
+        fs::write(destination.join("copy skip.txt"), b"target").unwrap();
+        // BSD cp возвращает 1 при пропуске существующей цели, но не меняет файлы.
+        failed(&run(Task::Copy {
+            sources: vec![source.join("copy skip.txt").to_string_lossy().into_owned()],
+            destination: destination.to_string_lossy().into_owned(),
+            overwrite: false,
+        }));
+        assert_eq!(
+            fs::read(destination.join("copy skip.txt")).unwrap(),
+            b"target"
+        );
+        assert_eq!(fs::read(source.join("copy skip.txt")).unwrap(), b"source");
+
+        fs::write(source.join("same metadata.txt"), b"old").unwrap();
+        fs::write(destination.join("same metadata.txt"), b"new").unwrap();
+        for path in [
+            source.join("same metadata.txt"),
+            destination.join("same metadata.txt"),
+        ] {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(old))
+                .unwrap();
+        }
+        succeeded(&run(Task::Copy {
+            sources: vec![source
+                .join("same metadata.txt")
+                .to_string_lossy()
+                .into_owned()],
+            destination: destination.to_string_lossy().into_owned(),
+            overwrite: true,
+        }));
+        assert_eq!(
+            fs::read(destination.join("same metadata.txt")).unwrap(),
+            b"old"
+        );
+
+        fs::write(source.join("move skip.txt"), b"source").unwrap();
+        fs::write(destination.join("move skip.txt"), b"target").unwrap();
+        failed(&run(Task::Move {
+            sources: vec![source.join("move skip.txt").to_string_lossy().into_owned()],
+            destination: destination.to_string_lossy().into_owned(),
+            overwrite: false,
+        }));
+        assert!(source.join("move skip.txt").exists());
+        assert_eq!(
+            fs::read(destination.join("move skip.txt")).unwrap(),
+            b"target"
+        );
+
+        fs::write(source.join("move overwrite.txt"), b"source-long").unwrap();
+        fs::write(destination.join("move overwrite.txt"), b"old").unwrap();
+        succeeded(&run(Task::Move {
+            sources: vec![source
+                .join("move overwrite.txt")
+                .to_string_lossy()
+                .into_owned()],
+            destination: destination.to_string_lossy().into_owned(),
+            overwrite: true,
+        }));
+        assert!(!source.join("move overwrite.txt").exists());
+        assert_eq!(
+            fs::read(destination.join("move overwrite.txt")).unwrap(),
+            b"source-long"
+        );
+
+        let rename_source = source.join("rename me.txt");
+        let rename_target = source.join("renamed.txt");
+        fs::write(&rename_source, b"source").unwrap();
+        fs::write(&rename_target, b"target").unwrap();
+        failed(&run(Task::Rename {
+            from: rename_source.to_string_lossy().into_owned(),
+            to: rename_target.to_string_lossy().into_owned(),
+            overwrite: false,
+        }));
+        assert!(rename_source.exists());
+        assert_eq!(fs::read(&rename_target).unwrap(), b"target");
+        succeeded(&run(Task::Rename {
+            from: rename_source.to_string_lossy().into_owned(),
+            to: rename_target.to_string_lossy().into_owned(),
+            overwrite: true,
+        }));
+        assert!(!rename_source.exists());
+        assert_eq!(fs::read(&rename_target).unwrap(), b"source");
+
+        let batch_source = root.join("batch");
+        let batch_destination = root.join("batch-out");
+        fs::create_dir_all(&batch_source).unwrap();
+        fs::create_dir_all(&batch_destination).unwrap();
+        let sources = (0..70)
+            .map(|index| {
+                batch_source
+                    .join(format!("f{index}.txt"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        for (index, path) in sources.iter().enumerate() {
+            fs::write(path, format!("{index}")).unwrap();
+        }
+        let commands = plan(&Task::Copy {
+            sources,
+            destination: batch_destination.to_string_lossy().into_owned(),
+            overwrite: false,
+        });
+        assert_eq!(commands.len(), 2);
+        for command in commands {
+            let output = Command::new(&command.program)
+                .args(&command.args)
+                .output()
+                .unwrap_or_else(|error| panic!("{}: {error}", command.program));
+            succeeded(&output);
+        }
+        for index in 0..70 {
+            assert_eq!(
+                fs::read(batch_destination.join(format!("f{index}.txt"))).unwrap(),
+                format!("{index}").as_bytes()
+            );
+        }
+
+        succeeded(&run(Task::Delete {
+            paths: vec![batch_source.join("f0.txt").to_string_lossy().into_owned()],
+            permanent: true,
+        }));
+        assert!(!batch_source.join("f0.txt").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Живая проверка на тестовой машине macOS: команды, которые собирает этот
     /// планировщик, действительно исполняются на Darwin. Обычный прогон не должен
     /// зависеть от сети, поэтому адрес задаётся явно:

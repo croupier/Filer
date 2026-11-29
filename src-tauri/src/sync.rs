@@ -1405,7 +1405,14 @@ mod tests {
         let root = crate::test_sandbox("sync-non-utf8");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        fs::write(root.join(OsString::from_vec(b"bad-\xff".to_vec())), b"x").unwrap();
+        let name = OsString::from_vec(b"bad-\xff".to_vec());
+        let path = root.join(&name);
+        // macOS/APFS может отказать в создании такого имени ещё до обхода дерева.
+        if fs::write(&path, b"x").is_err() {
+            assert!(!path.exists(), "ОС создала файл, но вернула ошибку");
+            fs::remove_dir_all(&root).unwrap();
+            return;
+        }
         let mut warnings = Vec::new();
         let items = walk(&root, &mut warnings);
         assert!(items.is_empty());
@@ -1690,9 +1697,9 @@ mod tests {
 
     /// Живая проверка на песочнице проекта: то, что показал план, и есть результат
     /// применения. Тест создаёт и удаляет файлы, поэтому запускается явно:
-    /// `cargo test -- --ignored`.
+    /// `cargo test --lib plan_and_apply_agree_in_the_sandbox -- --ignored`.
     #[test]
-    #[ignore = "реальные файловые операции в .sandbox на D:"]
+    #[ignore = "реальные файловые операции в песочнице проекта"]
     fn plan_and_apply_agree_in_the_sandbox() {
         for engine in [Engine::Rsync, Engine::Robocopy, Engine::TarPipe] {
             if engine == Engine::Robocopy && !cfg!(windows) {

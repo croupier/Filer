@@ -616,6 +616,21 @@ mod tests {
         collect_bytes(text.as_bytes())
     }
 
+    fn echo_command(text: &str) -> ExternalCommand {
+        #[cfg(windows)]
+        {
+            ExternalCommand::new("эхо", "cmd.exe", &["/c", "echo", text])
+        }
+        #[cfg(not(windows))]
+        {
+            ExternalCommand::new(
+                "эхо",
+                "sh",
+                &["-c", "printf '%s\\n' \"$1\"", "filer-echo", text],
+            )
+        }
+    }
+
     #[test]
     fn dependent_cleanup_is_skipped_after_failed_copy() {
         let cleanup = ExternalCommand::new("Удалить источник", "rm", &["-rf", "a"]).after_success();
@@ -703,11 +718,10 @@ mod tests {
 
     /// Живой процесс проверяет порядок потоков: `wait()` в отдельном потоке не
     /// должен удерживать читателей, иначе задача висела бы после каждой команды.
-    #[cfg(windows)]
     #[test]
     fn finished_process_returns_without_waiting_for_a_hang() {
         let slot = Arc::new(Mutex::new(Slot::default()));
-        let command = ExternalCommand::new("эхо", "cmd.exe", &["/c", "echo", "FILER-ECHO"]);
+        let command = echo_command("FILER-ECHO");
         let start = Instant::now();
         let result = run_one(&command, &slot).expect("процесс должен завершиться успешно");
         assert!(result.lines.iter().any(|line| line.contains("FILER-ECHO")));
@@ -715,11 +729,13 @@ mod tests {
         assert!(slot.lock().unwrap().pid.is_none());
     }
 
-    #[cfg(windows)]
     #[test]
     fn cancelled_task_does_not_start_another_command() {
-        let slot = Arc::new(Mutex::new(Slot { cancelled: true, pid: None }));
-        let command = ExternalCommand::new("эхо", "cmd.exe", &["/c", "echo", "MUST-NOT-RUN"]);
+        let slot = Arc::new(Mutex::new(Slot {
+            cancelled: true,
+            pid: None,
+        }));
+        let command = echo_command("MUST-NOT-RUN");
 
         let error = run_one(&command, &slot).expect_err("отменённая задача не должна запускаться");
 

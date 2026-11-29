@@ -464,6 +464,7 @@ mod tests {
             .contains("Start-Process -LiteralPath 'C:\\a\\b.txt'"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn rename_policy_uses_no_clobber_or_forced_move() {
         let safe = rename(r"C:\a\b.txt", r"C:\a\c.txt", false);

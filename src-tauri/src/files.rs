@@ -541,17 +541,37 @@ mod tests {
         assert!(super::known_directory("unknown".into()).is_err());
     }
 
+    #[test]
+    fn dot_names_are_reported_as_hidden() {
+        let root = crate::test_sandbox("dot-files");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("visible.txt"), b"x").unwrap();
+        fs::write(root.join(".dotfile"), b"x").unwrap();
+
+        let entries = read_directory(&root.to_string_lossy()).unwrap();
+        let dot = entries
+            .iter()
+            .find(|entry| entry.name == ".dotfile")
+            .unwrap();
+        let visible = entries
+            .iter()
+            .find(|entry| entry.name == "visible.txt")
+            .unwrap();
+        assert!(dot.hidden);
+        assert!(!visible.hidden);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
-    fn windows_hidden_attribute_and_dot_names_are_reported() {
+    fn windows_hidden_attribute_is_reported() {
         use std::process::Command;
 
         let root = crate::test_sandbox("hidden-files");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("visible.txt"), b"x").unwrap();
         fs::write(root.join("hidden.txt"), b"x").unwrap();
-        fs::write(root.join(".dotfile"), b"x").unwrap();
         let status = Command::new("attrib.exe")
             .arg("+h")
             .arg(root.join("hidden.txt"))
@@ -564,17 +584,7 @@ mod tests {
             .iter()
             .find(|entry| entry.name == "hidden.txt")
             .unwrap();
-        let dot = entries
-            .iter()
-            .find(|entry| entry.name == ".dotfile")
-            .unwrap();
-        let visible = entries
-            .iter()
-            .find(|entry| entry.name == "visible.txt")
-            .unwrap();
         assert!(hidden.hidden);
-        assert!(dot.hidden);
-        assert!(!visible.hidden);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -588,7 +598,13 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let name = OsString::from_vec(b"bad-\xff".to_vec());
-        fs::write(root.join(name), b"x").unwrap();
+        let path = root.join(&name);
+        // macOS/APFS может отказать в создании такого имени ещё до чтения каталога.
+        if fs::write(&path, b"x").is_err() {
+            assert!(!path.exists(), "ОС создала файл, но вернула ошибку");
+            fs::remove_dir_all(&root).unwrap();
+            return;
+        }
         let error = super::read_directory(&root.to_string_lossy()).unwrap_err();
         assert!(error.contains("UTF-8"));
         fs::remove_dir_all(&root).unwrap();

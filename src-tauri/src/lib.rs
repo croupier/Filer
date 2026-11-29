@@ -4,8 +4,7 @@ mod platform;
 mod remote;
 mod sync;
 
-/// Каталог для тестовых данных. Системный Temp лежит на C:, а тесты не должны
-/// писать на системный диск: песочница проекта на D: и в git не попадает.
+/// Тесты пишут только в песочницу проекта, а не в системный временный каталог.
 #[cfg(test)]
 pub(crate) fn test_sandbox(tag: &str) -> std::path::PathBuf {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
