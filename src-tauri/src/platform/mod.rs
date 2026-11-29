@@ -115,6 +115,9 @@ pub enum Task {
 /// План задачи для текущей ОС. Команд всегда несколько: по одной на объект,
 /// чтобы прогресс и отмена были на уровне файла, а не всего выделения.
 pub fn plan(task: &Task) -> Vec<ExternalCommand> {
+    if let Some(commands) = crate::sync::remote_copy_commands(task) {
+        return commands;
+    }
     match std::env::consts::OS {
         "windows" => win::plan(task),
         "macos" => mac::plan(task),

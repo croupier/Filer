@@ -228,8 +228,8 @@ export default function App() {
         addLog(`${label}: во второй панели не открыт каталог`, 'warning');
         return;
       }
-      if (isRemotePath(targetPath) || selectedEntries.some((entry) => isRemotePath(entry.path))) {
-        addLog(`${label}: передача удалённых файлов пока не подключена`, 'warning');
+      if (move && (isRemotePath(targetPath) || selectedEntries.some((entry) => isRemotePath(entry.path)))) {
+        addLog('Переместить: перемещение удалённых файлов пока не подключено', 'warning');
         return;
       }
 

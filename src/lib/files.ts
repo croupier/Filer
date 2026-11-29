@@ -55,6 +55,9 @@ export async function prepareTransfer(
   moveFiles: boolean,
 ): Promise<TransferPreflight> {
   if (isTauri()) {
+    if (isRemotePath(destination) || sources.some(isRemotePath)) {
+      return invoke<TransferPreflight>('prepare_remote_transfer', { sources, destination, moveFiles });
+    }
     return invoke<TransferPreflight>('prepare_transfer', { sources, destination, moveFiles });
   }
   return { conflicts: [], blocked: [] };

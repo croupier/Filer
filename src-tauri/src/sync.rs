@@ -5,7 +5,7 @@
 //! dry-run'ом rsync либо обходом двух деревьев в Rust. Выбор движка определяется
 //! по факту наличия инструментов, а не по настройке.
 
-use crate::platform::ExternalCommand;
+use crate::platform::{ExternalCommand, Task};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -546,6 +546,38 @@ pub async fn sync_plan(source: String, destination: String, delete: bool) -> Res
         .map_err(|error| format!("План прерван: {error}"))?
 }
 
+/// Команды копирования с хотя бы одним удалённым концом. Локальные copy/move
+/// остаются у платформенного слоя; здесь только нативный OpenSSH scp.
+pub fn remote_copy_commands(task: &Task) -> Option<Vec<ExternalCommand>> {
+    let Task::Copy { sources, destination, .. } = task else {
+        return None;
+    };
+    let to = Endpoint::parse(destination);
+    if !sources.iter().any(|source| Endpoint::parse(source).is_remote()) && !to.is_remote() {
+        return None;
+    }
+    Some(
+        sources
+            .iter()
+            .map(|source| {
+                let from = Endpoint::parse(source);
+                ExternalCommand::new(
+                    "Скопировать",
+                    "scp",
+                    &["-s", "-r", "-p", &scp_endpoint(&from), &scp_endpoint(&to)],
+                )
+            })
+            .collect(),
+    )
+}
+
+fn scp_endpoint(endpoint: &Endpoint) -> String {
+    match endpoint {
+        Endpoint::Local(path) => path.to_string_lossy().into_owned(),
+        Endpoint::Remote { host, path } => format!("{host}:{path}"),
+    }
+}
+
 /// Команды применения. План уже показан пользователю, поэтому здесь только
 /// нативные утилиты и никаких скрытых флагов.
 pub fn apply_commands(
@@ -770,6 +802,39 @@ mod tests {
             choose_engine(&local, &other, &caps(false, false, false)),
             without_rsync
         );
+    }
+
+    #[test]
+    fn remote_copy_uses_sftp_mode_and_preserves_spaces() {
+        let task = crate::platform::Task::Copy {
+            sources: vec!["/tmp/a b.txt".into()],
+            destination: "macmini:/tmp/out dir".into(),
+            overwrite: false,
+        };
+        let commands = remote_copy_commands(&task).unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].program, "scp");
+        assert_eq!(commands[0].args[0], "-s");
+        assert_eq!(commands[0].args[1], "-r");
+        assert_eq!(commands[0].args[2], "-p");
+        assert_eq!(commands[0].args[3], "/tmp/a b.txt");
+        assert_eq!(commands[0].args[4], "macmini:/tmp/out dir");
+
+        let download = crate::platform::Task::Copy {
+            sources: vec!["macmini:/tmp/a b.txt".into()],
+            destination: "/tmp/out".into(),
+            overwrite: false,
+        };
+        let download_commands = remote_copy_commands(&download).unwrap();
+        assert_eq!(download_commands[0].args[3], "macmini:/tmp/a b.txt");
+        assert_eq!(download_commands[0].args[4], "/tmp/out");
+
+        let local = crate::platform::Task::Copy {
+            sources: vec!["/tmp/a.txt".into()],
+            destination: "/tmp/out".into(),
+            overwrite: false,
+        };
+        assert!(remote_copy_commands(&local).is_none());
     }
 
     #[test]
