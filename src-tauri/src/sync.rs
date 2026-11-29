@@ -663,7 +663,14 @@ pub fn remote_move_commands(task: &Task) -> Option<Vec<ExternalCommand>> {
     for source in sources {
         let from = Endpoint::parse(source);
         let mut transfer = scp_transfer_commands(&from, &to, *overwrite);
-        let temporary_cleanup = transfer.pop();
+        let has_temporary_cleanup = transfer
+            .last()
+            .is_some_and(|command| command.label == "Убрать временный файл");
+        let temporary_cleanup = if has_temporary_cleanup {
+            transfer.pop()
+        } else {
+            None
+        };
         commands.extend(transfer);
         let mut cleanup = match &from {
             Endpoint::Local(path) => crate::platform::plan(&Task::Delete {
@@ -1241,6 +1248,17 @@ mod tests {
         assert!(commands[2].args.last().unwrap().contains("rm -rf -- '/tmp/a.txt'"));
         assert!(commands[2].requires_success);
         assert!(!commands[3].requires_success);
+
+        let overwrite = crate::platform::Task::Move {
+            sources: vec!["/tmp/a.txt".into()],
+            destination: "macmini:/tmp/out".into(),
+            overwrite: true,
+        };
+        let commands = remote_move_commands(&overwrite).unwrap();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].program, "scp");
+        assert_eq!(commands[1].label, "Удалить источник после переноса");
+        assert!(commands[1].requires_success);
     }
 
     #[test]
