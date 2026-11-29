@@ -48,7 +48,16 @@ pub struct JobEvent {
     pub step: usize,
     pub total: usize,
     pub errors: Vec<String>,
+    pub warnings: Vec<String>,
     pub output: Vec<String>,
+    pub succeeded: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug)]
+struct CommandOutput {
+    lines: Vec<String>,
+    warnings: Vec<String>,
 }
 
 #[derive(Default)]
@@ -119,6 +128,9 @@ pub async fn run_task(app: AppHandle, task: Task) -> Result<String, String> {
         commands.len(),
         Vec::new(),
         Vec::new(),
+        Vec::new(),
+        0,
+        0,
     );
 
     let runner = app.clone();
@@ -155,7 +167,10 @@ pub fn cancel_job(app: AppHandle, id: String) -> Result<(), String> {
 fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &SharedSlot) {
     let total = commands.len();
     let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut output: Vec<String> = Vec::new();
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
 
     for (index, command) in commands.iter().enumerate() {
         if is_cancelled(slot) {
@@ -167,24 +182,40 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 index,
                 total,
                 errors,
+                warnings,
                 output,
+                succeeded,
+                failed,
             );
             return;
         }
         match run_one(command, slot) {
-            Ok(lines) => {
-                errors.extend(
-                    lines
-                        .iter()
-                        .filter(|line| is_error_line(line))
-                        .map(|line| format!("{}: {line}", command.label)),
-                );
-                output.extend(lines);
-                cap_lines(&mut output);
+            Ok(result) => {
+                let command_errors: Vec<String> = result
+                    .lines
+                    .iter()
+                    .filter(|line| is_error_line(line))
+                    .map(|line| format!("{}: {line}", command.label))
+                    .collect();
+                if command_errors.is_empty() {
+                    succeeded += 1;
+                } else {
+                    failed += 1;
+                }
+                warnings.extend(result.warnings);
+                errors.extend(command_errors);
+                output.extend(result.lines);
             }
-            Err(reason) => errors.push(format!("{}: {reason}", command.label)),
+            Err(reason) => {
+                if !is_cancelled(slot) {
+                    failed += 1;
+                    errors.push(format!("{}: {reason}", command.label));
+                }
+            }
         }
         cap_lines(&mut errors);
+        cap_lines(&mut warnings);
+        cap_lines(&mut output);
         emit(
             app,
             id,
@@ -193,7 +224,10 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
             index + 1,
             total,
             errors.clone(),
+            warnings.clone(),
             output.clone(),
+            succeeded,
+            failed,
         );
     }
 
@@ -208,10 +242,12 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
         .last()
         .map(|command| command.label.clone())
         .unwrap_or_default();
-    emit(app, id, status, &label, total, total, errors, output);
+    emit(
+        app, id, status, &label, total, total, errors, warnings, output, succeeded, failed,
+    );
 }
 
-fn run_one(command: &ExternalCommand, slot: &SharedSlot) -> Result<Vec<String>, String> {
+fn run_one(command: &ExternalCommand, slot: &SharedSlot) -> Result<CommandOutput, String> {
     let mut child = Command::new(&command.program)
         .args(&command.args)
         .stdin(Stdio::null())
@@ -281,7 +317,12 @@ fn run_one(command: &ExternalCommand, slot: &SharedSlot) -> Result<Vec<String>, 
 
     let status = status.map_err(|error| error.to_string())?;
     if command.succeeded(status.code()) {
-        Ok(lines)
+        let warnings = if command.report_skipped {
+            skipped_transfer_warning(&command.label, &lines)
+        } else {
+            Vec::new()
+        };
+        Ok(CommandOutput { lines, warnings })
     } else {
         let detail = lines
             .iter()
@@ -409,6 +450,45 @@ fn terminate(pid: u32) {
     let _ = killer.wait();
 }
 
+/// Сводка Robocopy состоит из трёх строк по шесть чисел: каталоги, файлы,
+/// байты. Названия строк локализованы, поэтому разбираем только структуру.
+fn skipped_transfer_warning(label: &str, lines: &[String]) -> Vec<String> {
+    let rows: Vec<Vec<usize>> = lines
+        .iter()
+        .rev()
+        .filter_map(|line| {
+            let (_, values) = line.split_once(':')?;
+            let numbers: Vec<usize> = values
+                .split_whitespace()
+                .filter_map(|value| value.parse().ok())
+                .collect();
+            (numbers.len() == 6).then_some(numbers)
+        })
+        .take(3)
+        .collect();
+    if rows.len() < 3 {
+        return Vec::new();
+    }
+    let directories = &rows[2];
+    let files = &rows[1];
+    let skipped = if files.first().is_some_and(|total| *total > 0) {
+        files.get(2).copied().unwrap_or(0)
+    } else {
+        directories.get(2).copied().unwrap_or(0)
+    };
+    if skipped == 0 {
+        return Vec::new();
+    }
+    let kind = if files.first().is_some_and(|total| *total > 0) {
+        "файлов"
+    } else {
+        "каталогов"
+    };
+    vec![format!(
+        "{label}: Robocopy пропустил {kind}: {skipped}; они не были изменены"
+    )]
+}
+
 fn emit(
     app: &AppHandle,
     id: &str,
@@ -417,7 +497,10 @@ fn emit(
     step: usize,
     total: usize,
     errors: Vec<String>,
+    warnings: Vec<String>,
     output: Vec<String>,
+    succeeded: usize,
+    failed: usize,
 ) {
     let _ = app.emit(
         JOB_EVENT,
@@ -428,7 +511,10 @@ fn emit(
             step,
             total,
             errors,
+            warnings,
             output,
+            succeeded,
+            failed,
         },
     );
 }
@@ -498,9 +584,61 @@ mod tests {
         let slot = Arc::new(Mutex::new(Slot::default()));
         let command = ExternalCommand::new("эхо", "cmd.exe", &["/c", "echo", "FILER-ECHO"]);
         let start = Instant::now();
-        let lines = run_one(&command, &slot).expect("процесс должен завершиться успешно");
-        assert!(lines.iter().any(|line| line.contains("FILER-ECHO")));
+        let result = run_one(&command, &slot).expect("процесс должен завершиться успешно");
+        assert!(result.lines.iter().any(|line| line.contains("FILER-ECHO")));
         assert!(start.elapsed() < EXIT_PIPE_GRACE);
         assert!(slot.lock().unwrap().pid.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelled_task_does_not_start_another_command() {
+        let slot = Arc::new(Mutex::new(Slot { cancelled: true, pid: None }));
+        let command = ExternalCommand::new("эхо", "cmd.exe", &["/c", "echo", "MUST-NOT-RUN"]);
+
+        let error = run_one(&command, &slot).expect_err("отменённая задача не должна запускаться");
+
+        assert!(error.contains("отменена"));
+        assert!(slot.lock().unwrap().pid.is_none());
+    }
+
+    #[test]
+    fn robocopy_summary_reports_skipped_files_without_language_dependency() {
+        let lines = [
+            "Каталоги : 1 1 0 0 0 0",
+            "Файлы : 1 0 1 0 0 0",
+            "Байты : 3 0 3 0 0 0",
+        ]
+        .map(str::to_string);
+
+        let warnings = skipped_transfer_warning("Скопировать", &lines);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("пропустил файлов: 1"));
+    }
+
+    #[test]
+    fn robocopy_summary_reports_skipped_directories_when_no_files_were_listed() {
+        let lines = [
+            "Каталоги : 2 0 2 0 0 0",
+            "Файлы : 0 0 0 0 0 0",
+            "Байты : 0 0 0 0 0 0",
+        ]
+        .map(str::to_string);
+
+        let warnings = skipped_transfer_warning("Переместить", &lines);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("пропустил каталогов: 2"));
+    }
+
+    #[test]
+    fn robocopy_summary_without_skips_has_no_warning() {
+        let lines = [
+            "Dirs : 1 1 0 0 0 0",
+            "Files : 1 1 0 0 0 0",
+            "Bytes : 3 3 0 0 0 0",
+        ]
+        .map(str::to_string);
+
+        assert!(skipped_transfer_warning("Скопировать", &lines).is_empty());
     }
 }

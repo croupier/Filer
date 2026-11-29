@@ -7,16 +7,28 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
         Task::Copy {
             sources,
             destination,
+            overwrite,
         } => sources
             .iter()
-            .map(|src| ExternalCommand::new("Скопировать", "cp", &["-a", "--", src, destination]))
+            .map(|src| {
+                let mut args = vec!["-a"];
+                if !*overwrite {
+                    args.push("-n");
+                }
+                args.extend(["--", src, destination]);
+                ExternalCommand::new("Скопировать", "cp", &args)
+            })
             .collect(),
         Task::Move {
             sources,
             destination,
+            overwrite,
         } => sources
             .iter()
-            .map(|src| ExternalCommand::new("Переместить", "mv", &["-f", "--", src, destination]))
+            .map(|src| {
+                let policy = if *overwrite { "-f" } else { "-n" };
+                ExternalCommand::new("Переместить", "mv", &[policy, "--", src, destination])
+            })
             .collect(),
         Task::Rename { from, to } => {
             vec![ExternalCommand::new(
@@ -91,9 +103,19 @@ mod tests {
         let commands = plan(&Task::Copy {
             sources: vec!["/tmp/a".into()],
             destination: "/srv/b/".into(),
+            overwrite: false,
         });
-        assert_eq!(commands[0].args, vec!["-a", "--", "/tmp/a", "/srv/b/"]);
+        assert_eq!(
+            commands[0].args,
+            vec!["-a", "-n", "--", "/tmp/a", "/srv/b/"]
+        );
         assert_eq!(commands[0].program, "cp");
+        let overwrite = plan(&Task::Copy {
+            sources: vec!["/tmp/a".into()],
+            destination: "/srv/b/".into(),
+            overwrite: true,
+        });
+        assert_eq!(overwrite[0].args, vec!["-a", "--", "/tmp/a", "/srv/b/"]);
     }
 
     #[test]
@@ -117,6 +139,22 @@ mod tests {
             algorithm: "sha256".into(),
         });
         assert_eq!(commands[0].program, "sha256sum");
+    }
+
+    #[test]
+    fn move_respects_overwrite_policy() {
+        let commands = plan(&Task::Move {
+            sources: vec!["/tmp/a".into()],
+            destination: "/srv/b/".into(),
+            overwrite: false,
+        });
+        assert_eq!(commands[0].args, vec!["-n", "--", "/tmp/a", "/srv/b/"]);
+        let overwrite = plan(&Task::Move {
+            sources: vec!["/tmp/a".into()],
+            destination: "/srv/b/".into(),
+            overwrite: true,
+        });
+        assert_eq!(overwrite[0].args, vec!["-f", "--", "/tmp/a", "/srv/b/"]);
     }
 
     #[test]

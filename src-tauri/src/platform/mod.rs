@@ -19,6 +19,9 @@ pub struct ExternalCommand {
     pub args: Vec<String>,
     /// Robocopy, certutil и `explorer` сообщают об успехе ненулевым кодом.
     pub success: Vec<i32>,
+    /// Для copy/move сводка Robocopy нужна, чтобы пропуск файла не выглядел
+    /// успешной перезаписью. У остальных команд столько строк не требуется.
+    pub report_skipped: bool,
 }
 
 impl ExternalCommand {
@@ -28,12 +31,19 @@ impl ExternalCommand {
             program: program.to_string(),
             args: args.iter().map(|value| value.to_string()).collect(),
             success: vec![0],
+            report_skipped: false,
         }
     }
 
     #[must_use]
     pub fn with_success(mut self, codes: &[i32]) -> Self {
         self.success = codes.to_vec();
+        self
+    }
+
+    #[must_use]
+    pub fn report_skipped(mut self) -> Self {
+        self.report_skipped = true;
         self
     }
 
@@ -49,10 +59,15 @@ pub enum Task {
     Copy {
         sources: Vec<String>,
         destination: String,
+        /// false — не перезаписывать объект, если он появился после пред-проверки.
+        #[serde(default)]
+        overwrite: bool,
     },
     Move {
         sources: Vec<String>,
         destination: String,
+        #[serde(default)]
+        overwrite: bool,
     },
     Rename {
         from: String,
@@ -229,7 +244,10 @@ mod tests {
             "rsync error: some files/attrs were not transferred"
         ));
         assert!(unix_error_line(&tools, "Permission denied (publickey)."));
-        assert!(unix_error_line(&tools, "bash: line 1: rsync: command not found"));
+        assert!(unix_error_line(
+            &tools,
+            "bash: line 1: rsync: command not found"
+        ));
         assert!(!unix_error_line(&tools, "<f+++++++++ notes.txt"));
     }
 
@@ -256,7 +274,21 @@ mod tests {
             task,
             Task::Copy {
                 sources: vec!["a".into()],
-                destination: "b".into()
+                destination: "b".into(),
+                overwrite: false,
+            }
+        );
+
+        let overwrite: Task = serde_json::from_str(
+            r#"{"kind":"copy","sources":["a"],"destination":"b","overwrite":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            overwrite,
+            Task::Copy {
+                sources: vec!["a".into()],
+                destination: "b".into(),
+                overwrite: true,
             }
         );
 

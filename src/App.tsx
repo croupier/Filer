@@ -20,7 +20,7 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { joinPath, statConflicts } from './lib/files';
+import { joinPath, prepareTransfer } from './lib/files';
 import { cancelJob, runTask, subscribeToJobs, syncPlan, type JobEvent } from './lib/jobs';
 import { formatBytes, formatCount, formatDateTime } from './lib/format';
 import type { FileEntry, LogEntry, LogLevel, PanelSelection, PanelSide, Task } from './types';
@@ -64,6 +64,7 @@ export default function App() {
   const logId = useRef(1);
   const logEndRef = useRef<HTMLDivElement>(null);
   const [job, setJob] = useState<JobEvent | null>(null);
+  const jobRef = useRef<JobEvent | null>(null);
   const [dialog, setDialog] = useState<DialogRequest | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [selectionCommand, setSelectionCommand] = useState<{
@@ -120,6 +121,11 @@ export default function App() {
 
   const startTask = useCallback(
     async (task: Task, description: string) => {
+      const current = jobRef.current;
+      if (current && busy(current)) {
+        addLog(`${description}: предыдущая задача ещё выполняется`, 'warning');
+        return;
+      }
       try {
         await runTask(task);
         addLog(`${description} · запущено`);
@@ -133,18 +139,26 @@ export default function App() {
   useEffect(
     () =>
       subscribeToJobs((event) => {
+        jobRef.current = event;
         setJob(event);
         if (event.status === 'done') {
+          event.warnings.slice(0, 3).forEach((warning) => addLog(warning, 'warning'));
           // total — число внешних команд, а не файлов: rsync идёт одной командой
           // на тысячу объектов, и «объектов 1» вводило бы в заблуждение.
           addLog(`${event.label}: готово, шагов ${event.total}`, 'success');
           refreshPanels();
         } else if (event.status === 'failed') {
           event.errors.slice(0, 3).forEach((error) => addLog(error, 'error'));
-          addLog(`${event.label}: ошибки — ${event.errors.length}`, 'error');
+          addLog(
+            `${event.label}: ошибки — ${event.errors.length}; завершено шагов: ${event.succeeded} из ${event.total}`,
+            'error',
+          );
           refreshPanels();
         } else if (event.status === 'cancelled') {
-          addLog(`${event.label}: отменено на шаге ${event.step} из ${event.total}`, 'warning');
+          addLog(
+            `${event.label}: отменено; завершено шагов: ${event.succeeded} из ${event.total}. Изменения завершённых шагов сохранены.`,
+            'warning',
+          );
           refreshPanels();
         }
       }),
@@ -152,10 +166,10 @@ export default function App() {
   );
 
   const runTransfer = useCallback(
-    (entries: FileEntry[], destination: string, move: boolean) => {
+    (entries: FileEntry[], destination: string, move: boolean, overwrite: boolean) => {
       const sources = entries.map((entry) => entry.path);
       void startTask(
-        { kind: move ? 'move' : 'copy', sources, destination },
+        { kind: move ? 'move' : 'copy', sources, destination, overwrite },
         `${move ? 'Переместить' : 'Скопировать'}: ${shortList(entries)} → ${destination}`,
       );
     },
@@ -174,28 +188,53 @@ export default function App() {
         return;
       }
 
-      const conflicts = await statConflicts(selectedEntries.map((entry) => entry.path), targetPath);
+      let preflight: Awaited<ReturnType<typeof prepareTransfer>>;
+      try {
+        preflight = await prepareTransfer(
+          selectedEntries.map((entry) => entry.path),
+          targetPath,
+          move,
+        );
+      } catch (error) {
+        addLog(`${label}: ${error instanceof Error ? error.message : String(error)}`, 'error');
+        return;
+      }
+
+      const blocked = new Set(preflight.blocked.map((entry) => entry.source));
+      preflight.blocked.forEach((entry) => {
+        const name = selectedEntries.find((candidate) => candidate.path === entry.source)?.name ?? entry.source;
+        addLog(`${label}: ${name} пропущен — ${entry.reason}`, 'warning');
+      });
+      const eligible = selectedEntries.filter((entry) => !blocked.has(entry.path));
+      if (eligible.length === 0) return;
+
+      const conflicts = preflight.conflicts;
       if (conflicts.length === 0) {
-        runTransfer(selectedEntries, targetPath, move);
+        runTransfer(eligible, targetPath, move, false);
         return;
       }
 
       const taken = new Set(conflicts.map((conflict) => conflict.source));
-      const rest = selectedEntries.filter((entry) => !taken.has(entry.path));
+      const rest = eligible.filter((entry) => !taken.has(entry.path));
       const names = conflicts.slice(0, 3).map((conflict) => conflict.name).join(', ');
+      const mergesDirectories = !move && conflicts.some((conflict) => conflict.sourceIsDir);
       setDialog({
         kind: 'choice',
         title: 'Имена уже заняты',
         message: `${formatCount(conflicts.length)} уже есть в ${targetPath}: ${names}${
           conflicts.length > 3 ? ' и ещё' : ''
-        }. Перезаписать их или пропустить?`,
+        }. Перезаписать их или пропустить?${mergesDirectories ? ' Каталоги будут объединены.' : ''}`,
         actions: [
-          { label: 'Перезаписать', danger: true, onSubmit: () => runTransfer(selectedEntries, targetPath, move) },
+          {
+            label: 'Перезаписать',
+            danger: true,
+            onSubmit: () => runTransfer(eligible, targetPath, move, true),
+          },
           {
             label: 'Пропустить',
             onSubmit: () =>
               rest.length > 0
-                ? runTransfer(rest, targetPath, move)
+                ? runTransfer(rest, targetPath, move, false)
                 : addLog(`${label}: все выбранные объекты уже в приёмнике`, 'warning'),
           },
         ],

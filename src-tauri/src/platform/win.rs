@@ -10,16 +10,18 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
         Task::Copy {
             sources,
             destination,
+            overwrite,
         } => sources
             .iter()
-            .map(|src| robocopy(src, destination, false))
+            .map(|src| robocopy(src, destination, false, *overwrite))
             .collect(),
         Task::Move {
             sources,
             destination,
+            overwrite,
         } => sources
             .iter()
-            .map(|src| robocopy(src, destination, true))
+            .map(|src| robocopy(src, destination, true, *overwrite))
             .collect(),
         Task::Rename { from, to } => vec![powershell(
             "Переименовать",
@@ -64,7 +66,7 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
 /// robocopy не умеет «copy в каталог» для одного файла: он работает парой
 /// «исходный каталог → целевой каталог» и списком имён, поэтому файл
 /// раскладывается на каталог и имя.
-fn robocopy(source: &str, destination: &str, move_files: bool) -> ExternalCommand {
+fn robocopy(source: &str, destination: &str, move_files: bool, overwrite: bool) -> ExternalCommand {
     let directory = super::is_directory(source);
     let mut args: Vec<&str> = Vec::new();
     let from = parent(source);
@@ -76,7 +78,13 @@ fn robocopy(source: &str, destination: &str, move_files: bool) -> ExternalComman
     } else {
         args.push(name.as_str());
     }
-    args.extend(["/R:1", "/W:1", "/XJ", "/NDL", "/NFL", "/NP", "/NJH", "/NJS"]);
+    args.extend(["/R:1", "/W:1", "/XJ", "/NDL", "/NFL", "/NP", "/NJH"]);
+    if !overwrite {
+        // Защита от гонки: файл мог появиться в приёмнике после пред-проверки.
+        // /XX нужен для одинаковых файлов, остальные флаги покрывают все
+        // различия времени и размера. /MOV не удаляет пропущенный источник.
+        args.extend(["/XC", "/XN", "/XO", "/XX"]);
+    }
     args.push(if directory && move_files {
         "/MOVE"
     } else if move_files {
@@ -89,7 +97,9 @@ fn robocopy(source: &str, destination: &str, move_files: bool) -> ExternalComman
     } else {
         "Скопировать"
     };
-    ExternalCommand::new(label, "Robocopy.exe", &args).with_success(ROBOCOPY_SUCCESS)
+    ExternalCommand::new(label, "Robocopy.exe", &args)
+        .with_success(ROBOCOPY_SUCCESS)
+        .report_skipped()
 }
 
 /// Touch: создать, только если файла нет; иначе обновить время. `New-Item
@@ -169,10 +179,14 @@ mod tests {
         let commands = plan(&Task::Copy {
             sources: vec!["C:\\a\\b.txt".into()],
             destination: "D:\\out".into(),
+            overwrite: false,
         });
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].program, "Robocopy.exe");
         assert!(commands[0].args.contains(&"/COPY:DAT".to_string()));
+        assert!(commands[0].args.contains(&"/XC".to_string()));
+        assert!(!commands[0].args.contains(&"/NJS".to_string()));
+        assert!(commands[0].report_skipped);
         assert!(commands[0].succeeded(Some(1)));
         assert!(!commands[0].succeeded(Some(8)));
     }
@@ -185,6 +199,7 @@ mod tests {
         let commands = plan(&Task::Copy {
             sources: vec!["C:\\a\\b.txt".into()],
             destination: "D:\\out".into(),
+            overwrite: false,
         });
         assert_eq!(commands[0].args[0], "C:\\a");
         assert_eq!(commands[0].args[1], "D:\\out");
@@ -195,10 +210,114 @@ mod tests {
     fn moves_a_directory_with_move_flag() {
         let dir = crate::test_sandbox("win-plan");
         std::fs::create_dir_all(&dir).unwrap();
-        let command = robocopy(&dir.to_string_lossy(), "D:\\out", true);
+        let command = robocopy(&dir.to_string_lossy(), "D:\\out", true, false);
         assert!(command.args.contains(&"/E".to_string()));
         assert!(command.args.contains(&"/MOVE".to_string()));
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_move_policies_run_against_real_robocopy() {
+        use std::fs::{File, FileTimes, OpenOptions};
+        use std::process::Command;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let root = crate::test_sandbox("win-transfer-policy");
+        let _ = std::fs::remove_dir_all(&root);
+        let source = root.join("src");
+        let destination = root.join("dst");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+
+        let run = |kind: &str, name: &str, overwrite: bool| {
+            let task = if kind == "copy" {
+                Task::Copy {
+                    sources: vec![source.join(name).to_string_lossy().into_owned()],
+                    destination: destination.to_string_lossy().into_owned(),
+                    overwrite,
+                }
+            } else {
+                Task::Move {
+                    sources: vec![source.join(name).to_string_lossy().into_owned()],
+                    destination: destination.to_string_lossy().into_owned(),
+                    overwrite,
+                }
+            };
+            let commands = plan(&task);
+            assert_eq!(commands.len(), 1);
+            let output = Command::new(&commands[0].program)
+                .args(&commands[0].args)
+                .output()
+                .unwrap();
+            assert!(
+                commands[0].succeeded(output.status.code()),
+                "{kind} {name}: {:?}\n{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout)
+            );
+        };
+
+        std::fs::write(source.join("copy-skip.txt"), b"source").unwrap();
+        std::fs::write(destination.join("copy-skip.txt"), b"target").unwrap();
+        run("copy", "copy-skip.txt", false);
+        assert_eq!(
+            std::fs::read(destination.join("copy-skip.txt")).unwrap(),
+            b"target"
+        );
+        assert_eq!(
+            std::fs::read(source.join("copy-skip.txt")).unwrap(),
+            b"source"
+        );
+
+        std::fs::write(source.join("copy-overwrite.txt"), b"source-long").unwrap();
+        std::fs::write(destination.join("copy-overwrite.txt"), b"old").unwrap();
+        run("copy", "copy-overwrite.txt", true);
+        assert_eq!(
+            std::fs::read(destination.join("copy-overwrite.txt")).unwrap(),
+            b"source-long"
+        );
+
+        std::fs::write(source.join("move-skip.txt"), b"source").unwrap();
+        std::fs::write(destination.join("move-skip.txt"), b"target").unwrap();
+        run("move", "move-skip.txt", false);
+        assert!(source.join("move-skip.txt").exists());
+        assert_eq!(
+            std::fs::read(destination.join("move-skip.txt")).unwrap(),
+            b"target"
+        );
+
+        std::fs::write(source.join("move-overwrite.txt"), b"source-long").unwrap();
+        std::fs::write(destination.join("move-overwrite.txt"), b"old").unwrap();
+        run("move", "move-overwrite.txt", true);
+        assert!(!source.join("move-overwrite.txt").exists());
+        assert_eq!(
+            std::fs::read(destination.join("move-overwrite.txt")).unwrap(),
+            b"source-long"
+        );
+
+        std::fs::write(source.join("same-metadata.txt"), b"old").unwrap();
+        std::fs::write(destination.join("same-metadata.txt"), b"new").unwrap();
+        let modified = UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+        for path in [
+            source.join("same-metadata.txt"),
+            destination.join("same-metadata.txt"),
+        ] {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(modified))
+                .unwrap();
+        }
+        run("copy", "same-metadata.txt", true);
+        assert_eq!(
+            std::fs::read(destination.join("same-metadata.txt")).unwrap(),
+            b"new"
+        );
+        assert!(File::open(source.join("same-metadata.txt")).is_ok());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

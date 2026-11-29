@@ -12,7 +12,10 @@ export interface JobEvent {
   step: number;
   total: number;
   errors: string[];
+  warnings: string[];
   output: string[];
+  succeeded: number;
+  failed: number;
 }
 
 export async function runTask(task: Task): Promise<string> {

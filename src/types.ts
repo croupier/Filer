@@ -23,7 +23,18 @@ export interface Conflict {
   name: string;
   source: string;
   target: string;
+  sourceIsDir: boolean;
   targetIsDir: boolean;
+}
+
+export interface TransferBlock {
+  source: string;
+  reason: string;
+}
+
+export interface TransferPreflight {
+  conflicts: Conflict[];
+  blocked: TransferBlock[];
 }
 
 export interface LogEntry {
@@ -35,8 +46,8 @@ export interface LogEntry {
 
 /// Зеркало Rust-enum `Task`: сериализуется как {"kind": "...", ...полей}.
 export type Task =
-  | { kind: 'copy'; sources: string[]; destination: string }
-  | { kind: 'move'; sources: string[]; destination: string }
+  | { kind: 'copy'; sources: string[]; destination: string; overwrite: boolean }
+  | { kind: 'move'; sources: string[]; destination: string; overwrite: boolean }
   | { kind: 'rename'; from: string; to: string }
   | { kind: 'mkdir'; path: string }
   | { kind: 'touch'; path: string }

@@ -25,7 +25,7 @@ pub fn run() {
             files::home_directory,
             files::list_directory,
             files::parent_directory,
-            files::stat_conflicts,
+            files::prepare_transfer,
             sync::sync_plan,
             jobs::run_task,
             jobs::cancel_job,

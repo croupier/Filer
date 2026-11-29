@@ -7,16 +7,28 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
         Task::Copy {
             sources,
             destination,
+            overwrite,
         } => sources
             .iter()
-            .map(|src| ExternalCommand::new("Скопировать", "cp", &["-a", "--", src, destination]))
+            .map(|src| {
+                let mut args = vec!["-a"];
+                if !*overwrite {
+                    args.push("-n");
+                }
+                args.extend(["--", src, destination]);
+                ExternalCommand::new("Скопировать", "cp", &args)
+            })
             .collect(),
         Task::Move {
             sources,
             destination,
+            overwrite,
         } => sources
             .iter()
-            .map(|src| ExternalCommand::new("Переместить", "mv", &["-f", "--", src, destination]))
+            .map(|src| {
+                let policy = if *overwrite { "-f" } else { "-n" };
+                ExternalCommand::new("Переместить", "mv", &[policy, "--", src, destination])
+            })
             .collect(),
         Task::Rename { from, to } => {
             vec![ExternalCommand::new(
@@ -67,8 +79,19 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
 pub fn is_error_line(line: &str) -> bool {
     super::unix_error_line(
         &[
-            "cp", "mv", "mkdir", "touch", "rm", "shasum", "md5", "open", "osascript", "rsync",
-            "ssh", "scp", "tar",
+            "cp",
+            "mv",
+            "mkdir",
+            "touch",
+            "rm",
+            "shasum",
+            "md5",
+            "open",
+            "osascript",
+            "rsync",
+            "ssh",
+            "scp",
+            "tar",
         ],
         line,
     )
@@ -110,6 +133,22 @@ mod tests {
         });
         assert_eq!(commands[0].program, "shasum");
         assert_eq!(commands[0].args, vec!["-a", "256", "/tmp/a"]);
+    }
+
+    #[test]
+    fn transfer_policy_maps_to_posix_no_clobber_flags() {
+        let copy = plan(&Task::Copy {
+            sources: vec!["/tmp/a".into()],
+            destination: "/tmp/b".into(),
+            overwrite: false,
+        });
+        assert_eq!(copy[0].args, vec!["-a", "-n", "--", "/tmp/a", "/tmp/b"]);
+        let moved = plan(&Task::Move {
+            sources: vec!["/tmp/a".into()],
+            destination: "/tmp/b".into(),
+            overwrite: false,
+        });
+        assert_eq!(moved[0].args, vec!["-n", "--", "/tmp/a", "/tmp/b"]);
     }
 
     /// Живая проверка на тестовой машине macOS: команды, которые собирает этот
@@ -170,7 +209,11 @@ mod tests {
                 );
             }
         };
-        let exists = |what: &str| shell(&format!("test -e {what} && echo yes")).1.contains("yes");
+        let exists = |what: &str| {
+            shell(&format!("test -e {what} && echo yes"))
+                .1
+                .contains("yes")
+        };
 
         let (_, _) = shell(&format!("rm -rf {root} && mkdir -p {root}"));
         step(Task::Mkdir { path: inside("in") });
@@ -179,17 +222,22 @@ mod tests {
             path: inside("in/a.txt"),
         });
         assert!(exists(&inside("in/a.txt")), "touch не создал файл");
-        step(Task::Copy {
-            sources: vec![inside("in/a.txt")],
-            destination: inside("in/b.txt").into(),
-        });
-        assert!(exists(&inside("in/b.txt")), "cp -a не скопировал");
         step(Task::Mkdir {
             path: inside("out"),
+        });
+        step(Task::Copy {
+            sources: vec![inside("in/a.txt")],
+            destination: inside("out").into(),
+            overwrite: false,
+        });
+        assert!(exists(&inside("out/a.txt")), "cp -a не скопировал");
+        step(Task::Touch {
+            path: inside("in/b.txt"),
         });
         step(Task::Move {
             sources: vec![inside("in/b.txt")],
             destination: inside("out").into(),
+            overwrite: false,
         });
         assert!(
             exists(&inside("out/b.txt")) && !exists(&inside("in/b.txt")),

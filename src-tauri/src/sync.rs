@@ -572,6 +572,7 @@ pub fn apply_commands(
                 program: "rsync".to_string(),
                 args,
                 success: vec![0],
+                report_skipped: false,
             }]
         }
         Engine::Robocopy => {
@@ -603,6 +604,7 @@ pub fn apply_commands(
                 program: "Robocopy.exe".to_string(),
                 args,
                 success: vec![0, 1, 2, 3],
+                report_skipped: false,
             }]
         }
         Engine::TarPipe => {
@@ -698,6 +700,7 @@ pub(crate) fn ssh_wrap(host: &str, command: &ExternalCommand) -> ExternalCommand
         program: "ssh".to_string(),
         args: vec![host.to_string(), script],
         success: command.success.clone(),
+        report_skipped: command.report_skipped,
     }
 }
 

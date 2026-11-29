@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { Conflict, FileEntry } from '../types';
+import type { FileEntry, TransferPreflight } from '../types';
 
 const isWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
 const demoHome = isWindows ? 'C:\\Users\\Demo' : '/home/demo';
@@ -32,10 +32,17 @@ export async function parentDirectory(path: string) {
   return demoParent(path);
 }
 
-/// Какие имена уже заняты в приёмнике. В демо-режиме конфликта быть не может.
-export async function statConflicts(sources: string[], destination: string): Promise<Conflict[]> {
-  if (isTauri()) return invoke<Conflict[]>('stat_conflicts', { sources, destination });
-  return [];
+/// Проверка источника, приёмника и занятых имён до запуска copy/move.
+/// Ошибка доступа — не пустой список конфликтов: операция должна остановиться.
+export async function prepareTransfer(
+  sources: string[],
+  destination: string,
+  moveFiles: boolean,
+): Promise<TransferPreflight> {
+  if (isTauri()) {
+    return invoke<TransferPreflight>('prepare_transfer', { sources, destination, moveFiles });
+  }
+  return { conflicts: [], blocked: [] };
 }
 
 function demoParent(path: string) {
