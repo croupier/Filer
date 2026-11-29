@@ -135,12 +135,36 @@ pub fn parse_hash(output: &str) -> Option<String> {
         .map(|line| line.to_ascii_lowercase())
 }
 
-/// Утилиты POSIX печатают ошибки префиксом «имя_программы: текст».
+/// Утилиты POSIX печатают ошибки префиксом «имя_программы: текст». Одного
+/// префикса мало: rsync и сетевой стек дают строки без него («rsync error: …»,
+/// «Permission denied», «command not found»), и при обрезке хвоста вывода такие
+/// ошибки терялись бы молча — задача выглядела бы успешной.
+const UNIX_ERROR_MARKERS: &[&str] = &[
+    "error:",
+    "permission denied",
+    "connection refused",
+    "connection reset",
+    "connection closed",
+    "connection timed out",
+    "host key verification failed",
+    "no route to host",
+    "network is unreachable",
+    "command not found",
+    "no space left on device",
+];
+
 pub fn unix_error_line(tools: &[&str], line: &str) -> bool {
     let trimmed = line.trim_start();
-    tools
+    if tools
         .iter()
         .any(|tool| trimmed.starts_with(&format!("{tool}: ")))
+    {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    UNIX_ERROR_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 pub fn parent(path: &str) -> String {
@@ -184,6 +208,21 @@ mod tests {
     #[test]
     fn powershell_quotes_embedded_apostrophes() {
         assert_eq!(ps_quote(r"C:\it's a file.txt"), r"'C:\it''s a file.txt'");
+    }
+
+    /// Ошибка POSIX не обязана начинаться с имени утилиты: rsync и сетевой стек
+    /// пишут строки без префикса, и они обязаны доживать до журнала при обрезке.
+    #[test]
+    fn unix_errors_without_a_program_prefix_are_detected() {
+        let tools = ["cp", "mv", "rsync", "tar"];
+        assert!(unix_error_line(&tools, "cp: no such file or directory"));
+        assert!(unix_error_line(
+            &tools,
+            "rsync error: some files/attrs were not transferred"
+        ));
+        assert!(unix_error_line(&tools, "Permission denied (publickey)."));
+        assert!(unix_error_line(&tools, "bash: line 1: rsync: command not found"));
+        assert!(!unix_error_line(&tools, "<f+++++++++ notes.txt"));
     }
 
     #[test]

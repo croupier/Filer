@@ -66,7 +66,10 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
 
 pub fn is_error_line(line: &str) -> bool {
     super::unix_error_line(
-        &["cp", "mv", "mkdir", "touch", "rm", "shasum", "md5", "open"],
+        &[
+            "cp", "mv", "mkdir", "touch", "rm", "shasum", "md5", "open", "osascript", "rsync",
+            "ssh", "scp", "tar",
+        ],
         line,
     )
 }

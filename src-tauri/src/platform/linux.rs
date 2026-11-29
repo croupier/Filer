@@ -73,6 +73,10 @@ pub fn is_error_line(line: &str) -> bool {
             "sha256sum",
             "md5sum",
             "sha1sum",
+            "rsync",
+            "ssh",
+            "scp",
+            "tar",
         ],
         line,
     )
