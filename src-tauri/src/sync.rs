@@ -8,6 +8,7 @@
 use crate::platform::{ExternalCommand, Task};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -492,17 +493,23 @@ fn summarize_with_apply(
 pub(crate) fn sync_paths_overlap(source: &Endpoint, destination: &Endpoint) -> bool {
     match (source, destination) {
         (Endpoint::Local(from), Endpoint::Local(to)) => {
-            let (Ok(from), Ok(to)) = (fs::canonicalize(from), fs::canonicalize(to)) else {
-                return false;
+            let from_key = match fs::canonicalize(from) {
+                Ok(path) => path_key(&path),
+                Err(_) => lexical_path_key(from),
             };
-            from == to || from.starts_with(&to) || to.starts_with(&from)
+            let to_key = match fs::canonicalize(to) {
+                Ok(path) => path_key(&path),
+                Err(_) => lexical_path_key(to),
+            };
+            keys_overlap(&from_key, &to_key)
         }
         (
             Endpoint::Remote { host: from_host, path: from },
             Endpoint::Remote { host: to_host, path: to },
         ) if from_host == to_host => {
-            let from = normalized_sync_path(from);
-            let to = normalized_sync_path(to);
+            let (Some(from), Some(to)) = (normalized_remote_sync_path(from), normalized_remote_sync_path(to)) else {
+                return true;
+            };
             from == "/"
                 || to == "/"
                 || from == to
@@ -513,9 +520,70 @@ pub(crate) fn sync_paths_overlap(source: &Endpoint, destination: &Endpoint) -> b
     }
 }
 
-fn normalized_sync_path(path: &str) -> &str {
-    let path = path.trim_end_matches('/');
-    if path.is_empty() { "/" } else { path }
+fn keys_overlap(from: &[String], to: &[String]) -> bool {
+    from == to
+        || (from.len() < to.len() && to.starts_with(from))
+        || (to.len() < from.len() && from.starts_with(to))
+}
+
+fn path_key(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|component| component_key(component.as_os_str()))
+        .collect()
+}
+
+fn component_key(component: &OsStr) -> String {
+    let mut value = component.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = value.strip_prefix(r"\\?\UNC\") {
+            value = format!(r"\\{stripped}");
+        } else if let Some(stripped) = value.strip_prefix(r"\\?\") {
+            value = stripped.to_string();
+        }
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        value = value.to_lowercase();
+    }
+    value
+}
+
+fn lexical_path_key(path: &Path) -> Vec<String> {
+    use std::path::Component;
+    let mut result: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if result
+                    .last()
+                    .is_some_and(|value| value != ".." && value != "/" && value != "\\" && !value.ends_with(':'))
+                {
+                    result.pop();
+                } else {
+                    result.push("..".into());
+                }
+            }
+            other => result.push(component_key(other.as_os_str())),
+        }
+    }
+    result
+}
+
+fn normalized_remote_sync_path(path: &str) -> Option<String> {
+    if path.chars().any(char::is_control) || path.split('/').any(|part| part == "..") {
+        return None;
+    }
+    let parts = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>();
+    Some(if parts.is_empty() {
+        "/".into()
+    } else {
+        format!("/{}", parts.join("/"))
+    })
 }
 
 /// Полный план: dry-run rsync либо обход деревьев.
@@ -1472,6 +1540,22 @@ mod tests {
             false,
         )
         .is_empty());
+        let missing_nested = source.join("absent/../nested");
+        assert!(build_plan(
+            &source.to_string_lossy(),
+            &missing_nested.to_string_lossy(),
+            true,
+            false,
+        )
+        .is_err());
+        assert!(sync_paths_overlap(
+            &Endpoint::parse("host:/srv/src/../src/out"),
+            &Endpoint::parse("host:/srv/src"),
+        ));
+        assert!(sync_paths_overlap(
+            &Endpoint::parse("host:/srv//src/out"),
+            &Endpoint::parse("host:/srv/src"),
+        ));
         assert!(sync_paths_overlap(
             &Endpoint::parse("host:/srv/src"),
             &Endpoint::parse("host:/srv/src/out"),
