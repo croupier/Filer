@@ -499,6 +499,15 @@ fn check_stderr_rsync(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Команда плана: вызывается из фронтенда перед показом диалога. Обход дерева и
+/// dry-run могут занимать секунды на сетевом диске, поэтому уходим из main thread.
+#[tauri::command]
+pub async fn sync_plan(source: String, destination: String, delete: bool) -> Result<Plan, String> {
+    tauri::async_runtime::spawn_blocking(move || build_plan(&source, &destination, delete))
+        .await
+        .map_err(|error| format!("План прерван: {error}"))?
+}
+
 /// Команды применения. План уже показан пользователю, поэтому здесь только
 /// нативные утилиты и никаких скрытых флагов.
 pub fn apply_commands(
