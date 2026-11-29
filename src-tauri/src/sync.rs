@@ -415,12 +415,15 @@ fn walk(root: &Path, warnings: &mut Vec<String>) -> BTreeMap<String, Item> {
             if metadata.file_type().is_symlink() {
                 continue;
             }
-            let relative = entry
-                .path()
+            let entry_path = entry.path();
+            let relative_path = entry_path
                 .strip_prefix(root)
-                .unwrap_or(entry.path().as_path())
-                .to_string_lossy()
-                .replace('\\', "/");
+                .unwrap_or(entry_path.as_path());
+            let Some(relative) = relative_path.to_str() else {
+                warnings.push(format!("{}: имя не является UTF-8", entry.path().display()));
+                continue;
+            };
+            let relative = relative.replace('\\', "/");
             let is_dir = metadata.is_dir();
             let modified = metadata
                 .modified()
@@ -1346,6 +1349,23 @@ mod tests {
         assert!(warnings.is_empty());
         assert_eq!(entries[1].size, Some(1024));
         assert!(entries[3].is_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_reports_non_utf8_names_as_incomplete() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = crate::test_sandbox("sync-non-utf8");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(OsString::from_vec(b"bad-\xff".to_vec())), b"x").unwrap();
+        let mut warnings = Vec::new();
+        let items = walk(&root, &mut warnings);
+        assert!(items.is_empty());
+        assert!(warnings.iter().any(|warning| warning.contains("UTF-8")));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

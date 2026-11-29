@@ -372,8 +372,10 @@ fn join_remote(base: &str, name: &str) -> String {
 fn home(host: &str) -> Result<String, String> {
     let output = ssh_output(host, "pwd")?;
     let path = output.trim().to_string();
-    if path.is_empty() {
-        return Err(format!("SSH {host}: удалённый home не вернул путь"));
+    if path.is_empty() || path.chars().any(char::is_control) {
+        return Err(format!(
+            "SSH {host}: удалённый home не вернул безопасный путь"
+        ));
     }
     Ok(path)
 }
@@ -449,7 +451,9 @@ fn ssh_output(host: &str, script: &str) -> Result<String, String> {
         let detail = String::from_utf8_lossy(&output.stderr);
         return Err(format!("SSH {host}: {}", detail.trim()));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| format!("SSH {host}: вывод содержит не-UTF8 данные; операция остановлена"))?;
+    Ok(stdout)
 }
 
 fn parse_listing(host: &str, output: &str) -> Result<Vec<LocalEntry>, String> {
@@ -568,6 +572,12 @@ mod tests {
         assert_eq!(entries[1].path, "macmini:/home/alex/read me.txt");
         assert_eq!(entries[1].size, Some(12));
         assert_eq!(entries[1].modified, Some(1_700_000_000_000));
+    }
+
+    #[test]
+    fn ambiguous_remote_listing_is_rejected() {
+        let output = "/home/alex\nf\t1\t1700000000\tgood.txt\nf\t1\t1700000000\n";
+        assert!(parse_listing("macmini", output).is_err());
     }
 
     #[test]

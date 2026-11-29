@@ -145,7 +145,15 @@ fn read_directory(path: &str) -> Result<Vec<LocalEntry>, String> {
             Err(_) => continue,
         };
         let entry_path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry
+            .file_name()
+            .to_str()
+            .ok_or_else(|| format!("{}: имя файла не является UTF-8", directory.display()))?
+            .to_string();
+        let path = entry_path
+            .to_str()
+            .ok_or_else(|| format!("{}: путь файла не является UTF-8", directory.display()))?
+            .to_string();
         let hidden = name.starts_with('.');
         let extension = entry_path
             .extension()
@@ -154,7 +162,7 @@ fn read_directory(path: &str) -> Result<Vec<LocalEntry>, String> {
 
         let mut item = LocalEntry {
             name: name.clone(),
-            path: entry_path.to_string_lossy().into_owned(),
+            path,
             is_dir: false,
             size: None,
             modified: None,
@@ -567,6 +575,22 @@ mod tests {
         assert!(hidden.hidden);
         assert!(dot.hidden);
         assert!(!visible.hidden);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_local_names_are_rejected_instead_of_rewritten() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = crate::test_sandbox("non-utf8-name");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let name = OsString::from_vec(b"bad-\xff".to_vec());
+        fs::write(root.join(name), b"x").unwrap();
+        let error = super::read_directory(&root.to_string_lossy()).unwrap_err();
+        assert!(error.contains("UTF-8"));
         fs::remove_dir_all(&root).unwrap();
     }
 
