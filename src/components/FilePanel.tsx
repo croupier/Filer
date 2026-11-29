@@ -43,6 +43,8 @@ interface FilePanelProps {
   onSelectionChange: (side: PanelSide, selection: PanelSelection) => void;
   /** Счётчик внешних обновлений: Ctrl+R и завершение фоновой задачи. */
   reloadToken?: number;
+  /** Команда глобального тулбара: применяется только панелью, указанной в side. */
+  selectionCommand?: { side: PanelSide; kind: 'all' | 'none'; token: number };
 }
 
 interface PanelTab {
@@ -84,7 +86,15 @@ interface LoadOptions {
   keepSelection?: boolean;
 }
 
-export function FilePanel({ side, active, onActivate, onLog, onSelectionChange, reloadToken = 0 }: FilePanelProps) {
+export function FilePanel({
+  side,
+  active,
+  onActivate,
+  onLog,
+  onSelectionChange,
+  reloadToken = 0,
+  selectionCommand,
+}: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
   const [activeTabId, setActiveTabId] = useState('');
   const [currentPath, setCurrentPath] = useState('');
@@ -105,6 +115,7 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange, 
   const homeRef = useRef('');
   const listRef = useRef<HTMLDivElement>(null);
   const tabStripRef = useRef<HTMLDivElement>(null);
+  const appliedCommandRef = useRef(0);
   const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
 
   const loadDirectory = useCallback(
@@ -221,6 +232,14 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange, 
 
   const selectedEntries = entries.filter((entry) => selectedPaths.has(entry.path));
   const selectedSize = selectedEntries.reduce((total, entry) => total + (entry.size ?? 0), 0);
+
+  // Команда глобального тулбара: берём то, что видно прямо сейчас (поиск учитывается).
+  useEffect(() => {
+    const command = selectionCommand;
+    if (!command || command.side !== side || command.token === appliedCommandRef.current) return;
+    appliedCommandRef.current = command.token;
+    setSelectedPaths(command.kind === 'all' ? new Set(visibleEntries.map((entry) => entry.path)) : new Set());
+  }, [selectionCommand, side, visibleEntries]);
 
   const cursorIndex = Math.min(cursor, Math.max(visibleEntries.length - 1, 0));
   const cursorEntry = visibleEntries[cursorIndex];

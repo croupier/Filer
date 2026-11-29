@@ -66,6 +66,11 @@ export default function App() {
   const [job, setJob] = useState<JobEvent | null>(null);
   const [dialog, setDialog] = useState<DialogRequest | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
+  const [selectionCommand, setSelectionCommand] = useState<{
+    side: PanelSide;
+    kind: 'all' | 'none';
+    token: number;
+  }>({ side: 'left', kind: 'none', token: 0 });
 
   const addLog = useCallback((message: string, level: LogLevel = 'info') => {
     const entry: LogEntry = { id: logId.current++, time: currentTime(), level, message };
@@ -361,9 +366,15 @@ export default function App() {
         case 'toolbar.new-folder':
           askCreate(true);
           break;
+        case 'toolbar.select-all':
+          setSelectionCommand((current) => ({ side: activePanel, kind: 'all', token: current.token + 1 }));
+          break;
+        case 'toolbar.clear-selection':
+          setSelectionCommand((current) => ({ side: activePanel, kind: 'none', token: current.token + 1 }));
+          break;
       }
     },
-    [addLog, askCreate, refreshPanels],
+    [activePanel, addLog, askCreate, refreshPanels],
   );
 
   const runQuickAction = useCallback(
@@ -432,6 +443,7 @@ export default function App() {
           onLog={addLog}
           onSelectionChange={handleSelectionChange}
           reloadToken={reloadToken}
+          selectionCommand={selectionCommand}
         />
 
         <div className="flex flex-col items-center gap-1.5 pt-12">
@@ -453,6 +465,7 @@ export default function App() {
           onLog={addLog}
           onSelectionChange={handleSelectionChange}
           reloadToken={reloadToken}
+          selectionCommand={selectionCommand}
         />
       </main>
 
