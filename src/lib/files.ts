@@ -73,6 +73,7 @@ function demoEntries(path: string): FileEntry[] {
     size: null,
     modified: now - age,
     readOnly: false,
+    hidden: name.startsWith('.'),
     extension: null,
     unavailable: false,
   });
@@ -83,6 +84,7 @@ function demoEntries(path: string): FileEntry[] {
     size,
     modified: now - age,
     readOnly: false,
+    hidden: name.startsWith('.'),
     extension: name.includes('.') ? name.split('.').pop()?.toLowerCase() ?? null : null,
     unavailable: false,
   });

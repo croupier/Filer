@@ -9,6 +9,7 @@ export interface FileEntry {
   size: number | null;
   modified: number | null;
   readOnly: boolean;
+  hidden: boolean;
   extension: string | null;
   unavailable: boolean;
 }

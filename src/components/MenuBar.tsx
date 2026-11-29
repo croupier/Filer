@@ -146,9 +146,10 @@ const menus: MenuDefinition[] = [
 
 interface MenuBarProps {
   onAction: (action: string, path: string[]) => void;
+  showHidden: boolean;
 }
 
-export function MenuBar({ onAction }: MenuBarProps) {
+export function MenuBar({ onAction, showHidden }: MenuBarProps) {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const hoverOpenedRef = useRef<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -178,6 +179,9 @@ export function MenuBar({ onAction }: MenuBarProps) {
       {menus.map((menu) => {
         const Icon = menu.icon;
         const isOpen = openMenu === menu.label;
+        const items = menu.items.map((item) =>
+          item.action === 'view.hidden' ? { ...item, checked: showHidden } : item,
+        );
         return (
           <div key={menu.label} className="relative h-full">
             <button
@@ -205,7 +209,7 @@ export function MenuBar({ onAction }: MenuBarProps) {
             </button>
             {isOpen && (
               <MenuList
-                items={menu.items}
+                items={items}
                 path={[menu.label]}
                 onAction={onAction}
                 onClose={() => {

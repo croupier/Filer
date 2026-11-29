@@ -38,6 +38,7 @@ import type { FileEntry, LogLevel, PanelCommand, PanelSelection, PanelSide } fro
 interface FilePanelProps {
   side: PanelSide;
   active: boolean;
+  showHidden: boolean;
   onActivate: (side: PanelSide) => void;
   onLog: (message: string, level?: LogLevel) => void;
   onOpenEntry: (entry: FileEntry) => void;
@@ -91,6 +92,7 @@ interface LoadOptions {
 export function FilePanel({
   side,
   active,
+  showHidden,
   onActivate,
   onLog,
   onOpenEntry,
@@ -222,9 +224,10 @@ export function FilePanel({
 
   const visibleEntries = useMemo(() => {
     const normalizedQuery = query.trim().toLocaleLowerCase('ru');
-    const filtered = normalizedQuery
+    let filtered = normalizedQuery
       ? entries.filter((entry) => entry.name.toLocaleLowerCase('ru').includes(normalizedQuery))
       : entries;
+    if (!showHidden) filtered = filtered.filter((entry) => !entry.hidden);
     return [...filtered].sort((a, b) => {
       if (a.isDir !== b.isDir) return Number(b.isDir) - Number(a.isDir);
       let comparison = 0;
@@ -233,7 +236,16 @@ export function FilePanel({
       if (sort.key === 'modified') comparison = (a.modified ?? 0) - (b.modified ?? 0);
       return sort.direction === 'asc' ? comparison : -comparison;
     });
-  }, [entries, query, sort]);
+  }, [entries, query, showHidden, sort]);
+
+  useEffect(() => {
+    if (showHidden) return;
+    const visible = new Set(entries.filter((entry) => !entry.hidden).map((entry) => entry.path));
+    setSelectedPaths((current) => {
+      const next = new Set([...current].filter((path) => visible.has(path)));
+      return next.size === current.size ? current : next;
+    });
+  }, [entries, showHidden]);
 
   const selectedEntries = entries.filter((entry) => selectedPaths.has(entry.path));
   const selectedSize = selectedEntries.reduce((total, entry) => total + (entry.size ?? 0), 0);

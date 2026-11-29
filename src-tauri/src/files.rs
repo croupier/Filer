@@ -11,6 +11,7 @@ pub struct LocalEntry {
     pub size: Option<u64>,
     pub modified: Option<u64>,
     pub read_only: bool,
+    pub hidden: bool,
     pub extension: Option<String>,
     pub unavailable: bool,
 }
@@ -45,18 +46,20 @@ fn read_directory(path: &str) -> Result<Vec<LocalEntry>, String> {
         };
         let entry_path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
+        let hidden = name.starts_with('.');
         let extension = entry_path
             .extension()
             .and_then(|value| value.to_str())
             .map(|value| value.to_lowercase());
 
         let mut item = LocalEntry {
-            name,
+            name: name.clone(),
             path: entry_path.to_string_lossy().into_owned(),
             is_dir: false,
             size: None,
             modified: None,
             read_only: false,
+            hidden,
             extension,
             unavailable: false,
         };
@@ -74,6 +77,7 @@ fn read_directory(path: &str) -> Result<Vec<LocalEntry>, String> {
                     .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                     .map(|duration| duration.as_millis() as u64);
                 item.read_only = metadata.permissions().readonly();
+                item.hidden = is_hidden(&name, &metadata);
             }
             Err(_) => {
                 item.is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
@@ -354,9 +358,25 @@ fn find_transfer(
     Ok(TransferPreflight { conflicts, blocked })
 }
 
+fn is_hidden(name: &str, metadata: &fs::Metadata) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x2 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{check_create, check_rename, find_transfer, TransferPreflight};
+    use super::{check_create, check_rename, find_transfer, read_directory, TransferPreflight};
     use std::fs;
 
     fn paths(root: &std::path::Path, names: &[&str]) -> Vec<String> {
@@ -364,6 +384,43 @@ mod tests {
             .iter()
             .map(|name| root.join(name).to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hidden_attribute_and_dot_names_are_reported() {
+        use std::process::Command;
+
+        let root = crate::test_sandbox("hidden-files");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("visible.txt"), b"x").unwrap();
+        fs::write(root.join("hidden.txt"), b"x").unwrap();
+        fs::write(root.join(".dotfile"), b"x").unwrap();
+        let status = Command::new("attrib.exe")
+            .arg("+h")
+            .arg(root.join("hidden.txt"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let entries = read_directory(&root.to_string_lossy()).unwrap();
+        let hidden = entries
+            .iter()
+            .find(|entry| entry.name == "hidden.txt")
+            .unwrap();
+        let dot = entries
+            .iter()
+            .find(|entry| entry.name == ".dotfile")
+            .unwrap();
+        let visible = entries
+            .iter()
+            .find(|entry| entry.name == "visible.txt")
+            .unwrap();
+        assert!(hidden.hidden);
+        assert!(dot.hidden);
+        assert!(!visible.hidden);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

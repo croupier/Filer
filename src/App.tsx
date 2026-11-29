@@ -77,6 +77,7 @@ export default function App() {
     kind: 'refresh',
     token: 0,
   });
+  const [showHidden, setShowHidden] = useState(true);
 
   const addLog = useCallback((message: string, level: LogLevel = 'info') => {
     const entry: LogEntry = { id: logId.current++, time: currentTime(), level, message };
@@ -474,6 +475,9 @@ export default function App() {
           const input = document.querySelector<HTMLInputElement>(`[data-search-input="${activePanel}"]`);
           input?.focus();
           input?.select();
+        } else if (event.key.toLowerCase() === 'h') {
+          event.preventDefault();
+          setShowHidden((current) => !current);
         }
         return;
       }
@@ -562,6 +566,9 @@ export default function App() {
           break;
         case 'panel.sync':
           void syncFlowRef.current(false);
+          break;
+        case 'view.hidden':
+          setShowHidden((current) => !current);
           break;
       }
     },
@@ -688,7 +695,7 @@ export default function App() {
           </span>
           <span className="text-[12px] font-semibold tracking-wide text-slate-200">Filer</span>
         </div>
-        <MenuBar onAction={handleMenuAction} />
+        <MenuBar onAction={handleMenuAction} showHidden={showHidden} />
         <div className="ml-auto flex items-center gap-3">
           <span className="rounded-full border border-blue-400/15 bg-blue-500/8 px-2 py-0.5 text-[10px] font-medium text-blue-300">
             Прототип UI
@@ -720,6 +727,7 @@ export default function App() {
         <FilePanel
           side="left"
           active={activePanel === 'left'}
+          showHidden={showHidden}
           onActivate={setActivePanel}
           onLog={addLog}
           onOpenEntry={openEntry}
@@ -744,6 +752,7 @@ export default function App() {
         <FilePanel
           side="right"
           active={activePanel === 'right'}
+          showHidden={showHidden}
           onActivate={setActivePanel}
           onLog={addLog}
           onOpenEntry={openEntry}
