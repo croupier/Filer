@@ -36,13 +36,7 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
                 ps_quote(path)
             ),
         )],
-        Task::Touch { path } => vec![powershell(
-            "Создать файл",
-            &format!(
-                "New-Item -ItemType File -Force -Path {} | Out-Null",
-                ps_quote(path)
-            ),
-        )],
+        Task::Touch { path } => vec![powershell("Создать файл", &touch_script(path))],
         Task::Delete { paths, permanent } => paths
             .iter()
             .map(|path| powershell("Удалить", &delete_script(path, *permanent)))
@@ -95,6 +89,15 @@ fn robocopy(source: &str, destination: &str, move_files: bool) -> ExternalComman
         "Скопировать"
     };
     ExternalCommand::new(label, "Robocopy.exe", &args).with_success(ROBOCOPY_SUCCESS)
+}
+
+/// Touch: создать, только если файла нет; иначе обновить время. `New-Item
+/// -Force` поверх существующего файла обрезает его до нуля байт.
+fn touch_script(path: &str) -> String {
+    let quoted = ps_quote(path);
+    format!(
+        "if (Test-Path -LiteralPath {quoted}) {{ (Get-Item -LiteralPath {quoted}).LastWriteTime = Get-Date }} else {{ New-Item -ItemType File -Path {quoted} | Out-Null }}"
+    )
 }
 
 fn delete_script(path: &str, permanent: bool) -> String {
@@ -205,6 +208,17 @@ mod tests {
             permanent: true,
         });
         assert!(wiped[0].args.last().unwrap().contains("Remove-Item"));
+    }
+
+    #[test]
+    fn touch_never_truncates_an_existing_file() {
+        let commands = plan(&Task::Touch {
+            path: r"C:\a\b.txt".into(),
+        });
+        let script = commands[0].args.last().unwrap();
+        assert!(script.contains("Test-Path"));
+        assert!(script.contains("LastWriteTime"));
+        assert!(!script.contains("-Force"), "New-Item -Force затирает файл");
     }
 
     #[test]
