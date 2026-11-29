@@ -64,12 +64,20 @@ export async function prepareTransfer(
 }
 
 export async function prepareRename(from: string, to: string): Promise<RenamePreflight> {
-  if (isTauri()) return invoke<RenamePreflight>('prepare_rename', { from, to });
+  if (isTauri()) {
+    return isRemotePath(from) || isRemotePath(to)
+      ? invoke<RenamePreflight>('prepare_remote_rename', { from, to })
+      : invoke<RenamePreflight>('prepare_rename', { from, to });
+  }
   return { exists: false, same: false, compatible: true };
 }
 
 export async function prepareCreate(path: string, directory: boolean): Promise<CreatePreflight> {
-  if (isTauri()) return invoke<CreatePreflight>('prepare_create', { path, directory });
+  if (isTauri()) {
+    return isRemotePath(path)
+      ? invoke<CreatePreflight>('prepare_remote_create', { path, directory })
+      : invoke<CreatePreflight>('prepare_create', { path, directory });
+  }
   return { exists: false, compatible: true };
 }
 

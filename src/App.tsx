@@ -289,8 +289,8 @@ export default function App() {
         addLog('Удалить: сначала выделите объект в активной панели', 'warning');
         return;
       }
-      if (selectedEntries.some((entry) => isRemotePath(entry.path))) {
-        addLog('Удалить: удалённые файлы пока только просматриваются', 'warning');
+      if (selectedEntries.some((entry) => isRemotePath(entry.path)) && !permanent) {
+        addLog('Удалить: у SSH-сервера пока нет корзины; используйте Shift+Delete для явного удаления', 'warning');
         return;
       }
       const paths = selectedEntries.map((entry) => entry.path);
@@ -315,10 +315,6 @@ export default function App() {
       return;
     }
     const entry = selectedEntries[0];
-    if (isRemotePath(entry.path)) {
-      addLog('Переименовать: удалённые файлы пока только просматриваются', 'warning');
-      return;
-    }
     const base = directoryOf(entry.path);
     const runRename = (name: string, overwrite: boolean) => {
       const to = joinPath(base, name);
@@ -378,10 +374,6 @@ export default function App() {
       const base = selections[activePanel].path;
       if (!base) {
         addLog('Создание: в активной панели не открыт каталог', 'warning');
-        return;
-      }
-      if (isRemotePath(base)) {
-        addLog('Создание: удалённые каталоги пока только просматриваются', 'warning');
         return;
       }
       setDialog({

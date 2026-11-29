@@ -33,6 +33,8 @@ pub fn run() {
             remote::list_remote_directory,
             remote::remote_parent_directory,
             remote::prepare_remote_transfer,
+            remote::prepare_remote_rename,
+            remote::prepare_remote_create,
             sync::sync_plan,
             jobs::run_task,
             jobs::cancel_job,

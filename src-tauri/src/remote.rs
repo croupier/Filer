@@ -1,11 +1,123 @@
 //! Просмотр удалённых каталогов через нативный OpenSSH.
 
-use crate::files::{Conflict, LocalEntry, TransferBlock, TransferPreflight};
+use crate::files::{
+    Conflict, CreatePreflight, LocalEntry, RenamePreflight, TransferBlock, TransferPreflight,
+};
+use crate::platform::{ExternalCommand, Task};
 use crate::sync::Endpoint;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tauri::async_runtime::spawn_blocking;
+
+/// Команды создания/переименования/удаления на удалённой стороне. Copy/move
+/// планируются в sync.rs, локальные задачи возвращают None.
+pub fn plan_task(task: &Task) -> Option<Vec<ExternalCommand>> {
+    match task {
+        Task::Rename {
+            from,
+            to,
+            overwrite,
+        } => {
+            let (
+                Endpoint::Remote {
+                    host,
+                    path: from_path,
+                },
+                Endpoint::Remote {
+                    host: to_host,
+                    path: to_path,
+                },
+            ) = (Endpoint::parse(from), Endpoint::parse(to))
+            else {
+                return Some(Vec::new());
+            };
+            if host != to_host {
+                return Some(Vec::new());
+            }
+            let source = crate::sync::sh_quote(&from_path);
+            let target = crate::sync::sh_quote(&to_path);
+            let script = if *overwrite {
+                format!("mv -f -- {source} {target}")
+            } else {
+                format!(
+                    "if [ -e {target} ] || [ -L {target} ]; then echo 'error: target exists' >&2; exit 1; fi; mv -- {source} {target}"
+                )
+            };
+            Some(vec![ssh_command("Переименовать", &host, &script)])
+        }
+        Task::Mkdir { path } => {
+            let Endpoint::Remote { host, path } = Endpoint::parse(path) else {
+                return None;
+            };
+            Some(vec![ssh_command(
+                "Создать каталог",
+                &host,
+                &format!("mkdir -- {}", crate::sync::sh_quote(&path)),
+            )])
+        }
+        Task::Touch {
+            path,
+            update_existing,
+        } => {
+            let Endpoint::Remote { host, path } = Endpoint::parse(path) else {
+                return None;
+            };
+            let quoted = crate::sync::sh_quote(&path);
+            let script = if *update_existing {
+                format!("touch -- {quoted}")
+            } else {
+                format!(
+                    "if [ -e {quoted} ] || [ -L {quoted} ]; then echo 'error: target exists' >&2; exit 1; fi; touch -- {quoted}"
+                )
+            };
+            Some(vec![ssh_command("Создать файл", &host, &script)])
+        }
+        Task::Delete { paths, permanent } => {
+            if !paths.iter().all(|path| Endpoint::parse(path).is_remote()) {
+                return None;
+            }
+            if !permanent {
+                return Some(Vec::new());
+            }
+            Some(
+                paths
+                    .iter()
+                    .map(|path| {
+                        let Endpoint::Remote { host, path } = Endpoint::parse(path) else {
+                            unreachable!();
+                        };
+                        ssh_command(
+                            "Удалить",
+                            &host,
+                            &format!("rm -rf -- {}", crate::sync::sh_quote(&path)),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn ssh_command(label: &str, host: &str, script: &str) -> ExternalCommand {
+    ExternalCommand::new(
+        label,
+        "ssh",
+        &[
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=8",
+            "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=3",
+            host,
+            script,
+        ],
+    )
+}
 
 #[tauri::command]
 pub async fn remote_home(host: String) -> Result<String, String> {
@@ -35,6 +147,82 @@ pub async fn prepare_remote_transfer(
     spawn_blocking(move || find_remote_transfer(&sources, &destination, move_files))
         .await
         .map_err(|error| format!("Пред-проверка прервана: {error}"))?
+}
+
+#[tauri::command]
+pub async fn prepare_remote_rename(from: String, to: String) -> Result<RenamePreflight, String> {
+    spawn_blocking(move || find_remote_rename(&from, &to))
+        .await
+        .map_err(|error| format!("Пред-проверка прервана: {error}"))?
+}
+
+#[tauri::command]
+pub async fn prepare_remote_create(
+    path: String,
+    directory: bool,
+) -> Result<CreatePreflight, String> {
+    spawn_blocking(move || find_remote_create(&path, directory))
+        .await
+        .map_err(|error| format!("Пред-проверка прервана: {error}"))?
+}
+
+fn find_remote_rename(from: &str, to: &str) -> Result<RenamePreflight, String> {
+    let (
+        Endpoint::Remote { host, path: source },
+        Endpoint::Remote {
+            host: target_host,
+            path: target,
+        },
+    ) = (Endpoint::parse(from), Endpoint::parse(to))
+    else {
+        return Err("Переименование пока поддерживается только внутри SSH-сервера".into());
+    };
+    if host != target_host {
+        return Err("Переименование между разными SSH-серверами пока не поддерживается".into());
+    }
+    let source_parent = Path::new(&source)
+        .parent()
+        .map(|value| value.to_string_lossy().into_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/".into());
+    let target_parent = Path::new(&target)
+        .parent()
+        .map(|value| value.to_string_lossy().into_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/".into());
+    if normalized_remote(&source_parent) != normalized_remote(&target_parent) {
+        return Err("Переименование возможно только внутри одного каталога".into());
+    }
+    let source_is_dir =
+        remote_kind(&host, &source, false)?.ok_or_else(|| format!("{from}: источник не найден"))?;
+    let target_kind = remote_kind(&host, &target, true)?;
+    let same = target_kind.is_some() && normalized_remote(&source) == normalized_remote(&target);
+    let compatible = target_kind.is_none_or(|kind| kind == source_is_dir);
+    Ok(RenamePreflight {
+        exists: target_kind.is_some(),
+        same,
+        compatible,
+    })
+}
+
+fn find_remote_create(path: &str, directory: bool) -> Result<CreatePreflight, String> {
+    let Endpoint::Remote { host, path } = Endpoint::parse(path) else {
+        return Err(format!("{path}: это не удалённый путь"));
+    };
+    let parent = Path::new(&path)
+        .parent()
+        .map(|value| value.to_string_lossy().into_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/".into());
+    if remote_kind(&host, &parent, false)? != Some(true) {
+        return Err(format!("{host}:{parent}: родитель не является каталогом"));
+    }
+    let target = remote_kind(&host, &path, true)?;
+    let compatible = target.is_none_or(|is_dir| is_dir == directory);
+    Ok(CreatePreflight {
+        exists: target.is_some(),
+        compatible,
+    })
 }
 
 fn find_remote_transfer(
@@ -322,6 +510,44 @@ fn parse_listing(host: &str, output: &str) -> Result<Vec<LocalEntry>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_task_planner_uses_literal_ssh_paths() {
+        let mkdir = plan_task(&Task::Mkdir {
+            path: "macmini:/tmp/a b".into(),
+        })
+        .unwrap();
+        assert_eq!(mkdir[0].program, "ssh");
+        assert!(mkdir[0]
+            .args
+            .last()
+            .unwrap()
+            .contains("mkdir -- '/tmp/a b'"));
+
+        let touch = plan_task(&Task::Touch {
+            path: "macmini:/tmp/a b.txt".into(),
+            update_existing: false,
+        })
+        .unwrap();
+        assert!(touch[0].args.last().unwrap().contains("target exists"));
+        let rename = plan_task(&Task::Rename {
+            from: "macmini:/tmp/a.txt".into(),
+            to: "macmini:/tmp/b.txt".into(),
+            overwrite: true,
+        })
+        .unwrap();
+        assert!(rename[0]
+            .args
+            .last()
+            .unwrap()
+            .contains("mv -f -- '/tmp/a.txt' '/tmp/b.txt'"));
+        let recycle = plan_task(&Task::Delete {
+            paths: vec!["macmini:/tmp/a.txt".into()],
+            permanent: false,
+        })
+        .unwrap();
+        assert!(recycle.is_empty());
+    }
 
     #[test]
     fn parses_remote_rows_and_preserves_spaces() {
@@ -617,5 +843,125 @@ mod tests {
 
         shell(&format!("rm -rf {quoted}"));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "нужен ssh-доступ к тестовой машине macOS"]
+    fn remote_file_commands_run_on_the_test_machine() {
+        use std::process::Command;
+
+        let Some(target) = std::env::var("FILER_MAC_SSH")
+            .ok()
+            .filter(|value| value.contains(':'))
+        else {
+            panic!("не задан FILER_MAC_SSH в виде host:/path");
+        };
+        let Endpoint::Remote { host, path } = Endpoint::parse(&target) else {
+            panic!("FILER_MAC_SSH должен быть host:/path");
+        };
+        let shell = |script: &str| {
+            let output = Command::new("ssh").arg(&host).arg(script).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let run = |task: Task| {
+            for command in plan_task(&task).unwrap() {
+                let output = Command::new(command.program)
+                    .args(command.args)
+                    .output()
+                    .unwrap();
+                if !output.status.success() {
+                    return false;
+                }
+            }
+            true
+        };
+        let quoted = crate::sync::sh_quote(&path);
+        shell(&format!("rm -rf {quoted} && mkdir -p {quoted}"));
+
+        let directory = format!("{host}:{path}/folder");
+        assert!(!find_remote_create(&directory, true).unwrap().exists);
+        assert!(run(Task::Mkdir {
+            path: directory.clone()
+        }));
+        assert!(!run(Task::Mkdir {
+            path: directory.clone()
+        }));
+
+        let file = format!("{host}:{path}/a.txt");
+        assert!(run(Task::Touch {
+            path: file.clone(),
+            update_existing: false,
+        }));
+        shell(&format!(
+            "printf keep > {}",
+            crate::sync::sh_quote(&format!("{path}/a.txt"))
+        ));
+        assert!(!run(Task::Touch {
+            path: file.clone(),
+            update_existing: false,
+        }));
+        assert_eq!(
+            ssh_output(
+                &host,
+                &format!("cat {}", crate::sync::sh_quote(&format!("{path}/a.txt")))
+            )
+            .unwrap()
+            .trim(),
+            "keep"
+        );
+        assert!(run(Task::Touch {
+            path: file.clone(),
+            update_existing: true,
+        }));
+
+        let renamed = format!("{host}:{path}/b.txt");
+        assert!(run(Task::Rename {
+            from: file.clone(),
+            to: renamed.clone(),
+            overwrite: false,
+        }));
+        shell(&format!(
+            "printf target > {}",
+            crate::sync::sh_quote(&format!("{path}/c.txt"))
+        ));
+        assert!(!run(Task::Rename {
+            from: renamed.clone(),
+            to: format!("{host}:{path}/c.txt"),
+            overwrite: false,
+        }));
+        assert!(run(Task::Rename {
+            from: renamed.clone(),
+            to: format!("{host}:{path}/c.txt"),
+            overwrite: true,
+        }));
+        assert_eq!(
+            ssh_output(
+                &host,
+                &format!("cat {}", crate::sync::sh_quote(&format!("{path}/c.txt")))
+            )
+            .unwrap()
+            .trim(),
+            "keep"
+        );
+        assert!(run(Task::Delete {
+            paths: vec![format!("{host}:{path}/c.txt")],
+            permanent: true,
+        }));
+        assert!(ssh_output(
+            &host,
+            &format!(
+                "if [ -e {} ]; then echo yes; fi",
+                crate::sync::sh_quote(&format!("{path}/c.txt"))
+            ),
+        )
+        .unwrap()
+        .trim()
+        .is_empty());
+
+        shell(&format!("rm -rf {quoted}"));
     }
 }

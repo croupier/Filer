@@ -124,6 +124,9 @@ pub enum Task {
 /// План задачи для текущей ОС. Команд всегда несколько: по одной на объект,
 /// чтобы прогресс и отмена были на уровне файла, а не всего выделения.
 pub fn plan(task: &Task) -> Vec<ExternalCommand> {
+    if let Some(commands) = crate::remote::plan_task(task) {
+        return commands;
+    }
     if let Some(commands) = crate::sync::remote_move_commands(task) {
         return commands;
     }
