@@ -52,6 +52,9 @@ interface PanelTab {
 type SortKey = 'name' | 'size' | 'modified';
 type SortDirection = 'asc' | 'desc';
 
+/// Высота строки списка — нужна, чтобы считать размер страницы для PageUp/PageDown.
+const ROW_HEIGHT = 30;
+
 function createId() {
   return typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
@@ -91,6 +94,9 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [sort, setSort] = useState<{ key: SortKey; direction: SortDirection }>({ key: 'name', direction: 'asc' });
+  const [cursor, setCursor] = useState(0);
+  const anchorRef = useRef(0);
+  const rowRefs = useRef(new Map<string, HTMLDivElement>());
   const activeTabIdRef = useRef('');
   const requestSeqRef = useRef(0);
   const homeRef = useRef('');
@@ -206,6 +212,34 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
   const selectedEntries = entries.filter((entry) => selectedPaths.has(entry.path));
   const selectedSize = selectedEntries.reduce((total, entry) => total + (entry.size ?? 0), 0);
 
+  const cursorIndex = Math.min(cursor, Math.max(visibleEntries.length - 1, 0));
+  const cursorEntry = visibleEntries[cursorIndex];
+
+  useEffect(() => {
+    setCursor(0);
+    anchorRef.current = 0;
+  }, [currentPath]);
+
+  useEffect(() => {
+    if (cursorEntry) rowRefs.current.get(cursorEntry.path)?.scrollIntoView({ block: 'nearest' });
+  }, [cursorEntry]);
+
+  const moveCursor = (nextIndex: number, extend: boolean) => {
+    if (visibleEntries.length === 0) return;
+    const index = Math.max(0, Math.min(visibleEntries.length - 1, nextIndex));
+    setCursor(index);
+    const entry = visibleEntries[index];
+    if (!entry) return;
+    if (extend) {
+      const from = Math.min(anchorRef.current, index);
+      const to = Math.max(anchorRef.current, index);
+      setSelectedPaths(new Set(visibleEntries.slice(from, to + 1).map((item) => item.path)));
+    } else {
+      anchorRef.current = index;
+      setSelectedPaths(new Set([entry.path]));
+    }
+  };
+
   const activateTab = (tab: PanelTab) => {
     activeTabIdRef.current = tab.id;
     setActiveTabId(tab.id);
@@ -241,10 +275,8 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
   };
 
   const goUp = async () => {
-    if (!currentPath) return;
-    const parent = await parentDirectory(currentPath);
-    if (parent) await loadDirectory(parent);
-    else onLog(`${panelName}: уже открыт корневой каталог`);
+    if (parentPath) await loadDirectory(parentPath);
+    else if (currentPath) onLog(`${panelName}: уже открыт корневой каталог`);
   };
 
   const openEntry = (entry: FileEntry) => {
@@ -255,6 +287,11 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
   const selectEntry = (event: MouseEvent, entry: FileEntry) => {
     listRef.current?.focus();
     onActivate(side);
+    const index = visibleEntries.findIndex((item) => item.path === entry.path);
+    if (index >= 0) {
+      setCursor(index);
+      anchorRef.current = index;
+    }
     setSelectedPaths((current) => {
       const next = new Set(current);
       if (event.ctrlKey || event.metaKey) {
@@ -286,9 +323,49 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
       void goUp();
       return;
     }
-    if (event.key === 'Enter' && selectedEntries[0]) {
+    if (event.key === 'Enter') {
+      if (!cursorEntry) return;
       event.preventDefault();
-      openEntry(selectedEntries[0]);
+      openEntry(cursorEntry);
+      return;
+    }
+    if (event.key === ' ') {
+      if (!cursorEntry) return;
+      event.preventDefault();
+      setSelectedPaths((current) => {
+        const next = new Set(current);
+        if (next.has(cursorEntry.path)) next.delete(cursorEntry.path);
+        else next.add(cursorEntry.path);
+        return next;
+      });
+      return;
+    }
+    const page = Math.max(1, Math.floor((listRef.current?.clientHeight ?? 300) / ROW_HEIGHT) - 1);
+    switch (event.key) {
+      case 'ArrowDown':
+        event.preventDefault();
+        moveCursor(cursorIndex + 1, event.shiftKey);
+        break;
+      case 'ArrowUp':
+        event.preventDefault();
+        moveCursor(cursorIndex - 1, event.shiftKey);
+        break;
+      case 'PageDown':
+        event.preventDefault();
+        moveCursor(cursorIndex + page, event.shiftKey);
+        break;
+      case 'PageUp':
+        event.preventDefault();
+        moveCursor(cursorIndex - page, event.shiftKey);
+        break;
+      case 'Home':
+        event.preventDefault();
+        moveCursor(0, event.shiftKey);
+        break;
+      case 'End':
+        event.preventDefault();
+        moveCursor(visibleEntries.length - 1, event.shiftKey);
+        break;
     }
   };
 
@@ -389,6 +466,9 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
         ref={listRef}
         data-panel-focus
         tabIndex={0}
+        role="listbox"
+        aria-multiselectable="true"
+        aria-label={`Содержимое каталога ${currentPath || 'загружается'}`}
         onKeyDown={onListKeyDown}
         className="relative min-h-0 flex-1 overflow-auto bg-[#11161e] outline-none"
       >
@@ -420,19 +500,25 @@ export function FilePanel({ side, active, onActivate, onLog, onSelectionChange }
                 <span className="text-right tabular-nums text-slate-600">—</span>
               </button>
             )}
-            {visibleEntries.map((entry) => {
+            {visibleEntries.map((entry, index) => {
               const selected = selectedPaths.has(entry.path);
+              const isCursor = index === cursorIndex;
               return (
                 <div
                   key={entry.path}
+                  ref={(node) => {
+                    if (node) rowRefs.current.set(entry.path, node);
+                    else rowRefs.current.delete(entry.path);
+                  }}
                   role="option"
                   aria-selected={selected}
+                  data-cursor={isCursor || undefined}
                   title={entry.unavailable ? `${entry.path} — метаданные недоступны` : entry.path}
                   onClick={(event) => selectEntry(event, entry)}
                   onDoubleClick={() => openEntry(entry)}
                   className={`grid h-[30px] cursor-default grid-cols-[minmax(0,1fr)_92px_138px] items-center px-3 text-[12px] transition-colors ${
                     selected ? 'bg-blue-500/22 text-blue-50' : 'text-slate-300 hover:bg-white/4'
-                  }`}
+                  } ${isCursor && !selected ? 'bg-white/6' : ''}`}
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
                     <FileGlyph entry={entry} />

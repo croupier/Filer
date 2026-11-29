@@ -59,6 +59,8 @@ export default function App() {
       if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target;
       if (!(target instanceof HTMLElement)) return;
+      // В полях пути и поиска Tab должен оставаться обычным переходом по контролам.
+      if (target.closest('input, textarea, [contenteditable="true"]')) return;
       const panel = target.closest<HTMLElement>('[data-file-panel]');
       if (!panel) return;
       event.preventDefault();

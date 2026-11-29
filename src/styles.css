@@ -65,11 +65,15 @@ input:focus-visible,
   background: rgba(255, 255, 255, 0.06);
 }
 
+/* Строка, на которой стоит клавиатурный курсор панели. */
+[data-file-panel] [data-cursor] {
+  box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.55);
+}
+
 .tab-scroll {
   scrollbar-width: thin;
   scrollbar-color: #2a313d transparent;
 }
-
 .tab-scroll::-webkit-scrollbar {
   height: 6px;
 }
