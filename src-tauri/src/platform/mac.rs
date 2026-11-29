@@ -35,12 +35,19 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             to,
             overwrite,
         } => vec![super::posix_rename(from, to, *overwrite)],
-        Task::Mkdir { path } => vec![ExternalCommand::new(
-            "Создать каталог",
-            "mkdir",
-            &["-p", "--", path],
-        )],
-        Task::Touch { path } => vec![ExternalCommand::new("Создать файл", "touch", &["--", path])],
+        Task::Mkdir { path } => {
+            vec![ExternalCommand::new(
+                "Создать каталог",
+                "mkdir",
+                &["--", path],
+            )]
+        }
+        Task::Touch {
+            path,
+            update_existing,
+        } => {
+            vec![super::posix_touch(path, *update_existing)]
+        }
         Task::Delete { paths, permanent } => paths
             .iter()
             .map(|path| {
@@ -136,6 +143,25 @@ mod tests {
         });
         assert_eq!(commands[0].program, "shasum");
         assert_eq!(commands[0].args, vec!["-a", "256", "/tmp/a"]);
+    }
+
+    #[test]
+    fn create_policies_do_not_hide_existing_objects() {
+        let directory = plan(&Task::Mkdir {
+            path: "/tmp/a".into(),
+        });
+        assert_eq!(directory[0].args, vec!["--", "/tmp/a"]);
+        let safe = plan(&Task::Touch {
+            path: "/tmp/a.txt".into(),
+            update_existing: false,
+        });
+        assert_eq!(safe[0].program, "sh");
+        assert!(safe[0].args[1].contains("target exists"));
+        let update = plan(&Task::Touch {
+            path: "/tmp/a.txt".into(),
+            update_existing: true,
+        });
+        assert_eq!(update[0].program, "touch");
     }
 
     #[test]
@@ -242,6 +268,7 @@ mod tests {
         assert!(exists(&inside("in")), "mkdir не создал каталог");
         step(Task::Touch {
             path: inside("in/a.txt"),
+            update_existing: false,
         });
         assert!(exists(&inside("in/a.txt")), "touch не создал файл");
         step(Task::Mkdir {
@@ -255,6 +282,7 @@ mod tests {
         assert!(exists(&inside("out/a.txt")), "cp -a не скопировал");
         step(Task::Touch {
             path: inside("in/b.txt"),
+            update_existing: false,
         });
         step(Task::Move {
             sources: vec![inside("in/b.txt")],

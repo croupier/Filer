@@ -27,6 +27,7 @@ pub fn run() {
             files::parent_directory,
             files::prepare_transfer,
             files::prepare_rename,
+            files::prepare_create,
             sync::sync_plan,
             jobs::run_task,
             jobs::cancel_job,

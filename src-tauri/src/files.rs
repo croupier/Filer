@@ -136,6 +136,64 @@ pub struct RenamePreflight {
     pub compatible: bool,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePreflight {
+    pub exists: bool,
+    pub compatible: bool,
+}
+
+#[tauri::command]
+pub async fn prepare_create(path: String, directory: bool) -> Result<CreatePreflight, String> {
+    spawn_blocking(move || check_create(&path, directory))
+        .await
+        .map_err(|error| format!("Пред-проверка прервана: {error}"))?
+}
+
+fn check_create(path: &str, directory: bool) -> Result<CreatePreflight, String> {
+    let target = PathBuf::from(path);
+    if target.file_name().is_none() {
+        return Err("У назначения должно быть имя".into());
+    }
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let parent_metadata =
+        fs::metadata(&parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    if !parent_metadata.is_dir() {
+        return Err(format!(
+            "{}: родитель не является каталогом",
+            parent.display()
+        ));
+    }
+
+    match fs::symlink_metadata(&target) {
+        Ok(link_metadata) => {
+            let metadata =
+                fs::metadata(&target).map_err(|error| format!("{}: {error}", target.display()))?;
+            let compatible = if directory {
+                metadata.is_dir() && link_metadata.is_dir()
+            } else {
+                !metadata.is_dir()
+            };
+            Ok(CreatePreflight {
+                exists: true,
+                compatible,
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CreatePreflight {
+            exists: false,
+            compatible: true,
+        }),
+        Err(error) => Err(format!(
+            "{}: не удалось проверить имя: {error}",
+            target.display()
+        )),
+    }
+}
+
 #[tauri::command]
 pub async fn prepare_rename(from: String, to: String) -> Result<RenamePreflight, String> {
     spawn_blocking(move || check_rename(&from, &to))
@@ -298,7 +356,7 @@ fn find_transfer(
 
 #[cfg(test)]
 mod tests {
-    use super::{check_rename, find_transfer, TransferPreflight};
+    use super::{check_create, check_rename, find_transfer, TransferPreflight};
     use std::fs;
 
     fn paths(root: &std::path::Path, names: &[&str]) -> Vec<String> {
@@ -448,6 +506,40 @@ mod tests {
 
         assert!(error.contains("missing.txt"));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn create_preflight_distinguishes_missing_existing_and_types(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = crate::test_sandbox("create-preflight");
+        let _ = fs::remove_dir_all(&root);
+        let parent = root.join("files");
+        fs::create_dir_all(&parent)?;
+        let directory = parent.join("folder");
+        let file = parent.join("a.txt");
+
+        let free = check_create(&directory.to_string_lossy(), true)?;
+        assert_eq!(
+            free,
+            super::CreatePreflight {
+                exists: false,
+                compatible: true
+            }
+        );
+
+        fs::create_dir(&directory)?;
+        let existing_directory = check_create(&directory.to_string_lossy(), true)?;
+        assert!(existing_directory.exists && existing_directory.compatible);
+        let wrong_file_type = check_create(&directory.to_string_lossy(), false)?;
+        assert!(wrong_file_type.exists && !wrong_file_type.compatible);
+
+        fs::write(&file, b"keep")?;
+        let existing_file = check_create(&file.to_string_lossy(), false)?;
+        assert!(existing_file.exists && existing_file.compatible);
+        let wrong_directory_type = check_create(&file.to_string_lossy(), true)?;
+        assert!(wrong_directory_type.exists && !wrong_directory_type.compatible);
+        fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]

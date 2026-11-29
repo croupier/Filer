@@ -31,11 +31,19 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
         Task::Mkdir { path } => vec![powershell(
             "Создать каталог",
             &format!(
-                "New-Item -ItemType Directory -Force -Path {} | Out-Null",
+                "$ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Path {} | Out-Null",
                 ps_quote(path)
             ),
         )],
-        Task::Touch { path } => vec![powershell("Создать файл", &touch_script(path))],
+        Task::Touch {
+            path,
+            update_existing,
+        } => {
+            vec![powershell(
+                "Создать файл",
+                &touch_script(path, *update_existing),
+            )]
+        }
         Task::Delete { paths, permanent } => paths
             .iter()
             .map(|path| powershell("Удалить", &delete_script(path, *permanent)))
@@ -125,10 +133,15 @@ fn rename(from: &str, to: &str, overwrite: bool) -> ExternalCommand {
 
 /// Touch: создать, только если файла нет; иначе обновить время. `New-Item
 /// -Force` поверх существующего файла обрезает его до нуля байт.
-fn touch_script(path: &str) -> String {
+fn touch_script(path: &str, update_existing: bool) -> String {
     let quoted = ps_quote(path);
+    if update_existing {
+        return format!(
+            "if (Test-Path -LiteralPath {quoted}) {{ (Get-Item -LiteralPath {quoted}).LastWriteTime = Get-Date }} else {{ New-Item -ItemType File -Path {quoted} | Out-Null }}"
+        );
+    }
     format!(
-        "if (Test-Path -LiteralPath {quoted}) {{ (Get-Item -LiteralPath {quoted}).LastWriteTime = Get-Date }} else {{ New-Item -ItemType File -Path {quoted} | Out-Null }}"
+        "$ErrorActionPreference = 'Stop'; if (Test-Path -LiteralPath {quoted}) {{ throw 'target exists' }} else {{ New-Item -ItemType File -Path {quoted} | Out-Null }}"
     )
 }
 
@@ -406,6 +419,79 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn create_policies_run_against_real_powershell() {
+        use std::fs::{FileTimes, OpenOptions};
+        use std::process::Command;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let root = crate::test_sandbox("win-create-policy");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = root.join("folder");
+        let file = root.join("a.txt");
+
+        let run = |task: Task| {
+            let commands = plan(&task);
+            assert_eq!(commands.len(), 1);
+            Command::new(&commands[0].program)
+                .args(&commands[0].args)
+                .output()
+                .unwrap()
+        };
+
+        assert!(run(Task::Mkdir {
+            path: directory.to_string_lossy().into_owned()
+        })
+        .status
+        .success());
+        assert!(directory.is_dir());
+        assert!(!run(Task::Mkdir {
+            path: directory.to_string_lossy().into_owned()
+        })
+        .status
+        .success());
+
+        assert!(run(Task::Touch {
+            path: file.to_string_lossy().into_owned(),
+            update_existing: false,
+        })
+        .status
+        .success());
+        std::fs::write(&file, b"keep").unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+        OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old))
+            .unwrap();
+        let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        assert!(!run(Task::Touch {
+            path: file.to_string_lossy().into_owned(),
+            update_existing: false,
+        })
+        .status
+        .success());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            before
+        );
+
+        assert!(run(Task::Touch {
+            path: file.to_string_lossy().into_owned(),
+            update_existing: true,
+        })
+        .status
+        .success());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert!(std::fs::metadata(&file).unwrap().modified().unwrap() > before);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn recycles_files_per_item() {
         let commands = plan(&Task::Delete {
@@ -431,11 +517,19 @@ mod tests {
     fn touch_never_truncates_an_existing_file() {
         let commands = plan(&Task::Touch {
             path: r"C:\a\b.txt".into(),
+            update_existing: false,
         });
         let script = commands[0].args.last().unwrap();
         assert!(script.contains("Test-Path"));
-        assert!(script.contains("LastWriteTime"));
+        assert!(script.contains("throw 'target exists'"));
+        assert!(!script.contains("LastWriteTime"));
         assert!(!script.contains("-Force"), "New-Item -Force затирает файл");
+        let update = plan(&Task::Touch {
+            path: r"C:\a\b.txt".into(),
+            update_existing: true,
+        });
+        assert!(update[0].args.last().unwrap().contains("LastWriteTime"));
+        assert!(!update[0].args.last().unwrap().contains("throw"));
     }
 
     #[test]

@@ -20,7 +20,7 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { joinPath, prepareRename, prepareTransfer } from './lib/files';
+import { joinPath, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
 import { cancelJob, runTask, subscribeToJobs, syncPlan, type JobEvent } from './lib/jobs';
 import { formatBytes, formatCount, formatDateTime } from './lib/format';
 import type { FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task } from './types';
@@ -369,16 +369,48 @@ export default function App() {
         label: 'Имя',
         initial: directory ? 'Новый каталог' : 'новый.txt',
         submitLabel: 'Создать',
-        onSubmit: (name) => {
+        closeOnSubmit: false,
+        onSubmit: async (name) => {
           if (/[\\/]/.test(name)) {
             addLog('Имя не должно содержать путь', 'error');
             return;
           }
           const path = joinPath(base, name);
-          void startTask(
-            directory ? { kind: 'mkdir', path } : { kind: 'touch', path },
-            `${directory ? 'Каталог' : 'Файл'} ${name}`,
-          );
+          try {
+            const preflight = await prepareCreate(path, directory);
+            if (!preflight.exists) {
+              void startTask(
+                directory ? { kind: 'mkdir', path } : { kind: 'touch', path, updateExisting: false },
+                `${directory ? 'Каталог' : 'Файл'} ${name}`,
+              );
+              setDialog(null);
+              return;
+            }
+            if (directory) {
+              addLog(`Создание: ${path} уже существует`, 'error');
+              setDialog(null);
+              return;
+            }
+            if (!preflight.compatible) {
+              addLog(`Создание: ${path} уже существует и не является файлом`, 'error');
+              setDialog(null);
+              return;
+            }
+            setDialog({
+              kind: 'confirm',
+              title: 'Файл уже существует',
+              message: `${path} уже существует. Обновить только дату изменения? Содержимое файла не изменится.`,
+              submitLabel: 'Обновить время',
+              onSubmit: () =>
+                void startTask(
+                  { kind: 'touch', path, updateExisting: true },
+                  `Файл ${name}: обновлено время изменения`,
+                ),
+            });
+          } catch (error) {
+            addLog(`Создание: ${error instanceof Error ? error.message : String(error)}`, 'error');
+            setDialog(null);
+          }
         },
       });
     },

@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { FileEntry, RenamePreflight, TransferPreflight } from '../types';
+import type { CreatePreflight, FileEntry, RenamePreflight, TransferPreflight } from '../types';
 
 const isWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
 const demoHome = isWindows ? 'C:\\Users\\Demo' : '/home/demo';
@@ -48,6 +48,11 @@ export async function prepareTransfer(
 export async function prepareRename(from: string, to: string): Promise<RenamePreflight> {
   if (isTauri()) return invoke<RenamePreflight>('prepare_rename', { from, to });
   return { exists: false, same: false, compatible: true };
+}
+
+export async function prepareCreate(path: string, directory: boolean): Promise<CreatePreflight> {
+  if (isTauri()) return invoke<CreatePreflight>('prepare_create', { path, directory });
+  return { exists: false, compatible: true };
 }
 
 function demoParent(path: string) {

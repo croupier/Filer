@@ -52,6 +52,11 @@ export interface RenamePreflight {
   compatible: boolean;
 }
 
+export interface CreatePreflight {
+  exists: boolean;
+  compatible: boolean;
+}
+
 export interface LogEntry {
   id: number;
   time: string;
@@ -65,7 +70,7 @@ export type Task =
   | { kind: 'move'; sources: string[]; destination: string; overwrite: boolean }
   | { kind: 'rename'; from: string; to: string; overwrite: boolean }
   | { kind: 'mkdir'; path: string }
-  | { kind: 'touch'; path: string }
+  | { kind: 'touch'; path: string; updateExisting: boolean }
   | { kind: 'delete'; paths: string[]; permanent: boolean }
   | { kind: 'hash'; paths: string[]; algorithm: string }
   | { kind: 'reveal'; path: string }

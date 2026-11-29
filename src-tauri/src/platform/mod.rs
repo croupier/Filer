@@ -80,6 +80,9 @@ pub enum Task {
     },
     Touch {
         path: String,
+        /// false — создать только новый файл; true — разрешено обновить время.
+        #[serde(default)]
+        update_existing: bool,
     },
     Delete {
         paths: Vec<String>,
@@ -234,6 +237,23 @@ pub fn posix_rename(from: &str, to: &str, overwrite: bool) -> ExternalCommand {
     )
 }
 
+/// Создание файла без подтверждения не должно менять уже существующий файл.
+pub fn posix_touch(path: &str, update_existing: bool) -> ExternalCommand {
+    if update_existing {
+        return ExternalCommand::new("Создать файл", "touch", &["--", path]);
+    }
+    ExternalCommand::new(
+        "Создать файл",
+        "sh",
+        &[
+            "-c",
+            r#"if [ -e "$1" ] || [ -L "$1" ]; then echo 'error: target exists' >&2; exit 1; fi; touch -- "$1""#,
+            "filer-touch",
+            path,
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +345,15 @@ mod tests {
                 from: "a".into(),
                 to: "b".into(),
                 overwrite: false,
+            }
+        );
+
+        let touch: Task = serde_json::from_str(r#"{"kind":"touch","path":"a"}"#).unwrap();
+        assert_eq!(
+            touch,
+            Task::Touch {
+                path: "a".into(),
+                update_existing: false
             }
         );
 

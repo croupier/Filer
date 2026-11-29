@@ -35,12 +35,19 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             to,
             overwrite,
         } => vec![super::posix_rename(from, to, *overwrite)],
-        Task::Mkdir { path } => vec![ExternalCommand::new(
-            "Создать каталог",
-            "mkdir",
-            &["-p", "--", path],
-        )],
-        Task::Touch { path } => vec![ExternalCommand::new("Создать файл", "touch", &["--", path])],
+        Task::Mkdir { path } => {
+            vec![ExternalCommand::new(
+                "Создать каталог",
+                "mkdir",
+                &["--", path],
+            )]
+        }
+        Task::Touch {
+            path,
+            update_existing,
+        } => {
+            vec![super::posix_touch(path, *update_existing)]
+        }
         Task::Delete { paths, permanent } => paths
             .iter()
             .map(|path| {
@@ -142,6 +149,25 @@ mod tests {
             algorithm: "sha256".into(),
         });
         assert_eq!(commands[0].program, "sha256sum");
+    }
+
+    #[test]
+    fn create_policies_do_not_hide_existing_objects() {
+        let directory = plan(&Task::Mkdir {
+            path: "/tmp/a".into(),
+        });
+        assert_eq!(directory[0].args, vec!["--", "/tmp/a"]);
+        let safe = plan(&Task::Touch {
+            path: "/tmp/a.txt".into(),
+            update_existing: false,
+        });
+        assert_eq!(safe[0].program, "sh");
+        assert!(safe[0].args[1].contains("target exists"));
+        let update = plan(&Task::Touch {
+            path: "/tmp/a.txt".into(),
+            update_existing: true,
+        });
+        assert_eq!(update[0].program, "touch");
     }
 
     #[test]
