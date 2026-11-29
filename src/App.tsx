@@ -697,6 +697,9 @@ export default function App() {
         case 'new.file':
           askCreate(false);
           break;
+        case 'connection.sftp':
+          showHelp('start');
+          break;
         case 'file.open':
           askOpen();
           break;
@@ -766,6 +769,9 @@ export default function App() {
         case 'view.equal':
         case 'view.horizontal':
           setSinglePanel(false);
+          break;
+        case 'view.single':
+          setSinglePanel(true);
           break;
       }
     },
@@ -924,10 +930,10 @@ export default function App() {
           </button>
           <button
             type="button"
-            title="Настройки"
+            title="Настройки появятся позже"
             aria-label="Настройки"
-            onClick={() => addLog('Настройки: раздел появится в следующей итерации')}
-            className="text-slate-500 transition-colors hover:text-slate-200"
+            disabled
+            className="text-slate-500 transition-colors hover:text-slate-200 disabled:cursor-default disabled:opacity-40"
           >
             <Settings size={15} />
           </button>

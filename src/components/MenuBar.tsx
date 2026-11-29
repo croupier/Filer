@@ -52,7 +52,7 @@ const menus: MenuDefinition[] = [
             icon: MonitorCog,
             children: [
               { label: 'SFTP', icon: SquareTerminal, action: 'connection.sftp' },
-              { label: 'FTP', icon: Upload, action: 'connection.ftp' },
+              { label: 'FTP', icon: Upload, action: 'connection.ftp', disabled: true },
             ],
           },
         ],
@@ -80,6 +80,7 @@ const menus: MenuDefinition[] = [
       {
         label: 'Очередь передач',
         icon: LayoutPanelTop,
+        disabled: true,
         children: [
           { label: 'Показать очередь', icon: ListTree, action: 'queue.show' },
           { label: 'Приостановить', icon: Settings2, action: 'queue.pause' },
@@ -96,15 +97,15 @@ const menus: MenuDefinition[] = [
         label: 'Панели',
         icon: PanelsTopLeft,
         children: [
-          { label: 'Одинаковый размер', icon: LayoutPanelTop, action: 'view.equal' },
-          { label: 'Слева направо', icon: PanelsTopLeft, action: 'view.horizontal' },
+          { label: 'Две панели', icon: LayoutPanelTop, action: 'view.equal' },
+          { label: 'Одна панель', icon: PanelsTopLeft, action: 'view.single' },
         ],
       },
       { label: 'Показывать скрытые', icon: File, checked: true, action: 'view.hidden' },
-      { label: 'Крупные значки', icon: LayoutPanelTop, checked: false, action: 'view.icons' },
+      { label: 'Крупные значки', icon: LayoutPanelTop, checked: false, action: 'view.icons', disabled: true },
       { separator: true },
-      { label: 'Тёмная тема', icon: SquareTerminal, checked: true, action: 'view.dark' },
-      { label: 'Полноэкранный режим', icon: MonitorCog, shortcut: 'F11', action: 'view.fullscreen' },
+      { label: 'Тёмная тема', icon: SquareTerminal, checked: true, action: 'view.dark', disabled: true },
+      { label: 'Полноэкранный режим', icon: MonitorCog, shortcut: 'F11', action: 'view.fullscreen', disabled: true },
     ],
   },
   {
@@ -318,14 +319,14 @@ function MenuItem({ item, path, depth = 0, onAction, onClose }: MenuItemProps) {
             onClose();
           }
         }}
-        onMouseEnter={() => item.children && setOpen(true)}
+        onMouseEnter={() => !item.disabled && item.children && setOpen(true)}
         className={`flex w-full items-center gap-3 rounded-md px-2 py-1.5 text-[13px] transition-colors ${
           item.children && open ? 'bg-blue-500/15 text-blue-100' : 'text-slate-200 hover:bg-blue-500/15 hover:text-white'
         } disabled:cursor-default disabled:opacity-40`}
       >
         {content}
       </button>
-      {item.children && open && depth < 2 && (
+      {item.children && !item.disabled && open && depth < 2 && (
         <MenuList
           items={item.children}
           path={nextPath}
