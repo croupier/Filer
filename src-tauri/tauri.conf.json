@@ -32,6 +32,11 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico",
+      "icons/icon.icns"
+    ],
     "category": "Utility",
     "shortDescription": "Локальные файлы и SFTP",
     "longDescription": "Двухпанельный прототип файлового менеджера на Tauri и Rust"
