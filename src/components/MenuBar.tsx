@@ -80,6 +80,7 @@ const menus: MenuDefinition[] = [
       { label: 'Поиск', icon: ListTree, shortcut: 'Ctrl+F', action: 'panel.search' },
       { separator: true },
       { label: 'Синхронизировать', icon: Upload, action: 'panel.sync' },
+      { label: 'Открыть терминал', icon: SquareTerminal, action: 'panel.terminal' },
       {
         label: 'Очередь передач',
         icon: LayoutPanelTop,

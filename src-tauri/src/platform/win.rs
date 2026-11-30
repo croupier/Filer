@@ -69,6 +69,15 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
     }
 }
 
+pub fn terminal_command(path: &str) -> ExternalCommand {
+    match super::remote_terminal_parts(path) {
+        Some((host, remote_script)) => {
+            ExternalCommand::new("Терминал", "wt.exe", &["ssh", "-t", &host, &remote_script])
+        }
+        None => ExternalCommand::new("Терминал", "wt.exe", &["-d", path]),
+    }
+}
+
 /// robocopy не умеет «copy в каталог» для одного файла: он работает парой
 /// «исходный каталог → целевой каталог» и списком имён, поэтому файл
 /// раскладывается на каталог и имя.
@@ -449,6 +458,21 @@ mod tests {
         assert!(File::open(source.join("same-metadata.txt")).is_ok());
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn terminal_uses_windows_terminal_and_literal_paths() {
+        let local = terminal_command("D:\\a b");
+        assert_eq!(local.program, "wt.exe");
+        assert_eq!(local.args, vec!["-d", "D:\\a b"]);
+
+        let remote = terminal_command("user@host:/tmp/a b");
+        assert_eq!(remote.program, "wt.exe");
+        assert_eq!(remote.args[0], "ssh");
+        assert_eq!(remote.args[1], "-t");
+        assert_eq!(remote.args[2], "user@host");
+        assert!(remote.args[3].contains("cd -- '/tmp/a b'"));
+        assert!(remote.args[3].contains("${SHELL:-/bin/sh}"));
     }
 
     #[test]

@@ -16,7 +16,7 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { exportBookmarks, importBookmarks, isRemotePath, joinPath, knownDirectory, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
+import { exportBookmarks, importBookmarks, isRemotePath, joinPath, knownDirectory, openTerminal, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
@@ -138,6 +138,20 @@ export default function App() {
   const selectedEntries = selections[activePanel].entries;
 
   const refreshPanels = useCallback(() => setReloadToken((token) => token + 1), []);
+
+  const openPanelTerminal = useCallback(async () => {
+    const path = selections[activePanel].path;
+    if (!path) {
+      addLog('Терминал: в активной панели не открыт каталог', 'warning');
+      return;
+    }
+    try {
+      await openTerminal(path);
+      addLog(`Терминал открыт: ${path}`, 'success');
+    } catch (error) {
+      addLog(`Терминал: ${error instanceof Error ? error.message : String(error)}`, 'error');
+    }
+  }, [activePanel, addLog, selections]);
 
   const handleJobEvent = useCallback((event: JobEvent) => {
     if (event.status === 'done') {
@@ -660,6 +674,7 @@ export default function App() {
             { label: 'Кэш каталога', value: 'Повторное открытие показывает кэш и проверяет страницу в фоне; Ctrl+R обновляет принудительно' },
             { label: 'Перенос', value: 'Выделите объект и нажмите F5 или F6' },
             { label: 'Синхронизация', value: 'Alt+S показывает план до применения' },
+            { label: 'Терминал', value: 'Команды → Открыть терминал: локальный или SSH-каталог активной панели' },
             { label: 'Безопасность', value: 'Перезапись и удаление требуют подтверждения' },
           ];
     setDialog({ kind: 'info', title: kind === 'start' ? 'Быстрый старт' : 'Горячие клавиши', rows });
@@ -828,6 +843,9 @@ export default function App() {
         case 'panel.sync':
           void syncFlowRef.current(false);
           break;
+        case 'panel.terminal':
+          void openPanelTerminal();
+          break;
         case 'view.hidden':
           setShowHidden((current) => !current);
           break;
@@ -840,7 +858,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, askAddBookmark, askBookmarkFile, askCreate, askDelete, askHash, askOpen, askProperties, askReveal, askRename, bookmarks, openKnownDirectory, refreshPanels, runPanelCommand, showHelp, transfer],
+    [activePanel, addLog, askAddBookmark, askBookmarkFile, askCreate, askDelete, askHash, askOpen, askProperties, askReveal, askRename, bookmarks, openKnownDirectory, openPanelTerminal, refreshPanels, runPanelCommand, showHelp, transfer],
   );
 
   const handleToolbarAction = useCallback(

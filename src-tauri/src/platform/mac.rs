@@ -60,6 +60,41 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
     }
 }
 
+pub fn terminal_command(path: &str) -> ExternalCommand {
+    let shell = match super::remote_terminal_parts(path) {
+        Some((host, remote_script)) => format!(
+            "ssh -t {} {}",
+            crate::sync::sh_quote(&host),
+            crate::sync::sh_quote(&remote_script)
+        ),
+        None => format!(
+            "cd -- {} && exec \"${{SHELL:-/bin/sh}}\" -l",
+            crate::sync::sh_quote(path)
+        ),
+    };
+    ExternalCommand::new(
+        "Терминал",
+        "osascript",
+        &[
+            "-e",
+            &format!(
+                "tell application \"Terminal\" to do script {}",
+                applescript_quote(&shell)
+            ),
+        ],
+    )
+}
+
+fn applescript_quote(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t");
+    format!("\"{escaped}\"")
+}
+
 pub fn is_error_line(line: &str) -> bool {
     super::unix_error_line(
         &[
@@ -166,6 +201,19 @@ mod tests {
         });
         assert_eq!(commands[0].program, "open");
         assert_eq!(commands[0].args, vec!["/tmp/a b.txt"]);
+    }
+
+    #[test]
+    fn terminal_uses_native_terminal_app_and_quoted_shell() {
+        let local = terminal_command("/tmp/a b");
+        assert_eq!(local.program, "osascript");
+        assert!(local.args[1].contains("tell application \"Terminal\" to do script"));
+        assert!(local.args[1].contains("cd -- '/tmp/a b'"));
+
+        let remote = terminal_command("user@host:/tmp/a b");
+        assert!(remote.args[1].contains("ssh -t 'user@host'"));
+        assert!(remote.args[1].contains("/tmp/a b"));
+        assert!(remote.args[1].contains("SHELL"));
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod win;
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 /// Одна команда внешней программы вместе со способом понять её успех.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +123,49 @@ pub enum Task {
         #[serde(default)]
         checksum: bool,
     },
+}
+
+#[tauri::command]
+pub async fn open_system_terminal(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_terminal(&path))
+        .await
+        .map_err(|error| format!("Запуск терминала прерван: {error}"))?
+}
+
+/// Открывает штатный терминал ОС и сразу возвращает управление: интерактивный
+/// процесс не должен занимать единственный слот очереди файловых задач.
+pub fn open_terminal(path: &str) -> Result<(), String> {
+    let command = match std::env::consts::OS {
+        "windows" => win::terminal_command(path),
+        "macos" => mac::terminal_command(path),
+        _ => linux::terminal_command(path),
+    };
+    let mut child = Command::new(command.program);
+    child.args(command.args);
+    child
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    child
+        .spawn()
+        .map_err(|error| format!("не удалось открыть терминал: {error}"))?;
+    Ok(())
+}
+
+/// Разбирает SSH-путь для терминала. Хост уже прошёл валидацию Endpoint, а путь
+/// возвращается отдельно, чтобы каждая площадка могла применить свои кавычки.
+pub fn remote_terminal_parts(path: &str) -> Option<(String, String)> {
+    let crate::sync::Endpoint::Remote { host, path } = crate::sync::Endpoint::parse(path) else {
+        return None;
+    };
+    if !crate::sync::valid_ssh_host(&host) {
+        return None;
+    }
+    let script = format!(
+        "cd -- {} && exec \"${{SHELL:-/bin/sh}}\" -l",
+        crate::sync::sh_quote(&path)
+    );
+    Some((host, script))
 }
 
 /// План задачи для текущей ОС. Команд всегда несколько: по одной на объект,

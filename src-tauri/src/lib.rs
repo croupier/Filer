@@ -43,6 +43,7 @@ pub fn run() {
             jobs::pause_job,
             jobs::resume_job,
             jobs::cancel_job,
+            platform::open_system_terminal,
         ])
         .run(tauri::generate_context!())
         .expect("Не удалось запустить Filer");

@@ -22,4 +22,14 @@ describe('MenuBar', () => {
 
     expect(onAction).toHaveBeenCalledWith('file.hash', ['Файл', 'Хеш SHA-256']);
   });
+
+  it('подключает открытие стандартного терминала', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Открыть терминал/ }));
+
+    expect(onAction).toHaveBeenCalledWith('panel.terminal', ['Команды', 'Открыть терминал']);
+  });
 });

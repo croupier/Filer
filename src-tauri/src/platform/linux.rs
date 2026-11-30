@@ -66,6 +66,25 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
     }
 }
 
+pub fn terminal_command(path: &str) -> ExternalCommand {
+    let shell = match super::remote_terminal_parts(path) {
+        Some((host, remote_script)) => format!(
+            "ssh -t {} {}",
+            crate::sync::sh_quote(&host),
+            crate::sync::sh_quote(&remote_script)
+        ),
+        None => format!(
+            "cd -- {} && exec \"${{SHELL:-/bin/sh}}\" -l",
+            crate::sync::sh_quote(path)
+        ),
+    };
+    ExternalCommand::new(
+        "Терминал",
+        "x-terminal-emulator",
+        &["-e", "sh", "-c", &shell],
+    )
+}
+
 pub fn is_error_line(line: &str) -> bool {
     super::unix_error_line(
         &[
@@ -91,6 +110,19 @@ pub fn is_error_line(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_uses_system_terminal_and_quoted_shell() {
+        let local = terminal_command("/tmp/a b");
+        assert_eq!(local.program, "x-terminal-emulator");
+        assert_eq!(local.args[0], "-e");
+        assert!(local.args[3].contains("cd -- '/tmp/a b'"));
+
+        let remote = terminal_command("user@host:/tmp/a b");
+        assert!(remote.args[3].contains("ssh -t 'user@host'"));
+        assert!(remote.args[3].contains("/tmp/a b"));
+        assert!(remote.args[3].contains("SHELL"));
+    }
 
     #[test]
     fn copy_preserves_attributes() {

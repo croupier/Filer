@@ -1654,6 +1654,36 @@
 
 **Откат.** Отменить коммит этапа целиком.
 
+### Этап 61. Открытие стандартного терминала ОС
+
+**Дата.** 2026-11-30.
+
+**Причина.** По правилу проекта Filer не пишет собственный терминал: удалённые и локальные команды должны открываться в штатном PowerShell/Terminal ОС с текущим каталогом и реквизитами SSH.
+
+**Изменённые файлы.**
+
+- `src-tauri/src/platform/mod.rs` — команда `open_system_terminal`, detached-запуск без занятий слота очереди, общий разбор SSH-пути.
+- `src-tauri/src/platform/win.rs` — Windows Terminal `wt.exe`: `-d` для локального каталога и `ssh -t` для удалённого.
+- `src-tauri/src/platform/mac.rs` — системный Terminal через AppleScript и безопасно закавыченный shell.
+- `src-tauri/src/platform/linux.rs` — `x-terminal-emulator -e sh -c`.
+- `src-tauri/src/lib.rs` — регистрация Tauri-команды.
+- `src/lib/files.ts`, `src/App.tsx`, `src/components/MenuBar.tsx` — IPC, действие «Команды → Открыть терминал» и справка.
+- Тесты платформенных планировщиков и `MenuBar`.
+- `docs/PARITY.md`, `docs/ROADMAP.md`, `CHANGELOG.md` — статус и описание.
+
+**Новое поведение.** Терминал открывается в каталоге активной панели. Для `host:/path` запускается интерактивный `ssh -t` с переходом в удалённый каталог; аутентификация остаётся штатному OpenSSH/ОС.
+
+**Проверки.**
+
+- Windows: `cargo test --lib` — 91 passed, 0 failed, 11 ignored.
+- Windows: `pnpm test` — 9 файлов, 33 теста прошли; `pnpm build` и MSI прошли.
+- Windows GUI: пункт «Открыть терминал» создал новую вкладку Windows Terminal с PowerShell в `.sandbox/filer-x-check/ui-smoke/src`; журнал Filer подтвердил запуск, тестовый процесс закрыт отдельно.
+- macOS: `cargo test --lib` — 85 passed, 0 failed, 11 ignored.
+
+**Остаточные риски.** Реальный запуск macOS Terminal/TCC проверяется отдельно; Linux зависит от наличия `x-terminal-emulator`. Если `wt.exe` отсутствует, Windows показывает ошибку запуска.
+
+**Откат.** Отменить коммит этапа целиком.
+
 ### Границы сетевых проверок
 
 - Локальные функции имеют приоритет; сеть добавляется после них.

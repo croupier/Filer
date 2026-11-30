@@ -116,7 +116,7 @@
 | Proxy/SOCKS/HTTP | TC, WS | Через SSH config | Добавить UI позже | P2: не дублировать OpenSSH. |
 | SSH tunnel / jump host | WS | Через SSH config | Добавить UI позже | P2: alias и ProxyCommand уже поддерживаются OpenSSH. |
 | Remote commands | WS | Нет | Добавить | P1: штатный shell/terminal ОС, без встроенного терминала. |
-| Внешний терминал | WS | Нет | Добавить | P1: Windows Terminal/PowerShell, macOS Terminal. |
+| Внешний терминал | WS | Есть | Оставить | Windows Terminal/PowerShell/Terminal ОС открываются в текущей локальной или SSH-папке. |
 | IPv6 и явный host:port | WS | Нет | Добавить | P1: сейчас только SSH alias; нужен безопасный parser. |
 | Remote→remote copy/move/rename | WS | Частично/не подтверждено | Отложить | P2: сначала live-тесты и политика удаления источника. |
 | Remote open/edit | WS | Нет | Добавить | P1: скачать во временный файл, открыть ОС, загрузить обратно после подтверждения. |
@@ -181,7 +181,7 @@
 3. Backend select-all и file masks.
 4. Рекурсивный поиск с выдачей в список.
 5. Resume/reconnect, post-copy integrity, byte progress.
-6. Drag & Drop и внешний терминал.
+6. Drag & Drop (внешний терминал уже подключён).
 7. Workspaces, история навигации и сохранение состояния вкладок.
 
 ### P2 — после стабильности

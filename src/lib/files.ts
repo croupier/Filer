@@ -35,6 +35,11 @@ export function isRemotePath(path: string) {
   return !host.includes('/') && !host.includes('\\');
 }
 
+export async function openTerminal(path: string) {
+  if (!isTauri()) throw new Error('В демо-режиме терминал недоступен');
+  await invoke('open_system_terminal', { path });
+}
+
 export async function exportBookmarks(path: string, bookmarks: Bookmark[]) {
   if (!isTauri()) throw new Error('В демо-режиме экспорт закладок отключён');
   await invoke('export_bookmarks', { path, bookmarks });
