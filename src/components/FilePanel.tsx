@@ -383,13 +383,21 @@ export function FilePanel({
       }
       setLoading(true);
       try {
+        // Родительский путь спрашиваем отдельно: без него панель остаётся без
+        // «Наверх», и пользователь обязан видеть причину, а не молчаливый
+        // отказ кнопки (особенно на SSH, где parent недоступен целиком).
+        const parentRequest = parentDirectory(path).catch((reason) => {
+          const message = reason instanceof Error ? reason.message : String(reason);
+          onLog(`${panelName}: родительский каталог недоступен — «Наверх» отключён: ${message}`, 'warning');
+          return null;
+        });
         const [page, parent] = await Promise.all([
           listDirectory(path, {
             ...settings,
             offset: nextOffset,
             limit: DIRECTORY_PAGE_SIZE,
           }),
-          parentDirectory(path).catch(() => null),
+          parentRequest,
         ]);
         if (seq !== requestSeqRef.current || targetTabId !== activeTabIdRef.current) return;
         writeCachedDirectoryPage(cache, cacheKey, page, parent);
@@ -420,7 +428,9 @@ export function FilePanel({
         const home = await homeDirectory();
         if (cancelled) return;
         homeRef.current = home;
-        const parent = await parentDirectory(home);
+        // Родитель дома нужен только для второй стартовой вкладки: отказ
+        // parentDirectory не имеет права превращать открытие панели в ошибку.
+        const parent = await parentDirectory(home).catch(() => null);
         if (cancelled) return;
         const savedPaths = initialPathsRef.current
           ?.filter((path) => path.length > 0 && !path.includes('\0'))

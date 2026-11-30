@@ -204,6 +204,18 @@ describe('FilePanel', () => {
     ]));
   });
 
+  it('сообщает о недоступном родительском каталоге вместо молчаливого «Наверх»', async () => {
+    mocks.parentDirectory.mockRejectedValue(new Error('ssh: connection closed'));
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('родительский каталог недоступен'),
+      'warning',
+    ));
+    expect(screen.queryByRole('button', { name: 'На уровень вверх' })).toBeNull();
+  });
+
   it('передаёт внутренний drag в существующий сценарий переноса', async () => {
     const onTransferEntries = vi.fn();
     renderPanel({ onTransferEntries });
