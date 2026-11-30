@@ -619,7 +619,10 @@ grouped=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
 meta=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
 trap 'rm -f "$rows" "$names" "$matches" "$sorted" "$grouped" "$meta"' 0 HUP INT TERM
 tab=$(printf '\t')
-find . -mindepth 1 -maxdepth 1 -exec sh -c '
+# Имена идут через `xargs -0`, а не пакетной формой find: она на macOS обрывает
+# обход на десятках тысяч файлов и оставляет часть имён теряемой навсегда —
+# каталог выглядел неполным либо листинг падал с пустым выводом.
+find . -mindepth 1 -maxdepth 1 -print0 | xargs -0 sh -c '
 for item do
   name=${{item#./}}
   case "$name" in
@@ -630,13 +633,13 @@ for item do
   fi
   printf "%s\n" "$name"
 done
-' sh {{}} + > "$names"
+' _ > "$names"
 FILER_QUERY={query} awk 'BEGIN {{ q=tolower(ENVIRON["FILER_QUERY"]) }} q == "" || index(tolower($0), q) > 0' "$names" > "$matches"
 total=$(awk 'END {{ print NR }}' "$matches")
 {selection_guard}
-# Метаданные берутся двумя пакетными проходами find, а не `stat` на каждый
-# объект: на каталоге из 1000 файлов прежний цикл тратил 2.82 с против 0.04 с
-# здесь, и длинный листинг начинал выглядеть как зависшая задача.
+# Метаданные берутся двумя пакетными проходами, а не `stat` на каждый объект:
+# на каталоге из 1000 файлов прежний цикл тратил 2.82 с против 0.04 с здесь, и
+# длинный листинг начинал выглядеть как зависшая задача.
 if stat -c '%s|%Y|%n' . >/dev/null 2>&1; then
 {gnu_metadata}
 else
@@ -679,15 +682,22 @@ awk -v offset={offset} '{page_filter}' "$grouped"
 /// печатается последним полем: оно может содержать разделитель `|`, а размер и
 /// время — всегда числа, поэтому первые два поля разбираются однозначно.
 ///
+/// Пакет собирает `xargs -0`, а не `find -exec … {} +`: на macOS второй вариант
+/// обрывает обход на больших каталогах (замер 30.11.2026 — 1 113 строк из
+/// 60 000 и 41 109 из 100 000), а `2>/dev/null` превращает «Argument list too
+/// long» в тихую недостачу: имена остаются, метаданных нет, и awk выдает такую
+/// строку по запасному варианту как файл нулевого размера. `xargs -0` режет
+/// пакет по тому же ARG_MAX, но продолжает до конца списка.
+///
 /// Команда разворачивается дважды (GNU и BSD диалект), а не собирается в
 /// переменную: ssh исполняет скрипт логином пользователя, и zsh не разбивает
-/// нецитированное раскрытие переменной на слова — `find` получил бы программу с
+/// нецитированное раскрытие переменной на слова — `xargs` получил бы программу с
 /// именем `stat -f %z|%m|%N` и молча вернул пустой список.
 fn metadata_passes(stat_flag: &str, stat_fmt: &str) -> String {
     format!(
-        r#"find . -mindepth 1 -maxdepth 1 -type d ! -type l -exec stat {flag} '{fmt}' {{}} + 2>/dev/null \
+        r#"find . -mindepth 1 -maxdepth 1 -type d ! -type l -print0 2>/dev/null | xargs -0 stat {flag} '{fmt}' 2>/dev/null \
   | awk -F'|' '{{name=$3; for(i=4;i<=NF;i++) name=name "|"$i; sub(/^\.\//,"",name); printf "0\t%s\t0\t%s\td\n", name, $2}}' > "$meta"
-find . -mindepth 1 -maxdepth 1 ! \( -type d ! -type l \) -exec stat {flag} '{fmt}' {{}} + 2>/dev/null \
+find . -mindepth 1 -maxdepth 1 ! \( -type d ! -type l \) -print0 2>/dev/null | xargs -0 stat {flag} '{fmt}' 2>/dev/null \
   | awk -F'|' '{{name=$3; for(i=4;i<=NF;i++) name=name "|"$i; sub(/^\.\//,"",name); printf "1\t%s\t%s\t%s\tf\n", name, $1, $2}}' >> "$meta""#,
         flag = stat_flag,
         fmt = stat_fmt,
@@ -982,7 +992,8 @@ mod tests {
 
     /// Метаданные листинга собираются пакетами: `stat` на каждый файл превращает
     /// большую удалённую папку в минуты ожидания и в ложное подозрение, что
-    /// задача зависла.
+    /// задача зависла. Пакет режет `xargs -0`, потому что `find -exec … {} +` на
+    /// macOS обрывает обход на десятках тысяч имён.
     #[test]
     fn listing_script_collects_metadata_in_batches() {
         let script = listing_script("/srv", 0, Some(10), "name", "asc", "", true);
@@ -990,32 +1001,36 @@ mod tests {
         // ветка диалекта даёт по два прохода — каталоги и остальные объекты.
         assert_eq!(
             script
-                .matches(r#"-exec stat -c '%s|%Y|%n' {} + 2>/dev/null"#)
+                .matches(r#"-print0 2>/dev/null | xargs -0 stat -c '%s|%Y|%n' 2>/dev/null"#)
                 .count(),
             2,
             "GNU-ветка должна содержать два пакетных прохода: {script}"
         );
         assert_eq!(
             script
-                .matches(r#"-exec stat -f '%z|%m|%N' {} + 2>/dev/null"#)
+                .matches(r#"-print0 2>/dev/null | xargs -0 stat -f '%z|%m|%N' 2>/dev/null"#)
                 .count(),
             2,
             "BSD-ветка должна содержать два пакетных прохода: {script}"
         );
+        // Ни одного `-exec`: именно эта форма find теряла имена на больших
+        // каталогах, причём guard-проход молча возвращал неполный список.
+        assert!(!script.contains("-exec "), "{script}");
+        assert!(
+            script.contains("-print0 | xargs -0 sh -c"),
+            "имена файлов тоже обязаны собираться пакетом через xargs: {script}"
+        );
         assert!(!script.contains(r#"while IFS= read -r name"#), "{script}");
         assert!(!script.contains(r#"done < "$matches""#), "{script}");
         // Команды развёрнуты текстом, а не собраны в переменную: zsh не разбивает
-        // нецитированное раскрытие переменной, и find искал бы программу с именем
-        // «stat -f %z|%m|%N».
+        // нецитированное раскрытие переменной, и xargs получил бы программу с
+        // именем «stat -f %z|%m|%N».
         assert!(!script.contains("stat_cmd="), "{script}");
         // Разделение на каталоги и остальное делает find, а не shell-тест: иначе
         // символическая ссылка на каталог поехала бы в папки.
+        assert!(script.contains(r#"-type d ! -type l -print0"#), "{script}");
         assert!(
-            script.contains(r#"-type d ! -type l -exec stat"#),
-            "{script}"
-        );
-        assert!(
-            script.contains(r#"! \( -type d ! -type l \) -exec stat"#),
+            script.contains(r#"! \( -type d ! -type l \) -print0"#),
             "{script}"
         );
         // Связывание имён с метаданными и запасная строка для исчезнувшего объекта.
