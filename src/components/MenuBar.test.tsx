@@ -32,4 +32,15 @@ describe('MenuBar', () => {
 
     expect(onAction).toHaveBeenCalledWith('panel.terminal', ['Команды', 'Открыть терминал']);
   });
+
+  it('подключает внутренний буфер файлов', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Буфер обмена/ }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Вставить/ }));
+
+    expect(onAction).toHaveBeenCalledWith('clipboard.paste', ['Команды', 'Буфер обмена', 'Вставить']);
+  });
 });

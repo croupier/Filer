@@ -113,6 +113,7 @@ export default function App() {
   const [singlePanel, setSinglePanel] = useState(false);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
   const [workspace, setWorkspace] = useState<WorkspaceState>(loadWorkspaceState);
+  const [fileClipboard, setFileClipboard] = useState<{ entries: FileEntry[]; move: boolean } | null>(null);
 
   useEffect(() => {
     localStorage.setItem(WORKSPACE_KEY, JSON.stringify(workspace));
@@ -474,6 +475,31 @@ export default function App() {
   selectionsRef.current = selections;
   transferEntriesRef.current = transferEntries;
 
+  const putSelectionOnClipboard = useCallback((move: boolean) => {
+    if (selectedEntries.length === 0) {
+      addLog('Буфер обмена: сначала выделите объекты', 'warning');
+      return;
+    }
+    setFileClipboard({ entries: selectedEntries, move });
+    addLog(`Буфер: ${shortList(selectedEntries)} · ${formatCount(selectedEntries.length)} · ${move ? 'перемещение' : 'копирование'}`, 'success');
+  }, [addLog, selectedEntries]);
+
+  const pasteClipboard = useCallback(async () => {
+    if (!fileClipboard) {
+      addLog('Буфер обмена: буфер пуст', 'warning');
+      return;
+    }
+    if (singlePanel) {
+      addLog('Буфер обмена: включите две панели', 'warning');
+      return;
+    }
+    if (!targetPath) {
+      addLog('Буфер обмена: вторая панель не открыта', 'warning');
+      return;
+    }
+    await transferEntries(fileClipboard.entries, targetPath, fileClipboard.move);
+  }, [addLog, fileClipboard, singlePanel, targetPath, transferEntries]);
+
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
@@ -752,6 +778,9 @@ export default function App() {
             { label: 'Ctrl+R', value: 'Обновить' },
             { label: 'Ctrl+H', value: 'Скрытые файлы' },
             { label: 'Ctrl+D', value: 'Добавить закладку' },
+            { label: 'Ctrl+C', value: 'Копировать в буфер' },
+            { label: 'Ctrl+X', value: 'Переместить в буфер' },
+            { label: 'Ctrl+V', value: 'Вставить из буфера' },
             { label: 'Alt+S', value: 'Синхронизация' },
             { label: 'Esc', value: 'Отменить задачу' },
           ]
@@ -760,7 +789,7 @@ export default function App() {
             { label: 'SSH', value: 'Введите host:/path или user@host:/path' },
             { label: 'Большие каталоги', value: 'Список открывается постранично; Ctrl+A выделяет текущую страницу' },
             { label: 'Кэш каталога', value: 'Повторное открытие показывает кэш и проверяет страницу в фоне; Ctrl+R обновляет принудительно' },
-            { label: 'Перенос', value: 'Выделите объект и нажмите F5 или F6' },
+            { label: 'Перенос', value: 'F5/F6 или Ctrl+C/Ctrl+X/Ctrl+V; всегда с подтверждением' },
             { label: 'Синхронизация', value: 'Alt+S показывает план до применения' },
             { label: 'Терминал', value: 'Команды → Открыть терминал: локальный или SSH-каталог активной панели' },
             { label: 'Безопасность', value: 'Перезапись и удаление требуют подтверждения' },
@@ -793,6 +822,15 @@ export default function App() {
         } else if (event.key.toLowerCase() === 'd') {
           event.preventDefault();
           askAddBookmark();
+        } else if (event.key.toLowerCase() === 'c') {
+          event.preventDefault();
+          putSelectionOnClipboard(false);
+        } else if (event.key.toLowerCase() === 'x') {
+          event.preventDefault();
+          putSelectionOnClipboard(true);
+        } else if (event.key.toLowerCase() === 'v') {
+          event.preventDefault();
+          void pasteClipboard();
         }
         return;
       }
@@ -846,7 +884,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
-  }, [activePanel, activeJob, askAddBookmark, askCreate, askDelete, askProperties, askRename, cancel, dialog, refreshPanels, transfer]);
+  }, [activePanel, activeJob, askAddBookmark, askCreate, askDelete, askProperties, askRename, cancel, dialog, pasteClipboard, putSelectionOnClipboard, refreshPanels, transfer]);
 
   const handleMenuAction = useCallback(
     (action: string, path: string[]) => {
@@ -930,6 +968,15 @@ export default function App() {
         case 'panel.search':
           runPanelCommand('search');
           break;
+        case 'clipboard.copy':
+          putSelectionOnClipboard(false);
+          break;
+        case 'clipboard.cut':
+          putSelectionOnClipboard(true);
+          break;
+        case 'clipboard.paste':
+          void pasteClipboard();
+          break;
         case 'selection.all':
         case 'selection.none':
           setSelectionCommand((current) => ({
@@ -956,7 +1003,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, askAddBookmark, askBookmarkFile, askCreate, askDelete, askHash, askOpen, askProperties, askReveal, askRename, bookmarks, openKnownDirectory, openPanelTerminal, refreshPanels, runPanelCommand, showHelp, transfer],
+    [activePanel, addLog, askAddBookmark, askBookmarkFile, askCreate, askDelete, askHash, askOpen, askProperties, askReveal, askRename, bookmarks, openKnownDirectory, openPanelTerminal, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, showHelp, transfer],
   );
 
   const handleToolbarAction = useCallback(

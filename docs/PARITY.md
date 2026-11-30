@@ -31,7 +31,7 @@
 | Цветовые правила | WS | Нет | Пропустить | Не нужны для минимального стабильного UX. |
 | Explorer interface | WS | Нет | Пропустить | Commander-модель ближе к Total Commander. |
 | Drag & Drop из/в Explorer | TC, WS | Частично | Расширить | Из Explorer/Desktop в панель работает через confirm; drag наружу и drop на вкладку позже. |
-| Clipboard copy/paste файлов | WS | Нет | Добавить | P1: системный clipboard, без собственного формата. |
+| Clipboard copy/paste файлов | WS | Частично | Расширить | Внутренний Ctrl+C/Ctrl+X/Ctrl+V работает; системный clipboard ОС позже. |
 
 ## 2. Файловые операции и безопасность
 
@@ -115,7 +115,7 @@
 | Legacy SCP | WS | Частично | Оставить fallback | Только как совместимость, не основной протокол. |
 | Proxy/SOCKS/HTTP | TC, WS | Через SSH config | Добавить UI позже | P2: не дублировать OpenSSH. |
 | SSH tunnel / jump host | WS | Через SSH config | Добавить UI позже | P2: alias и ProxyCommand уже поддерживаются OpenSSH. |
-| Remote commands | WS | Нет | Добавить | P1: штатный shell/terminal ОС, без встроенного терминала. |
+| Remote commands | WS | Есть | Оставить | Штатный shell/terminal ОС открывается в текущей SSH-папке. |
 | Внешний терминал | WS | Есть | Оставить | Windows Terminal/PowerShell/Terminal ОС открываются в текущей локальной или SSH-папке. |
 | IPv6 и явный host:port | WS | Нет | Добавить | P1: сейчас только SSH alias; нужен безопасный parser. |
 | Remote→remote copy/move/rename | WS | Частично/не подтверждено | Отложить | P2: сначала live-тесты и политика удаления источника. |
