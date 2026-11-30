@@ -120,6 +120,50 @@ describe('FilePanel', () => {
     }));
   });
 
+  it('после перезагрузки страницы убирает исчезнувшие пути из выделения', async () => {
+    mocks.listDirectory.mockImplementation(async (_path, query) => ({
+      ...page(query.offset, 401),
+      entries: [entry('file-0'), entry('gone.txt')],
+    }));
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.click(screen.getByRole('option', { name: /gone\.txt/ }));
+    await waitFor(() => expect(props.onSelectionChange).toHaveBeenLastCalledWith('left', expect.objectContaining({
+      entries: [expect.objectContaining({ name: 'gone.txt' })],
+    })));
+
+    // Объект удалили вне панели: после «Обновить» он обязан выйти и из
+    // выделения, и из кэша выбранных записей, иначе попадёт в следующую задачу.
+    mocks.listDirectory.mockImplementation(async (_path, query) => ({
+      ...page(query.offset, 400),
+      entries: [entry('file-0')],
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'Обновить' }));
+
+    await waitFor(() => expect(props.onSelectionChange).toHaveBeenLastCalledWith('left', expect.objectContaining({
+      entries: [],
+    })));
+    expect(screen.queryByRole('option', { name: /gone\.txt/ })).toBeNull();
+  });
+
+  it('обновляет счётчик backend-скоупа при фоновой сверке', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() => expect(props.onSelectionChange).toHaveBeenLastCalledWith('left', expect.objectContaining({
+      scope: { query: '', showHidden: true, total: 401 },
+    })));
+
+    mocks.listDirectory.mockImplementation(async (_path, query) => page(query.offset, 250));
+    fireEvent.click(screen.getByRole('button', { name: 'Обновить' }));
+
+    await waitFor(() => expect(props.onSelectionChange).toHaveBeenLastCalledWith('left', expect.objectContaining({
+      scope: { query: '', showHidden: true, total: 250 },
+    })));
+  });
+
   it('переходит назад и вперёд по истории активной вкладки', async () => {
     mocks.listDirectory.mockImplementation(async (path) => ({ ...page(0, 1), entries: [entry(path.split('/').at(-1) || 'home')] }));
     renderPanel();

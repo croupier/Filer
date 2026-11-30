@@ -201,6 +201,9 @@ export function FilePanel({
   const showHiddenRef = useRef(showHidden);
   const selectedEntryCacheRef = useRef(new Map<string, FileEntry>());
   const selectedPathsRef = useRef(selectedPaths);
+  // Пути, отданные под текущую страницу: нужны, чтобы при перезагрузке той же
+  // страницы отличить исчезнувший объект от выбранного на соседней странице.
+  const pagePathsRef = useRef(new Set<string>());
   const listRef = useRef<HTMLDivElement>(null);
   const tabStripRef = useRef<HTMLDivElement>(null);
   const appliedCommandRef = useRef(0);
@@ -261,6 +264,20 @@ export function FilePanel({
     selectedEntryCacheRef.current.forEach((_entry, entryPath) => {
       if (!available.has(entryPath) && !retained.has(entryPath)) selectedEntryCacheRef.current.delete(entryPath);
     });
+    // Выбранные пути вне текущей страницы сохраняем намеренно: «выделить всё»
+    // и многостраничное выделение опираются на них при разворачивании. Гасим
+    // только те, что лежали на этой же странице и исчезли при перезагрузке,
+    // иначе удалённый объект остаётся в выделении и молча попадает в операцию.
+    if (keepSelection && pagePathsRef.current.size > 0) {
+      const disappeared = [...pagePathsRef.current].filter((path) => !available.has(path));
+      if (disappeared.length > 0) {
+        setSelectedPaths((current) => {
+          const next = new Set(current);
+          disappeared.forEach((path) => next.delete(path));
+          return next.size === current.size ? current : next;
+        });
+      }
+    }
     setEntries(nextEntries);
     if (requestedCursor !== null) {
       const index = Math.min(requestedCursor, Math.max(0, nextEntries.length - 1));
@@ -270,7 +287,16 @@ export function FilePanel({
       setCursor(0);
       anchorRef.current = 0;
     }
+    // Свежий снимок страницы: по нему в следующий раз узнаём исчезнувшие пути.
+    pagePathsRef.current = available;
     setTotalEntries(page.total);
+    // Счётчик «выделено всё» берётся из backend-скоупа: если после операции
+    // объектов стало меньше, старое число уехало бы в диалог подтверждения.
+    if (keepSelection) {
+      setSelectionScope((current) =>
+        current && current.total !== page.total ? { ...current, total: page.total } : current,
+      );
+    }
     setPageOffset(page.offset);
     pageOffsetRef.current = page.offset;
     setPageLimit(page.limit);
