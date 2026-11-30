@@ -8,7 +8,7 @@
 
 ### 1. Rust unit/integration
 
-Проверяют планировщики, preflight, конфликты, разбор вывода, очередь, watchdog, sync plan и платформенные политики.
+Проверяют планировщики, preflight, конфликты, разбор вывода, очередь, watchdog, sync plan, публикацию и откат и платформенные политики.
 
 ```bash
 cargo test --manifest-path src-tauri/Cargo.toml --lib
@@ -16,9 +16,11 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 
 На Windows реальные тесты Robocopy/PowerShell используют только `.sandbox/filer-x-check`. На macOS используются `.sandbox/filer-x-check` и `/tmp/filer-x-check`.
 
+Живые SSH-тесты (`sync`, `remote publish`) помечены `#[ignore]` и требуют `FILER_MAC_SSH` и `FILER_SYNC_REMOTE=host:/path`; их запускают по одному потоком (`--test-threads=1`), иначе общий порт и известный хост конфликтуют. На 30.11.2026 — 108 passing-тестов и 11 `#[ignore]`.
+
 ### 2. Frontend unit/component/hook
 
-Проверяют session-кэш, демо-выборку, `useJobs`, `TasksPanel` и `BottomDock`.
+Проверяют session-кэш, виртуализацию и демо-выборку, `useJobs`, `TasksPanel`, `BottomDock`, диалоги и весь слой подтверждений в `App`.
 
 ```bash
 pnpm test
@@ -26,7 +28,9 @@ pnpm test:watch
 pnpm build
 ```
 
-Текущее покрытие: 7 файлов, 27 тестов, включая `FilePanel` и диалоги подтверждений. Следующий слой — полный flow `App` и Tauri IPC.
+Текущее покрытие: 13 файлов, 70 тестов. Слой подтверждений закрыт полностью: блок по свободному месту, частичный и полный конфликт имён, цепочка переименования, создание на занятом пути, подтверждение touch, пересчёт плана зеркала и checksum, снятие кнопок с неполного плана, а также гонка ответа от закрытой вкладки и сброс backend-скоупа при смене фильтра. Следующий слой — очередь задач и реальные Tauri IPC-контракты.
+
+Проверка силы теста: для gate-условий (подтверждение, блок, канонизация) временно убирают защиту в исходнике и убеждаются, что падает именно новый тест, а не весь набор.
 
 ### 3. Tauri IPC
 
@@ -62,7 +66,7 @@ pnpm build
 
 ## Ближайшие тесты
 
-1. `App`: очередь, snapshot recovery, отсутствие дублей журнала.
-2. Tauri IPC: `list_directory`, `list_remote_directory`, `run_task`, `list_jobs`.
-3. `FilePanel`: hidden selection, tab switch и сохранение прокрутки.
-4. Fault injection: disk full, обрыв SSH, зависший pipe, завершение с потомками.
+1. `App`: очередь (пауза, возобновление, отмена), восстановление snapshot, отсутствие дублей журнала.
+2. Tauri IPC: `list_directory`, `list_remote_directory`, `run_task`, `list_jobs` — реальные ответы backend вместо моков.
+3. `FilePanel`: сохранение прокрутки и выделения после возврата к вкладке.
+4. Fault injection: disk full, обрыв SSH, зависший pipe, завершение процесса вместе с потомками.
