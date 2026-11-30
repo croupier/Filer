@@ -77,6 +77,39 @@ describe('useJobs', () => {
     expect(onEvent).toHaveBeenCalledTimes(2);
   });
 
+  /// Перезапуск приложения восстанавливает список из снимка. Если снимок пройдёт
+  /// через обработчик событий, журнал получит второе «готово» по уже завершённой
+  /// задаче, поэтому событие — только живой подписки.
+  it('не прогоняет завершённые задачи из снимка через обработчик событий', async () => {
+    mocks.listJobs.mockResolvedValue([
+      job('job-1', 4, 'done', 1),
+      job('job-2', 2, 'failed', 2),
+      job('job-3', 1, 'running', 3),
+    ]);
+    const onEvent = vi.fn();
+    const { result } = renderHook(() => useJobs(onEvent));
+
+    await waitFor(() => expect(result.current.jobs).toHaveLength(3));
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(result.current.activeJob?.id).toBe('job-3');
+  });
+
+  /// Равная ревизия — повтор того же состояния, а не новое: он не должен
+  /// перезаписывать запись и не должен менять порядок истории.
+  it('отбрасывает повтор с той же ревизией и держит порядок истории', async () => {
+    const older = job('job-1', 2, 'running', 10);
+    const newer = job('job-2', 9, 'running', 20);
+    mocks.listJobs.mockResolvedValue([older, newer]);
+    const { result } = renderHook(() => useJobs());
+    await waitFor(() => expect(result.current.jobs).toHaveLength(2));
+
+    act(() => progressHandler?.({ ...older, step: 99 }));
+    act(() => progressHandler?.(job('job-0', 1, 'queued', 5)));
+
+    expect(result.current.jobs.map((item) => item.id)).toEqual(['job-0', 'job-1', 'job-2']);
+    expect(result.current.jobs[1]?.step).toBe(0);
+  });
+
   it('передаёт паузу, возобновление и отмену в backend', async () => {
     const { result } = renderHook(() => useJobs());
     await waitFor(() => expect(mocks.listJobs).toHaveBeenCalledOnce());
