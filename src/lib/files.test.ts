@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { expandSelection, findLeftoverArtifacts, leftoverSummary, listDirectory } from './files';
+import {
+  cancelRemoteListing,
+  expandSelection,
+  findLeftoverArtifacts,
+  leftoverSummary,
+  listDirectory,
+  subscribeToListingProgress,
+} from './files';
 import type { DirectoryQuery } from '../types';
 
 const query: DirectoryQuery = {
@@ -97,5 +104,17 @@ describe('стартовый осмотр остатков прерванных 
 
   it('без файлового бэкенда не обращается к IPC', async () => {
     await expect(findLeftoverArtifacts(['D:/a'])).resolves.toEqual([]);
+  });
+
+  // Панель подписывается на прогресс и зовёт отмену до проверки окружения: если
+  // в демо-режиме эти вызовы бросят исключение, превью приложения упадёт вместо
+  // спокойной работы без Rust.
+  it('в демо-режиме отмена ничего не находит, а подписка сразу отдаёт отписку', async () => {
+    await expect(cancelRemoteListing('Левая панель-1')).resolves.toBe(false);
+    await expect(cancelRemoteListing('')).resolves.toBe(false);
+    const unsubscribe = await subscribeToListingProgress(() => {
+      throw new Error('в демо-режиме событий прогресса не бывает');
+    });
+    expect(unsubscribe()).toBeUndefined();
   });
 });

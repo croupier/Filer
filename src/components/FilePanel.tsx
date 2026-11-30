@@ -37,7 +37,17 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { DIRECTORY_PAGE_SIZE, homeDirectory, isRemotePath, listDirectory, parentDirectory } from '../lib/files';
+import {
+  cancelRemoteListing,
+  DIRECTORY_PAGE_SIZE,
+  homeDirectory,
+  isRemotePath,
+  isTauri,
+  listDirectory,
+  parentDirectory,
+  subscribeToListingProgress,
+  type ListingProgress,
+} from '../lib/files';
 import {
   DIRECTORY_REVALIDATE_DELAY,
   directoryPagesEqual,
@@ -46,7 +56,7 @@ import {
   writeCachedDirectoryPage,
   type DirectorySessionCache,
 } from '../lib/directoryCache';
-import { baseName, formatBytes, formatCount, formatDateTime } from '../lib/format';
+import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from '../lib/format';
 import { WORKSPACE_TAB_LIMIT, type WorkspaceTab } from '../lib/workspace';
 import {
   canGoBack,
@@ -99,6 +109,15 @@ interface PanelTab {
 type SortDirection = DirectorySortDirection;
 
 const FILER_DRAG_MIME = 'application/x-filer-paths';
+
+/// Подписи этапов удалённого обхода — те же имена, что печатает скрипт листинга
+/// в `FILER-PROGRESS`. Русские, потому что счётчик видит пользователь, а не лог.
+const LISTING_STAGE_LABELS: Record<ListingProgress['stage'], string> = {
+  connect: 'подключение',
+  names: 'имена',
+  filter: 'фильтр',
+  metadata: 'метаданные',
+};
 
 interface FileDragPayload {
   sourceSide: PanelSide;
@@ -191,10 +210,14 @@ export function FilePanel({
   const [viewportHeight, setViewportHeight] = useState(300);
   const [navigationAvailability, setNavigationAvailability] = useState({ back: false, forward: false });
   const [dragOver, setDragOver] = useState(false);
+  const [listingProgress, setListingProgress] = useState<ListingProgress | null>(null);
   const anchorRef = useRef(0);
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
   const activeTabIdRef = useRef('');
   const requestSeqRef = useRef(0);
+  // Id отменяемого удалённого обхода этой панели: null означает, что просить
+  // об отмене нечего — запрос уже снят, путь локальный или включён демо-режим.
+  const listingIdRef = useRef<string | null>(null);
   const currentPathRef = useRef('');
   const pathEditingRef = useRef(false);
   const pageOffsetRef = useRef(0);
@@ -334,6 +357,15 @@ export function FilePanel({
     async (path: string, tabId?: string, options: LoadOptions = {}) => {
       const seq = requestSeqRef.current + 1;
       requestSeqRef.current = seq;
+      // Прежний обход этой панели больше не нужен: его страница не попадёт в UI,
+      // а ssh-процесс продолжает читать сервер и занял бы канал у нового запроса.
+      const superseded = listingIdRef.current;
+      listingIdRef.current = null;
+      setListingProgress(null);
+      if (superseded) {
+        // Молча: отказ означает, что процесс уже завершился сам.
+        void cancelRemoteListing(superseded).catch(() => {});
+      }
       if (revalidateTimerRef.current !== null) {
         window.clearTimeout(revalidateTimerRef.current);
         revalidateTimerRef.current = null;
@@ -394,6 +426,11 @@ export function FilePanel({
         return;
       }
       setLoading(true);
+      // Id нужен до запроса: по нему приходят события прогресса и по нему же
+      // работает отмена. Для локального пути и демо-режима id пустой — там
+      // обход не запускает внешний процесс, который было бы чего останавливать.
+      const requestId = isRemotePath(path) && isTauri() ? `${panelName}-${seq}` : '';
+      listingIdRef.current = requestId || null;
       try {
         // Родительский путь спрашиваем отдельно: без него панель остаётся без
         // «Наверх», и пользователь обязан видеть причину, а не молчаливый
@@ -408,7 +445,7 @@ export function FilePanel({
             ...settings,
             offset: nextOffset,
             limit: DIRECTORY_PAGE_SIZE,
-          }),
+          }, requestId),
           parentRequest,
         ]);
         if (seq !== requestSeqRef.current || targetTabId !== activeTabIdRef.current) return;
@@ -418,14 +455,76 @@ export function FilePanel({
       } catch (reason) {
         if (seq !== requestSeqRef.current) return;
         const message = reason instanceof Error ? reason.message : String(reason);
-        setError(message);
-        onLog(`${panelName}: ${message}`, 'error');
+        // Отмена — штатное действие пользователя, а не сбой: список оставляем
+        // прежний, в журнале ставим предупреждение вместо красной ошибки.
+        if (message.includes('отменён')) {
+          onLog(`${panelName}: удалённый листинг отменён`, 'warning');
+        } else {
+          setError(message);
+          onLog(`${panelName}: ${message}`, 'error');
+        }
       } finally {
-        if (seq === requestSeqRef.current) setLoading(false);
+        if (seq === requestSeqRef.current) {
+          setLoading(false);
+          listingIdRef.current = null;
+          setListingProgress(null);
+        }
       }
     },
     [applyDirectoryPage, commitNavigation, onLog, panelName],
   );
+
+  // Прогресс приходит из Rust асинхронно, поэтому id запроса сверяем на месте:
+  // счётчик снятого или уже завершённого обхода не имеет права оживить чип
+  // «Загрузка» — панель к этому времени смотрит другой каталог.
+  useEffect(() => {
+    let disposed = false;
+    let unsubscribe: (() => void) | null = null;
+    void subscribeToListingProgress((progress) => {
+      if (disposed || listingIdRef.current !== progress.requestId) return;
+      setListingProgress(progress);
+    }).then((unlisten) => {
+      if (disposed) {
+        unlisten();
+        return;
+      }
+      unsubscribe = unlisten;
+    });
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+    };
+  }, []);
+
+  const cancelListing = useCallback(() => {
+    const id = listingIdRef.current;
+    if (!id) return;
+    void cancelRemoteListing(id)
+      .then((stopped) => {
+        // «Опоздали»: страница уже собрана и идёт в панель. Молчаливый отказ
+        // выглядел бы как зависшая кнопка, поэтому причину пишем в журнал.
+        if (!stopped) onLog(`${panelName}: листинг завершился раньше отмены`, 'warning');
+      })
+      .catch((reason) => {
+        const message = reason instanceof Error ? reason.message : String(reason);
+        onLog(`${panelName}: не удалось остановить листинг: ${message}`, 'warning');
+      });
+  }, [onLog, panelName]);
+
+  const listingLabel = useMemo(() => {
+    if (!listingProgress) return 'Загрузка';
+    const stageLabel = LISTING_STAGE_LABELS[listingProgress.stage];
+    // На «подключении» счётчика ещё нет: «подключение 0» читалось бы как ноль
+    // найденных объектов, хотя обход ещё не начинался.
+    if (listingProgress.stage === 'connect') return `Загрузка: ${stageLabel}`;
+    const scanned = formatNumber(listingProgress.scanned);
+    // total появляется только после прохода имён: до него показываем один счётчик,
+    // чтобы «0 / —» не выглядело как сломанный прогресс.
+    const counts = listingProgress.total === null
+      ? scanned
+      : `${scanned} / ${formatNumber(listingProgress.total)}`;
+    return `Загрузка: ${stageLabel} ${counts}`;
+  }, [listingProgress]);
 
   const moveInHistory = useCallback((direction: 'back' | 'forward') => {
     const tabId = activeTabIdRef.current;
@@ -1096,7 +1195,17 @@ export function FilePanel({
         {loading && (
           <div className="pointer-events-none absolute right-3 top-2 flex items-center gap-2 rounded-full border border-white/8 bg-[#171d27]/95 px-2.5 py-1 text-[11px] text-slate-400 shadow-lg">
             <LoaderCircle size={12} className="animate-spin text-blue-400" />
-            Загрузка
+            <span className="tabular-nums">{listingLabel}</span>
+            {listingIdRef.current && (
+              <button
+                type="button"
+                title="Остановить удалённый обход каталога"
+                onClick={cancelListing}
+                className="pointer-events-auto rounded px-1 text-slate-400 hover:bg-white/10 hover:text-white"
+              >
+                Отмена
+              </button>
+            )}
           </div>
         )}
       </div>

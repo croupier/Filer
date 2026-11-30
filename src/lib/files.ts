@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import type {
   Bookmark,
   CreatePreflight,
@@ -72,7 +73,27 @@ export async function knownDirectory(kind: string) {
 
 export const DIRECTORY_PAGE_SIZE = 200;
 
-export async function listDirectory(path: string, query: DirectoryQuery): Promise<DirectoryPage> {
+/// Прогресс удалённого обхода (событие `remote://listing-progress`). Этапы идут
+/// `connect → names → filter → metadata`; `total` — число видимых имён каталога,
+/// его нет на `connect` и `names`, поэтому счётчик показываем как `scanned` либо
+/// `scanned/total`. Знаменатель совпадает с `total` страницы: счётчик не имеет
+/// права показывать больше, чем панель собиралась открыть.
+export interface ListingProgress {
+  requestId: string;
+  path: string;
+  stage: 'connect' | 'names' | 'filter' | 'metadata';
+  scanned: number;
+  total: number | null;
+}
+
+/// `requestId` делает удалённый обход отменяемым: бэкенд регистрирует процесс по
+/// этому id. Для локального листинга id не нужен — там обход быстрый и отмены не
+/// требует, а пустая строка намеренно означает «не регистрировать».
+export async function listDirectory(
+  path: string,
+  query: DirectoryQuery,
+  requestId = '',
+): Promise<DirectoryPage> {
   if (isTauri()) {
     const args = {
       path,
@@ -84,7 +105,7 @@ export async function listDirectory(path: string, query: DirectoryQuery): Promis
       showHidden: query.showHidden,
     };
     return isRemotePath(path)
-      ? invoke<DirectoryPage>('list_remote_directory', args)
+      ? invoke<DirectoryPage>('list_remote_directory', { ...args, requestId })
       : invoke<DirectoryPage>('list_directory', args);
   }
   await new Promise((resolve) => window.setTimeout(resolve, 120));
@@ -106,6 +127,34 @@ export async function listDirectory(path: string, query: DirectoryQuery): Promis
   const offset = Math.min(query.offset, total);
   const limit = Math.max(1, Math.min(query.limit || DIRECTORY_PAGE_SIZE, 1000));
   return { entries: filtered.slice(offset, offset + limit), total, offset, limit };
+}
+
+/// Останавливает удалённый обход по id запроса. `false` означает, что листинг
+/// уже завершился сам, — панель не должна показывать это как ошибку отмены.
+export async function cancelRemoteListing(requestId: string): Promise<boolean> {
+  if (!isTauri() || !requestId) return false;
+  return invoke<boolean>('cancel_remote_listing', { requestId });
+}
+
+/// Подписка на прогресс листинга. Возвращает отписку промисом: размонтирование
+/// панели может случиться раньше, чем Tauri зарегистрирует listener, и cleanup
+/// обязан отработать без неразрешённого промиса.
+export async function subscribeToListingProgress(
+  handler: (progress: ListingProgress) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  let disposed = false;
+  const unlisten = await listen<ListingProgress>('remote://listing-progress', ({ payload }) => {
+    if (!disposed) handler(payload);
+  });
+  if (disposed) {
+    unlisten();
+    return () => {};
+  }
+  return () => {
+    disposed = true;
+    unlisten();
+  };
 }
 
 /// Осиротевшие временные объекты прежних запусков (`.filer-stage-*`,

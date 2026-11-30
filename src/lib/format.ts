@@ -10,6 +10,12 @@ function groupThousands(value: string) {
   return value.replace(/\B(?=(\d{3})+(?!\d))/g, '\u202f');
 }
 
+/// Разряды через тонкий пробел, но без единицы измерения: нужно для счётчиков
+/// прогресса, где «объектов» только мешает, а числа читаются как в остальном UI.
+export function formatNumber(count: number) {
+  return groupThousands(String(count));
+}
+
 export function formatBytes(bytes: number | null) {
   if (bytes === null) return '—';
   if (bytes < 1024) return `${groupThousands(String(bytes))} Б`;

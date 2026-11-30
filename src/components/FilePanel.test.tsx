@@ -1,5 +1,7 @@
 import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ListingProgress } from '../lib/files';
+import { formatNumber } from '../lib/format';
 import type { DirectoryPage, FileEntry } from '../types';
 import { FilePanel } from './FilePanel';
 
@@ -7,6 +9,9 @@ const mocks = vi.hoisted(() => ({
   homeDirectory: vi.fn(),
   listDirectory: vi.fn(),
   parentDirectory: vi.fn(),
+  isTauri: vi.fn(),
+  cancelRemoteListing: vi.fn(),
+  subscribeToListingProgress: vi.fn(),
 }));
 
 vi.mock('../lib/files', async (importOriginal) => {
@@ -16,6 +21,9 @@ vi.mock('../lib/files', async (importOriginal) => {
     homeDirectory: mocks.homeDirectory,
     listDirectory: mocks.listDirectory,
     parentDirectory: mocks.parentDirectory,
+    isTauri: mocks.isTauri,
+    cancelRemoteListing: mocks.cancelRemoteListing,
+    subscribeToListingProgress: mocks.subscribeToListingProgress,
   };
 });
 
@@ -65,6 +73,11 @@ beforeEach(() => {
   mocks.homeDirectory.mockReset().mockResolvedValue('/tmp/home');
   mocks.parentDirectory.mockReset().mockResolvedValue('/tmp');
   mocks.listDirectory.mockReset().mockImplementation(async (_path, query) => page(query.offset));
+  // Демо-режим по умолчанию: иначе проверка «отмены нет у локального запроса»
+  // зависела бы от порядка тестов.
+  mocks.isTauri.mockReset().mockReturnValue(false);
+  mocks.cancelRemoteListing.mockReset().mockResolvedValue(true);
+  mocks.subscribeToListingProgress.mockReset().mockResolvedValue(() => {});
 });
 
 describe('FilePanel', () => {
@@ -92,6 +105,76 @@ describe('FilePanel', () => {
     expect(mocks.listDirectory.mock.calls[0]?.[1]).toMatchObject({ offset: 0, limit: 200 });
   });
 
+  it('показывает прогресс удалённого обхода и снимает его по кнопке отмены', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    // Счётчик событий держим в объекте, а не в переменной: замыкание из
+    // mockImplementation присваивает поле, и TypeScript не сужает его до null.
+    const sink: { handler?: (progress: ListingProgress) => void } = {};
+    mocks.subscribeToListingProgress.mockImplementation(async (handler: (progress: ListingProgress) => void) => {
+      sink.handler = handler;
+      return () => {};
+    });
+    let requestId = '';
+    mocks.listDirectory.mockImplementation(async (_path, _query, id: string) => {
+      requestId = id;
+      return new Promise<DirectoryPage>(() => {});
+    });
+
+    renderPanel({ initialPaths: ['macmini:/tmp/filer-x-check'] });
+    const cancel = await screen.findByRole('button', { name: 'Отмена' });
+    const chipText = () => cancel.parentElement?.textContent ?? '';
+    // Id выдаёт только отменяемый удалённый запрос: по нему панель сверяет
+    // прогресс и его же передаёт в cancel_remote_listing.
+    expect(requestId).toBeTruthy();
+    expect(mocks.listDirectory).toHaveBeenCalledWith(
+      'macmini:/tmp/filer-x-check',
+      expect.objectContaining({ offset: 0 }),
+      requestId,
+    );
+
+    // Разряды форматуем тем же formatNumber: тонкий пробел невидим в исходнике,
+    // и ожидаемая строка, переписанная вручную, ломалась бы при смене формата.
+    act(() => sink.handler?.({ requestId: 'другой-запрос', path: 'macmini:/tmp/other', stage: 'metadata', scanned: 9_999, total: 10_000 }));
+    expect(chipText()).toBe('ЗагрузкаОтмена');
+
+    act(() => sink.handler?.({ requestId, path: 'macmini:/tmp/filer-x-check', stage: 'connect', scanned: 0, total: null }));
+    // До прохода имён числа нет, и ноль в чипе выглядел бы как пустой каталог.
+    expect(chipText()).toBe('Загрузка: подключениеОтмена');
+
+    act(() => sink.handler?.({ requestId, path: 'macmini:/tmp/filer-x-check', stage: 'names', scanned: 5_000, total: null }));
+    expect(chipText()).toContain(`Загрузка: имена ${formatNumber(5_000)}`);
+
+    act(() => sink.handler?.({ requestId, path: 'macmini:/tmp/filer-x-check', stage: 'metadata', scanned: 4_000, total: 5_000 }));
+    expect(chipText()).toContain(`Загрузка: метаданные ${formatNumber(4_000)} / ${formatNumber(5_000)}`);
+
+    fireEvent.click(cancel);
+    expect(mocks.cancelRemoteListing).toHaveBeenCalledWith(requestId);
+  });
+
+  it('отменённый листинг уходит в журнал предупреждением и не красит панель', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.listDirectory.mockRejectedValue(new Error('Удалённый листинг отменён'));
+    const { props } = renderPanel({ initialPaths: ['macmini:/tmp/filer-x-check'] });
+
+    await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('листинг отменён'),
+      'warning',
+    ));
+    expect(props.onLog).not.toHaveBeenCalledWith(expect.stringContaining('отменён'), 'error');
+    expect(screen.queryByText('Удалённый листинг отменён')).toBeNull();
+  });
+
+  it('локальный листинг не предлагает отмену и идёт без id', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.listDirectory.mockImplementation(() => new Promise<DirectoryPage>(() => {}));
+
+    renderPanel();
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalled());
+
+    expect(mocks.listDirectory.mock.calls[0]?.[2]).toBe('');
+    expect(screen.queryByRole('button', { name: 'Отмена' })).toBeNull();
+  });
+
   it('переходит на следующую страницу большим каталогом через backend offset', async () => {
     renderPanel();
     await screen.findByText('file-0');
@@ -99,7 +182,7 @@ describe('FilePanel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Следующая страница' }));
 
     await screen.findByText('file-200');
-    expect(mocks.listDirectory).toHaveBeenLastCalledWith('/tmp/home', expect.objectContaining({ offset: 200 }));
+    expect(mocks.listDirectory).toHaveBeenLastCalledWith('/tmp/home', expect.objectContaining({ offset: 200 }), '');
   });
 
   it('Ctrl+A создаёт backend-скоуп всего каталога, а не только страницы', async () => {
@@ -181,7 +264,7 @@ describe('FilePanel', () => {
     fireEvent.change(nextInput, { target: { value: '/tmp/b' } });
     await waitFor(() => expect(nextInput).toHaveValue('/tmp/b'));
     fireEvent.keyDown(nextInput, { key: 'Enter' });
-    await waitFor(() => expect(mocks.listDirectory).toHaveBeenLastCalledWith('/tmp/b', expect.objectContaining({ offset: 0 })));
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenLastCalledWith('/tmp/b', expect.objectContaining({ offset: 0 }), ''));
     await waitFor(() => expect(screen.getByRole('option')).toHaveTextContent('b'));
 
     fireEvent.click(screen.getByRole('button', { name: 'Назад' }));

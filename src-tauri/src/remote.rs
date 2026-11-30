@@ -11,10 +11,20 @@ use crate::files::{
 };
 use crate::platform::{ExternalCommand, Task};
 use crate::sync::Endpoint;
+use serde::Serialize;
+use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::async_runtime::spawn_blocking;
+use tauri::{AppHandle, Emitter};
 
 /// Команды создания/переименования/удаления на удалённой стороне. Copy/move
 /// планируются в sync.rs, локальные задачи возвращают None.
@@ -135,6 +145,8 @@ pub async fn remote_home(host: String) -> Result<String, String> {
 
 #[tauri::command]
 pub async fn list_remote_directory(
+    app: AppHandle,
+    request_id: String,
     path: String,
     offset: usize,
     limit: usize,
@@ -143,9 +155,33 @@ pub async fn list_remote_directory(
     query: String,
     show_hidden: bool,
 ) -> Result<DirectoryPage, String> {
-    spawn_blocking(move || list(&path, offset, limit, &sort, &direction, &query, show_hidden))
+    spawn_blocking(move || {
+        list_impl(
+            &path,
+            offset,
+            Some(paged_limit(limit)),
+            &sort,
+            &direction,
+            &query,
+            show_hidden,
+            Some(&request_id),
+            &mut |progress| {
+                let _ = app.emit(LISTING_PROGRESS_EVENT, progress);
+            },
+        )
+    })
+    .await
+    .map_err(|error| format!("SSH-запрос прерван: {error}"))?
+}
+
+/// Отмена запущенного удалённого листинга. Возвращает `false`, если запрос уже
+/// завершился: панель обязана отличать «остановили процесс» от «опоздали»,
+/// иначе кнопка молча ничего не делает на быстрых каталогах.
+#[tauri::command]
+pub async fn cancel_remote_listing(request_id: String) -> Result<bool, String> {
+    spawn_blocking(move || cancel_listing(&request_id))
         .await
-        .map_err(|error| format!("SSH-запрос прерван: {error}"))?
+        .map_err(|error| format!("отмена листинга прервана: {error}"))
 }
 
 #[tauri::command]
@@ -505,6 +541,209 @@ fn parent(path: &str) -> Option<String> {
     Some(format!("{host}:{parent}"))
 }
 
+/// Событие прогресса удалённого листинга: панель показывает счётчики и кнопку
+/// отмены, пока обход ещё идёт.
+pub const LISTING_PROGRESS_EVENT: &str = "remote://listing-progress";
+
+/// Префикс строк прогресса в stderr удалённого скрипта.
+const PROGRESS_PREFIX: &str = "FILER-PROGRESS";
+
+/// Текст отмены: по нему фронтенд отличает остановку пользователем от сбоя сети
+/// и не пишет в журнал «SSH-ошибку» на штатное действие.
+const LISTING_CANCELLED: &str = "Удалённый листинг отменён";
+
+/// Периодичность счётчиков метаданных в строках прогресса (объектов).
+const PROGRESS_STEP: usize = 2_000;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListingProgress {
+    /// Id запроса панели. События уже отменённого запроса обязаны игнорироваться,
+    /// иначе счётчик новой загрузки откатывает старая.
+    pub request_id: String,
+    pub path: String,
+    /// `connect` → `names` → `filter` → `metadata`: этапы идут в этом порядке, и
+    /// каждый следующий перезаписывает предыдущий счётчик.
+    pub stage: &'static str,
+    /// Сколько объектов обработано на текущем этапе.
+    pub scanned: usize,
+    /// Знаменатель этапа — число видимых имён каталога. Он пуст до прохода имён
+    /// (`connect`, `names`): до него панель знает только, что обход идёт.
+    pub total: Option<usize>,
+}
+
+struct ActiveListing {
+    pid: Option<u32>,
+    cancelled: Arc<AtomicBool>,
+}
+
+fn listings() -> &'static Mutex<HashMap<String, ActiveListing>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, ActiveListing>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn listings_lock() -> MutexGuard<'static, HashMap<String, ActiveListing>> {
+    // Паника в потоке разбора не должна оставлять реестр заблокированным:
+    // после этого отмена листинга перестала бы работать до перезапуска.
+    listings()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Запись реестра на время одного ssh-обхода.
+struct ListingGuard {
+    key: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ListingGuard {
+    /// `None` — запрос с таким id уже выполняется. Два обхода под одним ключом
+    /// означали бы потерянный процесс: отменить и дождаться его было бы нечем.
+    fn start(key: &str) -> Option<Self> {
+        let mut registry = listings_lock();
+        if registry.contains_key(key) {
+            return None;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        registry.insert(
+            key.to_string(),
+            ActiveListing {
+                pid: None,
+                cancelled: Arc::clone(&cancelled),
+            },
+        );
+        Some(Self {
+            key: key.to_string(),
+            cancelled,
+        })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Записывает pid запущенного ssh. `false` — запрос отменили в окно между
+    /// `spawn` и записью: процесса реестр ещё не видит, и останавливать его
+    /// обязан вызывающий поток.
+    fn attached(&self, pid: u32) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
+        if let Some(entry) = listings_lock().get_mut(&self.key) {
+            entry.pid = Some(pid);
+        }
+        // Отмена могла прийти между проверкой флага и записью pid.
+        !self.is_cancelled()
+    }
+}
+
+impl Drop for ListingGuard {
+    fn drop(&mut self) {
+        let mut registry = listings_lock();
+        let ours = registry
+            .get(&self.key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.cancelled, &self.cancelled));
+        if ours {
+            registry.remove(&self.key);
+        }
+    }
+}
+
+/// Останавливает обход по id запроса. `true` — запись найдена и остановлена
+/// (или процесс ещё не успел начаться), `false` — такого запроса уже нет.
+fn cancel_listing(key: &str) -> bool {
+    let Some(entry) = listings_lock().remove(key) else {
+        return false;
+    };
+    entry.cancelled.store(true, Ordering::SeqCst);
+    entry.pid.map(terminate_process_group).unwrap_or(true)
+}
+
+/// Останавливает ssh вместе с группой процессов.
+#[cfg(unix)]
+fn terminate_process_group(pid: u32) -> bool {
+    let group = format!("-{pid}");
+    // Сначала TERM: ssh закрывает канал, сервер даёт оболочке SIGHUP, и та успевает
+    // убрать временные файлы листинга через `trap`. KILL — только для упрямых.
+    let term = send_signal("TERM", &group);
+    std::thread::sleep(Duration::from_millis(150));
+    let kill = send_signal("KILL", &group);
+    term || kill
+}
+
+#[cfg(unix)]
+fn send_signal(signal: &str, target: &str) -> bool {
+    ["/bin/kill", "kill"].iter().any(|program| {
+        Command::new(program)
+            .args([format!("-{signal}"), target.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(not(unix))]
+fn terminate_process_group(pid: u32) -> bool {
+    Command::new("taskkill.exe")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Разбирает строку прогресса `FILER-PROGRESS\t<этап>\t<число>`.
+///
+/// В stderr сервера бывают и обычные сообщения утилит: для них возврат `None`,
+/// чтобы строка попала в текст ошибки, а не в счётчик.
+fn parse_progress(line: &str) -> Option<(&'static str, usize)> {
+    let mut fields = line.split('\t');
+    if fields.next() != Some(PROGRESS_PREFIX) {
+        return None;
+    }
+    let stage = match fields.next()? {
+        "names" => "names",
+        "total" => "total",
+        "meta" => "meta",
+        _ => return None,
+    };
+    let value = fields.next()?.trim().parse::<usize>().ok()?;
+    Some((stage, value))
+}
+
+/// Текст ошибки по собранному stderr.
+///
+/// Строки прогресса печатает наш скрипт, и в сообщении они только мешают.
+/// Остаются последние строки: причину отказа shell пишет в конце, а сотни строк
+/// шума профиля её закрыли бы.
+fn error_detail(lines: &[String]) -> String {
+    const MAX_ERROR_LINES: usize = 8;
+    let meaningful: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|line| !line.starts_with(PROGRESS_PREFIX))
+        .collect();
+    let shown = meaningful.len().saturating_sub(MAX_ERROR_LINES);
+    let mut text = meaningful[shown..].join("\n");
+    if shown > 0 {
+        text = format!("…пропущено строк: {shown}\n{text}");
+    }
+    text.trim().to_string()
+}
+
+fn paged_limit(limit: usize) -> usize {
+    if limit == 0 {
+        DEFAULT_DIRECTORY_LIMIT
+    } else {
+        limit.clamp(1, MAX_DIRECTORY_LIMIT)
+    }
+}
+
 fn list(
     path: &str,
     offset: usize,
@@ -514,24 +753,31 @@ fn list(
     query: &str,
     show_hidden: bool,
 ) -> Result<DirectoryPage, String> {
-    let limit = if limit == 0 {
-        DEFAULT_DIRECTORY_LIMIT
-    } else {
-        limit.clamp(1, MAX_DIRECTORY_LIMIT)
-    };
     list_impl(
         path,
         offset,
-        Some(limit),
+        Some(paged_limit(limit)),
         sort,
         direction,
         query,
         show_hidden,
+        None,
+        &mut |_| {},
     )
 }
 
 fn list_all(path: &str, query: &str, show_hidden: bool) -> Result<Vec<LocalEntry>, String> {
-    let page = list_impl(path, 0, None, "name", "asc", query, show_hidden)?;
+    let page = list_impl(
+        path,
+        0,
+        None,
+        "name",
+        "asc",
+        query,
+        show_hidden,
+        None,
+        &mut |_| {},
+    )?;
     ensure_selection_limit(page.entries.len())?;
     Ok(page.entries)
 }
@@ -544,6 +790,8 @@ fn list_impl(
     direction: &str,
     query: &str,
     show_hidden: bool,
+    request_id: Option<&str>,
+    on_progress: &mut dyn FnMut(ListingProgress),
 ) -> Result<DirectoryPage, String> {
     let Endpoint::Remote { host, path } = Endpoint::parse(path) else {
         return Err(format!("{path}: это не удалённый путь host:/path"));
@@ -554,8 +802,53 @@ fn list_impl(
     if query.contains('\0') {
         return Err("Поисковый запрос не должен содержать NUL".into());
     }
+    // Без id обход выполняется, но остаётся неотменяемым: разворачивание
+    // выделения идёт именно так, пока у диалога нет своей кнопки отмены.
+    // Пустую строку присылает фронтенд для запросов без отмены — фоновая сверка
+    // кэша и демо-режим, — и в реестре её держать нельзя: все такие вызовы
+    // имели бы один и тот же ключ и блокировали друг друга.
+    let request_id = request_id.filter(|id| !id.is_empty());
+    let guard = match request_id {
+        Some(id) => match ListingGuard::start(id) {
+            Some(guard) => Some(guard),
+            None => {
+                return Err(format!(
+                    "Листинг {path} уже выполняется: запрос {id} повторяется"
+                ))
+            }
+        },
+        None => None,
+    };
     let script = listing_script(&path, offset, limit, sort, direction, query, show_hidden);
-    let output = ssh_output(&host, &script)?;
+    let mut names = 0usize;
+    let mut progress = |stage: &'static str, scanned: usize, total: Option<usize>| {
+        on_progress(ListingProgress {
+            request_id: request_id.unwrap_or_default().to_string(),
+            path: format!("{host}:{path}"),
+            stage,
+            scanned,
+            total,
+        })
+    };
+    // Единственный момент, когда у панели ещё нет счётчика: ssh может строить
+    // соединение секунду, и без этого события чип остаётся голым «Загрузка».
+    progress("connect", 0, None);
+    let output = ssh_output_tracked(&host, &script, guard.as_ref(), &mut |stage, value| {
+        // Знаменатель — число видимых имён: именно по нему идёт и фильтр, и
+        // проходы метаданных. Число совпадений (`total` скрипта) знаменателем
+        // быть не может: при поиске оно меньше объёма работы.
+        match stage {
+            "names" => {
+                names = value;
+                progress("names", value, None);
+            }
+            "total" => {
+                progress("filter", value, Some(names));
+            }
+            "meta" => progress("metadata", value, Some(names)),
+            _ => {}
+        }
+    })?;
     parse_listing_page(&host, &output, offset, limit.unwrap_or(usize::MAX))
 }
 
@@ -610,6 +903,10 @@ else
   LC_ALL=C
 fi
 export LC_ALL
+# Прогресс идёт в stderr: stdout остаётся полезным ответом листинга, и счётчик
+# не смешивается с данными. Проверка нужна: у редкого сервера нет /dev/stderr, и
+# тогда awk упал бы на записи в него. Выключаем именно счётчик, а не листинг.
+if printf '' >/dev/stderr 2>/dev/null; then progress_step={step}; else progress_step=0; fi
 {cd}
 rows=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
 names=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
@@ -634,8 +931,10 @@ for item do
   printf "%s\n" "$name"
 done
 ' _ > "$names"
+printf 'FILER-PROGRESS\tnames\t%s\n' "$(awk 'END {{ print NR }}' "$names")" >&2
 FILER_QUERY={query} awk 'BEGIN {{ q=tolower(ENVIRON["FILER_QUERY"]) }} q == "" || index(tolower($0), q) > 0' "$names" > "$matches"
 total=$(awk 'END {{ print NR }}' "$matches")
+printf 'FILER-PROGRESS\ttotal\t%s\n' "$total" >&2
 {selection_guard}
 # Метаданные берутся двумя пакетными проходами, а не `stat` на каждый объект:
 # на каталоге из 1000 файлов прежний цикл тратил 2.82 с против 0.04 с здесь, и
@@ -663,6 +962,7 @@ printf "%s\0%s\0" "$(pwd)" "$total"
 awk -v offset={offset} '{page_filter}' "$grouped"
 "#,
         cd = cd,
+        step = PROGRESS_STEP,
         show_hidden = if show_hidden { 1 } else { 0 },
         query = crate::sync::sh_quote(query),
         sort = sort,
@@ -670,8 +970,8 @@ awk -v offset={offset} '{page_filter}' "$grouped"
         offset = offset,
         selection_guard = selection_guard,
         page_filter = page_filter,
-        gnu_metadata = metadata_passes("-c", "%s|%Y|%n"),
-        bsd_metadata = metadata_passes("-f", "%z|%m|%N"),
+        gnu_metadata = metadata_passes("-c", "%s|%Y|%n", show_hidden),
+        bsd_metadata = metadata_passes("-f", "%z|%m|%N", show_hidden),
     )
 }
 
@@ -693,14 +993,29 @@ awk -v offset={offset} '{page_filter}' "$grouped"
 /// переменную: ssh исполняет скрипт логином пользователя, и zsh не разбивает
 /// нецитированное раскрытие переменной на слова — `xargs` получил бы программу с
 /// именем `stat -f %z|%m|%N` и молча вернул пустой список.
-fn metadata_passes(stat_flag: &str, stat_fmt: &str) -> String {
+///
+/// Счётчик прогресса печатает сам `awk`: конвейер `xargs` запускает `stat`
+/// пачками, и счётчик внутри такой пачки обнулился бы на каждой границе `ARG_MAX`.
+/// Второй проход продолжает счёт от числа строк первого (`base`), поэтому значение
+/// в строках прогресса монотонно и означает метаданные всего каталога, а не одной
+/// ветки. При `progress_step=0` (`/dev/stderr` нет) счётчик молчит.
+///
+/// Скрытые имена считаются только когда их действительно показывают: `find` их не
+/// фильтрует, но в `$meta` они не нужны — связание идёт по видимым именам из
+/// `$matches`, а счётчик сверяется с числом имён, и «60 000 из 100» выглядело бы
+/// как выполняющийся на 600 % обход. Отказ от строк скрытых файлов заодно
+/// уменьшает файл метаданных, который awk держит в памяти сервера.
+fn metadata_passes(stat_flag: &str, stat_fmt: &str, show_hidden: bool) -> String {
     format!(
         r#"find . -mindepth 1 -maxdepth 1 -type d ! -type l -print0 2>/dev/null | xargs -0 stat {flag} '{fmt}' 2>/dev/null \
-  | awk -F'|' '{{name=$3; for(i=4;i<=NF;i++) name=name "|"$i; sub(/^\.\//,"",name); printf "0\t%s\t0\t%s\td\n", name, $2}}' > "$meta"
+  | awk -F'|' -v step="$progress_step" -v hidden={hidden} '{{ name=$3; for(i=4;i<=NF;i++) name=name "|"$i; sub(/^\.\//,"",name); if (hidden == 0 && index(name, ".") == 1) next; seen++; if (step > 0 && seen % step == 0) {{ printf "{prefix}\tmeta\t%d\n", seen > "/dev/stderr"; fflush("/dev/stderr") }}; printf "0\t%s\t0\t%s\td\n", name, $2 }}' > "$meta"
+dir_rows=$(awk 'END {{ print NR }}' "$meta")
 find . -mindepth 1 -maxdepth 1 ! \( -type d ! -type l \) -print0 2>/dev/null | xargs -0 stat {flag} '{fmt}' 2>/dev/null \
-  | awk -F'|' '{{name=$3; for(i=4;i<=NF;i++) name=name "|"$i; sub(/^\.\//,"",name); printf "1\t%s\t%s\t%s\tf\n", name, $1, $2}}' >> "$meta""#,
+  | awk -F'|' -v step="$progress_step" -v base="$dir_rows" -v hidden={hidden} '{{ name=$3; for(i=4;i<=NF;i++) name=name "|"$i; sub(/^\.\//,"",name); if (hidden == 0 && index(name, ".") == 1) next; seen++; n=base+seen; if (step > 0 && n % step == 0) {{ printf "{prefix}\tmeta\t%d\n", n > "/dev/stderr"; fflush("/dev/stderr") }}; printf "1\t%s\t%s\t%s\tf\n", name, $1, $2 }}' >> "$meta""#,
         flag = stat_flag,
         fmt = stat_fmt,
+        hidden = if show_hidden { 1 } else { 0 },
+        prefix = PROGRESS_PREFIX,
     )
 }
 
@@ -735,10 +1050,28 @@ fn strip_shell_prelude(host: &str, stdout: &str) -> Result<String, String> {
 }
 
 fn ssh_output(host: &str, script: &str) -> Result<String, String> {
+    ssh_output_tracked(host, script, None, &mut |_, _| {})
+}
+
+/// Запускает ssh и разбирает stderr построчно, пока процесс жив.
+///
+/// `Command::output()` возвращает вывод только после завершения, поэтому строки
+/// прогресса дошли бы до панели тогда, когда листинг уже не нужен. Здесь stdout
+/// читается в отдельном потоке, а основной поток раздаёт прогресс и ждёт конца.
+///
+/// Отменяемым делает обход только `guard`: pid процесса записывается в реестр
+/// сразу после запуска, и `cancel_listing` останавливает группу процессов.
+fn ssh_output_tracked(
+    host: &str,
+    script: &str,
+    guard: Option<&ListingGuard>,
+    on_progress: &mut dyn FnMut(&str, usize),
+) -> Result<String, String> {
     if !crate::sync::valid_ssh_host(host) {
         return Err(format!("Недопустимый SSH-хост: {host}"));
     }
-    let output = Command::new("ssh")
+    let mut builder = Command::new("ssh");
+    builder
         .args([
             "-o",
             "BatchMode=yes",
@@ -748,19 +1081,109 @@ fn ssh_output(host: &str, script: &str) -> Result<String, String> {
             "ServerAliveInterval=10",
             "-o",
             "ServerAliveCountMax=3",
-            host,
-            &marked_script(script),
         ])
+        .arg(host)
+        .arg(marked_script(script))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    builder.process_group(0);
+    let mut child = builder
+        .spawn()
         .map_err(|error| format!("не удалось запустить ssh: {error}"))?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
+    let pid = child.id();
+    if let Some(guard) = guard {
+        if !guard.attached(pid) {
+            // Отмена пришла в окно между запуском и записью pid: процесса в
+            // реестре нет, и останавливает его этот поток.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(LISTING_CANCELLED.to_string());
+        }
+    }
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    // По потоку на трубу: процесс, заполнивший stderr, дождался бы читателя
+    // stdout, а тот — закрытия обеих труб.
+    let (progress_tx, progress_rx) = mpsc::channel::<String>();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        let Some(pipe) = stderr_pipe else {
+            return lines;
+        };
+        let mut reader = BufReader::new(pipe);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if !matches!(reader.read_line(&mut line), Ok(length) if length > 0) {
+                break;
+            }
+            let text = line.trim_end_matches(['\r', '\n']).to_string();
+            lines.push(text.clone());
+            let _ = progress_tx.send(text);
+        }
+        lines
+    });
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = || -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                pipe.read_to_end(&mut bytes)
+                    .map_err(|error| format!("не удалось прочитать вывод ssh: {error}"))?;
+            }
+            child
+                .wait()
+                .map(|status| (status, bytes))
+                .map_err(|error| format!("не удалось дождаться ssh: {error}"))
+        };
+        let _ = done_tx.send(outcome());
+    });
+    let mut finished = None;
+    let mut progress_open = true;
+    while finished.is_none() {
+        if progress_open {
+            match progress_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(line) => {
+                    if let Some((stage, value)) = parse_progress(&line) {
+                        on_progress(stage, value);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => progress_open = false,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        } else {
+            // stderr закрыт, процесс ещё жив: ждать нужно, но не опросом труб.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        match done_rx.try_recv() {
+            Ok(done) => finished = Some(done),
+            Err(TryRecvError::Disconnected) => {
+                finished = Some(Err(
+                    "поток чтения ssh завершился раньше процесса".to_string()
+                ));
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+    // Хвост прогресса приходит вместе с закрытием процесса: без добора счётчик
+    // на экране отстал бы от фактического результата.
+    while let Ok(line) = progress_rx.try_recv() {
+        if let Some((stage, value)) = parse_progress(&line) {
+            on_progress(stage, value);
+        }
+    }
+    let (status, bytes) = finished.expect("цикл выходит только с результатом")?;
+    let stderr_lines = stderr_thread.join().unwrap_or_default();
+    if guard.is_some_and(|guard| guard.is_cancelled()) {
+        return Err(LISTING_CANCELLED.to_string());
+    }
+    if !status.success() {
+        let detail = error_detail(&stderr_lines);
         return Err(format!("SSH {host}: {}", detail.trim()));
     }
-    let stdout = String::from_utf8(output.stdout)
+    let stdout = String::from_utf8(bytes)
         .map_err(|_| format!("SSH {host}: вывод содержит не-UTF8 данные; операция остановлена"))?;
     strip_shell_prelude(host, &stdout)
 }
@@ -1060,6 +1483,178 @@ mod tests {
 
     /// Граница полезного вывода: профиль сервера печатает в stdout до нашей
     /// команды, и без отметки этот шум сдвигает позиционный разбор.
+    /// Прогресс листинга: без него долгий SSH-обход неотличим от зависшей
+    /// вкладки, а отмена не имеет точки опоры. Строки идут в stderr, потому что
+    /// stdout остаётся полезным ответом с NUL-разметкой.
+    #[test]
+    fn listing_script_reports_progress_to_stderr() {
+        let script = listing_script("/srv", 0, Some(10), "name", "asc", "", true);
+        // Шаг счётчика проверяется один раз: запись в отсутствующий /dev/stderr
+        // уронила бы awk посреди пакета и оставила бы неполный список.
+        assert!(
+            script.contains("if printf '' >/dev/stderr 2>/dev/null; then progress_step=2000; else progress_step=0; fi"),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                r#"printf 'FILER-PROGRESS\tnames\t%s\n' "$(awk 'END { print NR }' "$names")" >&2"#
+            ),
+            "число имён должно приходить до метаданных: {script}"
+        );
+        assert!(
+            script.contains(r#"printf 'FILER-PROGRESS\ttotal\t%s\n' "$total" >&2"#),
+            "итог фильтра нужен, чтобы прогресс метаданных показывать дробью: {script}"
+        );
+        // Пакет режет xargs, и счётчик внутри его оболочки обнулился бы на каждой
+        // границе ARG_MAX — поэтому печатает awk, один процесс на весь проход.
+        assert_eq!(
+            script.matches(r#""FILER-PROGRESS\tmeta\t%d\n", "#).count(),
+            4,
+            "по одной строке прогресса в каждом awk-проходе обеих веток диалекта: {script}"
+        );
+        assert_eq!(
+            script.matches(r#"if (step > 0 && "#).count(),
+            4,
+            "счётчик выключается вместе с progress_step: {script}"
+        );
+        assert_eq!(
+            script.matches(r#"-v step="$progress_step""#).count(),
+            4,
+            "{script}"
+        );
+        assert_eq!(
+            script.matches(r#"fflush("/dev/stderr")"#).count(),
+            4,
+            "буферизованный stderr показал бы счётчик пакетом в самом конце: {script}"
+        );
+        // Второй проход продолжает счёт первого, иначе число прыгнуло бы назад.
+        assert!(
+            script.contains(r#"dir_rows=$(awk 'END { print NR }' "$meta")"#),
+            "{script}"
+        );
+        assert!(script.contains(r#"-v base="$dir_rows""#), "{script}");
+        // Счётчик идёт по своему счётчику `seen`, а не по NR: строки скрытых
+        // файлов из прохода выбрасываются, и NR показывал бы больше, чем панель
+        // когда-нибудь откроет (замер — «метаданные 6 000 / 3 000»).
+        assert!(
+            script.contains("if (step > 0 && seen % step == 0)"),
+            "{script}"
+        );
+        assert!(script.contains("n=base+seen"), "{script}");
+        assert_eq!(
+            script.matches(r#"-v hidden=1"#).count(),
+            4,
+            "при показанных скрытых строки метаданных не выбрасываются: {script}"
+        );
+        let hidden_off = listing_script("/srv", 0, Some(10), "name", "asc", "", false);
+        assert_eq!(
+            hidden_off.matches(r#"-v hidden=0"#).count(),
+            4,
+            "скрытые имена выключены в обеих ветках диалекта: {hidden_off}"
+        );
+        assert_eq!(
+            hidden_off
+                .matches(r#"if (hidden == 0 && index(name, ".") == 1) next"#)
+                .count(),
+            4,
+            "{hidden_off}"
+        );
+    }
+
+    #[test]
+    fn parse_progress_reads_only_counters() {
+        assert_eq!(
+            parse_progress("FILER-PROGRESS\tnames\t41127"),
+            Some(("names", 41127))
+        );
+        assert_eq!(
+            parse_progress("FILER-PROGRESS\ttotal\t7"),
+            Some(("total", 7))
+        );
+        assert_eq!(parse_progress("FILER-PROGRESS\tmeta\t12 000"), None);
+        assert_eq!(
+            parse_progress("FILER-PROGRESS\tmeta\t12000"),
+            Some(("meta", 12000))
+        );
+        assert_eq!(
+            parse_progress("FILER-PROGRESS\tmeta\t 12000 "),
+            Some(("meta", 12000))
+        );
+        // Неизвестный этап — не счётчик: профиль сервера вправе напечатать что
+        // угодно, и такая строка должна остаться в тексте ошибки.
+        assert_eq!(parse_progress("FILER-PROGRESS\tbogus\t1"), None);
+        assert_eq!(parse_progress("zsh: command not found: stat"), None);
+        assert_eq!(parse_progress("FILER-PROGRESS"), None);
+        assert_eq!(parse_progress(""), None);
+    }
+
+    #[test]
+    fn error_detail_keeps_the_tail_and_drops_counters() {
+        let lines: Vec<String> = (0..12)
+            .map(|index| format!("FILER-PROGRESS\tmeta\t{}", index * 2000))
+            .chain([
+                "первая строка шума".to_string(),
+                "find: Argument list too long".to_string(),
+            ])
+            .collect();
+        let detail = error_detail(&lines);
+        assert_eq!(detail, "первая строка шума\nfind: Argument list too long");
+        // Длинный вывод сервера не должен тонуть в журнале: оставляем хвост.
+        let many: Vec<String> = (0..20)
+            .map(|index| format!("строка {index}"))
+            .chain(std::iter::once("финальная причина".to_string()))
+            .collect();
+        let detail = error_detail(&many);
+        assert!(detail.starts_with("…пропущено строк: 13"), "{detail}");
+        assert!(detail.ends_with("финальная причина"), "{detail}");
+    }
+
+    /// Реестр листингов — единственная точка, по которой отмена находит процесс.
+    /// Повторный id и уже завершившийся запрос должны различаться молча.
+    #[test]
+    fn listing_registry_tracks_requests_by_id() {
+        let key = "unit-registry-probe";
+        assert!(!cancel_listing(key), "отмена несуществующего запроса");
+        let first = ListingGuard::start(key).expect("первый запрос с id");
+        assert!(
+            ListingGuard::start(key).is_none(),
+            "два обхода под одним id потеряли бы первый процесс"
+        );
+        assert!(!first.is_cancelled());
+        drop(first);
+        // Запись освобождается вместе с guard-ом: иначе второй листинг той же
+        // папки получал бы отказ «уже выполняется» навсегда.
+        let second = ListingGuard::start(key).expect("id освободился после завершения");
+        assert!(cancel_listing(key), "отмена находит активный запрос");
+        assert!(second.is_cancelled(), "флаг отмены видит поток запуска");
+        assert!(!cancel_listing(key), "повторная отмена уже снятого запроса");
+    }
+
+    /// Отмена до записи pid: процесса ещё нет в реестре, и останавливать его
+    /// обязан поток запуска, а не сигнал группе.
+    #[test]
+    fn listing_cancelled_before_pid_is_visible_to_the_launcher() {
+        let key = "unit-registry-race";
+        let guard = ListingGuard::start(key).expect("свободный id");
+        assert!(guard.attached(0xFFFF_FFFE), "pid записывается без отмены");
+        drop(guard);
+
+        let guard = ListingGuard::start(key).expect("id снова свободен");
+        assert!(cancel_listing(key));
+        assert!(
+            !guard.attached(0xFFFF_FFFD),
+            "attached обязан заметить отмену в окне до записи pid"
+        );
+        assert!(guard.is_cancelled());
+    }
+
+    #[test]
+    fn paged_limit_respects_the_default_and_the_ceiling() {
+        assert_eq!(paged_limit(0), DEFAULT_DIRECTORY_LIMIT);
+        assert_eq!(paged_limit(25), 25);
+        assert_eq!(paged_limit(usize::MAX), MAX_DIRECTORY_LIMIT);
+    }
+
     #[test]
     fn remote_output_boundary_drops_the_shell_prelude() {
         let script = marked_script("pwd");
@@ -1304,6 +1899,154 @@ mod tests {
             links.entries.iter().map(|e| &e.name).collect::<Vec<_>>()
         );
         shell(&format!("rm -rf {quoted}"));
+    }
+
+    /// Живой прогресс листинга: счётчики должны приходить во время обхода, а не
+    /// одним пакетом после ответа, иначе панель не отличает долгую папку от сбоя.
+    #[test]
+    #[ignore = "нужен ssh-доступ к тестовой машине macOS"]
+    fn remote_listing_streams_progress() {
+        use std::process::Command;
+
+        let Some(target) = std::env::var("FILER_MAC_SSH")
+            .ok()
+            .filter(|value| value.contains(':'))
+        else {
+            panic!("не задан FILER_MAC_SSH в виде host:/path");
+        };
+        let Endpoint::Remote { host, path } = Endpoint::parse(&target) else {
+            panic!("FILER_MAC_SSH должен быть host:/path");
+        };
+        let shell = |script: &str| {
+            let output = Command::new("ssh")
+                .arg(&host)
+                .arg(script)
+                .output()
+                .expect("ssh должен запускаться");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let fixture = format!("{path}-progress");
+        let quoted = crate::sync::sh_quote(&fixture);
+        // 3 000 видимых и 3 000 скрытых объектов: скрытые не показываются, но
+        // `find` в проходах метаданных их всё равно находит, и счётчик, считающий
+        // все строки, обогнал бы знаменатель («метаданные 6 000 / 3 000»).
+        // Генерация одним `xargs touch`, а не циклом, иначе фикстура создаётся
+        // дольше, чем проверяется.
+        shell(&format!(
+            "rm -rf {quoted} && mkdir -p {quoted} && cd {quoted} && seq 1 3000 | awk '{{print \"f-\" $1; print \".h-\" $1 }}' | xargs touch"
+        ));
+
+        let mut events: Vec<ListingProgress> = Vec::new();
+        let page = list_impl(
+            &format!("{host}:{fixture}"),
+            0,
+            Some(50),
+            "name",
+            "asc",
+            "",
+            false,
+            Some("live-progress"),
+            &mut |progress| events.push(progress),
+        )
+        .expect("листинг фикстуры должен завершиться");
+        shell(&format!("rm -rf {quoted}"));
+
+        assert_eq!(page.total, 3000);
+        assert_eq!(page.entries.len(), 50);
+        assert!(
+            !events.is_empty(),
+            "за весь обход не пришло ни одного события прогресса"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.request_id == "live-progress"
+                    && event.path == format!("{host}:{fixture}")),
+            "события должны относиться к этому запросу: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.scanned <= event.total.unwrap_or(event.scanned)),
+            "счётчик не может превышать знаменатель: {events:?}"
+        );
+        let names = events
+            .iter()
+            .filter(|event| event.stage == "names")
+            .collect::<Vec<_>>();
+        assert_eq!(names.len(), 1, "число имён приходит один раз: {events:?}");
+        assert_eq!(names[0].scanned, 3000);
+        assert_eq!(
+            names[0].total, None,
+            "до фильтра знаменателя нет: {names:?}"
+        );
+        let filter = events
+            .iter()
+            .filter(|event| event.stage == "filter")
+            .collect::<Vec<_>>();
+        assert_eq!(filter.len(), 1, "{events:?}");
+        assert_eq!(filter[0].scanned, 3000);
+        assert_eq!(filter[0].total, Some(3000));
+        let meta = events
+            .iter()
+            .filter(|event| event.stage == "metadata")
+            .collect::<Vec<_>>();
+        // Шаг 2000 на 3 000 видимых объектов даёт одно событие; скрытые в счётчик
+        // не входят, иначе их было бы три (2 000, 4 000 и 6 000 строк `stat`).
+        assert_eq!(
+            meta.iter().map(|event| event.scanned).collect::<Vec<_>>(),
+            vec![2000],
+            "счётчик метаданных обязан считать только показываемые объекты: {events:?}"
+        );
+        assert!(meta.iter().all(|event| event.total == Some(3000)));
+        let stages = events
+            .iter()
+            .map(|event| event.stage)
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(stages, "connect,names,filter,metadata", "{events:?}");
+    }
+
+    /// Отмена живого ssh-обхода: запрос возвращается сразу, а не по истечении
+    /// всей команды. Иначе «Отмена» была бы косметикой.
+    #[test]
+    #[ignore = "нужен ssh-доступ к тестовой машине macOS"]
+    fn cancel_remote_listing_stops_a_live_run() {
+        let Some(target) = std::env::var("FILER_MAC_SSH")
+            .ok()
+            .filter(|value| value.contains(':'))
+        else {
+            panic!("не задан FILER_MAC_SSH в виде host:/path");
+        };
+        let Endpoint::Remote { host, .. } = Endpoint::parse(&target) else {
+            panic!("FILER_MAC_SSH должен быть host:/path");
+        };
+        let key = "live-cancel";
+        let guard = ListingGuard::start(key).expect("свободный id");
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            cancel_listing(key)
+        });
+        let started = Instant::now();
+        let outcome = ssh_output_tracked(&host, "sleep 30", Some(&guard), &mut |_, _| {});
+        let stopped = canceller.join().expect("поток отмены не завершился");
+        let elapsed = started.elapsed();
+        assert!(stopped, "отмена не нашла активный запрос");
+        let error = outcome.expect_err("спящая команда должна вернуться ошибкой отмены");
+        assert_eq!(error, LISTING_CANCELLED, "{error}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "обход дождался конца ssh-команды: {elapsed:?}"
+        );
+        // Реестр очищен: повторный листинг той же папки не блокируется.
+        assert!(
+            ListingGuard::start(key).is_some(),
+            "запись реестра осталась после отмены"
+        );
     }
 
     #[test]

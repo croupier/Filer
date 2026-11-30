@@ -79,6 +79,7 @@ pub fn run() {
             files::prepare_create,
             remote::remote_home,
             remote::list_remote_directory,
+            remote::cancel_remote_listing,
             remote::resolve_remote_selection,
             remote::remote_transfer_capacity,
             remote::remote_parent_directory,
