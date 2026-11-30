@@ -1604,6 +1604,31 @@
 
 **Откат.** Отменить коммит этапа целиком.
 
+### Этап 59. Финальная кроссплатформенная проверка и Windows MSI
+
+**Дата.** 2026-11-30.
+
+**Причина.** После P0-исправлений нужно подтвердить текущий HEAD на обеих машинах и закрыть вопрос Windows-установщика.
+
+**Изменённые файлы.**
+
+- `BACKLOG.md` — выполненный пункт Windows MSI удалён.
+- `docs/ROADMAP.md`, `docs/PARITY.md` — статус упаковки обновлён.
+- `CHANGELOG.md` — зафиксирован этап.
+
+**Проверки.**
+
+- Windows: `pnpm test` — 8 файлов, 30 тестов; `pnpm build`; `cargo test --lib` — 88 passed, 0 failed, 11 ignored.
+- Windows: `pnpm tauri build --bundles msi` — `Filer_0.1.0_x64_en-US.msi`, 1.96 MiB.
+- Windows GUI: запуск release, вкладка «Задачи», cache-first страницы, copy cancel/confirm в `.sandbox/filer-x-check/ui-smoke`; SHA-256 источника и копии совпали; `Alt+F4` закрыл окно без диалога «Новый файл».
+- macOS: `pnpm test` — 30 passed; `pnpm build`; `cargo test --lib` — 82 passed, 0 failed, 11 ignored.
+- macOS отдельно: remote→local rsync и symlink-alias regression — passed.
+- macOS: `pnpm tauri build --bundles app` — ad-hoc signed `Filer.app`.
+
+**Остаточные риски.** Release-сборки сохраняют три ранее существовавших dead-code предупреждения (`run_one`, `parse_hash`, `ssh_wrap`); они не влияют на поведение. DMG, TCC GUI и auto-update остаются отдельными задачами.
+
+**Откат.** Отменить коммит этапа целиком.
+
 ### Границы сетевых проверок
 
 - Локальные функции имеют приоритет; сеть добавляется после них.
