@@ -824,10 +824,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
             }
         }
         if !command_allowed(command, previous_failed) {
-            journal.push_warning(format!(
-                "{}: пропущено после ошибки предыдущего шага",
-                command.label
-            ));
+            journal.push_warning(skipped_step_note(command));
             continue;
         }
         let idle_app = app.clone();
@@ -845,12 +842,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
         });
         match run_one_inner(command, slot, Some(on_idle), true) {
             Ok(result) => {
-                let command_errors: Vec<String> = result
-                    .lines
-                    .iter()
-                    .filter(|line| is_error_line(line))
-                    .map(|line| format!("{}: {}", command.label, explain_os_error(line)))
-                    .collect();
+                let command_errors = step_error_lines(command, &result.lines);
                 let step_ok = command_errors.is_empty();
                 journal.record_step(step_ok);
                 previous_failed = route_step_errors(
@@ -870,7 +862,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 record_change(&mut changes, command, false);
                 if !is_cancelled(slot) {
                     journal.record_step(false);
-                    let reason = format!("{}: {}", command.label, explain_os_error(&reason));
+                    let reason = labelled_error(command, &reason);
                     previous_failed = route_step_errors(
                         command,
                         false,
@@ -1127,6 +1119,30 @@ fn route_step_errors(
         sink.fail_all(errors);
         !step_ok
     }
+}
+
+/// Строка ошибки шага: метка команды и объяснение ОС вместо голой строки вывода.
+/// Текст формируется здесь, а не на месте вызова, потому что и цикл приложения, и
+/// harness обязаны показывать панели ровно одну и ту же формулировку.
+fn labelled_error(command: &ExternalCommand, raw: &str) -> String {
+    format!("{}: {}", command.label, explain_os_error(raw))
+}
+
+/// Проекция вывода шага в ошибки: только те строки, которые `is_error_line`
+/// считает значимыми, и уже подписанными меткой команды.
+fn step_error_lines(command: &ExternalCommand, lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|line| is_error_line(line))
+        .map(|line| labelled_error(command, line))
+        .collect()
+}
+
+/// Шаг, пропущенный после ошибки предыдущего, виден в журнале предупреждением:
+/// без него «4 шага из 5» выглядит как полностью зелёная задача с одним молча
+/// невыполненным шагом.
+fn skipped_step_note(command: &ExternalCommand) -> String {
+    format!("{}: пропущено после ошибки предыдущего шага", command.label)
 }
 
 fn idle_report_due(
@@ -2376,19 +2392,12 @@ mod tests {
                 break;
             }
             if !command_allowed(command, previous_failed) {
-                run.warnings.push(format!(
-                    "{}: пропущено после ошибки предыдущего шага",
-                    command.label
-                ));
+                run.warnings.push(skipped_step_note(command));
                 continue;
             }
             match run_fault_step(command, slot) {
                 Ok(lines) => {
-                    let command_errors: Vec<String> = lines
-                        .iter()
-                        .filter(|line| is_error_line(line))
-                        .map(|line| format!("{}: {}", command.label, explain_os_error(line)))
-                        .collect();
+                    let command_errors = step_error_lines(command, &lines);
                     let step_ok = command_errors.is_empty();
                     previous_failed = route_step_errors(
                         command,
@@ -2402,7 +2411,7 @@ mod tests {
                 Err(reason) => {
                     record_change(&mut run.changes, command, false);
                     if !is_cancelled(slot) {
-                        let reason = format!("{}: {}", command.label, explain_os_error(&reason));
+                        let reason = labelled_error(command, &reason);
                         previous_failed = route_step_errors(
                             command,
                             false,
@@ -2904,6 +2913,39 @@ mod tests {
         let next = route_step_errors(&plain, true, Vec::new(), true, &mut journal);
         assert!(!next, "успешный шаг снимает отметку, и очередь едет дальше");
         assert_eq!(journal.errors.len(), 1, "успех не стирает прежний отказ");
+    }
+
+    /// Строки, которые видит панель в журнале задачи, формируются в одном месте для
+    /// прода и harness'а, поэтому закреплены точным совпадением: `contains` пропускал
+    /// бы и потерю метки команды, и потерю объяснения ОС, и пропуск ошибки в выводе.
+    #[test]
+    #[cfg(unix)]
+    fn step_lines_carry_the_label_and_the_os_explanation() {
+        let copy = ExternalCommand::new("Скопировать", "rsync", &["-a", "a", "b"]);
+        let lines = vec![
+            "Transfer starting: 4 files".to_string(),
+            "rsync: mkstemp \"/tmp/нет-такого\" failed: Permission denied".to_string(),
+            "rsync: write failed: No space left on device".to_string(),
+        ];
+        assert_eq!(
+            step_error_lines(&copy, &lines),
+            vec![
+                "Скопировать: rsync: mkstemp \"/tmp/нет-такого\" failed: Permission denied"
+                    .to_string(),
+                "Скопировать: Закончилось свободное место или inodes; операция остановлена с частичным результатом.".to_string(),
+            ],
+            "в журнал уходят только значимые строки, подписанные меткой и объяснением ОС"
+        );
+        assert_eq!(
+            labelled_error(&copy, "No such file or directory (os error 2)"),
+            "Скопировать: No such file or directory (os error 2)",
+            "отказ на старте процесса получает ту же форму, что и строка из вывода"
+        );
+        assert_eq!(
+            skipped_step_note(&copy),
+            "Скопировать: пропущено после ошибки предыдущего шага",
+            "пропущенный шаг назван по метке команды, а не безымянной строкой"
+        );
     }
 
     /// Неудача очистки временного пути — это залоченный или непустой каталог, а
