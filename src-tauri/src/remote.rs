@@ -1,6 +1,9 @@
 //! Просмотр удалённых каталогов через нативный OpenSSH.
 
-use crate::capacity::{capacity_for_path, evaluate_capacity, estimate_path, parse_df_blocks, parse_df_inodes, Capacity, TransferCapacity};
+use crate::capacity::{
+    capacity_for_path, estimate_path, evaluate_capacity, parse_df_blocks, parse_df_inodes,
+    Capacity, TransferCapacity,
+};
 use crate::files::{
     ensure_selection_limit, Conflict, CreatePreflight, DirectoryPage, LocalEntry, RenamePreflight,
     TransferBlock, TransferPreflight, DEFAULT_DIRECTORY_LIMIT, MAX_DIRECTORY_LIMIT,
@@ -38,20 +41,17 @@ pub fn plan_task(task: &Task) -> Option<Vec<ExternalCommand>> {
             if host != to_host {
                 return Some(Vec::new());
             }
-            let source = crate::sync::sh_quote(&from_path);
-            let target = crate::sync::sh_quote(&to_path);
-            let script = if *overwrite {
-                format!("mv -f -- {source} {target}")
-            } else {
-                return Some(vec![crate::sync::remote_publish(
-                    &host,
-                    &from_path,
-                    &to_path,
-                    false,
-                    crate::sync::PublishSource::User,
-                )]);
-            };
-            Some(vec![ssh_command("Переименовать", &host, &script)])
+            // mv каталога на существующий каталог не заменяет его, а кладёт
+            // источник внутрь как to/from, и задача завершается кодом 0.
+            // remote_publish делает то же, что локальная публикация: атомарную
+            // установку с merge приоритетом источника и откатом цели.
+            Some(vec![crate::sync::remote_publish(
+                &host,
+                &from_path,
+                &to_path,
+                *overwrite,
+                crate::sync::PublishSource::User,
+            )])
         }
         Task::Mkdir { path } => {
             let Endpoint::Remote { host, path } = Endpoint::parse(path) else {
@@ -143,19 +143,9 @@ pub async fn list_remote_directory(
     query: String,
     show_hidden: bool,
 ) -> Result<DirectoryPage, String> {
-    spawn_blocking(move || {
-        list(
-            &path,
-            offset,
-            limit,
-            &sort,
-            &direction,
-            &query,
-            show_hidden,
-        )
-    })
-    .await
-    .map_err(|error| format!("SSH-запрос прерван: {error}"))?
+    spawn_blocking(move || list(&path, offset, limit, &sort, &direction, &query, show_hidden))
+        .await
+        .map_err(|error| format!("SSH-запрос прерван: {error}"))?
 }
 
 #[tauri::command]
@@ -208,7 +198,8 @@ fn find_remote_capacity(
             Endpoint::Local(path) => estimate_path(Path::new(&path))?,
             Endpoint::Remote { host, path } => {
                 estimated_entries = None;
-                remote_size(&host, &path)?.map(|bytes| crate::capacity::SizeEstimate { bytes, entries: 0 })
+                remote_size(&host, &path)?
+                    .map(|bytes| crate::capacity::SizeEstimate { bytes, entries: 0 })
             }
         };
         match estimate {
@@ -230,7 +221,8 @@ fn find_remote_capacity(
         Endpoint::Local(path) => capacity_for_path(&path.to_string_lossy()),
         Endpoint::Remote { host, path } => remote_capacity(&host, &path),
     };
-    let inodes_applicable = !matches!(Endpoint::parse(destination), Endpoint::Local(_)) || !cfg!(windows);
+    let inodes_applicable =
+        !matches!(Endpoint::parse(destination), Endpoint::Local(_)) || !cfg!(windows);
     Ok(evaluate_capacity(
         required_bytes,
         estimated_entries,
@@ -778,23 +770,24 @@ mod tests {
             if !previous_ok && command.requires_success && !command.run_on_failure {
                 continue;
             }
-            let ok = if command.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG) {
-                let request = crate::publish::PublishRequest {
-                    from: command.args[1].clone().into(),
-                    to: command.args[2].clone().into(),
-                    overwrite: command.args[3] == "true",
+            let ok =
+                if command.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG) {
+                    let request = crate::publish::PublishRequest {
+                        from: command.args[1].clone().into(),
+                        to: command.args[2].clone().into(),
+                        overwrite: command.args[3] == "true",
+                    };
+                    crate::publish::run(&request).is_ok()
+                } else {
+                    let output = std::process::Command::new(command.program)
+                        .args(command.args)
+                        .output()
+                        .unwrap_or_else(|error| panic!("{}: {error}", "command"));
+                    if !output.status.success() {
+                        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+                    }
+                    output.status.success()
                 };
-                crate::publish::run(&request).is_ok()
-            } else {
-                let output = std::process::Command::new(command.program)
-                    .args(command.args)
-                    .output()
-                    .unwrap_or_else(|error| panic!("{}: {error}", "command"));
-                if !output.status.success() {
-                    eprintln!("{}", String::from_utf8_lossy(&output.stderr));
-                }
-                output.status.success()
-            };
             previous_ok = ok;
             all_ok &= ok;
         }
@@ -831,11 +824,15 @@ mod tests {
             overwrite: true,
         })
         .unwrap();
-        assert!(rename[0]
-            .args
-            .last()
-            .unwrap()
-            .contains("mv -f -- '/tmp/a.txt' '/tmp/b.txt'"));
+        let script = rename[0].args.last().unwrap();
+        // Перезапись цели идёт через атомарный скрипт публикации: голый
+        // `mv -f` для каталога на каталог создал бы вложенность b.txt/a.txt
+        // и вернул код 0. Источник при этом обязан выжить при любой ошибке.
+        assert!(script.contains("keep_source=true"));
+        assert!(script.contains(r#"mv -- "$to" "$backup""#));
+        assert!(script.contains(r#"cp -a -n -- "$backup"/. "$to"/"#));
+        assert!(script.contains(r#"mv -f -- "$from" "$to""#));
+        assert!(!script.contains("mv -f -- '/tmp/a.txt'"));
         let recycle = plan_task(&Task::Delete {
             paths: vec!["macmini:/tmp/a.txt".into()],
             permanent: false,
@@ -928,14 +925,23 @@ mod tests {
             .all(|entry| !second.entries.iter().any(|other| other.path == entry.path)));
         let filtered = list(&target, 0, 10, "name", "asc", "file-2", false).unwrap();
         assert_eq!(filtered.total, 7);
-        assert!(filtered.entries.iter().all(|entry| entry.name.contains("file-2")));
+        assert!(filtered
+            .entries
+            .iter()
+            .all(|entry| entry.name.contains("file-2")));
         let cyrillic_match = list(&target, 0, 10, "name", "asc", "привет", false).unwrap();
         assert_eq!(cyrillic_match.total, 1);
         assert_eq!(cyrillic_match.entries[0].name, "Привет.txt");
         let with_hidden = list(&target, 0, 50, "name", "asc", "", true).unwrap();
         assert_eq!(with_hidden.total, 29);
-        assert!(with_hidden.entries.iter().any(|entry| entry.name == ".hidden"));
-        assert!(with_hidden.entries.iter().any(|entry| entry.name == "read me.txt"));
+        assert!(with_hidden
+            .entries
+            .iter()
+            .any(|entry| entry.name == ".hidden"));
+        assert!(with_hidden
+            .entries
+            .iter()
+            .any(|entry| entry.name == "read me.txt"));
         let all = list_all(&target, "", true).unwrap();
         assert_eq!(all.len(), 29);
         let capacity = find_remote_capacity(&[target.clone()], &target, false).unwrap();
@@ -1065,13 +1071,11 @@ mod tests {
             find_remote_transfer(&[upload.to_string_lossy().into_owned()], &target, false).unwrap();
         assert_eq!(conflict.conflicts.len(), 1);
         fs::write(&upload, b"changed").unwrap();
-        let conflict_commands = crate::sync::remote_copy_commands(
-            &crate::platform::Task::Copy {
-                sources: vec![upload.to_string_lossy().into_owned()],
-                destination: target.clone(),
-                overwrite: false,
-            },
-        )
+        let conflict_commands = crate::sync::remote_copy_commands(&crate::platform::Task::Copy {
+            sources: vec![upload.to_string_lossy().into_owned()],
+            destination: target.clone(),
+            overwrite: false,
+        })
         .unwrap();
         assert!(!run_commands(conflict_commands));
         assert_eq!(
@@ -1091,7 +1095,8 @@ mod tests {
             destination: target.clone(),
             overwrite: false,
         };
-        let fallback_commands = crate::sync::remote_copy_commands_with(&fallback_conflict, false).unwrap();
+        let fallback_commands =
+            crate::sync::remote_copy_commands_with(&fallback_conflict, false).unwrap();
         assert!(!run_commands(fallback_commands));
         assert!(upload.exists());
 
@@ -1226,15 +1231,21 @@ mod tests {
         });
         assert!(!merge_source.exists());
         assert_eq!(
-            ssh_output(&host, &format!("cat {merge_quoted}/sub/shared.txt")).unwrap().trim(),
+            ssh_output(&host, &format!("cat {merge_quoted}/sub/shared.txt"))
+                .unwrap()
+                .trim(),
             "source"
         );
         assert_eq!(
-            ssh_output(&host, &format!("cat {merge_quoted}/existing.txt")).unwrap().trim(),
+            ssh_output(&host, &format!("cat {merge_quoted}/existing.txt"))
+                .unwrap()
+                .trim(),
             "existing"
         );
         assert_eq!(
-            ssh_output(&host, &format!("cat {merge_quoted}/new.txt")).unwrap().trim(),
+            ssh_output(&host, &format!("cat {merge_quoted}/new.txt"))
+                .unwrap()
+                .trim(),
             "new"
         );
 
@@ -1392,6 +1403,52 @@ mod tests {
             &format!(
                 "if [ -e {} ]; then echo yes; fi",
                 crate::sync::sh_quote(&format!("{path}/c.txt"))
+            ),
+        )
+        .unwrap()
+        .trim()
+        .is_empty());
+
+        // Переименование каталога поверх существующего каталога обязано
+        // объединить содержимое с приоритетом источника. Прежний `mv -f`
+        // положил бы источник внутрь как dst_dir/src_dir и вернул код 0.
+        let remote = |rel: &str| crate::sync::sh_quote(&format!("{path}/{rel}"));
+        shell(&format!(
+            "mkdir -p {src} {dst} && printf from-src > {src}/shared && printf from-src > {src}/new \
+             && printf from-dst > {dst}/shared && printf from-dst > {dst}/old",
+            src = remote("src_dir"),
+            dst = remote("dst_dir"),
+        ));
+        assert!(run(Task::Rename {
+            from: format!("{host}:{path}/src_dir"),
+            to: format!("{host}:{path}/dst_dir"),
+            overwrite: true,
+        }));
+        assert_eq!(
+            ssh_output(&host, &format!("cat {}", remote("dst_dir/shared")))
+                .unwrap()
+                .trim(),
+            "from-src"
+        );
+        assert_eq!(
+            ssh_output(&host, &format!("cat {}", remote("dst_dir/old")))
+                .unwrap()
+                .trim(),
+            "from-dst"
+        );
+        assert_eq!(
+            ssh_output(&host, &format!("cat {}", remote("dst_dir/new")))
+                .unwrap()
+                .trim(),
+            "from-src"
+        );
+        // Источник поглощён целью: ни самого каталога, ни вложенности остаться не должно.
+        assert!(ssh_output(
+            &host,
+            &format!(
+                "if [ -e {} ] || [ -e {} ]; then echo yes; fi",
+                remote("src_dir"),
+                remote("dst_dir/src_dir")
             ),
         )
         .unwrap()
