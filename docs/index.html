@@ -1,0 +1,607 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#090d14" />
+    <meta
+      name="description"
+      content="BMFiler — Better Multitool Filer: локальный кроссплатформенный двухпанельный файловый менеджер с подтверждёнными операциями, очередью задач, SSH/SFTP и sync plan."
+    />
+    <meta property="og:title" content="BMFiler — Better Multitool Filer" />
+    <meta
+      property="og:description"
+      content="Две панели, локальные и удалённые пути, предсказуемые файловые операции, синхронизация и сетевые сценарии без плагинов."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://croupier.github.io/Filer/" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <title>BMFiler — Better Multitool Filer</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23121722'/%3E%3Cpath d='M16 18h13l6 7 6-7h13l-19 22-19-22Z' fill='%23d8b77a'/%3E%3Cpath d='M16 45h32' stroke='%237aa6ff' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="./assets/landing/styles.css" />
+    <script defer src="./assets/landing/landing.js"></script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "BMFiler",
+        "alternateName": "Better Multitool Filer",
+        "applicationCategory": "UtilitiesApplication",
+        "operatingSystem": "Windows, macOS",
+        "softwareVersion": "0.2.0",
+        "description": "Локальный кроссплатформенный двухпанельный файловый менеджер с подтверждёнными файловыми операциями, очередью задач, SSH/SFTP, sync plan и нативными механизмами ОС.",
+        "url": "https://croupier.github.io/Filer/",
+        "codeRepository": "https://github.com/croupier/Filer",
+        "author": {
+          "@type": "Person",
+          "name": "croupier",
+          "url": "https://github.com/croupier"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Перейти к содержанию</a>
+
+    <header class="site-header">
+      <div class="container header-row">
+        <a class="brand" href="./">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32">
+              <path d="M7 9h7l4 5 4-5h7l-11 14L7 9Z" />
+              <path d="M8 25h16" />
+            </svg>
+          </span>
+          <span class="brand-name">BMFiler</span>
+        </a>
+
+        <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+          <span class="sr-only">Открыть меню</span>
+          <span class="menu-icon" aria-hidden="true"></span>
+        </button>
+
+        <nav class="site-nav" id="site-nav" aria-label="Основная навигация">
+          <a href="#features">Возможности</a>
+          <a href="#demo">Демо</a>
+          <a href="#principles">Принципы</a>
+          <a href="#privacy">Приватность</a>
+          <a href="#status">Статус</a>
+          <a href="#faq">Вопросы</a>
+        </nav>
+
+        <a class="github-button" href="https://github.com/croupier/Filer" target="_blank" rel="noreferrer">
+          Исходный код
+        </a>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="hero-section">
+        <div class="container hero-grid">
+          <div class="hero-copy">
+            <div class="eyebrow">
+              <span class="live-dot" aria-hidden="true"></span>
+              Local-first prototype · v0.2.0
+            </div>
+
+            <h1>
+              Better Multitool<br />
+              <span class="accent">Filer</span>
+            </h1>
+
+            <p class="lead">
+              BMFiler — это двухпанельный файловый менеджер для Windows и macOS: локальные и удалённые
+              каталоги, подтверждённые операции, queue задач, SSH/SFTP, sync plan и понятный частичный
+              результат. Без плагинов и скрытых обходов.
+            </p>
+
+            <div class="hero-actions">
+              <a class="button primary" href="#demo">Посмотреть интерфейс</a>
+              <a class="button secondary" href="https://github.com/croupier/Filer" target="_blank" rel="noreferrer">
+                Открыть репозиторий
+              </a>
+            </div>
+
+            <dl class="mini-stats">
+              <div>
+                <dt>Операции</dt>
+                <dd>С подтверждением</dd>
+              </div>
+              <div>
+                <dt>Сеть</dt>
+                <dd>SSH / SFTP</dd>
+              </div>
+              <div>
+                <dt>Механизмы</dt>
+                <dd>Native OS</dd>
+              </div>
+            </dl>
+          </div>
+
+          <section class="app-mock" aria-label="Макет интерфейса BMFiler">
+            <div class="mock-titlebar">
+              <div class="traffic" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+              <div class="mock-tabs">
+                <span class="active">Projects</span>
+                <span>Downloads</span>
+                <span>srv.example</span>
+              </div>
+            </div>
+
+            <div class="mock-toolbar">
+              <div class="path-pill">
+                <span class="path-label">LOCAL</span>
+                D:\___Dev\_Desktop\Filer
+              </div>
+              <div class="path-pill remote">
+                <span class="path-label">REMOTE</span>
+                srv.example:/srv/www
+              </div>
+            </div>
+
+            <div class="mock-panes">
+              <section class="pane">
+                <header>
+                  <span>Name</span>
+                  <span>Size</span>
+                  <span>Date</span>
+                </header>
+                <div class="file selected">
+                  <span>src/</span>
+                  <strong>folder</strong>
+                  <span>20:55</span>
+                </div>
+                <div class="file">
+                  <span>BACKLOG.md</span>
+                  <strong>18.3 KB</strong>
+                  <span>21:37</span>
+                </div>
+                <div class="file">
+                  <span>CHANGELOG.md</span>
+                  <strong>285.3 KB</strong>
+                  <span>21:34</span>
+                </div>
+                <div class="file">
+                  <span>src-tauri/</span>
+                  <strong>folder</strong>
+                  <span>20:55</span>
+                </div>
+                <div class="file">
+                  <span>docs/</span>
+                  <strong>folder</strong>
+                  <span>21:37</span>
+                </div>
+              </section>
+
+              <section class="pane remote-pane">
+                <header>
+                  <span>Name</span>
+                  <span>Size</span>
+                  <span>Date</span>
+                </header>
+                <div class="file">
+                  <span>assets/</span>
+                  <strong>folder</strong>
+                  <span>12:10</span>
+                </div>
+                <div class="file selected">
+                  <span>index.html</span>
+                  <strong>342 B</strong>
+                  <span>12:28</span>
+                </div>
+                <div class="file">
+                  <span>privacy.html</span>
+                  <strong>8.7 KB</strong>
+                  <span>11:42</span>
+                </div>
+                <div class="file">
+                  <span>robots.txt</span>
+                  <strong>48 B</strong>
+                  <span>10:03</span>
+                </div>
+                <div class="file">
+                  <span>sitemap.xml</span>
+                  <strong>1.1 KB</strong>
+                  <span>10:03</span>
+                </div>
+              </section>
+            </div>
+
+            <div class="queue-strip">
+              <div>
+                <span class="queue-title">Copy docs/assets → remote</span>
+                <div class="progress"><span style="width: 62%"></span></div>
+              </div>
+              <span class="queue-meta">3 files · 0 conflicts</span>
+            </div>
+
+            <div class="confirm-strip">
+              <strong>Confirmation</strong>
+              index.html already exists on remote. Keep both? Overwrite? Skip?
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <section id="features" class="section features-section">
+        <div class="container">
+          <div class="section-heading">
+            <p class="kicker">Возможности</p>
+            <h2>Мультитул, который не притворяется облаком</h2>
+            <p>
+              BMFiler собирает популярные сценарии Total Commander и WinSCP в одном local-first инструменте:
+              панели, операции, подтверждения, SSH-листинг, queue и sync plan.
+            </p>
+          </div>
+
+          <div class="features-grid">
+            <article class="feature-card" data-query="двойные панели two pane копия перемещение rename delete create">
+              <div class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M5 4h5v16H5zM14 4h5v16h-5z" /></svg>
+              </div>
+              <h3>Две панели</h3>
+              <p>
+                Привычный orthodox file manager workflow: слева источник, справа приёмник, понятное
+                выделение и переходы.
+              </p>
+            </article>
+
+            <article class="feature-card" data-query="ssh sftp удалённые пути сервер remote listing transfer">
+              <div class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M4 6h16v4H4zM4 14h16v4H4zM8 10v4M16 10v4" /></svg>
+              </div>
+              <h3>SSH/SFTP</h3>
+              <p>
+                Удалённый listing, передача, отмена и пошаговый прогресс. Тяжёлые сетевые операции уходят
+                в фоновые задачи.
+              </p>
+            </article>
+
+            <article class="feature-card" data-query="sync sync plan dry run mirror checksum rsync tar">
+              <div class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M17 5H9a4 4 0 1 0 0 8h1M7 19h8a4 4 0 1 0 0-8h-1" /></svg>
+              </div>
+              <h3>Sync plan</h3>
+              <p>
+                Сравнение, dry-run, mirror и checksum. Спорные сценарии сначала показывают, что будет, а
+                уже потом меняют файлы.
+              </p>
+            </article>
+
+            <article class="feature-card" data-query="безопасность подтверждение conflict overwrite staging merge">
+              <div class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M12 3l8 4v5c0 5-4 8-8 9-4-1-8-4-8-9V7z" /><path d="M9 12l2 2 4-5" /></svg>
+              </div>
+              <h3>Без скрытых перезаписей</h3>
+              <p>
+                Подтверждения, конфликты, staging, no-clobber и приоритет источника при объединении
+                каталогов.
+              </p>
+            </article>
+
+            <article class="feature-card" data-query="queue пауза возобновление отмена progress статистика">
+              <div class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M6 5h14M6 12h14M6 19h14" /><path d="M3 5h1M3 12h1M3 19h1" /></svg>
+              </div>
+              <h3>Очередь задач</h3>
+              <p>
+                Копирование, перемещение, синхронизация и передача видны как задачи: с прогрессом,
+                паузой, возобновлением и отменой.
+              </p>
+            </article>
+
+            <article class="feature-card" data-query="большие каталоги поиск фильтры история закладки кэш">
+              <div class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M15 15l5 5M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0z" /></svg>
+              </div>
+              <h3>Большие каталоги</h3>
+              <p>
+                Пагинация, session cache, бюджеты памяти, история навигации, bookmarks и буфер файлов.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="demo" class="section demo-section">
+        <div class="container demo-grid">
+          <div class="demo-copy">
+            <p class="kicker">Демо сценариев</p>
+            <h2>Наберите задачу — увидите, как это выглядит в BMFiler</h2>
+            <p>
+              Это статичная витрина прототипа: она ничего не отправляет и не трогает реальные файлы.
+              Просто показывает, какие пользовательские сценарии сейчас в фокусе.
+            </p>
+
+            <div class="demo-controls">
+              <label class="sr-only" for="demo-query">Поиск по сценариям</label>
+              <input id="demo-query" type="search" placeholder="Например: ssh, queue, sync, конфликт" />
+              <div class="demo-chips">
+                <button type="button" data-filter="ssh">SSH</button>
+                <button type="button" data-filter="sync">Sync</button>
+                <button type="button" data-filter="queue">Queue</button>
+                <button type="button" data-filter="конфликт">Конфликт</button>
+                <button type="button" data-filter="">Все</button>
+              </div>
+            </div>
+
+            <div id="demo-status" class="demo-status" aria-live="polite">
+              Показаны все сценарии.
+            </div>
+          </div>
+
+          <div class="scenario-list">
+            <div class="scenario" data-scenario="local copy move rename delete confirm">
+              <span class="scenario-num">01</span>
+              <div>
+                <strong>Локальные операции</strong>
+                <p>Copy, move, rename, create и delete проходят через подтверждение и понятный результат.</p>
+              </div>
+            </div>
+            <div class="scenario" data-scenario="ssh remote listing transfer cancel sftp">
+              <span class="scenario-num">02</span>
+              <div>
+                <strong>Удалённые каталоги</strong>
+                <p>SSH/SFTP listing и передача идут с прогрессом и отменой; интерфейс не должен зависать.</p>
+              </div>
+            </div>
+            <div class="scenario" data-scenario="sync dry run mirror checksum rsync tar plan">
+              <span class="scenario-num">03</span>
+              <div>
+                <strong>Синхронизация</strong>
+                <p>Сначала dry-run план: что создать, обновить, пропустить или удалить. Применение — только после подтверждения.</p>
+              </div>
+            </div>
+            <div class="scenario" data-scenario="queue pause resume cancel progress">
+              <span class="scenario-num">04</span>
+              <div>
+                <strong>Фоновые задачи</strong>
+                <p>Очередь показывает статус, статистику, частичный результат и позволяет управлять запуском.</p>
+              </div>
+            </div>
+            <div class="scenario" data-scenario="конфликт overwrite skip merge staging clobber">
+              <span class="scenario-num">05</span>
+              <div>
+                <strong>Конфликты</strong>
+                <p>Существующие файлы не подменяются молча: есть пропуск, перезапись, keep both и безопасное объединение каталогов.</p>
+              </div>
+            </div>
+            <div class="scenario" data-scenario="large pagination history bookmarks clipboard dnd cache">
+              <span class="scenario-num">06</span>
+              <div>
+                <strong>Большие директории</strong>
+                <p>Пагинация, session cache, история Back/Forward, bookmarks, внутренний DnD и буфер Ctrl+C / Ctrl+X / Ctrl+V.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="principles" class="section principles-section">
+        <div class="container">
+          <div class="section-heading narrow">
+            <p class="kicker">Принципы</p>
+            <h2>Стабильность важнее количества кнопок</h2>
+            <p>
+              BMFiler не копирует Total Commander и WinSCP целиком. Он закрывает популярные сценарии и
+              делает их предсказуемыми на обеих платформах.
+            </p>
+          </div>
+
+          <div class="principles-grid">
+            <article>
+              <span>01</span>
+              <h3>Native OS first</h3>
+              <p>
+                Robocopy/PowerShell на Windows, системные утилиты и NSFileManager на macOS, OpenSSH/rsync/tar
+                для сети.
+              </p>
+            </article>
+            <article>
+              <span>02</span>
+              <h3>Reversible checks</h3>
+              <p>
+                Тестовые операции выполняются в песочницах, изменяющие действия имеют подтверждения, а ошибки
+                ОС не превращаются в ложный успех.
+              </p>
+            </article>
+            <article>
+              <span>03</span>
+              <h3>No plugins</h3>
+              <p>
+                Плагины Total Commander не входят в продукт. В паритете только стандартные функции и понятные
+                пользовательские сценарии.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="privacy" class="section privacy-section">
+        <div class="container privacy-grid">
+          <div>
+            <p class="kicker">Приватность и local-first</p>
+            <h2>Ваши файлы остаются вашими</h2>
+            <p>
+              BMFiler — локальный инструмент. Ему не нужен аккаунт, каталог в облаке или рекламный SDK.
+              Для удалённых операций используются SSH/SFTP и явные подключения к серверу.
+            </p>
+
+            <div class="privacy-list">
+              <div>
+                <strong>Локальные данные</strong>
+                <span>Файлы, пути, история вкладок и настройки хранятся на устройстве.</span>
+              </div>
+              <div>
+                <strong>Без скрытой передачи</strong>
+                <span>Интерфейс не отправляет содержимое каталогов без пользовательского действия.</span>
+              </div>
+              <div>
+                <strong>Секреты — осторожно</strong>
+                <span>Менеджер подключений и Stronghold для паролей находятся в roadmap, а не в готовых обещаниях.</span>
+              </div>
+            </div>
+          </div>
+
+          <aside class="privacy-card">
+            <h3>Что уже понятно</h3>
+            <ul>
+              <li>Прототип работает local-first и не превращается в облачный сервис.</li>
+              <li>Сетевые операции опираются на OpenSSH и явные удалённые пути.</li>
+              <li>Хранение паролей и passphrase будет вынесено в отдельную безопасную схему.</li>
+              <li>Windows-проверки и GUI-регрессия остаются частью roadmap, а не маркетинговым обещанием.</li>
+            </ul>
+            <a href="https://github.com/croupier/Filer/issues" target="_blank" rel="noreferrer">
+              Обсудить приватность и границы на GitHub
+            </a>
+          </aside>
+        </div>
+      </section>
+
+      <section id="status" class="section status-section">
+        <div class="container">
+          <div class="section-heading">
+            <p class="kicker">Статус проекта</p>
+            <h2>Прототип, который честно показывает этапы</h2>
+            <p>
+              Сейчас проект движется от стабилизации текущего UI к полноценному локальному ядру и понятным
+              сетевым сценариям.
+            </p>
+          </div>
+
+          <div class="status-board">
+            <section class="status-card done">
+              <header>
+                <span>Уже реализовано</span>
+                <strong>Core</strong>
+              </header>
+              <ul>
+                <li>Подтверждения изменяющих операций</li>
+                <li>Конфликты, пропуск, overwrite, safe merge</li>
+                <li>Пагинация, session cache, history, tabs workspace</li>
+                <li>Queue задач с паузой, возобновлением и отменой</li>
+                <li>SSH listing и transfer с прогрессом</li>
+                <li>Sync plan, checksum, mirror, bookmarks, help</li>
+              </ul>
+            </section>
+
+            <section class="status-card next">
+              <header>
+                <span>Дальше</span>
+                <strong>Stabilize</strong>
+              </header>
+              <ul>
+                <li>GUI-регрессия Windows и macOS</li>
+                <li>Единый формат ошибок ОС и частичных результатов</li>
+                <li>Горячие клавиши и навигация без мыши</li>
+                <li>Фильтры, сортировка и поиск с одинаковым поведением</li>
+                <li>Внешний DnD и системный clipboard</li>
+                <li>Connection manager и безопасное хранение секретов</li>
+              </ul>
+            </section>
+
+            <section class="status-card boundary">
+              <header>
+                <span>Границы</span>
+                <strong>Scope</strong>
+              </header>
+              <ul>
+                <li>Без плагинов Total Commander</li>
+                <li>Без встроенного терминала</li>
+                <li>Без платной notarization и Developer ID в бесплатной модели</li>
+                <li>Без старых ОС и legacy-протоколов в первой линии</li>
+                <li>Без преждевременных релизных обещаний</li>
+              </ul>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <section id="faq" class="section faq-section">
+        <div class="container faq-grid">
+          <div class="faq-heading">
+            <p class="kicker">FAQ</p>
+            <h2>Коротко о главном</h2>
+            <p>
+              Если чего-то не хватает на этой странице, лучше спросить через issue — проект открытый и
+              развивается постепенно.
+            </p>
+            <a class="button secondary" href="https://github.com/croupier/Filer/issues" target="_blank" rel="noreferrer">
+              Задать вопрос на GitHub
+            </a>
+          </div>
+
+          <div class="faq-list">
+            <details>
+              <summary>Почему BMFiler?</summary>
+              <p>
+                BMFiler — рабочее название, которое означает Better Multitool Filer. Это локальный
+                кроссплатформенный файловый мультитул с двумя панелями и сетевыми операциями.
+              </p>
+            </details>
+
+            <details>
+              <summary>Это клон Total Commander?</summary>
+              <p>
+                Нет. Total Commander используется как ориентир популярных сценариев: панели, выделение,
+                копирование, перемещение, поиск, история, фильтры и операции без плагинов.
+              </p>
+            </details>
+
+            <details>
+              <summary>А WinSCP тоже будет?</summary>
+              <p>
+                Не как клон, а как набор понятных SFTP/SSH сценариев: подключение, listing, upload/download,
+                rename/delete, sync plan и контроль частичного результата.
+              </p>
+            </details>
+
+            <details>
+              <summary>Почему нативные операции ОС?</summary>
+              <p>
+                Потому что файловые операции должны быть предсказуемыми: корзина, ACL, long paths, network
+                errors, rsync/PowerShell/Robocopy и отмена — всё это проще строить поверх родных механизмов.
+              </p>
+            </details>
+
+            <details>
+              <summary>Когда будет готовый релиз?</summary>
+              <p>
+                Сейчас это prototype/ui. Перед релизом нужны GUI-регрессия на Windows и macOS, единый
+                формат ошибок, упаковка, checksum и понятные границы поддержки.
+              </p>
+            </details>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-row">
+        <div>
+          <strong>BMFiler</strong>
+          <p>
+            Better Multitool Filer. Прототип local-first файловый менеджер для Windows и macOS.
+          </p>
+        </div>
+
+        <nav class="footer-links" aria-label="Ссылки в подвале">
+          <a href="#features">Возможности</a>
+          <a href="#status">Статус</a>
+          <a href="#faq">Вопросы</a>
+          <a href="https://github.com/croupier/Filer" target="_blank" rel="noreferrer">GitHub</a>
+        </nav>
+      </div>
+
+      <div class="container footer-meta">
+        <span>© 2026 croupier</span>
+        <span>Проект развивается в отдельной ветке; интерфейс и статус могут меняться.</span>
+      </div>
+    </footer>
+  </body>
+</html>
