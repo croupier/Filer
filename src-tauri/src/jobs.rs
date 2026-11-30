@@ -828,7 +828,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
         });
         match run_one_inner(command, slot, Some(on_idle), true) {
             Ok(result) => {
-                let command_errors: Vec<String> = result
+                let mut command_errors: Vec<String> = result
                     .lines
                     .iter()
                     .filter(|line| is_error_line(line))
@@ -836,10 +836,18 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                     .collect();
                 let step_ok = command_errors.is_empty();
                 journal.record_step(step_ok);
-                previous_failed = !step_ok;
+                if !step_ok && is_auxiliary(command) {
+                    // Служебный шаг не останавливает остальные и не переводит
+                    // задачу в отказ: объекты пользователя уже на своих местах.
+                    for error in command_errors.drain(..) {
+                        journal.push_warning(auxiliary_note(&error));
+                    }
+                } else {
+                    previous_failed = !step_ok;
+                    journal.extend_errors(command_errors);
+                }
                 record_change(&mut changes, command, step_ok);
                 journal.extend_warnings(result.warnings);
-                journal.extend_errors(command_errors);
                 journal.extend_output(result.lines);
             }
             Err(reason) => {
@@ -848,8 +856,13 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 record_change(&mut changes, command, false);
                 if !is_cancelled(slot) {
                     journal.record_step(false);
-                    previous_failed = true;
-                    journal.push_error(format!("{}: {}", command.label, explain_os_error(&reason)));
+                    let reason = format!("{}: {}", command.label, explain_os_error(&reason));
+                    if is_auxiliary(command) {
+                        journal.push_warning(auxiliary_note(&reason));
+                    } else {
+                        previous_failed = true;
+                        journal.push_error(reason);
+                    }
                 }
             }
         }
@@ -1061,6 +1074,21 @@ fn watch_pipes(
 
 fn command_allowed(command: &ExternalCommand, previous_failed: bool) -> bool {
     command.run_on_failure || !previous_failed || !command.requires_success
+}
+
+/// Вспомогательный шаг: убирает временный путь или пишет журнал, но не трогает
+/// видимый путь приёмника и не удаляет источник. Его неудача оставляет задачу
+/// выполненной — объекты пользователя уже на своих местах, а «упало» было бы
+/// неправдой и остановило бы оставшиеся шаги.
+fn is_auxiliary(command: &ExternalCommand) -> bool {
+    command.run_on_failure && !command.writes_receiver && !command.removes_source
+}
+
+/// К неудаче служебного шага обязательно приписывается причина в ту же строку:
+/// без пояснения в журнале осталась бы строчка вида «rm: Directory not empty»,
+/// и пользователь стал бы искать потерянные файлы там, где их нет.
+fn auxiliary_note(reason: &str) -> String {
+    format!("{reason} — шаг служебный, на результат задачи не влияет")
 }
 
 fn idle_report_due(
@@ -2307,24 +2335,32 @@ mod tests {
             }
             match run_fault_step(command, slot) {
                 Ok(lines) => {
-                    let command_errors: Vec<String> = lines
+                    let mut command_errors: Vec<String> = lines
                         .iter()
                         .filter(|line| is_error_line(line))
                         .map(|line| format!("{}: {}", command.label, explain_os_error(line)))
                         .collect();
-                    previous_failed = !command_errors.is_empty();
-                    record_change(&mut run.changes, command, !previous_failed);
-                    run.errors.extend(command_errors);
+                    let step_ok = command_errors.is_empty();
+                    record_change(&mut run.changes, command, step_ok);
+                    if !step_ok && is_auxiliary(command) {
+                        for error in command_errors.drain(..) {
+                            run.warnings.push(auxiliary_note(&error));
+                        }
+                    } else {
+                        previous_failed = !step_ok;
+                        run.errors.extend(command_errors);
+                    }
                 }
                 Err(reason) => {
                     record_change(&mut run.changes, command, false);
                     if !is_cancelled(slot) {
-                        previous_failed = true;
-                        run.errors.push(format!(
-                            "{}: {}",
-                            command.label,
-                            explain_os_error(&reason)
-                        ));
+                        let reason = format!("{}: {}", command.label, explain_os_error(&reason));
+                        if is_auxiliary(command) {
+                            run.warnings.push(auxiliary_note(&reason));
+                        } else {
+                            previous_failed = true;
+                            run.errors.push(reason);
+                        }
                     }
                 }
             }
@@ -2736,6 +2772,70 @@ mod tests {
         assert!(!staged.exists());
         assert!(published.exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Разбор flags-правила: служебный шаг обязан быть именно тем, который не
+    /// трогает видимый путь приёмника и не удаляет источник. Один лишний флаг —
+    /// и настоящая потеря данных притворится уборкой и исчезнет из журнала.
+    #[test]
+    fn auxiliary_steps_are_the_ones_that_touch_no_visible_path() {
+        let cleanup = ExternalCommand::new("Очистить временный каталог", "rm", &["-rf", "--", "s"])
+            .always();
+        assert!(is_auxiliary(&cleanup), "очистка staging — служебный шаг");
+
+        let plain = ExternalCommand::new("Скопировать", "cp", &["a", "b"]);
+        assert!(!is_auxiliary(&plain), "обычный шаг остаётся значимым");
+
+        let publish = ExternalCommand::new("Атомарно разместить", "filer", &[]).writes_receiver();
+        assert!(
+            !is_auxiliary(&publish.always()),
+            "шаг, пишущий приёмник, не бывает служебным"
+        );
+
+        let source_removal = ExternalCommand::new("Удалить источник", "rm", &["-rf", "--", "a"])
+            .always()
+            .removes_source();
+        assert!(
+            !is_auxiliary(&source_removal),
+            "удаление источника не прячем в предупреждения"
+        );
+    }
+
+    /// Неудача очистки временного пути — это залоченный или непустой каталог, а
+    /// не потеря файлов пользователя. Такой шаг остаётся предупреждением с
+    /// причиной, а терминальный статус задачи не меняется на «ошибка».
+    #[test]
+    #[cfg(unix)]
+    fn failed_cleanup_stays_a_warning_and_keeps_the_job_done() {
+        let sandbox = FaultSandbox::new("aux");
+        let stage = sandbox.join("stage");
+        std::fs::create_dir_all(&stage).expect("создан временный каталог");
+        std::fs::write(stage.join("left.bin"), b"temp").expect("файл во временном каталоге");
+
+        let slot = Arc::new(SlotState::default());
+        let stage_path = sandbox.text("stage");
+        let cleanup =
+            ExternalCommand::new("Очистить временный путь", "rmdir", &["--", &stage_path]).always();
+        let run = run_fault_plan(&[cleanup], &slot);
+
+        assert!(
+            run.errors.is_empty(),
+            "служебный шаг не имеет права давать ошибки: {:?}",
+            run.errors
+        );
+        let explains = run.warnings.iter().any(|line| {
+            line.contains("шаг служебный") && line.contains("Очистить временный путь")
+        });
+        assert!(explains, "предупреждение с причиной обязательно: {:?}", run.warnings);
+        assert!(stage.exists(), "невывернувшийся временный путь остаётся на диске");
+
+        let mut journal = RunJournal::default();
+        journal.extend_warnings(run.warnings);
+        assert_eq!(
+            journal.terminal_status(false),
+            JobStatus::Done,
+            "предупреждения не переводят задачу в отказ"
+        );
     }
 
     #[test]
