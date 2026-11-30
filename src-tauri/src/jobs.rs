@@ -286,43 +286,52 @@ impl Jobs {
             .map(|event| event.status)
     }
 
+    /// Изменить запись очереди и вернуть событие для рассылки. AppHandle здесь не
+    /// нужен специально: состояние очереди проверяют тесты без живого приложения,
+    /// а отправку берут на себя команда и воркер.
+    fn apply<F>(&self, id: &str, update: F) -> Option<JobEvent>
+    where
+        F: FnOnce(&mut JobEvent),
+    {
+        let mut state = self.lock(&self.state);
+        state.revision += 1;
+        let revision = state.revision;
+        let (paused_ms, bytes_done, bytes_total) = state
+            .slots
+            .get(id)
+            .map(|slot| {
+                let (bytes_done, bytes_total) = slot.stats();
+                (slot.paused_millis(), bytes_done, bytes_total)
+            })
+            .unwrap_or((0, None, None));
+        let Some(event) = state.records.iter_mut().find(|event| event.id == id) else {
+            return None;
+        };
+        update(event);
+        let now = now_millis();
+        if event.status == JobStatus::Started && event.started_at.is_none() {
+            event.started_at = Some(now);
+        }
+        event.paused_ms = paused_ms;
+        event.bytes_done = bytes_done;
+        event.bytes_total = bytes_total;
+        if let Some(started_at) = event.started_at {
+            event.active_ms = now.saturating_sub(started_at).saturating_sub(paused_ms);
+        }
+        if is_terminal(event.status) {
+            event.finished_at = Some(now);
+        }
+        event.revision = revision;
+        Some(event.clone())
+    }
+
     fn publish<F>(&self, app: &AppHandle, id: &str, update: F)
     where
         F: FnOnce(&mut JobEvent),
     {
-        let event = {
-            let mut state = self.lock(&self.state);
-            state.revision += 1;
-            let revision = state.revision;
-            let (paused_ms, bytes_done, bytes_total) = state
-                .slots
-                .get(id)
-                .map(|slot| {
-                    let (bytes_done, bytes_total) = slot.stats();
-                    (slot.paused_millis(), bytes_done, bytes_total)
-                })
-                .unwrap_or((0, None, None));
-            let Some(event) = state.records.iter_mut().find(|event| event.id == id) else {
-                return;
-            };
-            update(event);
-            let now = now_millis();
-            if event.status == JobStatus::Started && event.started_at.is_none() {
-                event.started_at = Some(now);
-            }
-            event.paused_ms = paused_ms;
-            event.bytes_done = bytes_done;
-            event.bytes_total = bytes_total;
-            if let Some(started_at) = event.started_at {
-                event.active_ms = now.saturating_sub(started_at).saturating_sub(paused_ms);
-            }
-            if is_terminal(event.status) {
-                event.finished_at = Some(now);
-            }
-            event.revision = revision;
-            event.clone()
-        };
-        emit_event(app, &event);
+        if let Some(event) = self.apply(id, update) {
+            emit_event(app, &event);
+        }
     }
 
     fn finish_active(&self, id: &str) {
@@ -1159,6 +1168,100 @@ mod tests {
         assert_eq!(snapshots[1].status, JobStatus::Queued);
         assert!(snapshots[1].revision > snapshots[0].revision);
         assert_eq!(snapshots[0].label, "Создание файла");
+    }
+
+    /// Снимок `list_jobs` — это то, чем фронтенд восстанавливает панель после
+    /// перезагрузки, поэтому в нём обязана быть одна запись на задачу, в финальном
+    /// состоянии и с проставленными временами.
+    #[test]
+    fn snapshot_keeps_one_final_record_per_job() {
+        let jobs = Jobs::default();
+        let (id, _) = jobs.enqueue(Task::Touch {
+            path: "/tmp/first.txt".into(),
+            update_existing: false,
+        });
+        jobs.apply(&id, |event| event.status = JobStatus::Started);
+        jobs.apply(&id, |event| event.step = 3);
+        jobs.apply(&id, |event| event.total = 4);
+        jobs.apply(&id, |event| event.status = JobStatus::Done);
+
+        let snapshot = jobs.snapshots();
+        assert_eq!(snapshot.len(), 1, "одна задача дублируется в снимке");
+        assert_eq!(snapshot[0].status, JobStatus::Done);
+        assert_eq!(snapshot[0].step, 3);
+        assert_eq!(snapshot[0].total, 4);
+        assert!(snapshot[0].started_at.is_some(), "время старта потеряно");
+        assert!(
+            snapshot[0].finished_at.is_some(),
+            "терминальное состояние без времени завершения"
+        );
+    }
+
+    #[test]
+    fn every_update_emits_a_strictly_higher_revision() {
+        let jobs = Jobs::default();
+        let (id, _) = jobs.enqueue(Task::Touch {
+            path: "/tmp/first.txt".into(),
+            update_existing: false,
+        });
+
+        let mut emitted = Vec::new();
+        for step in 1..=5 {
+            let event = jobs
+                .apply(&id, |event| event.step = step)
+                .expect("задача должна остаться в очереди");
+            emitted.push(event.revision);
+        }
+
+        // Фронтенд отбрасывает событие с ревизией не новой: повторный номер
+        // означал бы молча потерянный прогресс, а не дубль в журнале.
+        for pair in emitted.windows(2) {
+            assert!(pair[1] > pair[0], "ревизии не растут: {emitted:?}");
+        }
+        assert_eq!(jobs.snapshots()[0].revision, *emitted.last().unwrap());
+    }
+
+    #[test]
+    fn updates_for_an_unknown_job_emit_nothing() {
+        let jobs = Jobs::default();
+        let (id, _) = jobs.enqueue(Task::Touch {
+            path: "/tmp/first.txt".into(),
+            update_existing: false,
+        });
+        assert!(jobs.apply("job-404", |event| event.step = 9).is_none());
+        assert_eq!(jobs.snapshots().len(), 1);
+        assert_eq!(jobs.snapshots()[0].step, 0);
+    }
+
+    /// Ошибки разных файлов различаются только текстом, поэтому бэкенд не схлопывает
+    /// повторы: иначе две одинаковые проблемы выглядели бы одной.
+    #[test]
+    fn errors_keep_arrival_order_and_are_not_merged() {
+        let jobs = Jobs::default();
+        let (id, _) = jobs.enqueue(Task::Touch {
+            path: "/tmp/first.txt".into(),
+            update_existing: false,
+        });
+        jobs.apply(&id, |event| {
+            event.status = JobStatus::Started;
+            event.errors.push("нет места на диске".into());
+        });
+        jobs.apply(&id, |event| {
+            event.errors.push("обрыв SSH".into());
+            event.failed = 2;
+        });
+        jobs.apply(&id, |event| {
+            event.errors.push("нет места на диске".into());
+            event.status = JobStatus::Failed;
+        });
+
+        let record = &jobs.snapshots()[0];
+        assert_eq!(
+            record.errors,
+            vec!["нет места на диске", "обрыв SSH", "нет места на диске"]
+        );
+        assert_eq!(record.failed, 2);
+        assert_eq!(record.status, JobStatus::Failed);
     }
 
     #[test]
