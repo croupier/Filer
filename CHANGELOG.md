@@ -2,6 +2,39 @@
 
 Журнал ведётся по законченным этапам. Каждая запись содержит причину, изменённые файлы, новое поведение, проверки, остаточные риски и способ отката. Тесты сначала ищутся здесь, затем дополняются по мере развития продукта.
 
+## 2026-11-30
+
+### Этап 1. Подпись macOS bundle и нативная корзина
+
+**Причина.** Сборка `.app` не имела подписи bundle: macOS видел меняющийся идентификатор `filer-<hash>`. Перемещение в корзину через AppleScript/Finder запрашивало Automation и требовало Apple Events entitlement при hardened runtime.
+
+**Изменённые файлы.**
+
+- `src-tauri/tauri.conf.json` — явная ad-hoc подпись macOS bundle.
+- `src-tauri/src/platform/mac.rs` — корзина через JXA и нативный `NSFileManager.trashItemAtURL:resultingItemURL:error:` вместо Apple Events.
+- `src-tauri/Info.plist`, `src-tauri/entitlements.plist` — временные Apple Events-настройки удалены после перехода на нативный API.
+
+**Новое поведение.**
+
+1. Bundle подписан как `com.filer.prototype`; `codesign --verify` проходит, `Info.plist` и ресурсы запечатаны.
+2. Перемещение в корзину не отправляет Apple Events приложению Finder и не требует Automation.
+3. Путь сериализуется через JSON перед встраиванием в JXA, поэтому кавычки, слэши и перевод строки не ломают скрипт.
+
+**Проверки.**
+
+- `pnpm tauri build` на Mac mini: успешная сборка `.app` и `.dmg`.
+- `codesign --verify --deep --strict`: `valid on disk`, `satisfies its Designated Requirement`.
+- Целевые тесты `recycle_uses_native_file_manager` и `trash_script_escapes_path_as_json`: passed.
+- Живая проверка JXA на фейковом файле в `.sandbox/filer-x-check`: файл перемещён в корзину и восстановлен; `kTCCServiceAppleEvents` во время операции не появился.
+- TCC-лог чистого запуска: `NSAppleEventsUsageDescription` и Apple Events entitlement в bundle отсутствуют; событий `AUTHREQ_PROMPTING`/`display_prompt` нет.
+
+**Остаточные риски и backlog.**
+
+- Ad-hoc подпись меняет cdhash при каждой пересборке. Developer ID + notarization исключены пользователем из-за отказа от платных сервисов.
+- BetterCmdTab, AX-риг и WebKit всё ещё вызывают служебные TCC-проверки Accessibility, Camera, Microphone, ListenEvent и ScreenCapture. По текущему логу это не подтверждённые диалоги, но источник нужно держать под наблюдением.
+
+**Откат.** Вернуть Finder/AppleScript и Apple Events-настройки обратными коммитами `git revert 9262eb7 3cccc46`. Подпись bundle из `503ee02` может остаться.
+
 ## 2026-11-29
 
 ### Этап 1. Базовые локальные операции и синхронизация
