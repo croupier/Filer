@@ -996,17 +996,33 @@ fn staged_remote_commands(
         },
     };
     let prepare = match to {
-        Endpoint::Local(path) => crate::platform::plan(&Task::Mkdir {
-            path: path.join(&staging).to_string_lossy().into_owned(),
+        // Метка staging уже собрана рядом с каталогом приёмника, поэтому её
+        // нельзя ещё и присоединять к этому каталогу: для относительной цели
+        // получалось `dst/dst/.filer-stage-*`, и шаг подготовки создавал не тот
+        // каталог, в который идёт копирование. Создание остаётся эксклюзивным
+        // (`mkdir` без `-p`): осадок прерванной прежней задачи не должен принять
+        // чужие файлы как часть новой публикации.
+        Endpoint::Local(_) => crate::platform::plan(&Task::Mkdir {
+            path: staging.clone(),
         })
         .into_iter()
         .next()
         .expect("локальное создание каталога всегда даёт одну команду"),
-        Endpoint::Remote { host, .. } => crate::remote::ssh_command(
-            "Подготовить временный каталог",
-            host,
-            &format!("mkdir -p -- {}", sh_quote(&staging)),
-        ),
+        Endpoint::Remote { host, .. } => {
+            // Родителя на той стороне может не быть (цель ещё не создана), поэтому
+            // его заводим `-p`, а сам staging — обычным `mkdir`: `mkdir -p` при
+            // уже существующей папке возвращает успех и молча принимает осадок.
+            let parent = crate::platform::parent(&staging);
+            crate::remote::ssh_command(
+                "Подготовить временный каталог",
+                host,
+                &format!(
+                    "mkdir -p -- {parent} && mkdir -- {staging}",
+                    parent = sh_quote(&parent),
+                    staging = sh_quote(&staging),
+                ),
+            )
+        }
     };
     let copy = if use_rsync {
         rsync_copy_command(from, &staged, true)
@@ -1700,6 +1716,95 @@ mod tests {
         assert_eq!(commands[1].program, "scp");
         assert_eq!(commands[3].label, "Удалить источник после переноса");
         assert!(commands[3].requires_success);
+    }
+
+    /// Регрессия на подготовку staging-каталога сетевой передачи.
+    ///
+    /// Раньше путь метки присоединялся к каталогу приёмника (`destination.join
+    /// (staging)`). Для абсолютного пути это работало только потому, что `join`
+    /// с абсолютным аргументом заменяет его целиком; для относительного
+    /// приёмника готовился `dst/dst/.filer-stage-*`, тогда как копирование шло в
+    /// `dst/.filer-stage-*`. Шаг подготовки молча создавал лишний каталог, а
+    /// целевой оставался неподготовленным.
+    #[test]
+    fn staging_is_prepared_exactly_where_the_transfer_writes() {
+        fn prepared(destination: &str) -> (String, String) {
+            let commands = remote_copy_commands_with(
+                &crate::platform::Task::Copy {
+                    sources: vec!["macmini:/tmp/a.txt".into()],
+                    destination: destination.into(),
+                    overwrite: true,
+                },
+                true,
+            )
+            .expect("источник удалённый — план строится");
+            // Путь метки видно из команды копирования: это её последний аргумент.
+            let copy = commands
+                .iter()
+                .find(|command| command.label == "Скопировать")
+                .expect("в плане нет шага копирования");
+            let staging = copy.args.last().unwrap().replace('\\', "/");
+            let prepare = commands
+                .iter()
+                .find(|command| {
+                    command.program == "mkdir"
+                        || command.args.iter().any(|arg| arg.contains("New-Item"))
+                })
+                .expect("в плане нет шага подготовки staging");
+            // Какой путь реально создаётся видно по токену с меткой: на POSIX это
+            // отдельный аргумент, в PowerShell — строка в одинарных кавычках.
+            let created = prepare
+                .args
+                .iter()
+                .flat_map(|arg| arg.split(['\'', '"', ' ']))
+                .map(|token| token.replace('\\', "/"))
+                .find(|token| token.contains(".filer-stage-"))
+                .expect("шаг подготовки не называет путь метки");
+            (staging, created)
+        }
+
+        let (staging, created) = prepared("/tmp/out");
+        assert!(
+            staging.starts_with("/tmp/.filer-stage-"),
+            "метка ушла из каталога приёмника: {staging}"
+        );
+        assert_eq!(created, staging, "подготовлен не тот путь");
+
+        let (staging, created) = prepared("out");
+        assert!(
+            staging.starts_with("out/.filer-stage-"),
+            "относительный приёмник потерял метку: {staging}"
+        );
+        // Удвоение префикса (`out/out/.filer-stage-*`) раньше проходило
+        // незамеченным: подготовка создавала пустой каталог, копирование — свой.
+        assert_eq!(created, staging, "путь подготовлен не там, куда идёт копия");
+    }
+
+    /// Удалённый staging создаётся эксклюзивно: `mkdir -p` на уже существующей
+    /// папке возвращает успех, и передача попала бы в осадок прерванной прежней
+    /// задачи, опубликовав его содержимое как своё.
+    #[test]
+    fn remote_staging_creation_refuses_an_occupied_path() {
+        let commands = remote_copy_commands_with(
+            &crate::platform::Task::Copy {
+                sources: vec!["/tmp/a.txt".into()],
+                destination: "macmini:/tmp/out dir".into(),
+                overwrite: true,
+            },
+            true,
+        )
+        .expect("приёмник удалённый — план строится");
+        let prepare = &commands[0];
+        assert_eq!(prepare.program, "ssh");
+        let script = prepare.args.last().unwrap();
+        assert!(
+            script.contains(r#"mkdir -p -- '/tmp' && mkdir -- '/tmp/.filer-stage-"#),
+            "родитель и метка создаются не раздельно: {script}"
+        );
+        assert!(
+            !script.contains("mkdir -p -- '/tmp/.filer-stage-"),
+            "сама метка создаётся неэксклюзивно: {script}"
+        );
     }
 
     #[test]
