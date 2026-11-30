@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { listDirectory } from './files';
+import { expandSelection, listDirectory } from './files';
 import type { DirectoryQuery } from '../types';
 
 const query: DirectoryQuery = {
@@ -51,6 +51,18 @@ describe('демо-выборка каталога', () => {
     expect(foundPage.entries[0]?.name).toBe('README.md');
     expect(beyondPage.entries).toEqual([]);
     expect(beyondPage.offset).toBe(5);
+  });
+
+  it('разворачивает scope без страничного лимита и с тем же фильтром', async () => {
+    const pending = expandSelection('/home/demo/Проекты', {
+      query: 'read',
+      showHidden: false,
+      total: 1,
+    });
+    await vi.advanceTimersByTimeAsync(40);
+    const entries = await pending;
+
+    expect(entries.map((item) => item.name)).toEqual(['README.md']);
   });
 
   it('сортирует файлы по размеру внутри группы каталогов', async () => {

@@ -1,8 +1,9 @@
 //! Просмотр удалённых каталогов через нативный OpenSSH.
 
 use crate::files::{
-    Conflict, CreatePreflight, DirectoryPage, LocalEntry, RenamePreflight, TransferBlock,
-    TransferPreflight, DEFAULT_DIRECTORY_LIMIT, MAX_DIRECTORY_LIMIT,
+    ensure_selection_limit, Conflict, CreatePreflight, DirectoryPage, LocalEntry, RenamePreflight,
+    TransferBlock, TransferPreflight, DEFAULT_DIRECTORY_LIMIT, MAX_DIRECTORY_LIMIT,
+    MAX_SELECTION_ENTRIES,
 };
 use crate::platform::{ExternalCommand, Task};
 use crate::sync::Endpoint;
@@ -150,6 +151,17 @@ pub async fn list_remote_directory(
     })
     .await
     .map_err(|error| format!("SSH-запрос прерван: {error}"))?
+}
+
+#[tauri::command]
+pub async fn resolve_remote_selection(
+    path: String,
+    query: String,
+    show_hidden: bool,
+) -> Result<Vec<LocalEntry>, String> {
+    spawn_blocking(move || list_all(&path, &query, show_hidden))
+        .await
+        .map_err(|error| format!("SSH-разворачивание выделения прервано: {error}"))?
 }
 
 #[tauri::command]
@@ -421,6 +433,37 @@ fn list(
     query: &str,
     show_hidden: bool,
 ) -> Result<DirectoryPage, String> {
+    let limit = if limit == 0 {
+        DEFAULT_DIRECTORY_LIMIT
+    } else {
+        limit.clamp(1, MAX_DIRECTORY_LIMIT)
+    };
+    list_impl(
+        path,
+        offset,
+        Some(limit),
+        sort,
+        direction,
+        query,
+        show_hidden,
+    )
+}
+
+fn list_all(path: &str, query: &str, show_hidden: bool) -> Result<Vec<LocalEntry>, String> {
+    let page = list_impl(path, 0, None, "name", "asc", query, show_hidden)?;
+    ensure_selection_limit(page.entries.len())?;
+    Ok(page.entries)
+}
+
+fn list_impl(
+    path: &str,
+    offset: usize,
+    limit: Option<usize>,
+    sort: &str,
+    direction: &str,
+    query: &str,
+    show_hidden: bool,
+) -> Result<DirectoryPage, String> {
     let Endpoint::Remote { host, path } = Endpoint::parse(path) else {
         return Err(format!("{path}: это не удалённый путь host:/path"));
     };
@@ -431,11 +474,6 @@ fn list(
         return Err("Поисковый запрос не должен содержать NUL".into());
     }
     let query = query.trim();
-    let limit = if limit == 0 {
-        DEFAULT_DIRECTORY_LIMIT
-    } else {
-        limit.clamp(1, MAX_DIRECTORY_LIMIT)
-    };
     let sort = match sort {
         "size" => "size",
         "modified" => "modified",
@@ -447,6 +485,20 @@ fn list(
     } else {
         format!("cd {} || exit 1;", crate::sync::sh_quote(&path))
     };
+    let selection_guard = if limit.is_none() {
+        format!(
+            r#"if [ "$total" -gt {MAX_SELECTION_ENTRIES} ]; then
+  printf '%s\n' 'Выделение превышает безопасный лимит {MAX_SELECTION_ENTRIES} объектов' >&2
+  exit 1
+fi"#
+        )
+    } else {
+        String::new()
+    };
+    let page_filter = limit.map_or_else(
+        || "1".to_string(),
+        |limit| format!("NR > {offset} && NR <= {}", offset.saturating_add(limit)),
+    );
     let script = format!(
         r#"set -e
 if LC_ALL=ru_RU.UTF-8 locale charmap >/dev/null 2>&1; then
@@ -475,6 +527,7 @@ done
 ' sh {{}} + > "$names"
 FILER_QUERY={query} awk 'BEGIN {{ q=tolower(ENVIRON["FILER_QUERY"]) }} q == "" || index(tolower($0), q) > 0' "$names" > "$matches"
 total=$(awk 'END {{ print NR }}' "$matches")
+{selection_guard}
 while IFS= read -r name; do
   [ -n "$name" ] || continue
   item=./$name
@@ -501,7 +554,7 @@ case "{sort}:{direction}" in
 esac > "$sorted"
 sort -s -t "$tab" -k1,1n "$sorted" > "$grouped"
 printf "%s\0%s\0" "$(pwd)" "$total"
-awk -v offset={offset} -v limit={limit} 'NR > offset && NR <= offset + limit' "$grouped"
+awk -v offset={offset} '{page_filter}' "$grouped"
 "#,
         cd = cd,
         show_hidden = if show_hidden { 1 } else { 0 },
@@ -509,10 +562,11 @@ awk -v offset={offset} -v limit={limit} 'NR > offset && NR <= offset + limit' "$
         sort = sort,
         direction = direction,
         offset = offset,
-        limit = limit,
+        selection_guard = selection_guard,
+        page_filter = page_filter,
     );
     let output = ssh_output(&host, &script)?;
-    parse_listing_page(&host, &output, offset, limit)
+    parse_listing_page(&host, &output, offset, limit.unwrap_or(usize::MAX))
 }
 
 fn ssh_output(host: &str, script: &str) -> Result<String, String> {
@@ -773,6 +827,8 @@ mod tests {
         assert_eq!(with_hidden.total, 29);
         assert!(with_hidden.entries.iter().any(|entry| entry.name == ".hidden"));
         assert!(with_hidden.entries.iter().any(|entry| entry.name == "read me.txt"));
+        let all = list_all(&target, "", true).unwrap();
+        assert_eq!(all.len(), 29);
         shell(&format!(
             "bad=$(printf 'bad\\nname'); printf x > {quoted}/$bad"
         ));

@@ -66,6 +66,7 @@ import type {
   PanelCommand,
   PanelSelection,
   PanelSide,
+  SelectionScope,
 } from '../types';
 
 interface FilePanelProps {
@@ -177,6 +178,7 @@ export function FilePanel({
   const [pageOffset, setPageOffset] = useState(0);
   const [pageLimit, setPageLimit] = useState(DIRECTORY_PAGE_SIZE);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const [selectionScope, setSelectionScope] = useState<SelectionScope | null>(null);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -191,6 +193,7 @@ export function FilePanel({
   const activeTabIdRef = useRef('');
   const requestSeqRef = useRef(0);
   const currentPathRef = useRef('');
+  const pathEditingRef = useRef(false);
   const pageOffsetRef = useRef(0);
   const homeRef = useRef('');
   const queryRef = useRef('');
@@ -210,6 +213,7 @@ export function FilePanel({
   const revalidateTabIdRef = useRef<string | null>(null);
   const initialPathsRef = useRef(initialPaths);
   const initialActiveIndexRef = useRef(initialActiveIndex);
+  const viewSettingsReadyRef = useRef(false);
   const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
   const remoteHost = isRemotePath(currentPath) ? currentPath.slice(0, currentPath.indexOf(':')) : null;
   queryRef.current = query;
@@ -247,7 +251,10 @@ export function FilePanel({
     const nextEntries = page.entries;
     const previousOffset = pageOffsetRef.current;
     const previousPath = currentPathRef.current;
-    if (!keepSelection) selectedEntryCacheRef.current.clear();
+    if (!keepSelection) {
+      selectedEntryCacheRef.current.clear();
+      setSelectionScope(null);
+    }
     nextEntries.forEach((entry) => selectedEntryCacheRef.current.set(entry.path, entry));
     const available = new Set(nextEntries.map((entry) => entry.path));
     const retained = keepSelection ? selectedPathsRef.current : new Set<string>();
@@ -431,7 +438,7 @@ export function FilePanel({
   }, []);
 
   useEffect(() => {
-    setPathDraft(currentPath);
+    if (!pathEditingRef.current) setPathDraft(currentPath);
   }, [currentPath]);
 
   useEffect(() => {
@@ -458,8 +465,9 @@ export function FilePanel({
     onSelectionChange(side, {
       path: currentPath,
       entries: selectedEntries,
+      scope: selectionScope ?? undefined,
     });
-  }, [currentPath, onSelectionChange, selectedEntries, side]);
+  }, [currentPath, onSelectionChange, selectedEntries, selectionScope, side]);
 
   const visibleEntries = entries;
 
@@ -478,6 +486,14 @@ export function FilePanel({
   }, [entries, showHidden]);
 
   useEffect(() => {
+    setSelectionScope(null);
+  }, [query, showHidden]);
+
+  useEffect(() => {
+    if (!viewSettingsReadyRef.current) {
+      viewSettingsReadyRef.current = true;
+      return;
+    }
     if (!currentPathRef.current) return;
     const delay = query.trim() ? 180 : 0;
     const timer = window.setTimeout(() => {
@@ -488,23 +504,36 @@ export function FilePanel({
 
   const selectedSize = selectedEntries.reduce((total, entry) => total + (entry.size ?? 0), 0);
 
-  // Команда глобального тулбара: берём то, что видно прямо сейчас (поиск учитывается).
+  const selectAll = useCallback(() => {
+    if (loading) {
+      onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
+      return;
+    }
+    setSelectedPaths(new Set(visibleEntries.map((entry) => entry.path)));
+    setSelectionScope({
+      query: queryRef.current,
+      showHidden: showHiddenRef.current,
+      total: totalEntries,
+    });
+    if (totalEntries > visibleEntries.length) {
+      onLog(
+        `${panelName}: выделен весь каталог — ${formatCount(totalEntries)} объектов; пути будут развёрнуты при операции`,
+        'info',
+      );
+    }
+  }, [loading, onLog, panelName, totalEntries, visibleEntries]);
+
+  // Команда глобального тулбара: берём весь backend-скоуп с учётом поиска.
   useEffect(() => {
     const command = selectionCommand;
     if (!command || command.side !== side || command.token === appliedCommandRef.current) return;
     appliedCommandRef.current = command.token;
-    if (command.kind === 'all') {
-      setSelectedPaths(new Set(visibleEntries.map((entry) => entry.path)));
-      if (totalEntries > visibleEntries.length) {
-        onLog(
-          `${panelName}: выделена текущая страница — ${formatCount(visibleEntries.length)} из ${formatCount(totalEntries)}`,
-          'warning',
-        );
-      }
-    } else {
+    if (command.kind === 'all') selectAll();
+    else {
       setSelectedPaths(new Set());
+      setSelectionScope(null);
     }
-  }, [onLog, panelName, selectionCommand, side, totalEntries, visibleEntries]);
+  }, [selectAll, selectionCommand, side]);
 
   const cursorIndex = Math.min(cursor, Math.max(visibleEntries.length - 1, 0));
   const cursorEntry = visibleEntries[cursorIndex];
@@ -553,6 +582,7 @@ export function FilePanel({
 
   const moveCursor = (nextIndex: number, extend: boolean) => {
     if (visibleEntries.length === 0) return;
+    setSelectionScope(null);
     const index = Math.max(0, Math.min(visibleEntries.length - 1, nextIndex));
     setCursor(index);
     const entry = visibleEntries[index];
@@ -659,6 +689,7 @@ export function FilePanel({
   const selectEntry = (event: MouseEvent, entry: FileEntry) => {
     listRef.current?.focus();
     onActivate(side);
+    setSelectionScope(null);
     const index = visibleEntries.findIndex((item) => item.path === entry.path);
     if (index >= 0) {
       setCursor(index);
@@ -718,13 +749,7 @@ export function FilePanel({
   const onListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
       event.preventDefault();
-      setSelectedPaths(new Set(visibleEntries.map((entry) => entry.path)));
-      if (totalEntries > visibleEntries.length) {
-        onLog(
-          `${panelName}: выделена текущая страница — ${formatCount(visibleEntries.length)} из ${formatCount(totalEntries)}`,
-          'warning',
-        );
-      }
+      selectAll();
       return;
     }
     if (event.key === 'Backspace') {
@@ -741,6 +766,7 @@ export function FilePanel({
     if (event.key === ' ') {
       if (!cursorEntry) return;
       event.preventDefault();
+      setSelectionScope(null);
       setSelectedPaths((current) => {
         const next = new Set(current);
         if (next.has(cursorEntry.path)) next.delete(cursorEntry.path);
@@ -887,8 +913,13 @@ export function FilePanel({
           <input
             value={pathDraft}
             onChange={(event) => setPathDraft(event.target.value)}
+            onFocus={() => { pathEditingRef.current = true; }}
+            onBlur={() => { pathEditingRef.current = false; }}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && pathDraft.trim()) void loadDirectory(pathDraft.trim());
+              if (event.key === 'Enter' && pathDraft.trim()) {
+                pathEditingRef.current = false;
+                void loadDirectory(pathDraft.trim());
+              }
             }}
             spellCheck={false}
             aria-label="Путь"
@@ -1050,9 +1081,15 @@ export function FilePanel({
 
       <div className="flex h-7 shrink-0 items-center justify-between border-t border-white/7 bg-[#151a23] px-3 text-[10px] text-slate-500">
         <span className="truncate">
-          {selectedEntries.length > 0 ? `Выделено: ${formatCount(selectedEntries.length)} · ${formatBytes(selectedSize)}` : 'Выделено: ничего'}
+          {selectionScope
+            ? `Выделено всё: ${formatCount(selectionScope.total)}`
+            : selectedEntries.length > 0
+              ? `Выделено: ${formatCount(selectedEntries.length)} · ${formatBytes(selectedSize)}`
+              : 'Выделено: ничего'}
         </span>
-        <span className="ml-3 shrink-0 tabular-nums">{selectedEntries.length} / {totalEntries}</span>
+        <span className="ml-3 shrink-0 tabular-nums">
+          {selectionScope ? formatCount(selectionScope.total) : selectedEntries.length} / {formatCount(totalEntries)}
+        </span>
       </div>
       <div className="flex h-7 shrink-0 items-center justify-between gap-3 border-t border-white/7 bg-[#0f131b] px-3 text-[10px] text-slate-500">
         <span className="flex min-w-0 items-center gap-1.5">

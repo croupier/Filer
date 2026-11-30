@@ -36,9 +36,16 @@ export interface DirectoryPage {
   limit: number;
 }
 
+export interface SelectionScope {
+  query: string;
+  showHidden: boolean;
+  total: number;
+}
+
 export interface PanelSelection {
   path: string;
   entries: FileEntry[];
+  scope?: SelectionScope;
 }
 
 export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open';

@@ -137,6 +137,7 @@ pub struct DirectoryPage {
 
 pub(crate) const DEFAULT_DIRECTORY_LIMIT: usize = 200;
 pub(crate) const MAX_DIRECTORY_LIMIT: usize = 1000;
+pub(crate) const MAX_SELECTION_ENTRIES: usize = 50_000;
 
 #[tauri::command]
 pub async fn list_directory(
@@ -153,6 +154,46 @@ pub async fn list_directory(
     })
         .await
         .map_err(|error| format!("Чтение каталога прервано: {error}"))?
+}
+
+#[tauri::command]
+pub async fn resolve_local_selection(
+    path: String,
+    query: String,
+    show_hidden: bool,
+) -> Result<Vec<LocalEntry>, String> {
+    spawn_blocking(move || resolve_selection(&path, &query, show_hidden))
+        .await
+        .map_err(|error| format!("Разворачивание выделения прервано: {error}"))?
+}
+
+fn resolve_selection(
+    path: &str,
+    query: &str,
+    show_hidden: bool,
+) -> Result<Vec<LocalEntry>, String> {
+    let mut entries = read_directory(path)?;
+    filter_entries(&mut entries, query, show_hidden);
+    ensure_selection_limit(entries.len())?;
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(entries)
+}
+
+pub(crate) fn ensure_selection_limit(count: usize) -> Result<(), String> {
+    if count > MAX_SELECTION_ENTRIES {
+        return Err(format!(
+            "В выделении {count} объектов, безопасный лимит — {MAX_SELECTION_ENTRIES}. Сузьте поиск или выделите диапазон."
+        ));
+    }
+    Ok(())
+}
+
+fn filter_entries(entries: &mut Vec<LocalEntry>, query: &str, show_hidden: bool) {
+    let query = query.trim().to_lowercase();
+    entries.retain(|entry| {
+        (show_hidden || !entry.hidden)
+            && (query.is_empty() || entry.name.to_lowercase().contains(&query))
+    });
 }
 
 fn read_directory(path: &str) -> Result<Vec<LocalEntry>, String> {
@@ -231,11 +272,7 @@ fn read_directory_page(
     show_hidden: bool,
 ) -> Result<DirectoryPage, String> {
     let mut entries = read_directory(path)?;
-    let query = query.trim().to_lowercase();
-    entries.retain(|entry| {
-        (show_hidden || !entry.hidden)
-            && (query.is_empty() || entry.name.to_lowercase().contains(&query))
-    });
+    filter_entries(&mut entries, query, show_hidden);
     entries.sort_by(|a, b| {
         b.is_dir.cmp(&a.is_dir).then_with(|| {
             let comparison = match sort {
@@ -717,6 +754,32 @@ mod tests {
         assert_eq!(past_end.offset, 4);
         assert!(past_end.entries.is_empty());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn selection_expands_beyond_page_limit_with_same_filter() {
+        let root = crate::test_sandbox("selection-scope");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for index in 0..205 {
+            fs::write(root.join(format!("file-{index:03}.txt")), b"x").unwrap();
+        }
+        fs::write(root.join(".hidden"), b"h").unwrap();
+
+        let entries = super::resolve_selection(&root.to_string_lossy(), "", false).unwrap();
+        assert_eq!(entries.len(), 205);
+        assert!(entries.iter().all(|entry| !entry.hidden));
+        let filtered =
+            super::resolve_selection(&root.to_string_lossy(), "FILE-001", false).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "file-001.txt");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn selection_limit_fails_instead_of_returning_partial_paths() {
+        let error = super::ensure_selection_limit(super::MAX_SELECTION_ENTRIES + 1).unwrap_err();
+        assert!(error.contains("Сузьте поиск"));
     }
 
     #[cfg(windows)]

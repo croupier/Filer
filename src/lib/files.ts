@@ -6,6 +6,7 @@ import type {
   DirectoryQuery,
   FileEntry,
   RenamePreflight,
+  SelectionScope,
   TransferPreflight,
 } from '../types';
 
@@ -98,6 +99,23 @@ export async function listDirectory(path: string, query: DirectoryQuery): Promis
   const offset = Math.min(query.offset, total);
   const limit = Math.max(1, Math.min(query.limit || DIRECTORY_PAGE_SIZE, 1000));
   return { entries: filtered.slice(offset, offset + limit), total, offset, limit };
+}
+
+export async function expandSelection(path: string, scope: SelectionScope): Promise<FileEntry[]> {
+  if (isTauri()) {
+    const args = { path, query: scope.query, showHidden: scope.showHidden };
+    return isRemotePath(path)
+      ? invoke<FileEntry[]>('resolve_remote_selection', args)
+      : invoke<FileEntry[]>('resolve_local_selection', args);
+  }
+  await new Promise((resolve) => window.setTimeout(resolve, 40));
+  const normalizedQuery = scope.query.trim().toLocaleLowerCase('ru');
+  return demoEntries(path)
+    .filter((entry) =>
+      (scope.showHidden || !entry.hidden)
+      && (!normalizedQuery || entry.name.toLocaleLowerCase('ru').includes(normalizedQuery)),
+    )
+    .sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name, 'ru'));
 }
 
 export async function parentDirectory(path: string) {

@@ -178,7 +178,7 @@
 
 1. Connection manager + Stronghold + host key UI.
 2. Multi-rename, расширенные конфликты, New name.
-3. Backend select-all и file masks.
+3. File masks и расширение backend select-all за безопасный лимит 50 000 объектов.
 4. Рекурсивный поиск с выдачей в список.
 5. Resume/reconnect, post-copy integrity, byte progress.
 6. Внутренний Drag & Drop готов на Windows/macOS; внешний Explorer/Desktop готов на macOS/Linux, Windows-вариант отложен из-за WebView2.

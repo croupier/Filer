@@ -102,14 +102,22 @@ describe('FilePanel', () => {
     expect(mocks.listDirectory).toHaveBeenLastCalledWith('/tmp/home', expect.objectContaining({ offset: 200 }));
   });
 
-  it('Ctrl+A выделяет текущую страницу и предупреждает о неполном охвате', async () => {
+  it('Ctrl+A создаёт backend-скоуп всего каталога, а не только страницы', async () => {
     const { props } = renderPanel();
     await screen.findByText('file-0');
 
     fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
 
     expect(screen.getByRole('option')).toHaveAttribute('aria-selected', 'true');
-    expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('текущая страница'), 'warning');
+    expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('весь каталог'), 'info');
+    expect(props.onSelectionChange).toHaveBeenLastCalledWith('left', expect.objectContaining({
+      scope: { query: '', showHidden: true, total: 401 },
+    }));
+
+    fireEvent.click(screen.getByRole('option'));
+    expect(props.onSelectionChange).toHaveBeenLastCalledWith('left', expect.objectContaining({
+      scope: undefined,
+    }));
   });
 
   it('переходит назад и вперёд по истории активной вкладки', async () => {
@@ -120,6 +128,7 @@ describe('FilePanel', () => {
     expect(screen.getByRole('button', { name: 'Назад' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Вперёд' })).toBeDisabled();
 
+    fireEvent.focus(pathInput);
     fireEvent.change(pathInput, { target: { value: '/tmp/a' } });
     await waitFor(() => expect(pathInput).toHaveValue('/tmp/a'));
     fireEvent.keyDown(pathInput, { key: 'Enter' });

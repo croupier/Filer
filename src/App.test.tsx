@@ -1,0 +1,111 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import App from './App';
+
+const mocks = vi.hoisted(() => ({
+  expandSelection: vi.fn(),
+  prepareTransfer: vi.fn(),
+  runTask: vi.fn(),
+}));
+
+vi.mock('./lib/files', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./lib/files')>();
+  return {
+    ...actual,
+    isTauri: () => false,
+    expandSelection: mocks.expandSelection,
+    prepareTransfer: mocks.prepareTransfer,
+  };
+});
+
+vi.mock('./lib/jobs', () => ({
+  runTask: mocks.runTask,
+  syncPlan: vi.fn(),
+}));
+
+vi.mock('./lib/useJobs', () => ({
+  useJobs: () => ({
+    jobs: [],
+    activeJob: null,
+    pause: vi.fn(),
+    resume: vi.fn(),
+    cancel: vi.fn(),
+  }),
+}));
+
+vi.mock('./components/FilePanel', () => ({
+  FilePanel: ({ side, onSelectionChange }: {
+    side: 'left' | 'right';
+    onSelectionChange: (side: 'left' | 'right', selection: unknown) => void;
+  }) => (
+    <div>
+      <button
+        type="button"
+        onClick={() => onSelectionChange(side, side === 'left'
+          ? {
+              path: '/tmp/src',
+              entries: [{
+                name: 'a.txt', path: '/tmp/src/a.txt', isDir: false, size: 1, modified: 1,
+                readOnly: false, hidden: false, extension: 'txt', unavailable: false,
+              }],
+              scope: { query: '', showHidden: true, total: 2 },
+            }
+          : { path: '/tmp/dst', entries: [] })}
+      >
+        {side === 'left' ? 'Выделить всё слева' : 'Открыть приёмник'}
+      </button>
+    </div>
+  ),
+}));
+
+vi.mock('./components/Toolbar', () => ({ Toolbar: () => null }));
+
+vi.mock('./components/MenuBar', () => ({ MenuBar: () => null }));
+vi.mock('./components/BottomDock', () => ({ BottomDock: () => null }));
+
+beforeEach(() => {
+  mocks.expandSelection.mockReset().mockResolvedValue([
+    {
+      name: 'a.txt', path: '/tmp/src/a.txt', isDir: false, size: 1, modified: 1,
+      readOnly: false, hidden: false, extension: 'txt', unavailable: false,
+    },
+    {
+      name: 'b.txt', path: '/tmp/src/b.txt', isDir: false, size: 2, modified: 1,
+      readOnly: false, hidden: false, extension: 'txt', unavailable: false,
+    },
+  ]);
+  mocks.prepareTransfer.mockReset().mockResolvedValue({ conflicts: [], blocked: [] });
+  mocks.runTask.mockReset().mockResolvedValue(undefined);
+});
+
+describe('App selection scope', () => {
+  it('разворачивает «Выделить всё» только при копировании и ждёт подтверждения', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть приёмник' }));
+
+    expect(mocks.expandSelection).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
+
+    await waitFor(() => expect(mocks.expandSelection).toHaveBeenCalledWith('/tmp/src', {
+      query: '', showHidden: true, total: 2,
+    }));
+    await waitFor(() => expect(mocks.prepareTransfer).toHaveBeenCalledWith(
+      ['/tmp/src/a.txt', '/tmp/src/b.txt'],
+      '/tmp/dst',
+      false,
+    ));
+    expect(mocks.runTask).not.toHaveBeenCalled();
+
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('2 объекта');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Скопировать' }));
+
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith({
+      kind: 'copy',
+      sources: ['/tmp/src/a.txt', '/tmp/src/b.txt'],
+      destination: '/tmp/dst',
+      overwrite: false,
+    }));
+  });
+});

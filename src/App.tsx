@@ -18,7 +18,7 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { exportBookmarks, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, openTerminal, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
+import { exportBookmarks, expandSelection, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, openTerminal, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
@@ -113,7 +113,7 @@ export default function App() {
   const [singlePanel, setSinglePanel] = useState(false);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
   const [workspace, setWorkspace] = useState<WorkspaceState>(loadWorkspaceState);
-  const [fileClipboard, setFileClipboard] = useState<{ entries: FileEntry[]; move: boolean } | null>(null);
+  const [fileClipboard, setFileClipboard] = useState<{ selection: PanelSelection; move: boolean } | null>(null);
   const [externalDropSide, setExternalDropSide] = useState<PanelSide | null>(null);
 
   useEffect(() => {
@@ -128,6 +128,16 @@ export default function App() {
     const entry: LogEntry = { id: logId.current++, time: currentTime(), level, message };
     setLogs((current) => [...current.slice(-99), entry]);
   }, []);
+
+  const resolveSelection = useCallback(async (selection: PanelSelection): Promise<FileEntry[] | null> => {
+    if (!selection.scope) return selection.entries;
+    try {
+      return await expandSelection(selection.path, selection.scope);
+    } catch (error) {
+      addLog(`Выделить всё: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      return null;
+    }
+  }, [addLog]);
 
   useEffect(() => {
     const handlePanelTab = (event: KeyboardEvent) => {
@@ -155,7 +165,10 @@ export default function App() {
       const unchanged =
         previous.path === selection.path &&
         previous.entries.length === selection.entries.length &&
-        previous.entries.every((entry, index) => entry.path === selection.entries[index]?.path);
+        previous.entries.every((entry, index) => entry.path === selection.entries[index]?.path) &&
+        previous.scope?.query === selection.scope?.query &&
+        previous.scope?.showHidden === selection.scope?.showHidden &&
+        previous.scope?.total === selection.scope?.total;
       return unchanged ? current : { ...current, [side]: selection };
     });
   }, []);
@@ -166,7 +179,6 @@ export default function App() {
 
   const otherSide: PanelSide = activePanel === 'left' ? 'right' : 'left';
   const targetPath = selections[otherSide].path;
-  const selectedEntries = selections[activePanel].entries;
 
   const refreshPanels = useCallback(() => setReloadToken((token) => token + 1), []);
 
@@ -321,39 +333,55 @@ export default function App() {
     [runPanelCommand, startTask],
   );
 
-  const askOpen = useCallback(() => {
-    if (selectedEntries.length !== 1) {
+  const askOpen = useCallback(async () => {
+    const selection = selections[activePanel];
+    if (selection.scope && selection.scope.total !== 1) {
+      addLog('Открыть: для всего каталога выделите один объект', 'warning');
+      return;
+    }
+    const entries = await resolveSelection(selection);
+    if (!entries) return;
+    if (entries.length !== 1) {
       addLog('Открыть: выделите один объект', 'warning');
       return;
     }
-    openEntry(selectedEntries[0]);
-  }, [addLog, openEntry, selectedEntries]);
+    openEntry(entries[0]);
+  }, [activePanel, addLog, openEntry, resolveSelection, selections]);
 
-  const askReveal = useCallback(() => {
-    if (selectedEntries.length !== 1) {
+  const askReveal = useCallback(async () => {
+    const selection = selections[activePanel];
+    if (selection.scope && selection.scope.total !== 1) {
       addLog('Показать в проводнике: выделите один объект', 'warning');
       return;
     }
-    const entry = selectedEntries[0];
+    const entries = await resolveSelection(selection);
+    if (!entries) return;
+    if (entries.length !== 1) {
+      addLog('Показать в проводнике: выделите один объект', 'warning');
+      return;
+    }
+    const entry = entries[0];
     if (isRemotePath(entry.path)) {
       addLog('Показать в проводнике: удалённый объект недоступен локально', 'warning');
       return;
     }
     void startTask({ kind: 'reveal', path: entry.path }, `Показать: ${entry.name}`);
-  }, [addLog, selectedEntries, startTask]);
+  }, [activePanel, addLog, resolveSelection, selections, startTask]);
 
-  const askHash = useCallback(() => {
-    if (selectedEntries.length === 0) {
+  const askHash = useCallback(async () => {
+    const entries = await resolveSelection(selections[activePanel]);
+    if (!entries) return;
+    if (entries.length === 0) {
       addLog('SHA-256: сначала выделите файлы', 'warning');
       return;
     }
-    if (selectedEntries.some((entry) => entry.isDir || isRemotePath(entry.path))) {
+    if (entries.some((entry) => entry.isDir || isRemotePath(entry.path))) {
       addLog('SHA-256: выделите только локальные файлы', 'warning');
       return;
     }
-    const paths = selectedEntries.map((entry) => entry.path);
-    void startTask({ kind: 'hash', paths, algorithm: 'sha256' }, `SHA-256: ${shortList(selectedEntries)}`);
-  }, [addLog, selectedEntries, startTask]);
+    const paths = entries.map((entry) => entry.path);
+    void startTask({ kind: 'hash', paths, algorithm: 'sha256' }, `SHA-256: ${shortList(entries)}`);
+  }, [activePanel, addLog, resolveSelection, selections, startTask]);
 
   const runTransfer = useCallback(
     (entries: FileEntry[], destination: string, move: boolean, overwrite: boolean) => {
@@ -458,7 +486,14 @@ export default function App() {
         addLog(`${label}: включите две панели`, 'warning');
         return;
       }
-      if (selectedEntries.length === 0) {
+      const selection = selections[activePanel];
+      if (selection.scope && selection.scope.total === 0) {
+        addLog(`${label}: в выделении нет объектов`, 'warning');
+        return;
+      }
+      const entries = await resolveSelection(selection);
+      if (!entries) return;
+      if (entries.length === 0) {
         addLog(`${label}: сначала выделите объект в активной панели`, 'warning');
         return;
       }
@@ -466,9 +501,9 @@ export default function App() {
         addLog(`${label}: во второй панели не открыт каталог`, 'warning');
         return;
       }
-      await transferEntries(selectedEntries, targetPath, move);
+      await transferEntries(entries, targetPath, move);
     },
-    [addLog, selectedEntries, singlePanel, targetPath, transferEntries],
+    [activePanel, addLog, resolveSelection, selections, singlePanel, targetPath, transferEntries],
   );
 
   const selectionsRef = useRef(selections);
@@ -477,13 +512,20 @@ export default function App() {
   transferEntriesRef.current = transferEntries;
 
   const putSelectionOnClipboard = useCallback((move: boolean) => {
-    if (selectedEntries.length === 0) {
+    const selection = selections[activePanel];
+    const count = selection.scope?.total ?? selection.entries.length;
+    if (count === 0) {
       addLog('Буфер обмена: сначала выделите объекты', 'warning');
       return;
     }
-    setFileClipboard({ entries: selectedEntries, move });
-    addLog(`Буфер: ${shortList(selectedEntries)} · ${formatCount(selectedEntries.length)} · ${move ? 'перемещение' : 'копирование'}`, 'success');
-  }, [addLog, selectedEntries]);
+    setFileClipboard({ selection, move });
+    addLog(
+      `Буфер: ${selection.scope ? 'все объекты' : shortList(selection.entries)} · ${formatCount(count)} · ${
+        move ? 'перемещение' : 'копирование'
+      }`,
+      'success',
+    );
+  }, [activePanel, addLog, selections]);
 
   const pasteClipboard = useCallback(async () => {
     if (!fileClipboard) {
@@ -498,8 +540,14 @@ export default function App() {
       addLog('Буфер обмена: вторая панель не открыта', 'warning');
       return;
     }
-    await transferEntries(fileClipboard.entries, targetPath, fileClipboard.move);
-  }, [addLog, fileClipboard, singlePanel, targetPath, transferEntries]);
+    const entries = await resolveSelection(fileClipboard.selection);
+    if (!entries) return;
+    if (entries.length === 0) {
+      addLog('Буфер обмена: в выборе нет объектов', 'warning');
+      return;
+    }
+    await transferEntries(entries, targetPath, fileClipboard.move);
+  }, [addLog, fileClipboard, resolveSelection, singlePanel, targetPath, transferEntries]);
 
   useEffect(() => {
     // На Windows WebView2 drag-drop handler отключён ради внутреннего HTML5 DnD.
@@ -547,17 +595,19 @@ export default function App() {
   }, [addLog]);
 
   const askDelete = useCallback(
-    (permanent: boolean) => {
-      if (selectedEntries.length === 0) {
-        addLog('Удалить: сначала выделите объект в активной панели', 'warning');
+    async (permanent: boolean) => {
+      const entries = await resolveSelection(selections[activePanel]);
+      if (!entries) return;
+      if (entries.length === 0) {
+        addLog('Удалить: сначала выделите объект', 'warning');
         return;
       }
-      if (selectedEntries.some((entry) => isRemotePath(entry.path)) && !permanent) {
+      if (entries.some((entry) => isRemotePath(entry.path)) && !permanent) {
         addLog('Удалить: у SSH-сервера пока нет корзины; используйте Shift+Delete для явного удаления', 'warning');
         return;
       }
-      const paths = selectedEntries.map((entry) => entry.path);
-      const summary = shortList(selectedEntries);
+      const paths = entries.map((entry) => entry.path);
+      const summary = shortList(entries);
       setDialog({
         kind: 'confirm',
         danger: true,
@@ -569,15 +619,22 @@ export default function App() {
         onSubmit: () => void startTask({ kind: 'delete', paths, permanent }, `Удалить: ${summary}`),
       });
     },
-    [addLog, selectedEntries, startTask],
+    [activePanel, addLog, resolveSelection, selections, startTask],
   );
 
-  const askRename = useCallback(() => {
-    if (selectedEntries.length !== 1) {
+  const askRename = useCallback(async () => {
+    const selection = selections[activePanel];
+    if (selection.scope && selection.scope.total !== 1) {
       addLog('Переименовать: выделите один объект', 'warning');
       return;
     }
-    const entry = selectedEntries[0];
+    const entries = await resolveSelection(selection);
+    if (!entries) return;
+    if (entries.length !== 1) {
+      addLog('Переименовать: выделите один объект', 'warning');
+      return;
+    }
+    const entry = entries[0];
     const base = directoryOf(entry.path);
     const runRename = (name: string, overwrite: boolean) => {
       const to = joinPath(base, name);
@@ -644,7 +701,7 @@ export default function App() {
         }
       },
     });
-  }, [addLog, selectedEntries, startTask]);
+  }, [activePanel, addLog, resolveSelection, selections, startTask]);
 
   const askCreate = useCallback(
     (directory: boolean) => {
@@ -713,27 +770,42 @@ export default function App() {
     [activePanel, addLog, selections, startTask],
   );
 
-  const askProperties = useCallback(() => {
-    if (selectedEntries.length === 0) {
-      addLog('Свойства: сначала выделите объект в активной панели', 'warning');
-      return;
-    }
-
-    if (selectedEntries.length > 1) {
-      const filesSize = selectedEntries.reduce((total, entry) => total + (entry.size ?? 0), 0);
+  const askProperties = useCallback(async () => {
+    const selection = selections[activePanel];
+    if (selection.scope && selection.scope.total !== 1) {
       setDialog({
         kind: 'info',
         title: 'Свойства выделения',
         rows: [
-          { label: 'Объектов', value: formatCount(selectedEntries.length) },
-          { label: 'Каталог', value: directoryOf(selectedEntries[0].path) },
+          { label: 'Объектов', value: formatCount(selection.scope.total) },
+          { label: 'Каталог', value: selection.path },
+          { label: 'Размер файлов', value: 'не рассчитан' },
+        ],
+      });
+      return;
+    }
+    const entries = await resolveSelection(selection);
+    if (!entries) return;
+    if (entries.length === 0) {
+      addLog('Свойства: сначала выделите объект в активной панели', 'warning');
+      return;
+    }
+
+    if (entries.length > 1) {
+      const filesSize = entries.reduce((total, entry) => total + (entry.size ?? 0), 0);
+      setDialog({
+        kind: 'info',
+        title: 'Свойства выделения',
+        rows: [
+          { label: 'Объектов', value: formatCount(entries.length) },
+          { label: 'Каталог', value: directoryOf(entries[0].path) },
           { label: 'Размер файлов', value: formatBytes(filesSize) },
         ],
       });
       return;
     }
 
-    const entry = selectedEntries[0];
+    const entry = entries[0];
     const rows = [
       { label: 'Имя', value: entry.name },
       { label: 'Полный путь', value: entry.path },
@@ -749,7 +821,7 @@ export default function App() {
     ];
     if (entry.unavailable) rows.push({ label: 'Доступ', value: 'свойства недоступны' });
     setDialog({ kind: 'info', title: 'Свойства', rows });
-  }, [addLog, selectedEntries]);
+  }, [activePanel, addLog, resolveSelection, selections]);
 
   const showHelp = useCallback((kind: 'start' | 'files' | 'navigation' | 'about') => {
     if (kind === 'about') {
@@ -783,7 +855,7 @@ export default function App() {
             { label: 'Alt+Left', value: 'Назад по истории' },
             { label: 'Alt+Right', value: 'Вперёд по истории' },
             { label: 'Tab', value: 'Сменить активную панель' },
-            { label: 'Ctrl+A', value: 'Выделить текущую страницу' },
+            { label: 'Ctrl+A', value: 'Выделить все объекты каталога с учётом поиска' },
             { label: 'Ctrl+F', value: 'Поиск в панели' },
             { label: 'Ctrl+R', value: 'Обновить' },
             { label: 'Ctrl+H', value: 'Скрытые файлы' },
@@ -797,7 +869,7 @@ export default function App() {
         : [
             { label: 'Локально', value: 'Откройте каталог в адресной строке' },
             { label: 'SSH', value: 'Введите host:/path или user@host:/path' },
-            { label: 'Большие каталоги', value: 'Список открывается постранично; Ctrl+A выделяет текущую страницу' },
+            { label: 'Большие каталоги', value: 'Список открывается постранично; Ctrl+A выделяет весь каталог, а пути разворачиваются только при операции' },
             { label: 'Кэш каталога', value: 'Повторное открытие показывает кэш и проверяет страницу в фоне; Ctrl+R обновляет принудительно' },
             { label: 'Перенос', value: 'F5/F6 или Ctrl+C/Ctrl+X/Ctrl+V; всегда с подтверждением' },
             { label: 'Синхронизация', value: 'Alt+S показывает план до применения' },
@@ -1254,9 +1326,11 @@ export default function App() {
         <div className="ml-auto flex min-w-0 items-center gap-2 text-[11px] text-slate-500">
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-400" />
           <span className="truncate">
-            {activeSelection.entries.length > 0
-              ? `${activePanel === 'left' ? 'Левая' : 'Правая'} панель: ${formatCount(activeSelection.entries.length)}`
-              : 'Выделите объект в активной панели'}
+            {activeSelection.scope
+              ? `${activePanel === 'left' ? 'Левая' : 'Правая'} панель: всего ${formatCount(activeSelection.scope.total)}`
+              : activeSelection.entries.length > 0
+                ? `${activePanel === 'left' ? 'Левая' : 'Правая'} панель: ${formatCount(activeSelection.entries.length)}`
+                : 'Выделите объект в активной панели'}
           </span>
         </div>
       </div>
