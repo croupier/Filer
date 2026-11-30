@@ -1,0 +1,2 @@
+# Windows работает с core.autocrlf=true, а bash ломается на CRLF в скриптах.
+*.sh text eol=lf
