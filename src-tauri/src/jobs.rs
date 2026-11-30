@@ -776,6 +776,23 @@ impl RunJournal {
     }
 }
 
+/// Приёмник строк маршрутизации шага: журнал очереди и тестовый снимок складывают
+/// записи по-своему, но решение о том, какой из них куда уходит, принимается одно.
+trait StepSink {
+    fn warn(&mut self, line: String);
+    fn fail_all(&mut self, lines: Vec<String>);
+}
+
+impl StepSink for RunJournal {
+    fn warn(&mut self, line: String) {
+        self.push_warning(line);
+    }
+
+    fn fail_all(&mut self, lines: Vec<String>) {
+        self.extend_errors(lines);
+    }
+}
+
 fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &SharedSlot) {
     let mut journal = RunJournal::default();
     let mut previous_failed = false;
@@ -828,7 +845,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
         });
         match run_one_inner(command, slot, Some(on_idle), true) {
             Ok(result) => {
-                let mut command_errors: Vec<String> = result
+                let command_errors: Vec<String> = result
                     .lines
                     .iter()
                     .filter(|line| is_error_line(line))
@@ -836,16 +853,13 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                     .collect();
                 let step_ok = command_errors.is_empty();
                 journal.record_step(step_ok);
-                if !step_ok && is_auxiliary(command) {
-                    // Служебный шаг не останавливает остальные и не переводит
-                    // задачу в отказ: объекты пользователя уже на своих местах.
-                    for error in command_errors.drain(..) {
-                        journal.push_warning(auxiliary_note(&error));
-                    }
-                } else {
-                    previous_failed = !step_ok;
-                    journal.extend_errors(command_errors);
-                }
+                previous_failed = route_step_errors(
+                    command,
+                    step_ok,
+                    command_errors,
+                    previous_failed,
+                    &mut journal,
+                );
                 record_change(&mut changes, command, step_ok);
                 journal.extend_warnings(result.warnings);
                 journal.extend_output(result.lines);
@@ -857,12 +871,13 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 if !is_cancelled(slot) {
                     journal.record_step(false);
                     let reason = format!("{}: {}", command.label, explain_os_error(&reason));
-                    if is_auxiliary(command) {
-                        journal.push_warning(auxiliary_note(&reason));
-                    } else {
-                        previous_failed = true;
-                        journal.push_error(reason);
-                    }
+                    previous_failed = route_step_errors(
+                        command,
+                        false,
+                        vec![reason],
+                        previous_failed,
+                        &mut journal,
+                    );
                 }
             }
         }
@@ -1089,6 +1104,29 @@ fn is_auxiliary(command: &ExternalCommand) -> bool {
 /// и пользователь стал бы искать потерянные файлы там, где их нет.
 fn auxiliary_note(reason: &str) -> String {
     format!("{reason} — шаг служебный, на результат задачи не влияет")
+}
+
+/// Единственное место, где решается судьба ошибок шага. Прод-цикл `execute` и
+/// тестовый `run_fault_plan` зовут одну функцию: иначе маршрутизация проверялась
+/// бы harness'ом по своей копии, а приложением — по своей, и расходимость не
+/// увидел бы ни один тест. Строки уходят в `StepSink`, потому что журнал очереди
+/// обрезает вывод, а тестовый снимок — нет. Возвращает новое `previous_failed`.
+fn route_step_errors(
+    command: &ExternalCommand,
+    step_ok: bool,
+    mut errors: Vec<String>,
+    previous_failed: bool,
+    sink: &mut dyn StepSink,
+) -> bool {
+    if !step_ok && is_auxiliary(command) {
+        for error in errors.drain(..) {
+            sink.warn(auxiliary_note(&error));
+        }
+        previous_failed
+    } else {
+        sink.fail_all(errors);
+        !step_ok
+    }
 }
 
 fn idle_report_due(
@@ -2293,6 +2331,17 @@ mod tests {
     }
 
     #[cfg(unix)]
+    impl StepSink for FaultRun {
+        fn warn(&mut self, line: String) {
+            self.warnings.push(line);
+        }
+
+        fn fail_all(&mut self, lines: Vec<String>) {
+            self.errors.extend(lines);
+        }
+    }
+
+    #[cfg(unix)]
     impl FaultRun {
         /// Та самая строка журнала, которую видит пользователь после обрыва.
         fn note(&self) -> String {
@@ -2335,32 +2384,32 @@ mod tests {
             }
             match run_fault_step(command, slot) {
                 Ok(lines) => {
-                    let mut command_errors: Vec<String> = lines
+                    let command_errors: Vec<String> = lines
                         .iter()
                         .filter(|line| is_error_line(line))
                         .map(|line| format!("{}: {}", command.label, explain_os_error(line)))
                         .collect();
                     let step_ok = command_errors.is_empty();
+                    previous_failed = route_step_errors(
+                        command,
+                        step_ok,
+                        command_errors,
+                        previous_failed,
+                        &mut run,
+                    );
                     record_change(&mut run.changes, command, step_ok);
-                    if !step_ok && is_auxiliary(command) {
-                        for error in command_errors.drain(..) {
-                            run.warnings.push(auxiliary_note(&error));
-                        }
-                    } else {
-                        previous_failed = !step_ok;
-                        run.errors.extend(command_errors);
-                    }
                 }
                 Err(reason) => {
                     record_change(&mut run.changes, command, false);
                     if !is_cancelled(slot) {
                         let reason = format!("{}: {}", command.label, explain_os_error(&reason));
-                        if is_auxiliary(command) {
-                            run.warnings.push(auxiliary_note(&reason));
-                        } else {
-                            previous_failed = true;
-                            run.errors.push(reason);
-                        }
+                        previous_failed = route_step_errors(
+                            command,
+                            false,
+                            vec![reason],
+                            previous_failed,
+                            &mut run,
+                        );
                     }
                 }
             }
@@ -2799,6 +2848,62 @@ mod tests {
             !is_auxiliary(&source_removal),
             "удаление источника не прячем в предупреждения"
         );
+    }
+
+    /// Маршрутизация ошибок шага — одна функция на прод и harness, и она же
+    /// решает, портится ли очередь. Проверка идёт по всем трём исходам: отказ
+    /// служебного шага, отказ значимого шага и успех после неудачи предыдущего.
+    #[test]
+    fn route_step_errors_decides_where_the_lines_and_the_queue_state_go() {
+        let cleanup = ExternalCommand::new("Очистить временный каталог", "rm", &["-rf", "--", "s"])
+            .always();
+        let plain = ExternalCommand::new("Скопировать", "cp", &["a", "b"]);
+        let mut journal = RunJournal::default();
+
+        let next = route_step_errors(
+            &cleanup,
+            false,
+            vec!["Directory not empty".to_string()],
+            true,
+            &mut journal,
+        );
+        assert!(next, "служебный шаг не снимает отметку об ошибке предыдущего");
+        assert!(
+            journal.errors.is_empty(),
+            "служебный отказ не делает задачу упавшей"
+        );
+        assert_eq!(journal.warnings.len(), 1);
+        assert!(
+            journal.warnings[0].contains("шаг служебный"),
+            "к предупреждению приписана причина: {:?}",
+            journal.warnings[0]
+        );
+
+        let next = route_step_errors(
+            &cleanup,
+            false,
+            vec!["Directory not empty".to_string()],
+            false,
+            &mut journal,
+        );
+        assert!(
+            !next,
+            "служебный отказ не помечает очередь испорченной: gated-шаги после него идут"
+        );
+
+        let next = route_step_errors(
+            &plain,
+            false,
+            vec!["cp: No space left".to_string()],
+            false,
+            &mut journal,
+        );
+        assert!(next, "значимый отказ останавливает gated-шаги");
+        assert_eq!(journal.errors, vec!["cp: No space left".to_string()]);
+
+        let next = route_step_errors(&plain, true, Vec::new(), true, &mut journal);
+        assert!(!next, "успешный шаг снимает отметку, и очередь едет дальше");
+        assert_eq!(journal.errors.len(), 1, "успех не стирает прежний отказ");
     }
 
     /// Неудача очистки временного пути — это залоченный или непустой каталог, а
