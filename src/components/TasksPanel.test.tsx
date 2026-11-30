@@ -1,0 +1,76 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import type { JobEvent } from '../lib/jobs';
+import { TasksPanel } from './TasksPanel';
+
+function job(id: string, status: JobEvent['status'], overrides: Partial<JobEvent> = {}): JobEvent {
+  return {
+    id,
+    revision: 1,
+    status,
+    label: `Задача ${id}`,
+    step: 1,
+    total: 2,
+    errors: [],
+    warnings: [],
+    output: [],
+    succeeded: 0,
+    failed: 0,
+    activeMs: 2_000,
+    pausedMs: 0,
+    bytesDone: null,
+    bytesTotal: null,
+    createdAt: 1,
+    startedAt: 1,
+    finishedAt: null,
+    ...overrides,
+  };
+}
+
+describe('TasksPanel', () => {
+  it('показывает состояния и реальную скорость с оценкой остатка', () => {
+    render(<TasksPanel
+      jobs={[job('job-1', 'running', { bytesDone: 1_000, bytesTotal: 3_000 })]}
+      onPause={vi.fn()}
+      onResume={vi.fn()}
+      onCancel={vi.fn()}
+    />);
+
+    expect(screen.getByText('Выполняется')).toBeInTheDocument();
+    expect(screen.getByText(/2\.93 КиБ/)).toHaveTextContent('1 000 Б / 2.93 КиБ');
+    expect(screen.getByText(/500 Б/)).toHaveTextContent('500 Б/с');
+    expect(screen.getByText(/осталось ~/)).toHaveTextContent('осталось ~4 с');
+  });
+
+  it('вызывает нужные действия для running, paused и queued задач', () => {
+    const onPause = vi.fn();
+    const onResume = vi.fn();
+    const onCancel = vi.fn();
+    render(<TasksPanel
+      jobs={[job('job-1', 'running'), job('job-2', 'paused'), job('job-3', 'queued')]}
+      onPause={onPause}
+      onResume={onResume}
+      onCancel={onCancel}
+    />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Поставить задачу на паузу' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Возобновить задачу' }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Отменить задачу' })[2]!);
+
+    expect(onPause).toHaveBeenCalledWith('job-1');
+    expect(onResume).toHaveBeenCalledWith('job-2');
+    expect(onCancel).toHaveBeenCalledWith('job-3');
+  });
+
+  it('не выдумывает байты и скорость для неизвестного объёма', () => {
+    render(<TasksPanel
+      jobs={[job('job-1', 'running')]}
+      onPause={vi.fn()}
+      onResume={vi.fn()}
+      onCancel={vi.fn()}
+    />);
+
+    expect(screen.getByText('нет данных')).toBeInTheDocument();
+    expect(screen.queryByText(/\/с/)).not.toBeInTheDocument();
+  });
+});

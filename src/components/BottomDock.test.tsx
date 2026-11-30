@@ -1,0 +1,63 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import type { JobEvent } from '../lib/jobs';
+import type { LogEntry } from '../types';
+import { BottomDock } from './BottomDock';
+
+const logs: LogEntry[] = [
+  { id: 1, time: '12:00:00', level: 'info', message: 'Журнал работает' },
+];
+
+const jobs: JobEvent[] = [{
+  id: 'job-1',
+  revision: 1,
+  status: 'queued',
+  label: 'Копирование',
+  step: 0,
+  total: 1,
+  errors: [],
+  warnings: [],
+  output: [],
+  succeeded: 0,
+  failed: 0,
+  activeMs: 0,
+  pausedMs: 0,
+  bytesDone: null,
+  bytesTotal: null,
+  createdAt: 1,
+  startedAt: null,
+  finishedAt: null,
+}];
+
+describe('BottomDock', () => {
+  it('переключается между журналом и задачами', () => {
+    render(<BottomDock
+      logs={logs}
+      jobs={jobs}
+      onClearLogs={vi.fn()}
+      onPause={vi.fn()}
+      onResume={vi.fn()}
+      onCancel={vi.fn()}
+    />);
+
+    expect(screen.getByText('Журнал работает')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Задачи/ }));
+    expect(screen.getByText('Копирование')).toBeInTheDocument();
+    expect(screen.getByText('В очереди')).toBeInTheDocument();
+  });
+
+  it('очищает журнал только по явному действию', () => {
+    const onClearLogs = vi.fn();
+    render(<BottomDock
+      logs={logs}
+      jobs={[]}
+      onClearLogs={onClearLogs}
+      onPause={vi.fn()}
+      onResume={vi.fn()}
+      onCancel={vi.fn()}
+    />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Очистить' }));
+    expect(onClearLogs).toHaveBeenCalledOnce();
+  });
+});
