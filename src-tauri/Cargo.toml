@@ -1,6 +1,6 @@
 [package]
 name = "filer"
-version = "0.1.0"
+version = "0.2.0"
 description = "Кроссплатформенный прототип файлового менеджера"
 authors = ["croupier"]
 edition = "2021"

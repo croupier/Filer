@@ -22,6 +22,7 @@ import { checkTransferCapacity, exportBookmarks, expandSelection, findLeftoverAr
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
+import { APP_VERSION } from './lib/version';
 import { isUnmodifiedFileHotkey } from './lib/hotkeys';
 import { entriesFromDroppedPaths, panelSideAtPoint } from './lib/dragDrop';
 import {
@@ -925,7 +926,7 @@ export default function App() {
         kind: 'info',
         title: 'О программе',
         rows: [
-          { label: 'Версия', value: '0.1 prototype' },
+          { label: 'Версия', value: APP_VERSION },
           { label: 'Основа', value: 'Tauri 2 · Rust · React 19' },
           { label: 'Файлы', value: 'Нативные команды ОС' },
           { label: 'Сеть', value: 'SSH/SFTP через OpenSSH и rsync' },
@@ -1469,7 +1470,7 @@ export default function App() {
         )}
         <span className="flex items-center gap-1.5"><ChevronRight size={10} /> 2 панели</span>
         <span className="hidden sm:inline">UTF-8</span>
-        <span className="text-slate-600">v0.1 prototype</span>
+        <span className="text-slate-600">v{APP_VERSION}</span>
       </footer>
 
       {dialog && <Dialog request={dialog} onClose={() => setDialog(null)} />}
