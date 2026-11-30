@@ -32,7 +32,8 @@ impl Endpoint {
     pub fn parse(value: &str) -> Self {
         if let Some((head, tail)) = value.split_once(':') {
             let looks_like_drive = head.len() == 1 && head.as_bytes()[0].is_ascii_alphabetic();
-            if !looks_like_drive && !head.is_empty() && !tail.contains(':') && valid_ssh_host(head) {
+            if !looks_like_drive && !head.is_empty() && !tail.contains(':') && valid_ssh_host(head)
+            {
                 return Self::Remote {
                     host: head.to_string(),
                     path: tail.trim_start().to_string(),
@@ -504,10 +505,19 @@ pub(crate) fn sync_paths_overlap(source: &Endpoint, destination: &Endpoint) -> b
             keys_overlap(&from_key, &to_key)
         }
         (
-            Endpoint::Remote { host: from_host, path: from },
-            Endpoint::Remote { host: to_host, path: to },
+            Endpoint::Remote {
+                host: from_host,
+                path: from,
+            },
+            Endpoint::Remote {
+                host: to_host,
+                path: to,
+            },
         ) if from_host == to_host => {
-            let (Some(from), Some(to)) = (normalized_remote_sync_path(from), normalized_remote_sync_path(to)) else {
+            let (Some(from), Some(to)) = (
+                normalized_remote_sync_path(from),
+                normalized_remote_sync_path(to),
+            ) else {
                 return true;
             };
             from == "/"
@@ -556,10 +566,9 @@ fn lexical_path_key(path: &Path) -> Vec<String> {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                if result
-                    .last()
-                    .is_some_and(|value| value != ".." && value != "/" && value != "\\" && !value.ends_with(':'))
-                {
+                if result.last().is_some_and(|value| {
+                    value != ".." && value != "/" && value != "\\" && !value.ends_with(':')
+                }) {
                     result.pop();
                 } else {
                     result.push("..".into());
@@ -596,7 +605,9 @@ pub fn build_plan(
     let from = Endpoint::parse(source);
     let to = Endpoint::parse(destination);
     if sync_paths_overlap(&from, &to) {
-        return Err("источник и приёмник не должны совпадать или быть вложенными друг в друга".into());
+        return Err(
+            "источник и приёмник не должны совпадать или быть вложенными друг в друга".into(),
+        );
     }
     let caps = probe_capabilities(&to);
     let engine = choose_engine(&from, &to, &caps);
@@ -681,11 +692,7 @@ pub fn build_plan(
                 );
             }
             Ok(summarize_with_apply(
-                engine,
-                entries,
-                truncated,
-                warnings,
-                can_apply,
+                engine, entries, truncated, warnings, can_apply,
             ))
         }
     }
@@ -709,7 +716,9 @@ pub async fn sync_plan(
     delete: bool,
     checksum: bool,
 ) -> Result<Plan, String> {
-    tauri::async_runtime::spawn_blocking(move || build_plan(&source, &destination, delete, checksum))
+    tauri::async_runtime::spawn_blocking(move || {
+        build_plan(&source, &destination, delete, checksum)
+    })
         .await
         .map_err(|error| format!("План прерван: {error}"))?
 }
@@ -718,9 +727,16 @@ pub async fn sync_plan(
 /// источника. Удаление помечено зависимым и не запускается после ошибки copy.
 pub fn remote_move_commands(task: &Task) -> Option<Vec<ExternalCommand>> {
     let use_rsync = match task {
-        Task::Move { sources, destination, .. } => {
+        Task::Move {
+            sources,
+            destination,
+            ..
+        } => {
             let to = Endpoint::parse(destination);
-            let froms = sources.iter().map(|source| Endpoint::parse(source)).collect::<Vec<_>>();
+            let froms = sources
+                .iter()
+                .map(|source| Endpoint::parse(source))
+                .collect::<Vec<_>>();
             rsync_available_any(&froms, &to)
         }
         _ => false,
@@ -728,12 +744,23 @@ pub fn remote_move_commands(task: &Task) -> Option<Vec<ExternalCommand>> {
     remote_move_commands_with(task, use_rsync)
 }
 
-pub(crate) fn remote_move_commands_with(task: &Task, use_rsync: bool) -> Option<Vec<ExternalCommand>> {
-    let Task::Move { sources, destination, overwrite } = task else {
+pub(crate) fn remote_move_commands_with(
+    task: &Task,
+    use_rsync: bool,
+) -> Option<Vec<ExternalCommand>> {
+    let Task::Move {
+        sources,
+        destination,
+        overwrite,
+    } = task
+    else {
         return None;
     };
     let to = Endpoint::parse(destination);
-    let froms = sources.iter().map(|source| Endpoint::parse(source)).collect::<Vec<_>>();
+    let froms = sources
+        .iter()
+        .map(|source| Endpoint::parse(source))
+        .collect::<Vec<_>>();
     if !froms.iter().any(Endpoint::is_remote) && !to.is_remote() {
         return None;
     }
@@ -770,13 +797,25 @@ pub(crate) fn remote_move_commands_with(task: &Task, use_rsync: bool) -> Option<
 
 pub fn remote_transfer_error(task: &Task) -> Option<String> {
     let (remote, overwrite) = match task {
-        Task::Copy { sources, destination, overwrite } => (
-            sources.iter().any(|source| Endpoint::parse(source).is_remote())
+        Task::Copy {
+            sources,
+            destination,
+            overwrite,
+        } => (
+            sources
+                .iter()
+                .any(|source| Endpoint::parse(source).is_remote())
                 || Endpoint::parse(destination).is_remote(),
             *overwrite,
         ),
-        Task::Move { sources, destination, overwrite } => (
-            sources.iter().any(|source| Endpoint::parse(source).is_remote())
+        Task::Move {
+            sources,
+            destination,
+            overwrite,
+        } => (
+            sources
+                .iter()
+                .any(|source| Endpoint::parse(source).is_remote())
                 || Endpoint::parse(destination).is_remote(),
             *overwrite,
         ),
@@ -790,9 +829,16 @@ pub fn remote_transfer_error(task: &Task) -> Option<String> {
 /// остаются у платформенного слоя; здесь только нативный OpenSSH scp.
 pub fn remote_copy_commands(task: &Task) -> Option<Vec<ExternalCommand>> {
     let use_rsync = match task {
-        Task::Copy { sources, destination, .. } => {
+        Task::Copy {
+            sources,
+            destination,
+            ..
+        } => {
             let to = Endpoint::parse(destination);
-            let froms = sources.iter().map(|source| Endpoint::parse(source)).collect::<Vec<_>>();
+            let froms = sources
+                .iter()
+                .map(|source| Endpoint::parse(source))
+                .collect::<Vec<_>>();
             rsync_available_any(&froms, &to)
         }
         _ => false,
@@ -800,12 +846,24 @@ pub fn remote_copy_commands(task: &Task) -> Option<Vec<ExternalCommand>> {
     remote_copy_commands_with(task, use_rsync)
 }
 
-pub(crate) fn remote_copy_commands_with(task: &Task, use_rsync: bool) -> Option<Vec<ExternalCommand>> {
-    let Task::Copy { sources, destination, overwrite } = task else {
+pub(crate) fn remote_copy_commands_with(
+    task: &Task,
+    use_rsync: bool,
+) -> Option<Vec<ExternalCommand>> {
+    let Task::Copy {
+        sources,
+        destination,
+        overwrite,
+    } = task
+    else {
         return None;
     };
     let to = Endpoint::parse(destination);
-    if !sources.iter().any(|source| Endpoint::parse(source).is_remote()) && !to.is_remote() {
+    if !sources
+        .iter()
+        .any(|source| Endpoint::parse(source).is_remote())
+        && !to.is_remote()
+    {
         return None;
     }
     if !use_rsync && !*overwrite {
@@ -836,9 +894,15 @@ fn rsync_available_any(sources: &[Endpoint], to: &Endpoint) -> bool {
         .any(|from| rsync_available_cached(from, to, &mut remote))
 }
 
-fn rsync_available_cached(from: &Endpoint, to: &Endpoint, remote: &mut HashMap<String, bool>) -> bool {
+fn rsync_available_cached(
+    from: &Endpoint,
+    to: &Endpoint,
+    remote: &mut HashMap<String, bool>,
+) -> bool {
     match (from, to) {
-        (Endpoint::Remote { host, .. }, Endpoint::Remote { host: to_host, .. }) if host != to_host => {
+        (Endpoint::Remote { host, .. }, Endpoint::Remote { host: to_host, .. })
+            if host != to_host =>
+        {
             remote_rsync_cached(host, remote) && remote_rsync_cached(to_host, remote)
         }
         (Endpoint::Remote { host, .. }, _) | (_, Endpoint::Remote { host, .. }) => {
@@ -1117,9 +1181,6 @@ fn tar_program() -> String {
     "tar".to_string()
 }
 
-
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1257,13 +1318,17 @@ mod tests {
             destination: "macmini:/tmp/out".into(),
             overwrite: false,
         };
-        assert!(remote_move_commands_with(&upload, false).unwrap().is_empty());
+        assert!(remote_move_commands_with(&upload, false)
+            .unwrap()
+            .is_empty());
         assert!(remote_transfer_error(&upload).is_some());
         let commands = remote_move_commands_with(&upload, true).unwrap();
         assert_eq!(commands.len(), 2);
         assert_eq!(commands[0].program, "rsync");
         assert!(commands[0].args.contains(&"--ignore-existing".to_string()));
-        assert!(commands[0].args.contains(&"--remove-source-files".to_string()));
+        assert!(commands[0]
+            .args
+            .contains(&"--remove-source-files".to_string()));
         assert_eq!(commands[1].label, "Удалить источник после переноса");
         assert!(commands[1].requires_success);
 
@@ -1427,13 +1492,7 @@ mod tests {
         let mut warnings = Vec::new();
         let _ = walk(&missing, &mut warnings);
         assert!(!warnings.is_empty());
-        let plan = summarize_with_apply(
-            Engine::Robocopy,
-            Vec::new(),
-            false,
-            warnings,
-            false,
-        );
+        let plan = summarize_with_apply(Engine::Robocopy, Vec::new(), false, warnings, false);
         assert!(!plan.can_apply);
     }
 
@@ -1490,7 +1549,10 @@ mod tests {
         assert_eq!(drive.trailing(), "/mnt/d/a/b/");
         if cfg!(windows) {
             assert_eq!(Endpoint::parse(r"D:\a\b").trailing(), "/d/a/b/");
-            assert_eq!(Endpoint::parse(r"\\server\share\a").trailing(), "//server/share/a/");
+            assert_eq!(
+                Endpoint::parse(r"\\server\share\a").trailing(),
+                "//server/share/a/"
+            );
             assert_eq!(Endpoint::parse("D:\\").trailing(), "/d/");
         }
     }
@@ -1502,7 +1564,13 @@ mod tests {
         let remote = Endpoint::parse("host:/srv/dst");
         assert_eq!(local.trailing(), "/d/___Dev/src/");
         assert_eq!(remote.trailing(), "host:/srv/dst/");
-        let commands = apply_commands("host:/srv/src", "host:/srv/dst", false, Engine::TarPipe, false);
+        let commands = apply_commands(
+            "host:/srv/src",
+            "host:/srv/dst",
+            false,
+            Engine::TarPipe,
+            false,
+        );
         assert!(
             commands.is_empty(),
             "tar-пайп между двумя серверами не строится"
@@ -1522,7 +1590,10 @@ mod tests {
             "конвейер через оболочку собирать нельзя: {local_pipe:?}"
         );
         assert!(!local_pipe[0].requires_success);
-        assert!(local_pipe.iter().skip(1).all(|command| command.requires_success));
+        assert!(local_pipe
+            .iter()
+            .skip(1)
+            .all(|command| command.requires_success));
     }
 
     #[test]
@@ -1584,7 +1655,13 @@ mod tests {
         let commands = apply_commands("host:/srv/src", "host:/srv/dst", false, Engine::Rsync, true);
         assert!(commands[0].args.contains(&"-c".to_string()));
         assert!(commands[0].args.contains(&"--stats".to_string()));
-        let quick = apply_commands("host:/srv/src", "host:/srv/dst", false, Engine::Rsync, false);
+        let quick = apply_commands(
+            "host:/srv/src",
+            "host:/srv/dst",
+            false,
+            Engine::Rsync,
+            false,
+        );
         assert!(!quick[0].args.contains(&"-c".to_string()));
     }
 
@@ -1708,7 +1785,10 @@ mod tests {
             if engine == Engine::Robocopy && !cfg!(windows) {
                 continue;
             }
-            let root = crate::test_sandbox(&format!("sync-e2e-{}", format!("{engine:?}").to_lowercase()));
+            let root = crate::test_sandbox(&format!(
+                "sync-e2e-{}",
+                format!("{engine:?}").to_lowercase()
+            ));
             let from = root.join("src");
             let to = root.join("dst");
             fs::create_dir_all(from.join("sub")).unwrap();
@@ -1720,15 +1800,24 @@ mod tests {
             let destination = to.to_string_lossy().into_owned();
 
             let plan = build_plan(&source, &destination, false, false).unwrap();
-            let paths: Vec<String> = plan.entries.iter().map(|entry| entry.path.clone()).collect();
+            let paths: Vec<String> = plan
+                .entries
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect();
             assert!(
-                paths.contains(&"new.txt".to_string()) && paths.contains(&"sub/deep.txt".to_string()),
+                paths.contains(&"new.txt".to_string())
+                    && paths.contains(&"sub/deep.txt".to_string()),
                 "{engine:?}: план не увидел новые файлы: {paths:?}"
             );
             apply(&apply_commands(&source, &destination, false, engine, false));
             assert_eq!(
                 tree(&to),
-                vec!["new.txt".to_string(), "only-dst.txt".to_string(), "sub/deep.txt".to_string()],
+                vec![
+                    "new.txt".to_string(),
+                    "only-dst.txt".to_string(),
+                    "sub/deep.txt".to_string()
+                ],
                 "{engine:?}: копирование без зеркала затронуло лишнее"
             );
             let after = build_plan(&source, &destination, false, false).unwrap();
@@ -1767,7 +1856,8 @@ mod tests {
         let Endpoint::Remote { host, path } = Endpoint::parse(&target) else {
             panic!("в FILER_SYNC_REMOTE нужен адрес host:/path");
         };
-        let ssh = |label: &str, script: String| ExternalCommand::new(label, "ssh", &[&host, &script]);
+        let ssh =
+            |label: &str, script: String| ExternalCommand::new(label, "ssh", &[&host, &script]);
         // Песочница на той стороне пересоздаётся: leftovers от прошлого прогона
         // сделали бы план пустым, и проверка ничего не проверяла бы.
         apply(&[ssh(
