@@ -53,8 +53,8 @@
 | Проверка скопированных файлов | TC | Нет | Добавить | P1: size/checksum после критичных передач. |
 | NTFS alternate data streams | TC | Нет | Пропустить пока | P2: Windows-specific, требует отдельного контракта. |
 | Свойства и рекурсивный размер каталога | TC, WS | Частично | Добавить | P1: фоновый расчёт с отменой, без заморозки listing. |
-| Хеши CRC/MD5/SHA/BLAKE | TC, WS | Backend-only | Добавить UI | P1: SHA-256 first, остальные по мере надобности. |
-| Показать в системном менеджере | TC | Backend-only | Добавить UI | P1: нативный Reveal. |
+| Хеши CRC/MD5/SHA/BLAKE | TC, WS | Частично | Расширить | SHA-256 доступен в UI; MD5/SHA-1 — в backend, CRC/BLAKE позже. |
+| Показать в системном менеджере | TC | Есть | Оставить | Explorer/Finder/менеджер ОС через нативную команду. |
 | Изменение атрибутов и времени | TC, WS | Частично | Добавить | P1: read-only/time; UNIX chmod — P2. |
 | Symlink/hardlink/Windows `.lnk` | TC, WS | Нет | Добавить позже | P2: сначала канонизация и безопасность symlink. |
 
@@ -181,9 +181,8 @@
 3. Backend select-all и file masks.
 4. Рекурсивный поиск с выдачей в список.
 5. Resume/reconnect, post-copy integrity, byte progress.
-6. Properties/hash/reveal UI.
-7. Drag & Drop и внешний терминал.
-8. Workspaces, история навигации и сохранение состояния вкладок.
+6. Drag & Drop и внешний терминал.
+7. Workspaces, история навигации и сохранение состояния вкладок.
 
 ### P2 — после стабильности
 

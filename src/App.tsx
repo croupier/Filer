@@ -142,6 +142,10 @@ export default function App() {
   const handleJobEvent = useCallback((event: JobEvent) => {
     if (event.status === 'done') {
       event.warnings.slice(0, 3).forEach((warning) => addLog(warning, 'warning'));
+      if (event.label === 'Хеш') {
+        event.output.slice(0, 20).forEach((line) => addLog(line));
+        if (event.output.length > 20) addLog(`SHA-256: показано 20 из ${event.output.length} строк`, 'warning');
+      }
       // total — число внешних команд, а не файлов: rsync идёт одной командой
       // на тысячу объектов, и «объектов 1» вводило бы в заблуждение.
       addLog(`${event.label}: готово, шагов ${event.total}`, 'success');
@@ -279,6 +283,32 @@ export default function App() {
     }
     openEntry(selectedEntries[0]);
   }, [addLog, openEntry, selectedEntries]);
+
+  const askReveal = useCallback(() => {
+    if (selectedEntries.length !== 1) {
+      addLog('Показать в проводнике: выделите один объект', 'warning');
+      return;
+    }
+    const entry = selectedEntries[0];
+    if (isRemotePath(entry.path)) {
+      addLog('Показать в проводнике: удалённый объект недоступен локально', 'warning');
+      return;
+    }
+    void startTask({ kind: 'reveal', path: entry.path }, `Показать: ${entry.name}`);
+  }, [addLog, selectedEntries, startTask]);
+
+  const askHash = useCallback(() => {
+    if (selectedEntries.length === 0) {
+      addLog('SHA-256: сначала выделите файлы', 'warning');
+      return;
+    }
+    if (selectedEntries.some((entry) => entry.isDir || isRemotePath(entry.path))) {
+      addLog('SHA-256: выделите только локальные файлы', 'warning');
+      return;
+    }
+    const paths = selectedEntries.map((entry) => entry.path);
+    void startTask({ kind: 'hash', paths, algorithm: 'sha256' }, `SHA-256: ${shortList(selectedEntries)}`);
+  }, [addLog, selectedEntries, startTask]);
 
   const runTransfer = useCallback(
     (entries: FileEntry[], destination: string, move: boolean, overwrite: boolean) => {
@@ -747,6 +777,12 @@ export default function App() {
         case 'file.properties':
           askProperties();
           break;
+        case 'file.reveal':
+          askReveal();
+          break;
+        case 'file.hash':
+          askHash();
+          break;
         case 'bookmark.home':
           void openKnownDirectory('home', 'Домашняя папка');
           break;
@@ -804,7 +840,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, askAddBookmark, askBookmarkFile, askCreate, askDelete, askOpen, askProperties, askRename, bookmarks, openKnownDirectory, refreshPanels, runPanelCommand, showHelp, transfer],
+    [activePanel, addLog, askAddBookmark, askBookmarkFile, askCreate, askDelete, askHash, askOpen, askProperties, askReveal, askRename, bookmarks, openKnownDirectory, refreshPanels, runPanelCommand, showHelp, transfer],
   );
 
   const handleToolbarAction = useCallback(

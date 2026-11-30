@@ -8,6 +8,7 @@ import {
   File,
   Folder,
   FolderPlus,
+  Hash,
   LayoutPanelTop,
   ListTree,
   MonitorCog,
@@ -65,6 +66,8 @@ const menus: MenuDefinition[] = [
       { label: 'Удалить', icon: Folder, shortcut: 'Del', action: 'file.delete' },
       { separator: true },
       { label: 'Свойства', icon: ListTree, shortcut: 'Alt+Enter', action: 'file.properties' },
+      { label: 'Показать в проводнике', icon: Folder, action: 'file.reveal' },
+      { label: 'Хеш SHA-256', icon: Hash, action: 'file.hash' },
     ],
   },
   {
