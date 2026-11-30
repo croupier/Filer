@@ -168,6 +168,63 @@ pub async fn resolve_local_selection(
         .map_err(|error| format!("Разворачивание выделения прервано: {error}"))?
 }
 
+/// Префиксы временных объектов приложения: staging-копия перед атомарной
+/// публикацией, tar-архив синхронизации и резервная копия слияния. Все они
+/// создаются рядом с приёмником, а шаг очистки не выполняется, если процесс
+/// убили между шагами.
+pub const LEFTOVER_PREFIXES: [&str; 4] = [
+    ".filer-stage-",
+    ".filer-sync-",
+    ".filer-merge-backup-",
+    ".filer-merge-error-",
+];
+
+fn is_leftover_name(name: &str) -> bool {
+    LEFTOVER_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// Что осталось от прежних запусков в открытых каталогах. Смотрим только верхний
+/// уровень: содержимое временной папки — часть той же записи, второй обход
+/// увеличил бы число обращений к диску и запутал бы счётчик в журнале.
+fn find_leftovers(paths: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    for directory in paths {
+        let Ok(entries) = fs::read_dir(directory) else {
+            // Непригодный каталог панель покажет своей ошибкой, не будем
+            // добавлять в журнал вторую версию той же проблемы.
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if is_leftover_name(&name) {
+                found.push(
+                    PathBuf::from(directory)
+                        .join(name)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Команда старта: найти осиротевшие временные файлы в восстановленных
+/// каталогах панелей. Только чтение — удаление остаётся штатным диалогом
+/// подтверждения, молча стирать чужие данные приложение не имеет права.
+#[tauri::command]
+pub async fn find_leftover_artifacts(paths: Vec<String>) -> Result<Vec<String>, String> {
+    spawn_blocking(move || Ok(find_leftovers(&paths)))
+        .await
+        .map_err(|error| format!("Проверка прервана: {error}"))?
+}
+
 fn resolve_selection(
     path: &str,
     query: &str,
@@ -616,6 +673,55 @@ mod tests {
             .iter()
             .map(|name| root.join(name).to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn leftovers_are_reported_only_at_the_top_level() -> Result<(), Box<dyn std::error::Error>> {
+        let root = crate::test_sandbox("leftovers");
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs)?;
+        for name in [
+            ".filer-sync-4242-99-1.tar",
+            ".filer-merge-backup-4242-a1b2",
+            ".filer-merge-error-4242",
+        ] {
+            fs::write(docs.join(name), b"junk")?;
+        }
+        // Staging-копия каталога остаётся папкой с содержимым: считаем её одной
+        // записью, вложенные пути в журнале означали бы удвоение счётчика.
+        let staged = docs.join(".filer-stage-4242-a1b2-0");
+        fs::create_dir(&staged)?;
+        fs::write(staged.join("inner.tar"), b"junk")?;
+        fs::write(docs.join("notes.txt"), b"keep")?;
+        fs::write(docs.join(".gitignore"), b"keep")?;
+        // Похожее имя чужой программы префиксом не считается.
+        fs::write(docs.join(".filer-stages-backup"), b"keep")?;
+        let docs_path = docs.to_string_lossy().into_owned();
+        let missing = root.join("gone").to_string_lossy().into_owned();
+        let found = super::find_leftovers(&[docs_path.clone(), missing, docs_path]);
+        assert_eq!(found.len(), 4, "в списке лишнее: {found:?}");
+        assert!(found.iter().all(|path| !path.contains("inner.tar")));
+        assert!(found
+            .iter()
+            .all(|path| path.starts_with(&docs.to_string_lossy().into_owned())));
+        for name in [
+            ".filer-sync-4242-99-1.tar",
+            ".filer-stage-4242-a1b2-0",
+            ".filer-merge-backup-4242-a1b2",
+            ".filer-merge-error-4242",
+        ] {
+            assert!(
+                found.iter().any(|path| path.ends_with(name)),
+                "не назван остаток {name}: {found:?}"
+            );
+        }
+        assert!(
+            found.windows(2).all(|pair| pair[0] <= pair[1]),
+            "список не отсортирован"
+        );
+        fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]

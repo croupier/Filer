@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { expandSelection, listDirectory } from './files';
+import { expandSelection, findLeftoverArtifacts, leftoverSummary, listDirectory } from './files';
 import type { DirectoryQuery } from '../types';
 
 const query: DirectoryQuery = {
@@ -72,5 +72,30 @@ describe('демо-выборка каталога', () => {
 
     expect(result.entries.slice(0, 3).every((item) => item.isDir)).toBe(true);
     expect(result.entries.slice(3).map((item) => item.name)).toEqual(['README.md', '.gitignore']);
+  });
+});
+
+describe('стартовый осмотр остатков прерванных задач', () => {
+  it('молчит, если временных файлов нет', () => {
+    expect(leftoverSummary([])).toBe('');
+  });
+
+  it('называет первые три пути и сворачивает остальные в счётчик', () => {
+    const found = [
+      'D:/a/.filer-stage-1-aa-0',
+      'D:/a/.filer-stage-1-aa-1',
+      'D:/a/.filer-sync-1-2-3.tar',
+      'D:/a/.filer-merge-backup-1-bb',
+      'D:/a/.filer-merge-error-1',
+    ];
+    const summary = leftoverSummary(found);
+    expect(summary).toContain('найдено 5');
+    expect(summary).toContain(found[2] ?? '');
+    expect(summary).not.toContain(found[3] ?? '');
+    expect(summary).toContain('и ещё 2');
+  });
+
+  it('без файлового бэкенда не обращается к IPC', async () => {
+    await expect(findLeftoverArtifacts(['D:/a'])).resolves.toEqual([]);
   });
 });

@@ -67,6 +67,7 @@ pub fn run() {
             files::export_bookmarks,
             files::import_bookmarks,
             files::list_directory,
+            files::find_leftover_artifacts,
             capacity::local_transfer_capacity,
             files::resolve_local_selection,
             files::parent_directory,

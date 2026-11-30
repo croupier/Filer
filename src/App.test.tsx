@@ -1,9 +1,11 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
+import { WORKSPACE_KEY } from './lib/workspace';
 
 const mocks = vi.hoisted(() => ({
   expandSelection: vi.fn(),
+  findLeftoverArtifacts: vi.fn(),
   checkTransferCapacity: vi.fn(),
   prepareTransfer: vi.fn(),
   prepareRename: vi.fn(),
@@ -18,6 +20,7 @@ vi.mock('./lib/files', async (importOriginal) => {
     ...actual,
     isTauri: () => false,
     expandSelection: mocks.expandSelection,
+    findLeftoverArtifacts: mocks.findLeftoverArtifacts,
     checkTransferCapacity: mocks.checkTransferCapacity,
     prepareTransfer: mocks.prepareTransfer,
     prepareRename: mocks.prepareRename,
@@ -100,6 +103,8 @@ vi.mock('./components/MenuBar', () => ({ MenuBar: () => null }));
 vi.mock('./components/BottomDock', () => ({ BottomDock: () => null }));
 
 beforeEach(() => {
+  localStorage.clear();
+  mocks.findLeftoverArtifacts.mockReset().mockResolvedValue([]);
   mocks.expandSelection.mockReset().mockResolvedValue([
     {
       name: 'a.txt', path: '/tmp/src/a.txt', isDir: false, size: 1, modified: 1,
@@ -514,5 +519,26 @@ describe('App selection scope', () => {
     expect(within(plan).queryByRole('button', { name: 'Синхронизировать' })).toBeNull();
     expect(within(plan).queryByRole('button', { name: 'Зеркалировать с удалением' })).toBeNull();
     expect(mocks.runTask).not.toHaveBeenCalled();
+  });
+});
+
+describe('стартовый осмотр остатков прерванных задач', () => {
+  it('читает восстановленные локальные вкладки и пропускает удалённые', async () => {
+    localStorage.setItem(WORKSPACE_KEY, JSON.stringify({
+      left: { paths: ['/tmp/src', 'macmini:/tmp/filer-x-check'], active: 0 },
+      right: { paths: ['/tmp/dst', '/tmp/src'], active: 0 },
+    }));
+    render(<App />);
+
+    // Удалённый конец требует ssh-раундтрипа на старте, поэтому в скан он не
+    // попадает; повторяющийся локальный путь дублировал бы обход каталога.
+    await waitFor(() => expect(mocks.findLeftoverArtifacts).toHaveBeenCalledWith(['/tmp/src', '/tmp/dst']));
+  });
+
+  it('не зовет проверку без восстановленных вкладок', async () => {
+    render(<App />);
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+
+    expect(mocks.findLeftoverArtifacts).not.toHaveBeenCalled();
   });
 });

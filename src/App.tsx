@@ -18,7 +18,7 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { checkTransferCapacity, exportBookmarks, expandSelection, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, openTerminal, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
+import { checkTransferCapacity, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
@@ -148,6 +148,27 @@ export default function App() {
     const entry: LogEntry = { id: logId.current++, time: currentTime(), level, message };
     setLogs((current) => [...current.slice(-99), entry]);
   }, []);
+
+  // Стартовый осмотр восстановленных панелей: жёсткое завершение процесса между
+  // шагами задачи оставляет рядом с приёмником `.filer-stage-*`, `.filer-sync-*`
+  // и `.filer-merge-*`, а шаг очистки при убийстве не выполняется. Молча удалять
+  // их нельзя (это меняющая операция), поэтому проверка только читает и сообщает
+  // находку в журнале; удаление идёт штатным диалогом подтверждения. Набор
+  // каталогов берём один раз при монтировании, и зависимости намеренно только
+  // `addLog`: скан закрывает ровно то, что приложение восстановило с диска, а
+  // повтор на каждую навигацию был бы лишним обходом каталогов и дублем записи.
+  useEffect(() => {
+    const initial = loadWorkspaceState();
+    const local = Array.from(new Set([...initial.left.paths, ...initial.right.paths]))
+      .filter((path) => !isRemotePath(path));
+    if (local.length === 0) return;
+    findLeftoverArtifacts(local)
+      .then((found) => {
+        const summary = leftoverSummary(found);
+        if (summary) addLog(summary, 'warning');
+      })
+      .catch((error: unknown) => addLog(`Проверка остатков: ${error instanceof Error ? error.message : String(error)}`, 'warning'));
+  }, [addLog]);
 
   const resolveSelection = useCallback(async (selection: PanelSelection): Promise<FileEntry[] | null> => {
     if (!selection.scope) return selection.entries;

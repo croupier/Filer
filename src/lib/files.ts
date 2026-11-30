@@ -108,6 +108,25 @@ export async function listDirectory(path: string, query: DirectoryQuery): Promis
   return { entries: filtered.slice(offset, offset + limit), total, offset, limit };
 }
 
+/// Осиротевшие временные объекты прежних запусков (`.filer-stage-*`,
+/// `.filer-sync-*`, `.filer-merge-*`) в перечисленных локальных каталогах.
+/// Операция только читает: удаление остаётся за штатным диалогом подтверждения,
+/// а в демо-режиме файлового бэкенда нет и проверять нечего.
+export async function findLeftoverArtifacts(paths: string[]): Promise<string[]> {
+  if (!isTauri() || paths.length === 0) return [];
+  return invoke<string[]>('find_leftover_artifacts', { paths });
+}
+
+/// Строка журнала про находку: счётчик и первые три пути. Список обрезаем,
+/// потому что сотни остатков после сорванной задачи затопили бы журнал и
+/// скрыли бы следующую запись; путь к действию назван в том же тексте.
+export function leftoverSummary(found: string[]) {
+  if (found.length === 0) return '';
+  const shown = found.slice(0, 3).join('; ');
+  const rest = found.length > 3 ? `, и ещё ${found.length - 3}` : '';
+  return `Остатки прерванных задач — найдено ${found.length}: ${shown}${rest}. Удаление — обычным удалением с подтверждением.`;
+}
+
 export async function expandSelection(path: string, scope: SelectionScope): Promise<FileEntry[]> {
   if (isTauri()) {
     const args = { path, query: scope.query, showHidden: scope.showHidden };
