@@ -524,6 +524,21 @@ mod tests {
         };
         let step = |task: Task| {
             for command in plan(&task) {
+                // Внутренний CLI публикации живёт в бинарнике приложения:
+                // тестовый harness этого флага не знает и отвечает кодом 101.
+                // Прогон идёт на той же машине, где лежит песочница, поэтому
+                // вызываем тот же код напрямую в процессе.
+                if command.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG) {
+                    let request = crate::publish::PublishRequest {
+                        from: command.args[1].clone().into(),
+                        to: command.args[2].clone().into(),
+                        overwrite: command.args[3] == "true",
+                    };
+                    if let Err(error) = crate::publish::run(&request) {
+                        panic!("шаг {:?}: {error}", command.label);
+                    }
+                    continue;
+                }
                 let wrapped = crate::sync::ssh_wrap(&host, &command);
                 let output = std::process::Command::new(&wrapped.program)
                     .args(&wrapped.args)
