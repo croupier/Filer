@@ -81,15 +81,20 @@ pub fn terminal_command(path: &str) -> ExternalCommand {
 /// robocopy не умеет «copy в каталог» для одного файла: он работает парой
 /// «исходный каталог → целевой каталог» и списком имён, поэтому файл
 /// раскладывается на каталог и имя.
+///
+/// Для каталога таким источником обязана быть сама папка: позиционный список
+/// имён фильтрует файлы, а не поддеревья, и вызов «родитель → staging» с `/E`
+/// перенёс бы в приёмник всех незаявленных соседей.
 fn robocopy(source: &str, destination: &str, move_files: bool, overwrite: bool) -> ExternalCommand {
-    let directory = super::is_directory(source);
-    let from = parent(source);
+    if super::is_directory(source) {
+        return robocopy_command(source, destination, &[], true, move_files, overwrite);
+    }
     let name = file_name(source);
     robocopy_command(
-        &from,
+        &parent(source),
         destination,
         std::slice::from_ref(&name),
-        directory,
+        false,
         move_files,
         overwrite,
     )
@@ -340,6 +345,40 @@ mod tests {
         assert!(command.args.contains(&"/MOVE".to_string()));
         assert!(command.args.contains(&"/MT:8".to_string()));
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// Каталог в staged-конвейере обязан попадать в Robocopy самим собой.
+    ///
+    /// Публикация ждёт содержимое выбранного каталога в `staging/<имя>`, а
+    /// «родитель + /E» без позиционного фильтра складывал туда и незаявленных
+    /// соседей, которые потом уходили в приёмник.
+    #[test]
+    fn staged_directory_copies_only_the_selected_folder() {
+        let root = crate::test_sandbox("win-stage-dir");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("folder/inner")).unwrap();
+        std::fs::write(root.join("folder/a.txt"), b"a").unwrap();
+        std::fs::write(root.join("sibling.txt"), b"s").unwrap();
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let commands = plan(&Task::Copy {
+            sources: vec![root.join("folder").to_string_lossy().into_owned()],
+            destination: out.to_string_lossy().into_owned(),
+            overwrite: false,
+        });
+        let copy = commands
+            .iter()
+            .find(|command| command.program == "Robocopy.exe")
+            .expect("для каталога планируется Robocopy");
+        assert_eq!(
+            copy.args.first().map(String::as_str),
+            Some(root.join("folder").to_string_lossy().as_ref())
+        );
+        assert!(copy.args[1].contains(".filer-stage-"));
+        assert!(copy.args[1].ends_with("folder"));
+        assert_eq!(copy.args[2], "/E");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
