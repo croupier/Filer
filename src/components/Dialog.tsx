@@ -218,7 +218,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
           <p className="text-[12px] leading-5 text-slate-300">{request.message}</p>
         )}
 
-        <div className="mt-4 flex justify-end gap-2">
+        <div className="mt-4 flex flex-wrap justify-end gap-2">
           {request.kind !== 'info' && (
             <button
               type="button"
