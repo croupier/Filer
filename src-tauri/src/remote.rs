@@ -43,9 +43,7 @@ pub fn plan_task(task: &Task) -> Option<Vec<ExternalCommand>> {
             let script = if *overwrite {
                 format!("mv -f -- {source} {target}")
             } else {
-                format!(
-                    "if [ -e {target} ] || [ -L {target} ]; then echo 'error: target exists' >&2; exit 1; fi; mv -- {source} {target}"
-                )
+                return Some(vec![crate::sync::remote_publish(&host, &from_path, &to_path, false)]);
             };
             Some(vec![ssh_command("Переименовать", &host, &script)])
         }
@@ -772,6 +770,36 @@ fn parse_listing_page(
 mod tests {
     use super::*;
 
+    fn run_commands(commands: Vec<crate::platform::ExternalCommand>) -> bool {
+        let mut previous_ok = true;
+        let mut all_ok = true;
+        for command in commands {
+            if !previous_ok && command.requires_success && !command.run_on_failure {
+                continue;
+            }
+            let ok = if command.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG) {
+                let request = crate::publish::PublishRequest {
+                    from: command.args[1].clone().into(),
+                    to: command.args[2].clone().into(),
+                    overwrite: command.args[3] == "true",
+                };
+                crate::publish::run(&request).is_ok()
+            } else {
+                let output = std::process::Command::new(command.program)
+                    .args(command.args)
+                    .output()
+                    .unwrap_or_else(|error| panic!("{}: {error}", "command"));
+                if !output.status.success() {
+                    eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+                }
+                output.status.success()
+            };
+            previous_ok = ok;
+            all_ok &= ok;
+        }
+        all_ok
+    }
+
     #[test]
     fn remote_home_rejects_option_like_host_before_spawning_ssh() {
         assert!(home("-oProxyCommand=whoami").is_err());
@@ -999,17 +1027,7 @@ mod tests {
             } else {
                 crate::sync::remote_copy_commands_with(&task, false).unwrap()
             };
-            for command in commands {
-                let output = Command::new(command.program)
-                    .args(command.args)
-                    .output()
-                    .unwrap();
-                assert!(
-                    output.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
+            assert!(run_commands(commands), "{task:?}");
         };
 
         let root = crate::test_sandbox("remote-copy-local");
@@ -1046,14 +1064,15 @@ mod tests {
             find_remote_transfer(&[upload.to_string_lossy().into_owned()], &target, false).unwrap();
         assert_eq!(conflict.conflicts.len(), 1);
         fs::write(&upload, b"changed").unwrap();
-        run_copy(
-            true,
-            crate::platform::Task::Copy {
+        let conflict_commands = crate::sync::remote_copy_commands(
+            &crate::platform::Task::Copy {
                 sources: vec![upload.to_string_lossy().into_owned()],
                 destination: target.clone(),
                 overwrite: false,
             },
-        );
+        )
+        .unwrap();
+        assert!(!run_commands(conflict_commands));
         assert_eq!(
             ssh_output(
                 &host,
@@ -1071,11 +1090,8 @@ mod tests {
             destination: target.clone(),
             overwrite: false,
         };
-        assert!(
-            crate::sync::remote_copy_commands_with(&fallback_conflict, false)
-                .unwrap()
-                .is_empty()
-        );
+        let fallback_commands = crate::sync::remote_copy_commands_with(&fallback_conflict, false).unwrap();
+        assert!(!run_commands(fallback_commands));
         assert!(upload.exists());
 
         let remote_file = format!("{path}/remote.txt");
@@ -1162,18 +1178,7 @@ mod tests {
             );
         };
         let run_task = |task: crate::platform::Task| {
-            let mut previous_ok = true;
-            for command in crate::platform::plan(&task) {
-                if !previous_ok && command.requires_success {
-                    continue;
-                }
-                let output = Command::new(command.program)
-                    .args(command.args)
-                    .output()
-                    .unwrap();
-                previous_ok = output.status.success();
-                assert!(previous_ok, "{}", String::from_utf8_lossy(&output.stderr));
-            }
+            assert!(run_commands(crate::platform::plan(&task)), "{task:?}");
         };
 
         let root = crate::test_sandbox("remote-move-local");

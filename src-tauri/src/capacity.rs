@@ -45,14 +45,9 @@ pub async fn local_transfer_capacity(
 pub fn local_capacity(
     sources: &[String],
     destination: &str,
-    move_files: bool,
+    _move_files: bool,
 ) -> Result<TransferCapacity, String> {
-    let same_volume_move = move_files
-        && !sources.is_empty()
-        && sources.iter().all(|source| same_volume(source, destination));
-    let (required_bytes, estimated_entries) = if same_volume_move {
-        (Some(0), Some(0))
-    } else {
+    let (required_bytes, estimated_entries) = {
         let mut bytes = Some(0u64);
         let mut entries = Some(0u64);
         for source in sources {
@@ -270,36 +265,6 @@ pub fn parse_df_inodes(output: &str) -> Option<u64> {
     })
 }
 
-pub fn same_volume(source: &str, destination: &str) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (fs::metadata(source), fs::metadata(destination)) {
-            (Ok(source), Ok(destination)) => source.dev() == destination.dev(),
-            _ => false,
-        }
-    }
-    #[cfg(windows)]
-    {
-        volume_key(source).is_some_and(|source| Some(source) == volume_key(destination))
-    }
-}
-
-#[cfg(windows)]
-fn volume_key(path: &str) -> Option<String> {
-    let bytes = path.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' {
-        return Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()));
-    }
-    if path.starts_with("\\\\") {
-        let parts: Vec<&str> = path[2..].split('\\').take(2).collect();
-        if parts.len() == 2 {
-            return Some(format!("\\\\{}", parts.join("\\")).to_ascii_uppercase());
-        }
-    }
-    None
-}
-
 pub fn explain_os_error(message: &str) -> String {
     let lower = message.to_lowercase();
     if lower.contains("no space left on device")
@@ -361,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn local_capacity_estimates_copy_and_skips_space_for_same_volume_move() {
+    fn local_capacity_estimates_copy_and_staged_move() {
         let root = crate::test_sandbox("capacity-local");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
@@ -372,8 +337,8 @@ mod tests {
         assert_eq!(copy.required_bytes, Some(100));
         assert!(copy.available_bytes.is_some());
         assert!(copy.blocked_reason.is_none());
-        let same_volume_move = local_capacity(&[source.to_string_lossy().into_owned()], &destination, true).unwrap();
-        assert_eq!(same_volume_move.required_bytes, Some(0));
+        let staged_move = local_capacity(&[source.to_string_lossy().into_owned()], &destination, true).unwrap();
+        assert_eq!(staged_move.required_bytes, Some(100));
         fs::remove_dir_all(root).unwrap();
     }
 

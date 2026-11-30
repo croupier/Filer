@@ -197,10 +197,6 @@ pub(crate) fn ensure_directory_limit(count: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn read_directory(path: &str) -> Result<Vec<LocalEntry>, String> {
-    read_directory_filtered(path, "", true)
-}
-
 fn read_directory_filtered(path: &str, query: &str, show_hidden: bool) -> Result<Vec<LocalEntry>, String> {
     let query = query.trim().to_lowercase();
     let directory = PathBuf::from(path);
@@ -599,7 +595,7 @@ fn is_hidden(name: &str, metadata: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_create, check_rename, find_transfer, read_directory, TransferPreflight};
+    use super::{check_create, check_rename, find_transfer, read_directory_filtered, TransferPreflight};
     use std::fs;
 
     fn paths(root: &std::path::Path, names: &[&str]) -> Vec<String> {
@@ -664,7 +660,7 @@ mod tests {
         fs::write(root.join("visible.txt"), b"x").unwrap();
         fs::write(root.join(".dotfile"), b"x").unwrap();
 
-        let entries = read_directory(&root.to_string_lossy()).unwrap();
+        let entries = read_directory_filtered(&root.to_string_lossy(), "", true).unwrap();
         let dot = entries
             .iter()
             .find(|entry| entry.name == ".dotfile")
@@ -819,7 +815,7 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        let entries = read_directory(&root.to_string_lossy()).unwrap();
+        let entries = read_directory_filtered(&root.to_string_lossy(), "", true).unwrap();
         let hidden = entries
             .iter()
             .find(|entry| entry.name == "hidden.txt")
@@ -845,7 +841,7 @@ mod tests {
             fs::remove_dir_all(&root).unwrap();
             return;
         }
-        let error = super::read_directory(&root.to_string_lossy()).unwrap_err();
+        let error = super::read_directory_filtered(&root.to_string_lossy(), "", true).unwrap_err();
         assert!(error.contains("UTF-8"));
         fs::remove_dir_all(&root).unwrap();
     }

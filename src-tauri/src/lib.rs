@@ -2,6 +2,7 @@ mod capacity;
 mod files;
 mod jobs;
 mod platform;
+mod publish;
 mod remote;
 mod sync;
 
@@ -17,6 +18,10 @@ pub(crate) fn test_sandbox(tag: &str) -> std::path::PathBuf {
     let dir = root.join(format!("{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+pub fn run_internal_publish() -> Option<Result<(), String>> {
+    publish::parse_args().map(|request| request.and_then(|request| publish::run(&request)))
 }
 
 pub fn run() {

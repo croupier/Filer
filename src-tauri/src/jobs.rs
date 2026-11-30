@@ -452,8 +452,7 @@ fn worker_loop(app: AppHandle) {
         }
         let commands = plan(&task);
         if commands.is_empty() {
-            let reason = crate::sync::remote_transfer_error(&task)
-                .unwrap_or_else(|| "Задача не содержит ни одной команды".to_string());
+            let reason = "Задача не содержит ни одной команды".to_string();
             jobs.publish(&app, &id, |event| {
                 event.status = JobStatus::Failed;
                 event.errors.push(reason);
@@ -827,7 +826,7 @@ fn watch_pipes(
 }
 
 fn command_allowed(command: &ExternalCommand, previous_failed: bool) -> bool {
-    !previous_failed || !command.requires_success
+    command.run_on_failure || !previous_failed || !command.requires_success
 }
 
 fn idle_report_due(
@@ -1137,6 +1136,8 @@ mod tests {
         assert!(!command_allowed(&cleanup, true));
         assert!(command_allowed(&cleanup, false));
         assert!(command_allowed(&independent, true));
+        let always = ExternalCommand::new("Очистка", "rm", &["-rf", "tmp"]).always();
+        assert!(command_allowed(&always, true));
     }
 
     #[test]

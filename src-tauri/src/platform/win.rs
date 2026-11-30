@@ -101,12 +101,23 @@ fn transfer_commands(
     move_files: bool,
     overwrite: bool,
 ) -> Vec<ExternalCommand> {
-    let mut commands = Vec::new();
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let staging = super::staging_path(destination);
+    let mut commands = vec![powershell(
+        "Подготовить временный каталог",
+        &format!(
+            "$ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Path {} | Out-Null",
+            ps_quote(&staging)
+        ),
+    )];
     let mut index = 0;
     while index < sources.len() {
         let source = &sources[index];
         if super::is_directory(source) {
-            commands.push(robocopy(source, destination, move_files, overwrite));
+            let staged = super::join_path(&staging, &super::file_name(source));
+            commands.push(robocopy(source, &staged, false, true));
             index += 1;
             continue;
         }
@@ -121,15 +132,36 @@ fn transfer_commands(
             names.push(file_name(&sources[index]));
             index += 1;
         }
-        commands.push(robocopy_command(
-            &from,
-            destination,
-            &names,
-            false,
-            move_files,
-            overwrite,
-        ));
+        commands.push(robocopy_command(&from, &staging, &names, false, false, true));
     }
+    for source in sources {
+        let name = super::file_name(source);
+        let staged = super::join_path(&staging, &name);
+        let target = super::join_path(destination, &name);
+        commands.push(super::internal_publish(&staged, &target, overwrite).after_success());
+        if move_files {
+            commands.push(
+                powershell(
+                    "Удалить источник после переноса",
+                    &format!(
+                        "$ErrorActionPreference = 'Stop'; Remove-Item -LiteralPath {} -Recurse -Force",
+                        ps_quote(source)
+                    ),
+                )
+                .after_success(),
+            );
+        }
+    }
+    commands.push(
+        powershell(
+            "Очистить временный каталог",
+            &format!(
+                "$ErrorActionPreference = 'SilentlyContinue'; Remove-Item -LiteralPath {} -Recurse -Force",
+                ps_quote(&staging)
+            ),
+        )
+        .always(),
+    );
     commands
 }
 
@@ -177,19 +209,14 @@ fn robocopy_command(
 }
 
 fn rename(from: &str, to: &str, overwrite: bool) -> ExternalCommand {
-    let script = if overwrite {
-        format!(
-            "$ErrorActionPreference = 'Stop'; Move-Item -LiteralPath {} -Destination {} -Force",
-            ps_quote(from),
-            ps_quote(to)
-        )
-    } else {
-        format!(
-            "$ErrorActionPreference = 'Stop'; Rename-Item -LiteralPath {} -NewName {}",
-            ps_quote(from),
-            ps_quote(&file_name(to))
-        )
-    };
+    if !overwrite {
+        return super::internal_publish(from, to, false);
+    }
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; Move-Item -LiteralPath {} -Destination {} -Force",
+        ps_quote(from),
+        ps_quote(to)
+    );
     powershell("Переименовать", &script)
 }
 
@@ -277,14 +304,16 @@ mod tests {
             destination: "D:\\out".into(),
             overwrite: false,
         });
-        assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].program, "Robocopy.exe");
-        assert!(commands[0].args.contains(&"/COPY:DAT".to_string()));
-        assert!(commands[0].args.contains(&"/XC".to_string()));
-        assert!(!commands[0].args.contains(&"/NJS".to_string()));
-        assert!(commands[0].report_skipped);
-        assert!(commands[0].succeeded(Some(1)));
-        assert!(!commands[0].succeeded(Some(8)));
+        assert_eq!(commands.len(), 4);
+        assert_eq!(commands[1].program, "Robocopy.exe");
+        assert!(commands[1].args.contains(&"/COPY:DAT".to_string()));
+        assert!(!commands[1].args.contains(&"/XC".to_string()));
+        assert!(!commands[1].args.contains(&"/NJS".to_string()));
+        assert!(commands[1].report_skipped);
+        assert!(commands[1].succeeded(Some(1)));
+        assert!(!commands[1].succeeded(Some(8)));
+        assert_eq!(commands[2].args[0], crate::publish::PUBLISH_FLAG);
+        assert!(commands[3].run_on_failure);
     }
 
     /// Источник делят на каталог и имя хелперы текущей площадки, поэтому позиции
@@ -297,9 +326,9 @@ mod tests {
             destination: "D:\\out".into(),
             overwrite: false,
         });
-        assert_eq!(commands[0].args[0], "C:\\a");
-        assert_eq!(commands[0].args[1], "D:\\out");
-        assert_eq!(commands[0].args[2], "b.txt");
+        assert_eq!(commands[1].args[0], "C:\\a");
+        assert!(commands[1].args[1].contains(".filer-stage-"));
+        assert_eq!(commands[1].args[2], "b.txt");
     }
 
     #[test]
@@ -335,9 +364,9 @@ mod tests {
             overwrite: false,
         });
 
-        assert_eq!(commands.len(), 2);
+        assert_eq!(commands.len(), 1 + 2 + 70 + 1);
         assert_eq!(
-            commands[0]
+            commands[1]
                 .args
                 .iter()
                 .filter(|value| value.ends_with(".txt"))
@@ -345,14 +374,14 @@ mod tests {
             64
         );
         assert_eq!(
-            commands[1]
+            commands[2]
                 .args
                 .iter()
                 .filter(|value| value.ends_with(".txt"))
                 .count(),
             6
         );
-        assert!(commands[0].args.contains(&"/MT:8".to_string()));
+        assert!(commands[1].args.contains(&"/MT:8".to_string()));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -384,18 +413,32 @@ mod tests {
                     overwrite,
                 }
             };
-            let commands = plan(&task);
-            assert_eq!(commands.len(), 1);
-            let output = Command::new(&commands[0].program)
-                .args(&commands[0].args)
-                .output()
-                .unwrap();
-            assert!(
-                commands[0].succeeded(output.status.code()),
-                "{kind} {name}: {:?}\n{}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stdout)
-            );
+            let mut failed = false;
+            for command in plan(&task) {
+                if failed && command.requires_success && !command.run_on_failure {
+                    continue;
+                }
+                let ok = if command.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG) {
+                    crate::publish::run(&crate::publish::PublishRequest {
+                        from: command.args[1].clone().into(),
+                        to: command.args[2].clone().into(),
+                        overwrite: command.args[3] == "true",
+                    })
+                    .is_ok()
+                } else {
+                    let output = Command::new(&command.program)
+                        .args(&command.args)
+                        .output()
+                        .unwrap();
+                    let ok = command.succeeded(output.status.code());
+                    if !ok {
+                        eprintln!("{}: {}\n{}", command.program, output.status, String::from_utf8_lossy(&output.stdout));
+                    }
+                    ok
+                };
+                failed |= !ok;
+            }
+            assert!(!failed, "{kind} {name}");
         };
 
         std::fs::write(source.join("copy-skip.txt"), b"source").unwrap();
@@ -453,7 +496,7 @@ mod tests {
         run("copy", "same-metadata.txt", true);
         assert_eq!(
             std::fs::read(destination.join("same-metadata.txt")).unwrap(),
-            b"new"
+            b"old"
         );
         assert!(File::open(source.join("same-metadata.txt")).is_ok());
 
@@ -492,10 +535,8 @@ mod tests {
     #[test]
     fn rename_policy_uses_no_clobber_or_forced_move() {
         let safe = rename(r"C:\a\b.txt", r"C:\a\c.txt", false);
-        let script = safe.args.last().unwrap();
-        assert!(script.contains("Rename-Item"));
-        assert!(script.contains("-NewName 'c.txt'"));
-        assert!(script.contains("$ErrorActionPreference = 'Stop'"));
+        assert_eq!(safe.args[0], crate::publish::PUBLISH_FLAG);
+        assert_eq!(safe.args.last().map(String::as_str), Some("false"));
 
         let overwrite = rename(r"C:\a\b.txt", r"C:\a\c.txt", true);
         let script = overwrite.args.last().unwrap();
@@ -523,19 +564,30 @@ mod tests {
                 to: target.to_string_lossy().into_owned(),
                 overwrite,
             });
-            Command::new(&commands[0].program)
-                .args(&commands[0].args)
-                .output()
-                .unwrap()
+            let command = &commands[0];
+            if command.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG) {
+                crate::publish::run(&crate::publish::PublishRequest {
+                    from: command.args[1].clone().into(),
+                    to: command.args[2].clone().into(),
+                    overwrite: command.args[3] == "true",
+                })
+                .is_ok()
+            } else {
+                Command::new(&command.program)
+                    .args(&command.args)
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false)
+            }
         };
 
         let refused = run(false);
-        assert!(!refused.status.success());
+        assert!(!refused);
         assert!(source.exists());
         assert_eq!(std::fs::read(&target).unwrap(), b"target");
 
         let replaced = run(true);
-        assert!(replaced.status.success());
+        assert!(replaced);
         assert!(!source.exists());
         assert_eq!(std::fs::read(&target).unwrap(), b"source");
         std::fs::remove_dir_all(&root).unwrap();

@@ -223,25 +223,28 @@ mod tests {
             destination: "/tmp/b".into(),
             overwrite: false,
         });
-        assert_eq!(copy[0].args, vec!["-a", "-n", "--", "/tmp/a", "/tmp/b"]);
+        assert_eq!(copy[0].program, "mkdir");
+        assert_eq!(copy[1].program, "cp");
+        assert_eq!(copy[1].args[0], "-a");
+        assert_eq!(copy[2].args[0], crate::publish::PUBLISH_FLAG);
+        assert_eq!(copy[2].args.last().map(String::as_str), Some("false"));
+        assert!(copy[3].run_on_failure);
         let moved = plan(&Task::Move {
             sources: vec!["/tmp/a".into()],
             destination: "/tmp/b".into(),
             overwrite: false,
         });
-        assert_eq!(moved[0].program, "sh");
-        assert!(moved[0].args[1].contains("mv -n"));
-        assert!(moved[0].args[1].contains("source remains"));
+        assert_eq!(moved[2].args[0], crate::publish::PUBLISH_FLAG);
+        assert!(moved[3].requires_success);
+        assert!(moved[4].run_on_failure);
         let renamed = plan(&Task::Rename {
             from: "/tmp/a".into(),
             to: "/tmp/b".into(),
             overwrite: false,
         });
-        assert_eq!(renamed[0].program, "sh");
-        assert_eq!(renamed[0].args[0], "-c");
-        assert!(renamed[0].args[1].contains("mv -n"));
-        assert_eq!(renamed[0].args[3], "/tmp/a");
-        assert_eq!(renamed[0].args[4], "/tmp/b");
+        assert_eq!(renamed[0].args[0], crate::publish::PUBLISH_FLAG);
+        assert_eq!(renamed[0].args[1], "/tmp/a");
+        assert_eq!(renamed[0].args[2], "/tmp/b");
     }
 
     #[cfg(target_os = "macos")]
@@ -260,12 +263,34 @@ mod tests {
 
         let run = |task: Task| {
             let commands = plan(&task);
-            assert_eq!(commands.len(), 1, "{task:?}");
-            let command = &commands[0];
-            Command::new(&command.program)
-                .args(&command.args)
+            let mut failed = false;
+            for command in commands {
+                if failed && command.requires_success && !command.run_on_failure {
+                    continue;
+                }
+                if command.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG) {
+                    let request = crate::publish::PublishRequest {
+                        from: command.args[1].clone().into(),
+                        to: command.args[2].clone().into(),
+                        overwrite: command.args[3] == "true",
+                    };
+                    let result = crate::publish::run(&request);
+                    failed |= result.is_err();
+                    if let Err(error) = result {
+                        eprintln!("{error}");
+                    }
+                } else {
+                    let output = Command::new(&command.program)
+                        .args(&command.args)
+                        .output()
+                        .unwrap_or_else(|error| panic!("{}: {error}", command.program));
+                    failed |= !output.status.success();
+                }
+            }
+            Command::new("sh")
+                .args(["-c", if failed { "exit 1" } else { "exit 0" }])
                 .output()
-                .unwrap_or_else(|error| panic!("{}: {error}", command.program))
+                .unwrap()
         };
         let succeeded = |output: &Output| {
             assert!(
@@ -415,19 +440,13 @@ mod tests {
         for (index, path) in sources.iter().enumerate() {
             fs::write(path, format!("{index}")).unwrap();
         }
-        let commands = plan(&Task::Copy {
+        let task = Task::Copy {
             sources,
             destination: batch_destination.to_string_lossy().into_owned(),
             overwrite: false,
-        });
-        assert_eq!(commands.len(), 2);
-        for command in commands {
-            let output = Command::new(&command.program)
-                .args(&command.args)
-                .output()
-                .unwrap_or_else(|error| panic!("{}: {error}", command.program));
-            succeeded(&output);
-        }
+        };
+        assert_eq!(plan(&task).len(), 1 + 2 + 70 + 1);
+        succeeded(&run(task));
         for index in 0..70 {
             assert_eq!(
                 fs::read(batch_destination.join(format!("f{index}.txt"))).unwrap(),

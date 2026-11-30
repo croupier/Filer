@@ -25,6 +25,8 @@ pub struct ExternalCommand {
     pub report_skipped: bool,
     /// Шаг удаления источника после переноса: не запускать, если copy failed.
     pub requires_success: bool,
+    /// Очистка временного пути должна выполниться и после ошибки предыдущего шага.
+    pub run_on_failure: bool,
 }
 
 impl ExternalCommand {
@@ -36,6 +38,7 @@ impl ExternalCommand {
             success: vec![0],
             report_skipped: false,
             requires_success: false,
+            run_on_failure: false,
         }
     }
 
@@ -54,6 +57,12 @@ impl ExternalCommand {
     #[must_use]
     pub fn after_success(mut self) -> Self {
         self.requires_success = true;
+        self
+    }
+
+    #[must_use]
+    pub fn always(mut self) -> Self {
+        self.run_on_failure = true;
         self
     }
 
@@ -276,6 +285,38 @@ pub fn file_name(path: &str) -> String {
         .unwrap_or_default()
 }
 
+pub fn join_path(base: &str, name: &str) -> String {
+    Path::new(base).join(name).to_string_lossy().into_owned()
+}
+
+pub fn staging_path(destination: &str) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = parent(destination);
+    let separator = if parent.ends_with('/') || parent.ends_with('\\') {
+        ""
+    } else if parent.contains('\\') {
+        "\\"
+    } else {
+        "/"
+    };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{parent}{separator}.filer-stage-{}-{nonce}-{sequence}", std::process::id())
+}
+
+pub fn internal_publish(from: &str, to: &str, overwrite: bool) -> ExternalCommand {
+    let executable = std::env::current_exe()
+        .unwrap_or_else(|_| std::path::PathBuf::from("filer"));
+    ExternalCommand::new(
+        "Атомарно разместить",
+        executable.to_string_lossy().as_ref(),
+        &[crate::publish::PUBLISH_FLAG, from, to, if overwrite { "true" } else { "false" }],
+    )
+}
+
 pub fn is_directory(path: &str) -> bool {
     Path::new(path).is_dir()
 }
@@ -295,101 +336,47 @@ pub fn posix_transfer_commands(
     move_files: bool,
     overwrite: bool,
 ) -> Vec<ExternalCommand> {
-    let label = if move_files {
-        "Переместить"
-    } else {
-        "Скопировать"
-    };
-    let program = if move_files { "mv" } else { "cp" };
-    let mut commands = Vec::new();
-    for batch in sources.chunks(TRANSFER_BATCH_SIZE) {
-        if move_files && !overwrite {
-            let quoted = batch
-                .iter()
-                .map(|source| ps_quote(source))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let script = format!(
-                "mv -n -- {quoted} {} || exit $?; for source in {quoted}; do if [ -e \"$source\" ] || [ -L \"$source\" ]; then echo 'error: source remains' >&2; exit 1; fi; done",
-                ps_quote(destination)
-            );
-            commands.push(ExternalCommand::new(
-                label,
-                "sh",
-                &["-c", &script, "filer-move"],
-            ));
-            continue;
-        }
-        let mut args = Vec::new();
-        if move_files {
-            args.push("-f");
-        } else {
-            args.push("-a");
-            if !overwrite {
-                args.push("-n");
-            }
-        }
-        args.push("--");
-        args.extend(batch.iter().map(String::as_str));
-        args.push(destination);
-        commands.push(ExternalCommand::new(label, program, &args));
+    if sources.is_empty() {
+        return Vec::new();
     }
+    let label = if move_files { "Переместить" } else { "Скопировать" };
+    let staging = staging_path(destination);
+    let mut commands = vec![ExternalCommand::new(
+        "Подготовить временный каталог",
+        "mkdir",
+        &["--", &staging],
+    )];
+    for batch in sources.chunks(TRANSFER_BATCH_SIZE) {
+        let mut args = vec!["-a", "--"];
+        args.extend(batch.iter().map(String::as_str));
+        args.push(&staging);
+        commands.push(ExternalCommand::new(label, "cp", &args));
+    }
+    for source in sources {
+        let name = file_name(source);
+        let staged = join_path(&staging, &name);
+        let target = join_path(destination, &name);
+        commands.push(internal_publish(&staged, &target, overwrite).after_success());
+        if move_files {
+            commands.push(
+                ExternalCommand::new("Удалить источник после переноса", "rm", &["-rf", "--", source])
+                    .after_success(),
+            );
+        }
+    }
+    commands.push(
+        ExternalCommand::new("Очистить временный каталог", "rm", &["-rf", "--", &staging])
+            .always(),
+    );
     commands
 }
 
-/// После rsync --remove-source-files удаляются только пустые каталоги. Если
-/// что-то пропущено, источник остаётся и команда сообщает ошибку.
-pub fn cleanup_moved_source(path: &str) -> ExternalCommand {
-    #[cfg(windows)]
-    {
-        let path = ps_quote(path);
-        ExternalCommand::new(
-            "Удалить источник после переноса",
-            "powershell.exe",
-            &[
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "$ErrorActionPreference = 'Stop'; if (Test-Path -LiteralPath {path}) {{ Get-ChildItem -LiteralPath {path} -Recurse -Force -Directory | Sort-Object -Property FullName -Descending | ForEach-Object {{ if (-not (Get-ChildItem -LiteralPath $_.FullName -Force)) {{ Remove-Item -LiteralPath $_.FullName -Force }} }}; if (Test-Path -LiteralPath {path}) {{ throw 'source remains' }} }}"
-                ),
-            ],
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        let path = ps_quote(path);
-        ExternalCommand::new(
-            "Удалить источник после переноса",
-            "sh",
-            &[
-                "-c",
-                &format!(
-                    "find {path} -depth -type d -empty -delete 2>/dev/null; if [ -e {path} ] || [ -L {path} ]; then echo 'error: source remains' >&2; exit 1; fi"
-                ),
-                "filer-move-cleanup",
-            ],
-        )
-    }
-}
-
-/// POSIX `mv -n` при занятом имени возвращает успех, хотя источник остаётся на
-/// месте. Обёртка проверяет исходник после mv и превращает пропуск в ошибку.
+/// Без перезаписи публикация выполняет атомарный no-replace через внутренний CLI.
 pub fn posix_rename(from: &str, to: &str, overwrite: bool) -> ExternalCommand {
     if overwrite {
         return ExternalCommand::new("Переименовать", "mv", &["-f", "--", from, to]);
     }
-    ExternalCommand::new(
-        "Переименовать",
-        "sh",
-        &[
-            "-c",
-            r#"mv -n -- "$1" "$2" || exit $?; if [ -e "$1" ] || [ -L "$1" ]; then echo 'error: target exists' >&2; exit 1; fi"#,
-            "filer-rename",
-            from,
-            to,
-        ],
-    )
+    internal_publish(from, to, false)
 }
 
 /// Создание файла без подтверждения не должно менять уже существующий файл.
@@ -467,24 +454,26 @@ mod tests {
     }
 
     #[test]
-    fn posix_transfer_batches_sources_and_keeps_policy() {
+    fn posix_transfer_batches_sources_and_publishes_atomically() {
         let sources = (0..70)
             .map(|index| format!("/tmp/f{index}.txt"))
             .collect::<Vec<_>>();
         let commands = posix_transfer_commands(&sources, "/tmp/out", false, false);
-        assert_eq!(commands.len(), 2);
-        assert_eq!(commands[0].program, "cp");
-        assert_eq!(commands[0].args[0], "-a");
-        assert_eq!(commands[0].args[1], "-n");
-        assert_eq!(commands[0].args.len(), 4 + TRANSFER_BATCH_SIZE);
+        assert_eq!(commands.len(), 1 + 2 + sources.len() + 1);
+        assert_eq!(commands[0].program, "mkdir");
+        assert_eq!(commands[1].program, "cp");
+        assert_eq!(commands[1].args[0], "-a");
+        assert_eq!(commands[1].args[1], "--");
+        assert_eq!(commands[3].args[0], crate::publish::PUBLISH_FLAG);
+        assert!(commands[3].requires_success);
+        assert!(commands.last().unwrap().run_on_failure);
+
         let overwrite = posix_transfer_commands(&sources[..1], "/tmp/out", true, true);
-        assert_eq!(
-            overwrite[0].args,
-            vec!["-f", "--", "/tmp/f0.txt", "/tmp/out"]
-        );
+        assert_eq!(overwrite[2].args[0], crate::publish::PUBLISH_FLAG);
+        assert_eq!(overwrite[2].args.last().map(String::as_str), Some("true"));
         let safe_move = posix_transfer_commands(&sources[..1], "/tmp/out", true, false);
-        assert_eq!(safe_move[0].program, "sh");
-        assert!(safe_move[0].args[1].contains("source remains"));
+        assert_eq!(safe_move[2].args.last().map(String::as_str), Some("false"));
+        assert!(safe_move[3].requires_success);
     }
 
     #[test]

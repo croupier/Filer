@@ -131,17 +131,18 @@ mod tests {
             destination: "/srv/b/".into(),
             overwrite: false,
         });
-        assert_eq!(
-            commands[0].args,
-            vec!["-a", "-n", "--", "/tmp/a", "/srv/b/"]
-        );
-        assert_eq!(commands[0].program, "cp");
+        assert_eq!(commands[0].program, "mkdir");
+        assert_eq!(commands[1].program, "cp");
+        assert_eq!(commands[1].args[0], "-a");
+        assert_eq!(commands[1].args[2], "/tmp/a");
+        assert_eq!(commands[2].args[0], crate::publish::PUBLISH_FLAG);
+        assert!(commands[3].run_on_failure);
         let overwrite = plan(&Task::Copy {
             sources: vec!["/tmp/a".into()],
             destination: "/srv/b/".into(),
             overwrite: true,
         });
-        assert_eq!(overwrite[0].args, vec!["-a", "--", "/tmp/a", "/srv/b/"]);
+        assert_eq!(overwrite[2].args.last().map(String::as_str), Some("true"));
     }
 
     #[test]
@@ -202,24 +203,25 @@ mod tests {
             destination: "/srv/b/".into(),
             overwrite: false,
         });
-        assert_eq!(commands[0].program, "sh");
-        assert!(commands[0].args[1].contains("mv -n"));
-        assert!(commands[0].args[1].contains("source remains"));
+        assert_eq!(commands[0].program, "mkdir");
+        assert_eq!(commands[2].args[0], crate::publish::PUBLISH_FLAG);
+        assert_eq!(commands[2].args.last().map(String::as_str), Some("false"));
+        assert!(commands[3].requires_success);
+        assert!(commands[4].run_on_failure);
         let overwrite = plan(&Task::Move {
             sources: vec!["/tmp/a".into()],
             destination: "/srv/b/".into(),
             overwrite: true,
         });
-        assert_eq!(overwrite[0].args, vec!["-f", "--", "/tmp/a", "/srv/b/"]);
+        assert_eq!(overwrite[2].args.last().map(String::as_str), Some("true"));
         let renamed = plan(&Task::Rename {
             from: "/tmp/a".into(),
             to: "/tmp/b".into(),
             overwrite: false,
         });
-        assert_eq!(renamed[0].program, "sh");
-        assert!(renamed[0].args[1].contains("mv -n"));
-        assert_eq!(renamed[0].args[3], "/tmp/a");
-        assert_eq!(renamed[0].args[4], "/tmp/b");
+        assert_eq!(renamed[0].args[0], crate::publish::PUBLISH_FLAG);
+        assert_eq!(renamed[0].args[1], "/tmp/a");
+        assert_eq!(renamed[0].args[2], "/tmp/b");
     }
 
     #[test]
