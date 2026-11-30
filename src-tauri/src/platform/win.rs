@@ -155,7 +155,8 @@ fn transfer_commands(
                         ps_quote(source)
                     ),
                 )
-                .after_success(),
+                .after_success()
+                .removes_source(),
             );
         }
     }

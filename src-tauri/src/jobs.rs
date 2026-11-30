@@ -565,6 +565,103 @@ fn drain_cleanup(
     cap_lines(warnings);
 }
 
+/// Сколько шагов затронуло видимые данные к моменту досрочного выхода.
+///
+/// Счётчики ведёт цикл `execute`, а формулирует вывод `state_note`. Функция
+/// намеренно без `AppHandle` и процессов: её можно проверить без реальных
+/// файловых операций, а `execute` остаётся только накопителем состояний.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct VisibleChanges {
+    /// Успешные шаги, записавшие объект по пути приёмника.
+    published: usize,
+    /// Оборвавшиеся неатомарные шаги записи: часть данных уже легла по видимому
+    /// пути, и приёмник нельзя считать ни целым, ни обновлённым.
+    partial_breaks: usize,
+    /// Успешно удалённые источники — их уже не откатить.
+    sources_removed: usize,
+}
+
+/// Сколько шагов плана пишет в приёмник и сколько удаляет источник.
+fn planned_changes(commands: &[ExternalCommand]) -> (usize, usize) {
+    (
+        commands
+            .iter()
+            .filter(|command| command.writes_receiver)
+            .count(),
+        commands
+            .iter()
+            .filter(|command| command.removes_source)
+            .count(),
+    )
+}
+
+/// Что осталось на диске, если задача не дошла до `Done`.
+///
+/// Код возврата не отвечает на вопрос «можно ли верить приёмнику»: у
+/// staged-переноса целая публикация либо нет её вовсе, rsync и tar-распаковка
+/// пишут по видимому пути неатомарно, а при move часть источников уже удалена,
+/// и повтор не откатит предыдущее.
+fn state_note(commands: &[ExternalCommand], changes: VisibleChanges) -> Option<String> {
+    let (planned_publish, planned_removal) = planned_changes(commands);
+    // План без шагов записи (mkdir, удаление, хеш) не может «остаться
+    // недописанным» в приёмнике, и фраза была бы только шумом.
+    if planned_publish == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if changes.published == 0 && changes.partial_breaks == 0 {
+        // Атомарная публикация не сделала ничего: временные данные не видны
+        // там, где пользователь ждёт результат.
+        parts.push(
+            "приёмник не изменён: ни один объект не опубликован по видимому пути".to_string(),
+        );
+    } else if changes.published == 0 {
+        parts.push(
+            "приёмник изменён частично: неатомарная запись в видимый путь оборвалась, перечитайте список перед повтором"
+                .to_string(),
+        );
+    } else if changes.published >= planned_publish {
+        parts.push(
+            "все объекты уже опубликованы в приёмнике, ошибка касается шагов после публикации"
+                .to_string(),
+        );
+    } else if changes.partial_breaks > 0 {
+        parts.push(format!(
+            "приёмник обновлён частично: опубликовано {} из {} объектов, неатомарная запись оборвалась на середине",
+            changes.published, planned_publish
+        ));
+    } else {
+        parts.push(format!(
+            "приёмник обновлён частично: опубликовано {} из {} объектов",
+            changes.published, planned_publish
+        ));
+    }
+    if planned_removal > 0 && changes.published == 0 && changes.partial_breaks == 0 {
+        parts.push("источник на месте: данные не дублируются".to_string());
+    }
+    if changes.published > 0 && planned_removal > 0 && changes.sources_removed == 0 {
+        parts.push("источник не удалён: данные лежат в двух местах".to_string());
+    }
+    if changes.sources_removed > 0 && changes.sources_removed < planned_removal {
+        parts.push(format!(
+            "источник удалён для {} из {} объектов — перенос уже нельзя отменить целиком",
+            changes.sources_removed, planned_removal
+        ));
+    }
+    Some(parts.join("; "))
+}
+
+fn push_state_note(
+    commands: &[ExternalCommand],
+    changes: VisibleChanges,
+    warnings: &mut Vec<String>,
+) {
+    if let Some(note) = state_note(commands, changes) {
+        warnings.push(format!("Состояние данных: {note}"));
+        cap_lines(warnings);
+    }
+}
+
 fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &SharedSlot) {
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -572,11 +669,13 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut previous_failed = false;
+    let mut changes = VisibleChanges::default();
     let jobs = app.state::<Jobs>();
 
     for (index, command) in commands.iter().enumerate() {
         if is_cancelled(slot) {
             drain_cleanup(commands, index, slot, &mut warnings);
+            push_state_note(commands, changes, &mut warnings);
             jobs.publish(app, id, |event| {
                 event.status = JobStatus::Cancelled;
                 event.label = command.label.clone();
@@ -604,6 +703,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
             });
             if !slot.wait_while_paused() {
                 drain_cleanup(commands, index, slot, &mut warnings);
+                push_state_note(commands, changes, &mut warnings);
                 jobs.publish(app, id, |event| {
                     event.status = JobStatus::Cancelled;
                     event.errors = errors;
@@ -644,12 +744,23 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                     .filter(|line| is_error_line(line))
                     .map(|line| format!("{}: {}", command.label, explain_os_error(line)))
                     .collect();
-                if command_errors.is_empty() {
+                let step_ok = command_errors.is_empty();
+                if step_ok {
                     succeeded += 1;
                     previous_failed = false;
                 } else {
                     failed += 1;
                     previous_failed = true;
+                }
+                if command.writes_receiver {
+                    if step_ok {
+                        changes.published += 1;
+                    } else if command.partial_write {
+                        changes.partial_breaks += 1;
+                    }
+                }
+                if command.removes_source && step_ok {
+                    changes.sources_removed += 1;
                 }
                 warnings.extend(result.warnings);
                 errors.extend(command_errors);
@@ -659,12 +770,16 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 if !is_cancelled(slot) {
                     failed += 1;
                     previous_failed = true;
+                    if command.partial_write {
+                        changes.partial_breaks += 1;
+                    }
                     errors.push(format!("{}: {}", command.label, explain_os_error(&reason)));
                 }
             }
         }
         if is_cancelled(slot) {
             drain_cleanup(commands, index + 1, slot, &mut warnings);
+            push_state_note(commands, changes, &mut warnings);
             jobs.publish(app, id, |event| {
                 event.status = JobStatus::Cancelled;
                 event.label = command.label.clone();
@@ -695,6 +810,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
             });
             if !slot.wait_while_paused() {
                 drain_cleanup(commands, index + 1, slot, &mut warnings);
+                push_state_note(commands, changes, &mut warnings);
                 jobs.publish(app, id, |event| {
                     event.status = JobStatus::Cancelled;
                     event.errors = errors;
@@ -729,6 +845,11 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
         .last()
         .map(|command| command.label.clone())
         .unwrap_or_default();
+    // Успех ничего не должен объяснять: фразы ниже описывают только незавершённую
+    // задачу, иначе в журнале появлялось бы «изменён частично» там, где всё дошло.
+    if !matches!(status, JobStatus::Done) {
+        push_state_note(commands, changes, &mut warnings);
+    }
     jobs.publish(app, id, |event| {
         event.status = status;
         event.label = label;
@@ -1606,6 +1727,159 @@ mod tests {
         assert!(command_allowed(&independent, true));
         let always = ExternalCommand::new("Очистка", "rm", &["-rf", "tmp"]).always();
         assert!(command_allowed(&always, true));
+    }
+
+    /// Fault-injection требует честного ответа о состоянии данных. Разница между
+    /// staged-переносом и прямой передачей видна только в этой фразе: в первом
+    /// случае приёмник цел, во втором — изменён, и повтор действует по-разному.
+    #[test]
+    fn state_note_separates_staged_and_direct_failures() {
+        let staged = crate::platform::posix_transfer_commands(
+            &["/tmp/src/a.txt".to_string()],
+            "/tmp/dst",
+            true,
+            false,
+        );
+        let note = state_note(&staged, VisibleChanges::default()).unwrap_or_default();
+        assert!(note.contains("приёмник не изменён"), "{note}");
+        assert!(note.contains("не опубликован"), "{note}");
+        // Перенос ещё не тронул источник, и данные не продублировались.
+        assert!(note.contains("источник на месте"), "{note}");
+
+        // Атомарная публикация, оборвавшаяся на середине, приёмник не меняет:
+        // виден либо старый объект, либо ничего.
+        let atomic = vec![ExternalCommand::new(
+            "Атомарно разместить",
+            "filer",
+            &["--publish", "1", "a", "true"],
+        )
+        .writes_receiver()];
+        let note = state_note(&atomic, VisibleChanges::default()).unwrap_or_default();
+        assert!(note.contains("приёмник не изменён"), "{note}");
+        assert!(!note.contains("изменён частично"), "{note}");
+
+        // Движок синхронизации пишет прямо в каталог приёмника по файлам:
+        // оборванный шаг означает частично перезаписанные данные.
+        let direct = vec![
+            ExternalCommand::new("Синхронизировать (rsync)", "rsync", &["-a", "src/", "dst/"])
+                .partial_write(),
+            ExternalCommand::new(
+                "Удалить источник после переноса",
+                "rm",
+                &["-rf", "--", "src"],
+            )
+            .removes_source(),
+        ];
+        let broken = VisibleChanges {
+            partial_breaks: 1,
+            ..VisibleChanges::default()
+        };
+        let note = state_note(&direct, broken).unwrap_or_default();
+        assert!(note.contains("приёмник изменён частично"), "{note}");
+        assert!(note.contains("перечитайте список"), "{note}");
+        // Неатомарный сбой не даёт обещать, что источник цел: `mv` между
+        // разделами удаляет исходник только после полной копии, а rsync его
+        // не трогает, но журнал не должен это подразумевать молча.
+        assert!(!note.contains("источник на месте"), "{note}");
+
+        // План без шага публикации (mkdir, удаление, хеш) не может быть
+        // «недописан», и объяснять там нечего.
+        let plain = vec![ExternalCommand::new(
+            "Удалить",
+            "rm",
+            &["-rf", "--", "/tmp/src"],
+        )];
+        assert!(state_note(&plain, VisibleChanges::default()).is_none());
+    }
+
+    /// Перенос с несколькими источниками публикует и удаляет по объекту за шаг,
+    /// поэтому числа в фразе должны совпадать с фактическим осадком.
+    #[test]
+    fn state_note_counts_published_objects_and_removed_sources() {
+        let commands = vec![
+            ExternalCommand::new(
+                "Атомарно разместить",
+                "filer",
+                &["--publish", "1", "a", "true"],
+            )
+            .writes_receiver(),
+            ExternalCommand::new(
+                "Атомарно разместить",
+                "filer",
+                &["--publish", "2", "b", "true"],
+            )
+            .writes_receiver(),
+            ExternalCommand::new("Удалить источник после переноса", "rm", &["-rf", "--", "a"])
+                .removes_source(),
+            ExternalCommand::new("Удалить источник после переноса", "rm", &["-rf", "--", "b"])
+                .removes_source(),
+        ];
+        // Первая публикация прошла, вторая оборвалась: объект в приёмнике один,
+        // источник не удалён — данные лежат в двух местах. Атомарный шаг сам по
+        // себе не оставляет половиц, поэтому «неатомарной записи» в фразе нет.
+        let note = state_note(
+            &commands,
+            VisibleChanges {
+                published: 1,
+                partial_breaks: 0,
+                sources_removed: 0,
+            },
+        )
+        .unwrap_or_default();
+        assert!(note.contains("опубликовано 1 из 2 объектов"), "{note}");
+        assert!(
+            !note.contains("неатомарная запись"),
+            "атомарный сбой не выглядит как недописанный файл: {note}"
+        );
+        assert!(note.contains("данные лежат в двух местах"), "{note}");
+
+        // Оба объекта опубликованы, но удаление первого источника упало: повтор
+        // переноса уже не откатит удалённое, и это отдельная фраза.
+        let note = state_note(
+            &commands,
+            VisibleChanges {
+                published: 2,
+                partial_breaks: 0,
+                sources_removed: 1,
+            },
+        )
+        .unwrap_or_default();
+        assert!(note.contains("все объекты уже опубликованы"), "{note}");
+        assert!(
+            note.contains("источник удалён для 1 из 2 объектов"),
+            "{note}"
+        );
+        assert!(
+            !note.contains("данные лежат в двух местах"),
+            "частичное удаление не должно выглядеть полным простоем: {note}"
+        );
+
+        // Тот же счётчик опубликованных, но шаг записал данные неатомарно: к
+        // «опубликовано 1 из 2» добавляется предупреждение о недописанном объекте.
+        let mixed = vec![
+            ExternalCommand::new(
+                "Атомарно разместить",
+                "filer",
+                &["--publish", "1", "a", "true"],
+            )
+            .writes_receiver(),
+            ExternalCommand::new("Синхронизировать (rsync)", "rsync", &["-a", "b/", "dst/"])
+                .partial_write(),
+        ];
+        let note = state_note(
+            &mixed,
+            VisibleChanges {
+                published: 1,
+                partial_breaks: 1,
+                sources_removed: 0,
+            },
+        )
+        .unwrap_or_default();
+        assert!(note.contains("опубликовано 1 из 2 объектов"), "{note}");
+        assert!(
+            note.contains("неатомарная запись оборвалась на середине"),
+            "{note}"
+        );
     }
 
     #[test]

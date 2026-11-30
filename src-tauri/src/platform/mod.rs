@@ -28,6 +28,18 @@ pub struct ExternalCommand {
     /// Удаление временного пути: шаг выполняется и после ошибки предыдущего
     /// шага, и после отмены задачи, иначе в приёмнике остаётся `.filer-stage-*`.
     pub run_on_failure: bool,
+    /// Шаг пишет в путь, который пользователь видит в панели: публикация из
+    /// staging, rsync-синхронизация или распаковка архива. Нужен только чтобы
+    /// после сбоя сказать, изменён ли приёмник, а не оставить «код возврата N».
+    pub writes_receiver: bool,
+    /// Пишет в видимый путь приёмника не атомарно: rsync, Robocopy,
+    /// tar-распаковка и `mv` между разделами. Обрыв такого шага оставляет
+    /// частично перезаписанные данные, в отличие от атомарной публикации, где
+    /// неудачный шаг значит «объект не размещён, приёмник цел».
+    pub partial_write: bool,
+    /// Шаг удаляет исходный объект пользователя. После его успеха откат уже
+    /// невозможен, и часть перенесённого набора лежит в двух местах.
+    pub removes_source: bool,
 }
 
 impl ExternalCommand {
@@ -40,6 +52,9 @@ impl ExternalCommand {
             report_skipped: false,
             requires_success: false,
             run_on_failure: false,
+            writes_receiver: false,
+            partial_write: false,
+            removes_source: false,
         }
     }
 
@@ -64,6 +79,30 @@ impl ExternalCommand {
     #[must_use]
     pub fn always(mut self) -> Self {
         self.run_on_failure = true;
+        self
+    }
+
+    /// Шаг меняет объект по видимому пути приёмника, но атомарно: неудача
+    /// значит «не размещено», а не «размещено наполовину».
+    #[must_use]
+    pub fn writes_receiver(mut self) -> Self {
+        self.writes_receiver = true;
+        self
+    }
+
+    /// Шаг пишет в видимый путь приёмника частями: после обрыва там лежат
+    /// недописанные объекты, и журнал обязан сказать об этом прямо.
+    #[must_use]
+    pub fn partial_write(mut self) -> Self {
+        self.writes_receiver = true;
+        self.partial_write = true;
+        self
+    }
+
+    /// Шаг удаляет исходный объект пользователя.
+    #[must_use]
+    pub fn removes_source(mut self) -> Self {
+        self.removes_source = true;
         self
     }
 
@@ -467,6 +506,7 @@ pub fn internal_publish(from: &str, to: &str, overwrite: bool) -> ExternalComman
             if overwrite { "true" } else { "false" },
         ],
     )
+    .writes_receiver()
 }
 
 pub fn is_directory(path: &str) -> bool {
@@ -520,7 +560,8 @@ pub fn posix_transfer_commands(
                     "rm",
                     &["-rf", "--", source],
                 )
-                .after_success(),
+                .after_success()
+                .removes_source(),
             );
         }
     }
@@ -533,7 +574,10 @@ pub fn posix_transfer_commands(
 /// Без перезаписи публикация выполняет атомарный no-replace через внутренний CLI.
 pub fn posix_rename(from: &str, to: &str, overwrite: bool) -> ExternalCommand {
     if overwrite {
-        return ExternalCommand::new("Переименовать", "mv", &["-f", "--", from, to]);
+        // `mv` между разделами копирует и только потом удаляет, поэтому
+        // оборванная перезапись оставляет приёмник изменённым частично.
+        return ExternalCommand::new("Переименовать", "mv", &["-f", "--", from, to])
+            .partial_write();
     }
     internal_publish(from, to, false)
 }

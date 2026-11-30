@@ -1053,7 +1053,11 @@ fn staged_remote_commands(
     };
     let mut commands = vec![prepare, copy, publish.after_success()];
     if move_files {
-        commands.push(delete_endpoint(from, "Удалить источник после переноса").after_success());
+        commands.push(
+            delete_endpoint(from, "Удалить источник после переноса")
+                .after_success()
+                .removes_source(),
+        );
     }
     commands.push(delete_endpoint(&staged, "Очистить временный путь").always());
     commands
@@ -1133,7 +1137,7 @@ fi"#,
             "false"
         },
     );
-    crate::remote::ssh_command("Атомарно разместить", host, &script)
+    crate::remote::ssh_command("Атомарно разместить", host, &script).writes_receiver()
 }
 
 fn delete_endpoint(endpoint: &Endpoint, label: &str) -> ExternalCommand {
@@ -1275,6 +1279,11 @@ pub fn apply_commands(
                 report_skipped: false,
                 requires_success: false,
                 run_on_failure: false,
+                // rsync пишет прямо в каталог приёмника и по файлам: прерванный
+                // прогон оставляет там уже переданные объекты.
+                writes_receiver: true,
+                partial_write: true,
+                removes_source: false,
             }]
         }
         Engine::Robocopy => {
@@ -1308,6 +1317,12 @@ pub fn apply_commands(
                 report_skipped: false,
                 requires_success: false,
                 run_on_failure: false,
+                // Robocopy пишет в каталог приёмника по файлам: прерванный прогон
+                // оставляет уже скопированные объекты, и журнал должен сказать об
+                // этом вместо «код возврата 23».
+                writes_receiver: true,
+                partial_write: true,
+                removes_source: false,
             }]
         }
         Engine::TarPipe => {
@@ -1335,11 +1350,16 @@ pub fn apply_commands(
             match &to {
                 Endpoint::Local(to) => {
                     let destination = to.to_string_lossy().into_owned();
-                    commands.push(ExternalCommand::new(
-                        "Синхронизировать (tar: распаковка)",
-                        &tar,
-                        &["-xf", &archive, "-C", &destination],
-                    ));
+                    commands.push(
+                        ExternalCommand::new(
+                            "Синхронизировать (tar: распаковка)",
+                            &tar,
+                            &["-xf", &archive, "-C", &destination],
+                        )
+                        // Распаковка идёт по файлам в готовый каталог: обрыв
+                        // означает частично обновлённый приёмник.
+                        .partial_write(),
+                    );
                     commands.push(
                         delete_endpoint(
                             &Endpoint::Local(PathBuf::from(&archive)),
@@ -1363,11 +1383,16 @@ pub fn apply_commands(
                     // списке. Очистка — отдельный шаг, который выполняется и после
                     // ошибки, и после отмены.
                     let script = format!("tar -xf {} -C {}", sh_quote(&staged), sh_quote(path));
-                    commands.push(ExternalCommand::new(
-                        "Синхронизировать (tar: распаковка)",
-                        "ssh",
-                        &[host, &script],
-                    ));
+                    commands.push(
+                        ExternalCommand::new(
+                            "Синхронизировать (tar: распаковка)",
+                            "ssh",
+                            &[host, &script],
+                        )
+                        // TAR распадается в уже существующий каталог по файлам:
+                        // прерванная распаковка оставляет частично обновлённый приёмник.
+                        .partial_write(),
+                    );
                     commands.push(
                         delete_endpoint(
                             &Endpoint::Remote {
@@ -1441,6 +1466,9 @@ pub(crate) fn ssh_wrap(host: &str, command: &ExternalCommand) -> ExternalCommand
         report_skipped: command.report_skipped,
         requires_success: command.requires_success,
         run_on_failure: command.run_on_failure,
+        writes_receiver: command.writes_receiver,
+        partial_write: command.partial_write,
+        removes_source: command.removes_source,
     }
 }
 
