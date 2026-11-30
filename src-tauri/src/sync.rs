@@ -525,14 +525,93 @@ pub(crate) fn sync_paths_overlap(source: &Endpoint, destination: &Endpoint) -> b
             ) else {
                 return true;
             };
-            from == "/"
-                || to == "/"
-                || from == to
-                || from.starts_with(&format!("{to}/"))
-                || to.starts_with(&format!("{from}/"))
+            remote_paths_overlap(&from, &to)
         }
         _ => false,
     }
+}
+
+/// Для плана дополнительно проверяем физические пути на сервере: два разных
+/// lexical-пути могут оказаться одним каталогом через symlink.
+pub(crate) fn sync_paths_overlap_for_plan(source: &Endpoint, destination: &Endpoint) -> bool {
+    if sync_paths_overlap(source, destination) {
+        return true;
+    }
+    let (
+        Endpoint::Remote {
+            host: from_host,
+            path: from,
+        },
+        Endpoint::Remote {
+            host: to_host,
+            path: to,
+        },
+    ) = (source, destination)
+    else {
+        return false;
+    };
+    if from_host != to_host {
+        return false;
+    }
+    let (Some(from), Some(to)) = (
+        normalized_remote_sync_path(from),
+        normalized_remote_sync_path(to),
+    ) else {
+        return true;
+    };
+    let (Some(from), Some(to)) = (
+        remote_real_path(from_host, &from),
+        remote_real_path(to_host, &to),
+    ) else {
+        return true;
+    };
+    let (Some(from), Some(to)) = (
+        normalized_remote_sync_path(&from),
+        normalized_remote_sync_path(&to),
+    ) else {
+        return true;
+    };
+    remote_paths_overlap(&from, &to)
+}
+
+fn remote_paths_overlap(from: &str, to: &str) -> bool {
+    from == "/"
+        || to == "/"
+        || from == to
+        || from.starts_with(&format!("{to}/"))
+        || to.starts_with(&format!("{from}/"))
+}
+
+/// Физический путь каталога на SSH-сервере. Любая ошибка трактуется вызывающим
+/// кодом как повод заблокировать потенциально вложенную синхронизацию.
+fn remote_real_path(host: &str, path: &str) -> Option<String> {
+    if !valid_ssh_host(host) || path.starts_with('-') || path.chars().any(char::is_control) {
+        return None;
+    }
+    let script = format!("CDPATH= cd {} && pwd -P", sh_quote(path));
+    let output = Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=8",
+            host,
+            &script,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let resolved = String::from_utf8(output.stdout).ok()?;
+    let resolved = resolved.trim_end_matches(['\r', '\n']);
+    if resolved.is_empty() || resolved.chars().any(char::is_control) {
+        return None;
+    }
+    Some(resolved.to_string())
 }
 
 fn keys_overlap(from: &[String], to: &[String]) -> bool {
@@ -609,7 +688,7 @@ pub fn build_plan(
 ) -> Result<Plan, String> {
     let from = Endpoint::parse(source);
     let to = Endpoint::parse(destination);
-    if sync_paths_overlap(&from, &to) {
+    if sync_paths_overlap_for_plan(&from, &to) {
         return Err(
             "источник и приёмник не должны совпадать или быть вложенными друг в друга".into(),
         );
@@ -1960,5 +2039,37 @@ mod tests {
 
         apply(&[ssh("Cleanup", format!("rm -rf {}", sh_quote(&remote_dir)))]);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "нужен ssh localhost на тестовой macOS"]
+    fn remote_symlink_alias_blocks_nested_sync() {
+        let root = format!("/tmp/filer-x-check/sync-link-{}", std::process::id());
+        let ssh = |label: &str, script: String| {
+            ExternalCommand::new(label, "ssh", &["localhost", &script])
+        };
+        apply(&[ssh(
+            "Prepare",
+            format!(
+                "rm -rf {root} && mkdir -p {root}/real/sub {root}/other && ln -s real {root}/alias",
+                root = sh_quote(&root)
+            ),
+        )]);
+
+        let endpoint = |path: &str| Endpoint::parse(&format!("localhost:{root}/{path}"));
+        assert!(sync_paths_overlap_for_plan(
+            &endpoint("real"),
+            &endpoint("alias")
+        ));
+        assert!(sync_paths_overlap_for_plan(
+            &endpoint("real"),
+            &endpoint("alias/sub")
+        ));
+        assert!(!sync_paths_overlap_for_plan(
+            &endpoint("real"),
+            &endpoint("other")
+        ));
+
+        apply(&[ssh("Cleanup", format!("rm -rf {}", sh_quote(&root)))]);
     }
 }
