@@ -431,17 +431,14 @@ export default function App() {
     [runTransfer],
   );
 
-  const transferEntries = useCallback(
+  // Пред-проверка передачи асинхронная и идёт до появления диалога: без
+  // флага повтор F5 или перетаскивание во время проверки поднимало бы второй
+  // диалог, и одна операция запускалась дважды.
+  const pendingPreflightRef = useRef(false);
+
+  const runTransferChecks = useCallback(
     async (entries: FileEntry[], destination: string, move: boolean) => {
       const label = move ? 'Переместить' : 'Скопировать';
-      if (entries.length === 0) {
-        addLog(`${label}: сначала выделите объект`, 'warning');
-        return;
-      }
-      if (!destination) {
-        addLog(`${label}: в панели-приёмнике не открыт каталог`, 'warning');
-        return;
-      }
       let preflight: Awaited<ReturnType<typeof prepareTransfer>>;
       try {
         preflight = await prepareTransfer(
@@ -513,6 +510,33 @@ export default function App() {
       });
     },
     [addLog, confirmTransfer],
+  );
+
+  const transferEntries = useCallback(
+    async (entries: FileEntry[], destination: string, move: boolean) => {
+      const label = move ? 'Переместить' : 'Скопировать';
+      if (entries.length === 0) {
+        addLog(`${label}: сначала выделите объект`, 'warning');
+        return;
+      }
+      if (!destination) {
+        addLog(`${label}: в панели-приёмнике не открыт каталог`, 'warning');
+        return;
+      }
+      if (pendingPreflightRef.current) {
+        addLog(`${label}: проверка уже выполняется, дождитесь подтверждения`, 'warning');
+        return;
+      }
+      pendingPreflightRef.current = true;
+      try {
+        // Флаг снят только когда диалог уже открыт: пока асинхронные проверки
+        // идут, повторный запуск операции обязан игнорироваться.
+        await runTransferChecks(entries, destination, move);
+      } finally {
+        pendingPreflightRef.current = false;
+      }
+    },
+    [addLog, runTransferChecks],
   );
 
   const transfer = useCallback(

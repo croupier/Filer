@@ -135,6 +135,31 @@ describe('App selection scope', () => {
     }));
   });
 
+  it('не поднимает второй диалог, пока пред-проверка первой операции не готова', async () => {
+    const deferred: { finish?: (value: unknown) => void } = {};
+    mocks.prepareTransfer.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        deferred.finish = resolve;
+      }),
+    );
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+    fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
+    await waitFor(() => expect(mocks.prepareTransfer).toHaveBeenCalledTimes(1));
+
+    // Диалога ещё нет, поэтому повторный запуск обязан игнорироваться: иначе
+    // две параллельные проверки дали бы два подтверждения одной операции.
+    fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
+    expect(mocks.prepareTransfer).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    deferred.finish?.({ conflicts: [], blocked: [] });
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Скопировать' }));
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledTimes(1));
+  });
+
   it('предлагает объединение каталогов при move и запускает его после подтверждения', async () => {
     mocks.expandSelection.mockResolvedValue([{
       name: 'tree', path: '/tmp/src/tree', isDir: true, size: null, modified: 1,
