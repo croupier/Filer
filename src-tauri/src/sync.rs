@@ -973,7 +973,7 @@ trap cleanup EXIT HUP INT TERM
 if [ "$overwrite" = "false" ]; then
   if [ -d "$from" ] && [ ! -L "$from" ]; then
     mkdir -- "$to"
-    if ! cp -a -- "$from"/. "$to"/; then rm -rf -- "$to"; exit 1; fi
+    if ! cp -a -- "$from"/. "$to"/; then rmdir -- "$to" 2>/dev/null || true; exit 1; fi
     rm -rf -- "$from"
   else
     ln -- "$from" "$to"
@@ -985,8 +985,13 @@ else
     error={to}.filer-merge-error-$$
     mv -- "$to" "$backup"
     if ! mv -- "$from" "$to"; then mv -- "$backup" "$to"; exit 1; fi
-    if ! cp -a -n -- "$backup"/. "$to"/ 2>"$error"; then
-      if [ -s "$error" ]; then rm -f -- "$error"; rm -rf -- "$to"; mv -- "$backup" "$to"; exit 1; fi
+    cp_status=0
+    cp -a -n -- "$backup"/. "$to"/ 2>"$error" || cp_status=$?
+    if [ "$cp_status" -gt 1 ] || [ -s "$error" ]; then
+      rm -f -- "$error"
+      rm -rf -- "$to"
+      mv -- "$backup" "$to"
+      exit 1
     fi
     rm -f -- "$error"
     rm -rf -- "$backup"
@@ -1458,6 +1463,30 @@ mod tests {
         assert_eq!(commands[1].program, "scp");
         assert_eq!(commands[3].label, "Удалить источник после переноса");
         assert!(commands[3].requires_success);
+    }
+
+    #[test]
+    fn remote_publish_treats_only_bsd_no_clobber_success_codes_without_stderr_as_success() {
+        let script = remote_publish("macmini", "/tmp/a b/from", "/tmp/out dir/to", true)
+            .args
+            .last()
+            .unwrap()
+            .clone();
+        assert!(script.contains("cp_status=0"));
+        assert!(script.contains(r#"cp -a -n -- "$backup"/. "$to"/ 2>"$error" || cp_status=$?"#));
+        assert!(script.contains(r#"if [ "$cp_status" -gt 1 ] || [ -s "$error" ]; then"#));
+    }
+
+    #[test]
+    fn remote_no_clobber_directory_does_not_delete_a_partially_filled_target() {
+        let script = remote_publish("macmini", "/tmp/from", "/tmp/to", false)
+            .args
+            .last()
+            .unwrap()
+            .clone();
+        assert!(script.contains(r#"mkdir -- "$to""#));
+        assert!(script.contains(r#"rmdir -- "$to" 2>/dev/null || true"#));
+        assert!(!script.contains(r#"rm -rf -- "$to"; exit 1"#));
     }
 
     #[test]
