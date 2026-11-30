@@ -45,37 +45,89 @@ pub async fn local_transfer_capacity(
 pub fn local_capacity(
     sources: &[String],
     destination: &str,
-    _move_files: bool,
+    move_files: bool,
 ) -> Result<TransferCapacity, String> {
-    let (required_bytes, estimated_entries) = {
-        let mut bytes = Some(0u64);
-        let mut entries = Some(0u64);
-        for source in sources {
-            match estimate_path(Path::new(source)) {
-                Ok(Some(estimate)) => {
-                    if let Some(total) = bytes.as_mut() {
-                        *total = total.saturating_add(estimate.bytes);
-                    }
-                    if let Some(total) = entries.as_mut() {
-                        *total = total.saturating_add(estimate.entries);
-                    }
+    let destination_volume = filesystem_id(Path::new(destination));
+    let mut required_bytes = Some(0u64);
+    let mut estimated_entries = Some(0u64);
+    // Перемещение публикуется через временную копию рядом с приёмником, а
+    // источник освобождает место только после публикации. Если источник лежит
+    // на том же разделе, пик занятости вдвое выше, чем у копирования.
+    let mut staged_bytes = 0u64;
+    let mut staged_entries = 0u64;
+    for source in sources {
+        let path = Path::new(source);
+        match estimate_path(path)? {
+            Some(estimate) => {
+                if let Some(total) = required_bytes.as_mut() {
+                    *total = total.saturating_add(estimate.bytes);
                 }
-                Ok(None) => {
-                    bytes = None;
-                    entries = None;
+                if let Some(total) = estimated_entries.as_mut() {
+                    *total = total.saturating_add(estimate.entries);
                 }
-                Err(error) => return Err(error),
+                if move_files && shares_volume(path, &destination_volume) {
+                    staged_bytes = staged_bytes.saturating_add(estimate.bytes);
+                    staged_entries = staged_entries.saturating_add(estimate.entries);
+                }
+            }
+            None => {
+                required_bytes = None;
+                estimated_entries = None;
             }
         }
-        (bytes, entries)
-    };
+    }
+    let staging_counted = move_files && (staged_bytes > 0 || staged_entries > 0);
+    if staging_counted {
+        if let Some(total) = required_bytes.as_mut() {
+            *total = total.saturating_add(staged_bytes);
+        }
+        if let Some(total) = estimated_entries.as_mut() {
+            *total = total.saturating_add(staged_entries);
+        }
+    }
     let capacity = capacity_for_path(destination);
-    Ok(evaluate_capacity(
-        required_bytes,
-        estimated_entries,
-        capacity,
-        !cfg!(windows),
-    ))
+    let mut result = evaluate_capacity(required_bytes, estimated_entries, capacity, !cfg!(windows));
+    if staging_counted {
+        result.warnings.push(
+            "Учтена временная копия: перемещение внутри одного раздела занимает место до удаления источника."
+                .into(),
+        );
+    }
+    Ok(result)
+}
+
+/// Идентификатор хранилища пути в виде строки: `st_dev` на POSIX, начало
+/// канонического пути на Windows. `None`, когда определить не удалось.
+#[cfg(unix)]
+fn filesystem_id(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.dev().to_string())
+}
+
+#[cfg(windows)]
+fn filesystem_id(path: &Path) -> Option<String> {
+    // Каталог-источник может не существовать на момент проверки места.
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical
+        .components()
+        .next()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn filesystem_id(_path: &Path) -> Option<String> {
+    None
+}
+
+/// Лежит ли источник на разделе приёмника. Неизвестный том считаем общим:
+/// занижать требование к свободному месту опаснее, чем перестраховаться.
+fn shares_volume(path: &Path, destination_volume: &Option<String>) -> bool {
+    match (filesystem_id(path), destination_volume.as_ref()) {
+        (Some(source), Some(destination)) => source == *destination,
+        _ => true,
+    }
 }
 
 pub fn evaluate_capacity(
@@ -357,11 +409,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(copy.required_bytes, Some(100));
+        assert_eq!(copy.estimated_entries, Some(1));
         assert!(copy.available_bytes.is_some());
         assert!(copy.blocked_reason.is_none());
+        assert!(copy
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("временная копия")));
+
+        // Тот же раздел: до удаления источника заняты и оригинал, и staging.
         let staged_move =
             local_capacity(&[source.to_string_lossy().into_owned()], &destination, true).unwrap();
-        assert_eq!(staged_move.required_bytes, Some(100));
+        assert_eq!(staged_move.required_bytes, Some(200));
+        assert_eq!(staged_move.estimated_entries, Some(2));
+        assert!(staged_move
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("временная копия")));
+
+        // Неизвестный том приёмника тоже считается общим: проверка не должна
+        // занижать требование к месту из-за неудачного определения раздела.
+        let unknown_destination = root.join("does-not-exist").to_string_lossy().into_owned();
+        let conservative = local_capacity(
+            &[source.to_string_lossy().into_owned()],
+            &unknown_destination,
+            true,
+        )
+        .unwrap();
+        assert_eq!(conservative.required_bytes, Some(200));
         fs::remove_dir_all(root).unwrap();
     }
 

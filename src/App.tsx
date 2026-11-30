@@ -68,7 +68,10 @@ function capacitySummary(capacity?: TransferCapacity) {
   const inodes = capacity.estimatedEntries !== null && capacity.freeInodes !== null
     ? `; объектов ${formatCount(capacity.estimatedEntries)}, свободных inodes ${formatCount(capacity.freeInodes)}`
     : '';
-  return ` ${required}${available}${inodes}.`;
+  // Бэкенд сам помечает, что в оценку вошла временная копия перемещения:
+  // без этой строки удвоенный объём выглядит ошибкой в диалоге.
+  const staging = capacity.warnings?.find((warning) => warning.includes('временная копия'));
+  return ` ${required}${available}${inodes}.${staging ? ` ${staging}` : ''}`;
 }
 
 const BOOKMARK_KEY = 'filer.bookmarks.v1';
