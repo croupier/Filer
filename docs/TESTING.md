@@ -16,27 +16,49 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 
 На Windows реальные тесты Robocopy/PowerShell используют только `.sandbox/filer-x-check`. На macOS используются `.sandbox/filer-x-check` и `/tmp/filer-x-check`.
 
-Живые SSH-тесты (`sync`, `remote publish`, межсерверное копирование) помечены `#[ignore]` и требуют `FILER_MAC_SSH` и `FILER_SYNC_REMOTE=host:/path`; их запускают по одному потоком (`--test-threads=1`), иначе общий порт и известный хост конфликтуют. На 30.11.2026 — 122 passing-тестов и 13 `#[ignore]`. Второй хост в известном состоянии known_hosts отсутствует, поэтому межсерверный тест использует один сервер под двумя адресами: ретрансляция через локальную машину от этого не меняется.
+Живые SSH-тесты (`sync`, `remote publish`, межсерверное копирование) помечены `#[ignore]` и требуют `FILER_MAC_SSH` и `FILER_SYNC_REMOTE=host:/path`; их запускают по одному потоком (`--test-threads=1`), иначе общий порт и известный хост конфликтуют. На 30.11.2026 — 122 passing-тестов и 13 `#[ignore]`. Из 145 тестов в исходниках под macOS не компилируются десять, и настоящую проверку нативных утилит Windows среди них проходят пять: `copy_move_policies_run_against_real_robocopy`, `batched_copy_runs_against_real_robocopy`, `rename_policy_runs_against_real_powershell`, `create_policies_run_against_real_powershell`, `windows_hidden_attribute_is_reported`. Остальные пять строят аргументы и разбирают текст, поэтому исполняются на любой ОС. Второй хост в известном состоянии known_hosts отсутствует, поэтому межсерверный тест использует один сервер под двумя адресами: ретрансляция через локальную машину от этого не меняется.
 
 Обе переменные нужны именно как переменные окружения: без них живой тест падает на `panic!("не задан …")`, и в логе это выглядит как ошибка теста, а не как отсутствующий запуск. Полный прогон `cargo test --lib -- --ignored --test-threads=1` со всеми тринадцатью тестами задаёт их обе; отдельный живой листинг можно запустить и с одним `FILER_MAC_SSH`.
 
 ### Контур macOS
 
-Рабочая машина под Windows тесты не запускает, поэтому исходники копируют на тестовую машину и собирают там:
+Рабочая машина под Windows тесты не запускает, поэтому на тестовой машине держат актуальное зеркало проекта, а прогон поднимают одной командой с Windows:
 
 ```bash
-rsync -azc -e ssh src-tauri/src macmini-files:.filer-src/src-tauri/
-ssh macmini-files 'cd ~/.filer-src/src-tauri && export CARGO_HOME=$HOME/.filer-cargo RUSTUP_HOME=$HOME/.filer-rustup PATH=$HOME/.filer-cargo/bin:$PATH && cargo test --lib'
+bash scripts/check.sh        # all (по умолчанию) | rust | ts
 ```
 
-`-c` (сверка по контрольной сумме) обязательна: rsync восстанавливает локальные mtime, и без него `cargo` переиспользует старую сборку — тесты дают результат от уже исправленного или уже сломанного кода. Если после отката файла сборка всё равно старая, помогает `touch src/<файл>.rs`. Отформатированный на macOS код возвращают так же осторожно: `rsync -azuc --exclude target -e ssh macmini-files:.filer-src/src-tauri/src/ src-tauri/src/`.
+Скрипт синхронизирует всё дерево, кроме `node_modules`, `target`, `dist`, `.sandbox`, `.git` и `.qoder`, затем на Mac запускает `cargo test --lib`, `npx tsc --noEmit` и `npx vitest run`. Замер на 30.11.2026: 8.4 с от команды до результата — rsync по контрольным суммам 0.5 с, пересборка crate 0.74 с, 122 Rust-теста 0.15 с, 75 фронтенд-тестов 1.8 с. Падающий тест даёт ненулевой код возврата и текст провала в выводе; полные логи остаются на тестовой машине в `/tmp/filer-check-rust.log` и `/tmp/filer-check-ts.log`.
+
+`-c` (сверка по контрольной сумме) и отказ от `-t` нужны вместе. С `-t`, который входит в `-a`, откатанный файл получает своё прежнее время и оказывается старше сборки: cargo считает его свежим, и прогон показывает зелёный результат для старых исходников. Без `-t` каждый перенесённый файл помечается текущим временем, поэтому crate пересобирается всегда, а это доли секунды.
+
+Зеркало на Mac читают, но не правят: код с тестовой машины обратно не переносят. Один `sed -i "" "/probe/d"` на зеркале удалил из `sync.rs` все строки с подстрокой `probe`, включая `probe`, `probe_with` и `probe_capabilities`, — обратная синхронизация затёрла бы ими рабочее дерево. Если macOS-форматирование всё же нужно вернуть, сравнивают diff'ом и переносят выборочно.
+
+Ручной маршрут остаётся запасным, когда скрипт недоступен:
+
+```bash
+rsync -rlpc -e ssh src-tauri/src macmini-files:.filer-src/src-tauri/
+ssh macmini-files 'cd ~/.filer-src/src-tauri && export CARGO_HOME=$HOME/.filer-cargo RUSTUP_HOME=$HOME/.filer-rustup PATH=$HOME/.filer-cargo/bin:$PATH && cargo test --lib'
+```
 
 Frontend-тесты едут тем же маршрутом; `node` на тестовой машине живёт в nvm, а нелогинный ssh-сеанс его в PATH не видит:
 
 ```bash
-rsync -azc --exclude node_modules -e ssh src macmini-files:.filer-src/
+rsync -rlpc --exclude node_modules -e ssh src macmini-files:.filer-src/
 ssh macmini-files 'cd .filer-src && export PATH=$HOME/.nvm/versions/node/v22.20.0/bin:$PATH && npx tsc --noEmit && npx vitest run'
 ```
+
+### Замеры масштабирования удалённого листинга
+
+Регрессия скорости закреплена живым тестом `remote_large_page_is_bounded`: страница и фильтр по 1003 объектам ограничены 1.5 с (замерено 0.22 с), а форма скрипта — юнит-тестом `listing_script_collects_metadata_in_batches`. Потолок проверяют отдельным shell-прогоном на копии скрипта, потому что seed из 20 000 файлов добавляет к живому набору минуту:
+
+```bash
+ssh macmini-files 'ssh localhost "/usr/bin/time -lp sh /tmp/filer-x-check/listing-bench.sh /tmp/filer-x-check/scale" >/dev/null'
+```
+
+На 30.11.2026 для 20 001 объекта: 0.55 с и 8.9 МБ пика памяти на стороне сервера. Прежний пообъектный вариант замерен только на 1000 файлов (2.82 с в shell, 2.93 с через ssh), а на 20 000 это экстраполяция около 56 с.
+
+Тот же прогон на 60 000 и 100 000 объектов вскрыл не скорость, а полноту: `find -exec … {} +` на macOS обрывает пакет и выдаёт 1 113 строк из 60 000 и 41 109 из 100 000, а `2>/dev/null` превращает ошибку «Argument list too long» в обычную незавершённость обхода. Форма `-print0 | xargs -0 …` на тех же наборах даёт полные 60 000 и 100 000 строк, пустой каталог остаётся пустым (нулевых строк не появляется), и весь конвейер на 100 000 объектов стоит 1.17 с.
 
 ### 2. Frontend unit/component/hook
 
