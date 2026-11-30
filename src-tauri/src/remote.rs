@@ -672,6 +672,36 @@ awk -v offset={offset} '{page_filter}' "$grouped"
     )
 }
 
+/// Отметка начала полезного ответа удалённой команды.
+///
+/// Профиль сервера (`.zshenv`, `.bashrc`, MOTD-обёртки у некоторых shell) вправе
+/// напечатать в stdout что угодно до нашей команды: приветствие, предупреждение
+/// о локали, баннер про обновления. Разбор ответов позиционный: первое NUL-поле
+/// листинга, первое число `du`, вся строка `pwd`, — поэтому чужая строка сдвигает
+/// данные: листинг падает как «не вернулся безопасный текущий каталог», а
+/// пред-проверка места отвечает «не удалось разобрать объём». Отметка печатается
+/// первой строкой, и всё, что было до неё, считается шумом профиля.
+const OUTPUT_MARKER: &str = "FILER-OUTPUT-1";
+
+/// Скрипт с явной границей вывода: `printf` встраивается в начало, а не лепится
+/// к первой строке пользовательского скрипта — та может быть комментарием.
+fn marked_script(script: &str) -> String {
+    format!("printf '%s\\n' {OUTPUT_MARKER}\n{script}")
+}
+
+/// Всё, что сервер напечатал до отметки, отбрасывается.
+///
+/// Ищется первое вхождение: данные листинга тоже могут содержать строку отметки
+/// (файл с таким именем), и второе вхождение приняло бы данные за границу.
+fn strip_shell_prelude(host: &str, stdout: &str) -> Result<String, String> {
+    match stdout.split_once(OUTPUT_MARKER) {
+        Some((_, payload)) => Ok(payload.trim_start_matches(['\r', '\n']).to_string()),
+        None => Err(format!(
+            "SSH {host}: ответ пришёл без отметки вывода — команда не выполнилась на сервере"
+        )),
+    }
+}
+
 fn ssh_output(host: &str, script: &str) -> Result<String, String> {
     if !crate::sync::valid_ssh_host(host) {
         return Err(format!("Недопустимый SSH-хост: {host}"));
@@ -687,7 +717,7 @@ fn ssh_output(host: &str, script: &str) -> Result<String, String> {
             "-o",
             "ServerAliveCountMax=3",
             host,
-            script,
+            &marked_script(script),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -700,7 +730,7 @@ fn ssh_output(host: &str, script: &str) -> Result<String, String> {
     }
     let stdout = String::from_utf8(output.stdout)
         .map_err(|_| format!("SSH {host}: вывод содержит не-UTF8 данные; операция остановлена"))?;
-    Ok(stdout)
+    strip_shell_prelude(host, &stdout)
 }
 
 fn parse_listing_page(
@@ -928,6 +958,48 @@ mod tests {
         assert!(script.contains("if [ 0 -eq 0 ]; then"), "{script}");
     }
 
+    /// Граница полезного вывода: профиль сервера печатает в stdout до нашей
+    /// команды, и без отметки этот шум сдвигает позиционный разбор.
+    #[test]
+    fn remote_output_boundary_drops_the_shell_prelude() {
+        let script = marked_script("pwd");
+        assert!(
+            script.starts_with("printf '%s\\n' FILER-OUTPUT-1\n"),
+            "отметка не первой строкой: {script}"
+        );
+        assert!(
+            script.ends_with("\npwd"),
+            "скрипт испорчен обёрткой: {script}"
+        );
+
+        assert_eq!(
+            strip_shell_prelude("macmini", "Welcome to Ubuntu\r\nFILER-OUTPUT-1\n/srv/a\n")
+                .unwrap(),
+            "/srv/a\n"
+        );
+        // Профиль без перевода строки на конце склеился бы с отметкой — граница
+        // ищется по содержимому, а не по началу строки.
+        assert_eq!(
+            strip_shell_prelude("macmini", " MOTD FILER-OUTPUT-1\x00/srv/a\x00").unwrap(),
+            "\x00/srv/a\x00"
+        );
+        // Первая отметка — граница, вторая уже стала данными: файл вправе
+        // называться так же, и принятие её за границу съело бы половину ответа.
+        assert_eq!(
+            strip_shell_prelude("macmini", "FILER-OUTPUT-1\nFILER-OUTPUT-1\n").unwrap(),
+            "FILER-OUTPUT-1\n"
+        );
+        // Пустой полезный вывод остаётся пустым: так отвечает `ls -A` на пустой
+        // папке, и это отсутствие объектов, а не ошибка.
+        assert_eq!(
+            strip_shell_prelude("macmini", "FILER-OUTPUT-1\n").unwrap(),
+            ""
+        );
+        // Отметки нет значит команда не выполнилась: молчаливая пустая строка
+        // здесь означала бы «объектов нет».
+        assert!(strip_shell_prelude("macmini", "Connection closed by remote host").is_err());
+    }
+
     #[test]
     fn parses_remote_rows_and_preserves_spaces() {
         let output = "/home/alex\n\x002\x00\n0\tfolder\t0\t1700000001\td\n1\tread me.txt\t12\t1700000000\tf\n";
@@ -995,16 +1067,19 @@ mod tests {
         let deep = crate::sync::sh_quote(&format!("{path}/sub/deep.txt"));
         let hidden = crate::sync::sh_quote(&format!("{path}/.hidden"));
         let cyrillic = crate::sync::sh_quote(&format!("{path}/Привет.txt"));
+        // Файл с именем равным отметке вывода: граница полезного ответа ищется по
+        // первому вхождению, поэтому данные не должны быть приняты за шум профиля.
+        let marker_file = crate::sync::sh_quote(&format!("{path}/{OUTPUT_MARKER}"));
         shell(&format!(
-            "rm -rf {quoted} && mkdir -p {quoted}/sub && printf x > {file} && printf y > {deep} && i=1; while [ \"$i\" -le 25 ]; do printf x > {quoted}/file-$i.txt; i=$((i+1)); done && printf h > {hidden} && printf x > {cyrillic}"
+            "rm -rf {quoted} && mkdir -p {quoted}/sub && printf x > {file} && printf y > {deep} && i=1; while [ \"$i\" -le 25 ]; do printf x > {quoted}/file-$i.txt; i=$((i+1)); done && printf h > {hidden} && printf x > {cyrillic} && printf m > {marker_file}"
         ));
 
         let first = list(&target, 0, 10, "name", "asc", "", false).unwrap();
-        assert_eq!(first.total, 28);
+        assert_eq!(first.total, 29);
         assert_eq!(first.entries.len(), 10);
         assert_eq!(first.entries[0].name, "sub");
         let second = list(&target, 10, 10, "name", "asc", "", false).unwrap();
-        assert_eq!(second.total, 28);
+        assert_eq!(second.total, 29);
         assert_eq!(second.entries.len(), 10);
         assert!(first
             .entries
@@ -1020,7 +1095,7 @@ mod tests {
         assert_eq!(cyrillic_match.total, 1);
         assert_eq!(cyrillic_match.entries[0].name, "Привет.txt");
         let with_hidden = list(&target, 0, 50, "name", "asc", "", true).unwrap();
-        assert_eq!(with_hidden.total, 29);
+        assert_eq!(with_hidden.total, 30);
         assert!(with_hidden
             .entries
             .iter()
@@ -1029,8 +1104,19 @@ mod tests {
             .entries
             .iter()
             .any(|entry| entry.name == "read me.txt"));
+        // Отметка в теле ответа не съедает данные: файл с таким именем остаётся
+        // видимым ровно один раз, а разбор не обрезает листинг по его строке.
+        assert_eq!(
+            with_hidden
+                .entries
+                .iter()
+                .filter(|entry| entry.name == OUTPUT_MARKER)
+                .count(),
+            1
+        );
         let all = list_all(&target, "", true).unwrap();
-        assert_eq!(all.len(), 29);
+        assert_eq!(all.len(), 30);
+        assert!(all.iter().any(|entry| entry.name == OUTPUT_MARKER));
         let capacity = find_remote_capacity(&[target.clone()], &target, false).unwrap();
         assert!(capacity.required_bytes.unwrap() > 0);
         assert!(capacity.available_bytes.is_some());
