@@ -1,4 +1,4 @@
-import { createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DirectoryPage, FileEntry } from '../types';
 import { FilePanel } from './FilePanel';
@@ -238,5 +238,52 @@ describe('FilePanel', () => {
     fireEvent(panel, dropEvent);
 
     expect(onTransferEntries).toHaveBeenCalledWith([dragged], '/tmp/home', true);
+  });
+
+  it('не применяет ответ загрузки к закрытой вкладке', async () => {
+    const pending: { finish?: (value: DirectoryPage) => void } = {};
+    mocks.listDirectory.mockImplementation(async (path, query) => {
+      if (path === '/tmp/b') {
+        return new Promise((resolve) => {
+          pending.finish = resolve;
+        });
+      }
+      return { ...page(query.offset, 1), entries: [entry(`shown-${path.split('/').at(-1)}`)] };
+    });
+    const onTabsChange = vi.fn();
+    renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 1, onTabsChange });
+
+    // Активная вкладка «b» ещё не получила список: ответ висит. После её
+    // закрытия панель переключается на «a», и поздний ответ не имеет права
+    // перерисовать список закрытой вкладки — пользователь уже видит другой
+    // каталог, а подстановка чужого содержимого выглядит как потеря файлов.
+    await waitFor(() => expect(pending.finish).toBeDefined());
+    fireEvent.click(screen.getByRole('button', { name: 'Закрыть вкладку b' }));
+    await screen.findByText('shown-a');
+
+    act(() => {
+      pending.finish?.({ ...page(0, 1), entries: [entry('ghost-b')] });
+    });
+    expect(screen.queryByText('ghost-b')).toBeNull();
+    expect(screen.getByRole('textbox', { name: 'Путь' })).toHaveValue('/tmp/a');
+    expect(onTabsChange).toHaveBeenLastCalledWith('left', [{ path: '/tmp/a', active: true }]);
+  });
+
+  it('гасит backend-скоуп при изменении строки поиска', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    const lastScope = () => (props.onSelectionChange.mock.calls.at(-1)?.[1] as {
+      scope?: { query: string; showHidden: boolean; total: number };
+    }).scope;
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() => expect(lastScope()).toEqual({ query: '', showHidden: true, total: 401 }));
+
+    // Скоуп описывает конкретный запрос: «весь каталог» считается с учётом
+    // фильтра и скрытых. Как только фильтр меняется, старое число объектов
+    // перестаёт относиться к выделению и обязано уйти, иначе в диалог
+    // подтверждения уедет разорванное «выделено 401» при другом списке.
+    fireEvent.change(screen.getByRole('textbox', { name: 'Поиск в панели' }), { target: { value: 'file-' } });
+    await waitFor(() => expect(lastScope()).toBeUndefined());
   });
 });

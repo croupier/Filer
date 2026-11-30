@@ -6,7 +6,10 @@ const mocks = vi.hoisted(() => ({
   expandSelection: vi.fn(),
   checkTransferCapacity: vi.fn(),
   prepareTransfer: vi.fn(),
+  prepareRename: vi.fn(),
+  prepareCreate: vi.fn(),
   runTask: vi.fn(),
+  syncPlan: vi.fn(),
 }));
 
 vi.mock('./lib/files', async (importOriginal) => {
@@ -17,12 +20,14 @@ vi.mock('./lib/files', async (importOriginal) => {
     expandSelection: mocks.expandSelection,
     checkTransferCapacity: mocks.checkTransferCapacity,
     prepareTransfer: mocks.prepareTransfer,
+    prepareRename: mocks.prepareRename,
+    prepareCreate: mocks.prepareCreate,
   };
 });
 
 vi.mock('./lib/jobs', () => ({
   runTask: mocks.runTask,
-  syncPlan: vi.fn(),
+  syncPlan: mocks.syncPlan,
 }));
 
 vi.mock('./lib/useJobs', () => ({
@@ -71,6 +76,20 @@ vi.mock('./components/FilePanel', () => ({
       >
         {side === 'left' ? 'Выделить каталог слева' : 'Открыть правый приёмник для каталога'}
       </button>
+      <button
+        type="button"
+        onClick={() => onSelectionChange(side, side === 'left'
+          ? {
+              path: '/tmp/src',
+              entries: [{
+                name: 'a.txt', path: '/tmp/src/a.txt', isDir: false, size: 1, modified: 1,
+                readOnly: false, hidden: false, extension: 'txt', unavailable: false,
+              }],
+            }
+          : { path: '/tmp/dst', entries: [] })}
+      >
+        {side === 'left' ? 'Выделить один файл слева' : 'Открыть правый приёмник для файла'}
+      </button>
     </div>
   ),
 }));
@@ -101,7 +120,35 @@ beforeEach(() => {
     blockedReason: null,
   });
   mocks.runTask.mockReset().mockResolvedValue(undefined);
+  mocks.prepareRename.mockReset().mockResolvedValue({ exists: false, same: false, compatible: true });
+  mocks.prepareCreate.mockReset().mockResolvedValue({ exists: false, compatible: true });
+  mocks.syncPlan.mockReset().mockResolvedValue({
+    engine: 'rsync',
+    entries: [],
+    truncated: false,
+    added: 1,
+    updated: 0,
+    deleted: 0,
+    extra: 0,
+    bytes: 3,
+    warnings: [],
+    canApply: true,
+  });
 });
+
+/// Кнопка быстрого действия вне диалога: то же имя есть у действия внутри
+/// подтверждения, и искать его по всему документу нельзя.
+function toolbarAction(name: string) {
+  return screen.getByRole('button', { name: (label, element) =>
+    element?.getAttribute('aria-label') === name && element?.closest('[role="dialog"]') === null });
+}
+
+function submitPrompt(dialogName: string, value?: string) {
+  const dialog = screen.getByRole('dialog', { name: dialogName });
+  const input = within(dialog).getByRole('textbox');
+  if (value !== undefined) fireEvent.change(input, { target: { value } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+}
 
 function quickAction(name: string) {
   return screen.getByRole('button', { name: (title, element) =>
@@ -223,5 +270,249 @@ describe('App selection scope', () => {
     // подтверждение.
     fireEvent.keyDown(window, { key: 'v', ctrlKey: true });
     await waitFor(() => expect(dialogs()).toHaveLength(0));
+  });
+
+  it('не показывает подтверждение, если пред-проверка места заблокирована', async () => {
+    mocks.checkTransferCapacity.mockResolvedValue({
+      requiredBytes: 500_000,
+      availableBytes: 100_000,
+      freeInodes: 100,
+      estimatedEntries: 2,
+      warnings: ['на приёмнике меньше 1 МБ'],
+      blockedReason: 'Передача заблокирована: на приёмнике не хватает места',
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+
+    // Диалог «Скопировать?» — последнее, что видит пользователь перед записью.
+    // Если места заведомо не хватит, подтверждение показывать нельзя: оно
+    // означало бы «можно», а задача упала бы на середине, оставив частичный
+    // результат в приёмнике.
+    fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
+
+    await waitFor(() => expect(mocks.checkTransferCapacity).toHaveBeenCalledOnce());
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(mocks.runTask).not.toHaveBeenCalled();
+  });
+
+  it('пропускает занятые имена и продолжает с остальными объектами', async () => {
+    mocks.prepareTransfer.mockResolvedValue({
+      conflicts: [{
+        name: 'a.txt', source: '/tmp/src/a.txt', target: '/tmp/dst/a.txt',
+        sourceIsDir: false, targetIsDir: false,
+      }],
+      blocked: [],
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+    fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
+
+    const choice = await screen.findByRole('dialog', { name: 'Имена уже заняты' });
+    fireEvent.click(within(choice).getByRole('button', { name: 'Пропустить' }));
+
+    const confirmation = await screen.findByRole('dialog', { name: 'Скопировать?' });
+    expect(confirmation).toHaveTextContent('Существующие объекты не будут перезаписаны');
+    fireEvent.click(within(confirmation).getByRole('button', { name: 'Скопировать' }));
+
+    // «Пропустить» относится только к конфликтам: остальные объекты обязаны
+    // уйти в операцию без перезаписи, иначе половина выделения молча
+    // исчезнет из задачи.
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith({
+      kind: 'copy',
+      sources: ['/tmp/src/b.txt'],
+      destination: '/tmp/dst',
+      overwrite: false,
+    }));
+  });
+
+  it('завершает операцию без подтверждения, если пропущены все объекты', async () => {
+    mocks.prepareTransfer.mockResolvedValue({
+      conflicts: ['a.txt', 'b.txt'].map((name) => ({
+        name, source: `/tmp/src/${name}`, target: `/tmp/dst/${name}`,
+        sourceIsDir: false, targetIsDir: false,
+      })),
+      blocked: [],
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+    fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
+
+    const choice = await screen.findByRole('dialog', { name: 'Имена уже заняты' });
+    fireEvent.click(within(choice).getByRole('button', { name: 'Пропустить' }));
+
+    // Пустая операция не должна превращаться во второе подтверждение с
+    // нулём объектов: пользователю нужен отказ, а не диалог «в никуда».
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(mocks.runTask).not.toHaveBeenCalled();
+  });
+
+  it('проводит переименование через занятое имя и отдельное подтверждение', async () => {
+    mocks.prepareRename.mockResolvedValue({ exists: true, same: false, compatible: true });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+    fireEvent.keyDown(window, { key: 'F2' });
+
+    await screen.findByRole('dialog', { name: 'Переименовать' });
+    submitPrompt('Переименовать', 'renamed.txt');
+
+    await waitFor(() => expect(mocks.prepareRename).toHaveBeenCalledWith('/tmp/src/a.txt', '/tmp/src/renamed.txt'));
+    const choice = await screen.findByRole('dialog', { name: 'Имя уже занято' });
+    fireEvent.click(within(choice).getByRole('button', { name: 'Перезаписать' }));
+
+    const confirmation = await screen.findByRole('dialog', { name: 'Переименовать?' });
+    expect(confirmation).toHaveTextContent('Существующий объект будет заменён');
+    fireEvent.click(within(confirmation).getByRole('button', { name: 'Переименовать' }));
+
+    // Цепочка «имя → проверка → выбор → подтверждение»: задача обязана
+    // дождаться последнего шага, иначе перезапись случилась бы без ведома.
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith({
+      kind: 'rename',
+      from: '/tmp/src/a.txt',
+      to: '/tmp/src/renamed.txt',
+      overwrite: true,
+    }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('не запускает переименование, если имя не изменилось', async () => {
+    mocks.prepareRename.mockResolvedValue({ exists: true, same: true, compatible: true });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+    fireEvent.keyDown(window, { key: 'F2' });
+    await screen.findByRole('dialog', { name: 'Переименовать' });
+
+    submitPrompt('Переименовать');
+    await waitFor(() => expect(mocks.prepareRename).toHaveBeenCalledOnce());
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(mocks.runTask).not.toHaveBeenCalled();
+  });
+
+  it('блокирует создание каталога на занятом пути до подтверждения', async () => {
+    mocks.prepareCreate.mockResolvedValue({ exists: true, compatible: true });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+    fireEvent.keyDown(window, { key: 'F7' });
+    await screen.findByRole('dialog', { name: 'Новый каталог' });
+
+    submitPrompt('Новый каталог', 'a.txt');
+    await waitFor(() => expect(mocks.prepareCreate).toHaveBeenCalledWith('/tmp/src/a.txt', true));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Каталог поверх существующего объекта — отдельный случай: здесь нет
+    // безопасного объединения, поэтому задача не запускается ни в каком
+    // варианте, пока пользователь не освободит имя.
+    expect(mocks.runTask).not.toHaveBeenCalled();
+  });
+
+  it('спрашивает разрешение перед обновлением времени существующего файла', async () => {
+    mocks.prepareCreate.mockResolvedValue({ exists: true, compatible: true });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+    fireEvent.keyDown(window, { key: 'F4' });
+    await screen.findByRole('dialog', { name: 'Новый файл' });
+
+    submitPrompt('Новый файл', 'a.txt');
+    const confirmation = await screen.findByRole('dialog', { name: 'Файл уже существует' });
+    expect(confirmation).toHaveTextContent('Содержимое файла не изменится');
+    expect(mocks.runTask).not.toHaveBeenCalled();
+
+    fireEvent.click(within(confirmation).getByRole('button', { name: 'Обновить время' }));
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith({
+      kind: 'touch',
+      path: '/tmp/src/a.txt',
+      updateExisting: true,
+    }));
+  });
+
+  it('пересчитывает план зеркала и запускает удаление только после подтверждения', async () => {
+    mocks.syncPlan.mockResolvedValue({
+      engine: 'rsync',
+      entries: [{ action: 'delete', path: 'old.txt', isDir: false, size: 4 }],
+      truncated: false,
+      added: 1,
+      updated: 0,
+      deleted: 2,
+      extra: 0,
+      bytes: 7,
+      warnings: [],
+      canApply: true,
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник для файла' }));
+    fireEvent.click(toolbarAction('Синхронизировать'));
+
+    const plan = await screen.findByRole('dialog', { name: 'Синхронизация каталогов' });
+    expect(mocks.syncPlan).toHaveBeenCalledWith('/tmp/src', '/tmp/dst', false, false);
+    expect(plan).toHaveTextContent('удалится: 2');
+    fireEvent.click(within(plan).getByRole('button', { name: 'Зеркалировать с удалением' }));
+
+    const mirror = await screen.findByRole('dialog', { name: 'Зеркальная синхронизация' });
+    await waitFor(() => expect(mocks.syncPlan).toHaveBeenLastCalledWith('/tmp/src', '/tmp/dst', true, false));
+    fireEvent.click(within(mirror).getByRole('button', { name: 'Применить зеркало' }));
+
+    // Разрушающий режим попадает в задачу ровно один раз и только вместе с
+    // явным «Применить зеркало»: dry-run ничего не меняет, а движок и
+    // флаг удаления должны дойти до задачи как есть.
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith({
+      kind: 'sync',
+      source: '/tmp/src',
+      destination: '/tmp/dst',
+      delete: true,
+      engine: 'rsync',
+      checksum: false,
+    }));
+  });
+
+  it('пересчитывает план по содержимому и передаёт checksum в задачу', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник для файла' }));
+    fireEvent.click(toolbarAction('Синхронизировать'));
+
+    const plan = await screen.findByRole('dialog', { name: 'Синхронизация каталогов' });
+    fireEvent.click(within(plan).getByRole('button', { name: 'Сравнить содержимое' }));
+
+    await waitFor(() => expect(mocks.syncPlan).toHaveBeenLastCalledWith('/tmp/src', '/tmp/dst', false, true));
+    const byContent = await screen.findByRole('dialog', { name: 'Синхронизация каталогов' });
+    expect(byContent).toHaveTextContent('по содержимому');
+    fireEvent.click(within(byContent).getByRole('button', { name: 'Синхронизировать' }));
+
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith({
+      kind: 'sync',
+      source: '/tmp/src',
+      destination: '/tmp/dst',
+      delete: false,
+      engine: 'rsync',
+      checksum: true,
+    }));
+  });
+
+  it('снимает кнопки применения с неполного плана синхронизации', async () => {
+    mocks.syncPlan.mockResolvedValue({
+      engine: 'rsync',
+      entries: [],
+      truncated: true,
+      added: 0,
+      updated: 0,
+      deleted: 0,
+      extra: 0,
+      bytes: 0,
+      warnings: ['лимит записей плана'],
+      canApply: false,
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник для файла' }));
+    fireEvent.click(toolbarAction('Синхронизировать'));
+
+    const plan = await screen.findByRole('dialog', { name: 'Синхронизация каталогов' });
+    expect(plan).toHaveTextContent('План неполный: применение заблокировано');
+    expect(within(plan).queryByRole('button', { name: 'Синхронизировать' })).toBeNull();
+    expect(within(plan).queryByRole('button', { name: 'Зеркалировать с удалением' })).toBeNull();
+    expect(mocks.runTask).not.toHaveBeenCalled();
   });
 });
