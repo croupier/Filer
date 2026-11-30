@@ -554,6 +554,24 @@ fn list_impl(
     if query.contains('\0') {
         return Err("Поисковый запрос не должен содержать NUL".into());
     }
+    let script = listing_script(&path, offset, limit, sort, direction, query, show_hidden);
+    let output = ssh_output(&host, &script)?;
+    parse_listing_page(&host, &output, offset, limit.unwrap_or(usize::MAX))
+}
+
+/// Скрипт удалённого листинга собирается отдельно от запуска ssh: порядок
+/// строк, фильтр и лимиты должны проверяться тестом, а не наблюдением за живой
+/// сетью. Отдельная функция держит и нормализацию `sort`/`direction`, которые
+/// попадают в shell как литералы.
+fn listing_script(
+    path: &str,
+    offset: usize,
+    limit: Option<usize>,
+    sort: &str,
+    direction: &str,
+    query: &str,
+    show_hidden: bool,
+) -> String {
     let query = query.trim();
     let sort = match sort {
         "size" => "size",
@@ -580,12 +598,18 @@ fi"#
         || "1".to_string(),
         |limit| format!("NR > {offset} && NR <= {}", offset.saturating_add(limit)),
     );
-    let script = format!(
+    // Порядок строк задаёт shell-`sort`, а он зависит от локали: без явного
+    // выбора одна и та же папка на разных серверах сортируется по-разному, и
+    // страницы листинга расходятся с локальной панелью. Приоритет у читаемой
+    // кириллицы, иначе — жёсткий C, но не произвольный дефолт сервера.
+    format!(
         r#"set -e
 if LC_ALL=ru_RU.UTF-8 locale charmap >/dev/null 2>&1; then
   LC_ALL=ru_RU.UTF-8
-  export LC_ALL
+else
+  LC_ALL=C
 fi
+export LC_ALL
 {cd}
 rows=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
 names=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
@@ -645,9 +669,7 @@ awk -v offset={offset} '{page_filter}' "$grouped"
         offset = offset,
         selection_guard = selection_guard,
         page_filter = page_filter,
-    );
-    let output = ssh_output(&host, &script)?;
-    parse_listing_page(&host, &output, offset, limit.unwrap_or(usize::MAX))
+    )
 }
 
 fn ssh_output(host: &str, script: &str) -> Result<String, String> {
@@ -868,6 +890,42 @@ mod tests {
                 .reason
                 .contains("несколько источников с именем notes.txt")
         }));
+    }
+
+    #[test]
+    fn listing_script_pins_environment_and_page_bounds() {
+        let script = listing_script("/srv/a b", 20, Some(10), "size", "desc", "  Отчёт  ", true);
+        assert!(script.contains("cd '/srv/a b' || exit 1;"), "{script}");
+        assert!(script.contains("NR > 20 && NR <= 30"), "{script}");
+        assert!(script.contains("sort -n -r -t \"$tab\" -k3,3"), "{script}");
+        assert!(script.contains("FILER_QUERY='Отчёт'"), "{script}");
+        // Локаль обязана быть выбранной явно и с обеих веток: дефолт сервера
+        // даёт плавающий порядок, поэтому в скрипте живут и UTF-8 вариант, и
+        // запасной C.
+        assert!(script.contains("LC_ALL=ru_RU.UTF-8"), "{script}");
+        assert!(script.contains("LC_ALL=C"), "{script}");
+        assert!(script.contains("export LC_ALL"), "{script}");
+        // Скрытые файлы показываются условием на числе, а не подстановкой кода.
+        assert!(script.contains("if [ 1 -eq 0 ]; then"), "{script}");
+        assert!(
+            !script.contains("Выделение превышает безопасный лимит"),
+            "страничный режим не обязан лимитировать выделение: {script}"
+        );
+    }
+
+    #[test]
+    fn listing_script_refuses_unnormalised_sort_and_direction() {
+        // sort и direction попадают в shell как литералы, поэтому неизвестное
+        // значение должно превратиться в известный ключ, а не в команду.
+        let script = listing_script("/srv", 0, None, "name; rm -rf /", "desc; reboot", "", false);
+        assert!(!script.contains("rm -rf"), "{script}");
+        assert!(!script.contains("reboot"), "{script}");
+        assert!(script.contains("case \"name:asc\" in"), "{script}");
+        assert!(
+            script.contains("Выделение превышает безопасный лимит"),
+            "{script}"
+        );
+        assert!(script.contains("if [ 0 -eq 0 ]; then"), "{script}");
     }
 
     #[test]
