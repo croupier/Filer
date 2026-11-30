@@ -30,7 +30,7 @@
 | Пользовательские колонки | TC, WS | Нет | Пропустить пока | P2: не раздувать настройки. |
 | Цветовые правила | WS | Нет | Пропустить | Не нужны для минимального стабильного UX. |
 | Explorer interface | WS | Нет | Пропустить | Commander-модель ближе к Total Commander. |
-| Drag & Drop из/в Explorer | TC, WS | Частично | Расширить | Внутренний DnD между панелями работает через confirm; Explorer/Desktop позже. |
+| Drag & Drop из/в Explorer | TC, WS | Частично | Расширить | Из Explorer/Desktop в панель работает через confirm; drag наружу и drop на вкладку позже. |
 | Clipboard copy/paste файлов | WS | Нет | Добавить | P1: системный clipboard, без собственного формата. |
 
 ## 2. Файловые операции и безопасность
@@ -181,7 +181,7 @@
 3. Backend select-all и file masks.
 4. Рекурсивный поиск с выдачей в список.
 5. Resume/reconnect, post-copy integrity, byte progress.
-6. Внутренний Drag & Drop готов; Explorer/Desktop и внешний терминал — следующие шаги.
+6. Внутренний и внешний Drag & Drop готовы; drag наружу и drop на вкладку — следующие шаги.
 7. Workspaces, история навигации и сохранение состояния вкладок.
 
 ### P2 — после стабильности

@@ -11,16 +11,19 @@ import {
   Settings,
   Trash2,
 } from 'lucide-react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { BottomDock } from './components/BottomDock';
 import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { exportBookmarks, importBookmarks, isRemotePath, joinPath, knownDirectory, openTerminal, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
+import { exportBookmarks, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, openTerminal, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
 import { isUnmodifiedFileHotkey } from './lib/hotkeys';
+import { entriesFromDroppedPaths, panelSideAtPoint } from './lib/dragDrop';
 import {
   emptyWorkspace,
   parseWorkspace,
@@ -465,6 +468,47 @@ export default function App() {
     },
     [addLog, selectedEntries, singlePanel, targetPath, transferEntries],
   );
+
+  const selectionsRef = useRef(selections);
+  const transferEntriesRef = useRef(transferEntries);
+  selectionsRef.current = selections;
+  transferEntriesRef.current = transferEntries;
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unsubscribe: (() => void) | null = null;
+    void (async () => {
+      try {
+        const scaleFactor = await getCurrentWindow().scaleFactor();
+        unsubscribe = await getCurrentWebview().onDragDropEvent((event) => {
+          if (disposed) return;
+          const payload = event.payload;
+          if (payload.type !== 'drop') return;
+          const position = payload.position.toLogical(scaleFactor);
+          const side = panelSideAtPoint(position.x, position.y);
+          if (!side) return;
+          const destination = selectionsRef.current[side].path;
+          if (!destination) {
+            addLog('Drag & Drop: в панели-приёмнике не открыт каталог', 'warning');
+            return;
+          }
+          const entries = entriesFromDroppedPaths(payload.paths);
+          if (entries.length > 0) void transferEntriesRef.current(entries, destination, false);
+        });
+        if (disposed) {
+          unsubscribe();
+          unsubscribe = null;
+        }
+      } catch (error) {
+        if (!disposed) addLog(`Drag & Drop: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      }
+    })();
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+    };
+  }, [addLog]);
 
   const askDelete = useCallback(
     (permanent: boolean) => {
