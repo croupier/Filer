@@ -3094,6 +3094,37 @@ mod tests {
         );
     }
 
+    /// Из отброшенного начала возвращается ПЕРВАЯ ошибка: она объясняет, почему
+    /// лог оборвался, а последняя описывает уже следствие. Предыдущий тест подавал
+    /// ровно одну ошибку, поэтому побег «последняя побеждает» в `absorb_line`
+    /// (сброс `first_error` на каждой новой) проходил зелёным.
+    #[test]
+    fn accumulator_returns_the_first_error_of_several_dropped() {
+        let mut accumulator = OutputAccumulator::default();
+        accumulator.absorb_line("ERROR: диск недоступен");
+        accumulator.absorb_line("ERROR: передача прервана позже");
+        for index in 0..(MAX_OUTPUT_LINES + 3) {
+            accumulator.absorb_line(&format!("строка {index}"));
+        }
+        let lines = accumulator.into_lines();
+
+        assert!(lines
+            .iter()
+            .any(|line| line.starts_with("пропущено строк вывода:")));
+        assert!(
+            lines.iter().any(|line| line == "ERROR: диск недоступен"),
+            "из отброшенного начала обязана вернуться первая ошибка: {:?}",
+            &lines[..3]
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line == "ERROR: передача прервана позже"),
+            "вторая ошибка того же начала не имеет права вытеснить первую: {:?}",
+            &lines[..3]
+        );
+    }
+
     #[test]
     fn accumulator_skips_blanks_and_keeps_an_unterminated_tail() {
         let mut accumulator = OutputAccumulator::default();
@@ -3149,5 +3180,50 @@ mod tests {
         assert!(summary.stats.is_none());
         assert!(summary.warnings.is_empty());
         assert_eq!(summary.error.as_deref(), Some("rsync: error: read failure"));
+    }
+
+    /// Два правила `summarize_step`, которые существующие тесты не трогали:
+    /// пропуск считается пропуском только для команд с `report_skipped` (для
+    /// остальных это штатное поведение, и предупреждение было бы шумом) и ошибка
+    /// берётся первая из вывода, а не последняя. Без этого шагов с двумя ошибками
+    /// в коде никто не проверял, и побеги `if report_skipped` -> `if true` и
+    /// `find` -> `rev().find` проходили зелёными.
+    #[test]
+    fn step_summary_honours_the_skip_flag_and_keeps_the_first_error() {
+        let lines = vec![
+            "ERROR: первая ошибка передачи".to_string(),
+            "Каталоги : 1 1 0 0 0 0".to_string(),
+            "Файлы : 1 0 1 0 0 0".to_string(),
+            "Байты : 1536 1024 512 0 0 0".to_string(),
+            "ERROR: вторая ошибка в хвосте".to_string(),
+        ];
+
+        let quiet = summarize_step("Скопировать", false, &lines);
+        assert!(
+            quiet.warnings.is_empty(),
+            "без report_skipped пропуск не превращается в предупреждение: {:?}",
+            quiet.warnings
+        );
+        assert_eq!(
+            quiet.error.as_deref(),
+            Some("ERROR: первая ошибка передачи"),
+            "в сводке остаётся первая ошибка вывода: {:?}",
+            quiet.error
+        );
+
+        let loud = summarize_step("Скопировать", true, &lines);
+        assert!(
+            loud.warnings
+                .iter()
+                .any(|line| line.contains("Robocopy пропустил файлов: 1")),
+            "с report_skipped пропуск обязан появиться: {:?}",
+            loud.warnings
+        );
+        assert_eq!(
+            loud.error.as_deref(),
+            Some("ERROR: первая ошибка передачи"),
+            "флаг пропуска не меняет выбор ошибки: {:?}",
+            loud.error
+        );
     }
 }
