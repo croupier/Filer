@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://croupier.github.io/Filer/sitemap.xml
