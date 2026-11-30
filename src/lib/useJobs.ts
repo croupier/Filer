@@ -11,6 +11,8 @@ import {
 
 const terminalStatuses = new Set(['done', 'failed', 'cancelled']);
 
+// Снимок и live-события могут прийти в разном порядке. Ревизия монотонна на стороне
+// Rust, поэтому старое событие не должно откатить уже показанный статус задачи.
 function mergeJobs(current: JobEvent[], incoming: JobEvent[]): JobEvent[] {
   const byId = new Map(current.map((job) => [job.id, job]));
   for (const job of incoming) {
@@ -38,6 +40,8 @@ export function useJobs(
   useEffect(() => {
     let disposed = false;
     let unsubscribe: (() => void) | null = null;
+    // Сначала подписка, затем снимок: событие, пришедшее между ними, не потеряется,
+    // потому что mergeJobs оставит версию с большей ревизией.
     const merge = (job: JobEvent) => setJobs((current) => mergeJobs(current, [job]));
 
     void (async () => {
@@ -77,6 +81,8 @@ export function useJobs(
   const pause = useCallback((id: string) => control(pauseJob, id), [control]);
   const resume = useCallback((id: string) => control(resumeJob, id), [control]);
   const cancel = useCallback((id: string) => control(cancelJob, id), [control]);
+  // Footer и Esc управляют первой активной задачей, а не последним событием:
+  // история может содержать много завершённых операций после текущей.
   const activeJob = jobs.find((job) => !terminalStatuses.has(job.status)) ?? null;
 
   return { jobs, activeJob, pause, resume, cancel };

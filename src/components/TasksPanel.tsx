@@ -35,6 +35,8 @@ function isActive(status: JobStatus) {
   return status === 'queued' || status === 'started' || status === 'running' || status === 'pausing' || status === 'paused';
 }
 
+// Скорость считаем только по реальным счётчикам нативной утилиты. Для cp/mv/scp/tar
+// backend оставляет bytesDone=null, поэтому UI не показывает выдуманный прогресс.
 function speedFor(job: JobEvent) {
   if (job.bytesDone === null || job.activeMs < 1000) return null;
   return (job.bytesDone * 1000) / job.activeMs;
@@ -67,6 +69,8 @@ export function TasksPanel({ jobs, onPause, onResume, onCancel }: TasksPanelProp
           {jobs.map((job) => {
             const progress = job.total > 0 ? Math.round((job.step / job.total) * 100) : 0;
             const speed = speedFor(job);
+            // ETA — оценка, а не обещание: она появляется только когда известны
+            // и уже переданные байты, и общий объём из сводки rsync/Robocopy.
             const remaining = speed !== null && job.bytesDone !== null && job.bytesTotal !== null && job.bytesTotal > job.bytesDone
               ? (job.bytesTotal - job.bytesDone) / speed
               : null;

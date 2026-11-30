@@ -70,6 +70,8 @@ export async function syncPlan(
 }
 
 /// Подписка готова только после регистрации обоих listener'ов.
+/// Promise нужен для безопасного cleanup в React StrictMode: размонтирование может
+/// произойти раньше, чем Tauri завершит регистрацию listener'а.
 export async function subscribeToJobs(
   handler: (event: JobEvent) => void,
   idleHandler?: (event: JobIdleEvent) => void,
