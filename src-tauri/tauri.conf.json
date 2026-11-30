@@ -33,8 +33,7 @@
     "active": true,
     "targets": "all",
     "macOS": {
-      "signingIdentity": "-",
-      "entitlements": "entitlements.plist"
+      "signingIdentity": "-"
     },
     "icon": [
       "icons/icon.png",
