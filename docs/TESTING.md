@@ -16,7 +16,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 
 На Windows реальные тесты Robocopy/PowerShell используют только `.sandbox/filer-x-check`. На macOS используются `.sandbox/filer-x-check` и `/tmp/filer-x-check`.
 
-Живые SSH-тесты (`sync`, `remote publish`) помечены `#[ignore]` и требуют `FILER_MAC_SSH` и `FILER_SYNC_REMOTE=host:/path`; их запускают по одному потоком (`--test-threads=1`), иначе общий порт и известный хост конфликтуют. На 30.11.2026 — 112 passing-тестов и 11 `#[ignore]`.
+Живые SSH-тесты (`sync`, `remote publish`, межсерверное копирование) помечены `#[ignore]` и требуют `FILER_MAC_SSH` и `FILER_SYNC_REMOTE=host:/path`; их запускают по одному потоком (`--test-threads=1`), иначе общий порт и известный хост конфликтуют. На 30.11.2026 — 112 passing-тестов и 12 `#[ignore]`. Второй хост в известном состоянии known_hosts отсутствует, поэтому межсерверный тест использует один сервер под двумя адресами: ретрансляция через локальную машину от этого не меняется.
 
 ### Контур macOS
 

@@ -1190,6 +1190,76 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Копирование между двумя SSH-панелями: локальный scp пропускает данные
+    /// через себя, и ни один из серверов чужого пути не видит. Оба адреса — один и
+    /// хост: известного ключа второго сервера в тестовом контуре нет, а поведение
+    /// от разных имён машин не зависит.
+    #[test]
+    #[ignore = "нужен ssh-доступ к тестовой машине macOS"]
+    fn remote_to_remote_copy_lands_on_the_second_panel() {
+        use std::process::Command;
+
+        let Some(target) = std::env::var("FILER_MAC_SSH")
+            .ok()
+            .filter(|value| value.contains(':'))
+        else {
+            panic!("не задан FILER_MAC_SSH в виде host:/path");
+        };
+        let Endpoint::Remote { host, path } = Endpoint::parse(&target) else {
+            panic!("FILER_MAC_SSH должен быть host:/path");
+        };
+        let shell = |script: &str| {
+            let output = Command::new("ssh").arg(&host).arg(script).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let quoted = crate::sync::sh_quote(&path);
+        shell(&format!(
+            "rm -rf {quoted} && mkdir -p {quoted}/from {quoted}/to && printf relay > {quoted}/from/a.txt"
+        ));
+
+        let task = crate::platform::Task::Copy {
+            sources: vec![format!("{host}:{path}/from/a.txt")],
+            destination: format!("{host}:{path}/to"),
+            overwrite: false,
+        };
+        let commands = crate::sync::remote_copy_commands_with(&task, false).unwrap();
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.program == "scp" && command.args.len() == 5),
+            "scp должен получать два удалённых адреса: {commands:?}"
+        );
+        assert!(run_commands(commands), "{task:?}");
+        let read = |relative: &str| {
+            ssh_output(
+                &host,
+                &format!(
+                    "cat {}",
+                    crate::sync::sh_quote(&format!("{path}/{relative}"))
+                ),
+            )
+            .unwrap()
+        };
+        assert_eq!(read("to/a.txt").trim(), "relay");
+        assert_eq!(
+            read("from/a.txt").trim(),
+            "relay",
+            "копирование не должно трогать источник"
+        );
+        let leftovers =
+            ssh_output(&host, &format!("find {quoted} -name '.filer-*' -print")).unwrap();
+        assert!(
+            leftovers.trim().is_empty(),
+            "межсерверная передача оставила временные файлы: {leftovers}"
+        );
+
+        shell(&format!("rm -rf {quoted}"));
+    }
+
     #[test]
     #[ignore = "нужен ssh-доступ к тестовой машине macOS"]
     fn remote_move_runs_between_local_sandbox_and_mac() {
