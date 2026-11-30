@@ -1,6 +1,7 @@
 //! Площадка Windows: копирование robocopy, всё остальное — PowerShell и certutil.
 
 use super::{file_name, parent, ps_quote, ExternalCommand, Task};
+use std::path::Path;
 
 const ROBOCOPY_SUCCESS: &[i32] = &[0, 1, 2, 3];
 const EXPLORER_SUCCESS: &[i32] = &[0, 1];
@@ -261,10 +262,42 @@ fn delete_script(path: &str, permanent: bool) -> String {
     )
 }
 
+/// Магазинные алиасы (`%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe`, иногда и
+/// `powershell.exe`) — нулевые заглушки-перенаправления, которые поднимаются не
+/// в каждом контексте запуска: задача в Планировщике с таким алиасом отдала
+/// `LastTaskResult 0`, процесс не создался, и шаг выглядел выполненным, ничего
+/// не сделав. Оболочку берём по абсолютному пути системного PowerShell, имя из
+/// PATH остаётся явным запасным вариантом.
+const SYSTEM_POWERSHELL: &str = r"System32\WindowsPowerShell\v1.0\powershell.exe";
+
+fn powershell_program(system_root: Option<&str>, exists: impl Fn(&Path) -> bool) -> String {
+    let root = system_root.unwrap_or_default().trim();
+    if !root.is_empty() {
+        let absolute = format!(
+            r"{}\{}",
+            root.trim_end_matches(['\\', '/']),
+            SYSTEM_POWERSHELL
+        );
+        if exists(Path::new(&absolute)) {
+            return absolute;
+        }
+    }
+    "powershell.exe".to_string()
+}
+
+/// Программа для шагов-оболочек на Windows: абсолютный путь, если файл есть,
+/// иначе имя из PATH.
+pub fn shell_program() -> String {
+    powershell_program(std::env::var("SystemRoot").ok().as_deref(), |path| {
+        path.is_file()
+    })
+}
+
 pub fn powershell(label: &str, script: &str) -> ExternalCommand {
+    let program = shell_program();
     ExternalCommand::new(
         label,
-        "powershell.exe",
+        &program,
         &[
             "-NoProfile",
             "-NonInteractive",
@@ -631,12 +664,37 @@ mod tests {
         let commands = plan(&Task::Open {
             path: r"C:\a\b.txt".into(),
         });
-        assert_eq!(commands[0].program, "powershell.exe");
+        assert!(
+            commands[0].program.ends_with("powershell.exe"),
+            "{}",
+            commands[0].program
+        );
         assert!(commands[0]
             .args
             .last()
             .unwrap()
             .contains("Start-Process -LiteralPath 'C:\\a\\b.txt'"));
+    }
+
+    /// Алиас из `WindowsApps` не должен попадать в план даже когда `SystemRoot`
+    /// пустой или указывает в несуществующий каталог.
+    #[test]
+    fn shell_program_prefers_the_absolute_powershell() {
+        let hit = |path: &Path| {
+            path.to_string_lossy()
+                .ends_with(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+        };
+        assert_eq!(
+            powershell_program(Some(r"C:\WINDOWS"), hit),
+            r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"
+        );
+        assert_eq!(
+            powershell_program(Some(r"C:\WINDOWS\"), hit),
+            r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"
+        );
+        assert_eq!(powershell_program(Some(r"   "), hit), "powershell.exe");
+        assert_eq!(powershell_program(None, hit), "powershell.exe");
+        assert_eq!(powershell_program(Some(r"C:\WINDOWS"), |_| false), "powershell.exe");
     }
 
     #[cfg(windows)]

@@ -256,8 +256,9 @@ fn windows_capacity(path: &str) -> Result<Capacity, String> {
         "$ErrorActionPreference='Stop'; $item=Get-Item -LiteralPath {}; if (!$item.PSIsContainer) {{ $item=$item.Directory }}; [long]$item.PSDrive.Free",
         crate::platform::ps_quote(path)
     );
+    let program = crate::platform::win::shell_program();
     let output = run_command(
-        "powershell.exe",
+        &program,
         &["-NoProfile", "-NonInteractive", "-Command", &script],
     )?;
     let available_bytes = output
