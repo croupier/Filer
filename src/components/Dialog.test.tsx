@@ -110,4 +110,20 @@ describe('Dialog', () => {
     expect(screen.getByText('План неполный: применение заблокировано.')).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Синхронизировать' })).not.toBeInTheDocument();
   });
+
+  it('явно предупреждает о неполных счётчиках усечённого плана', () => {
+    const request: DialogRequest = {
+      kind: 'plan',
+      title: 'Синхронизация',
+      source: '/tmp/src',
+      destination: '/tmp/dst',
+      engine: 'rsync',
+      plan: { ...plan, truncated: true, canApply: false },
+      checksum: false,
+      actions: [],
+    };
+    render(<Dialog request={request} onClose={vi.fn()} />);
+
+    expect(screen.getByText('План усечён: счётчики неполные, применение заблокировано.')).toBeVisible();
+  });
 });

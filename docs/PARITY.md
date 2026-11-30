@@ -137,7 +137,7 @@
 | Keep remote directory up to date | WS | Нет | Добавить позже | P2: watcher ОС, не polling-фриз. |
 | Синхронизация timestamps | WS | Частично | Добавить | P2. |
 | Selected files only / masks | WS | Нет | Добавить | P1: вместе с file masks. |
-| Блокировка apply при rsync warnings | WS | Нет | Добавить | P0: vanished/partial/failed не должны применяться молча. |
+| Блокировка apply при rsync warnings | WS | Есть | Оставить | P0: любое warning блокирует применение. |
 | Fallback при несовместимом rsync | WS | Нет | Добавить | P1: тот же overwrite policy. |
 | Канонизация symlink перед mirror | TC, WS | Нет | Добавить | P0: иначе возможно удаление через alias. |
 
@@ -171,9 +171,8 @@
 1. Закрыть `remote→local sync` (исправлено).
 2. Убрать перехват системных hotkeys (исправлено).
 3. Подтвердить Windows MSI и GUI copy/cancel/confirm.
-4. Блокировать применение при неполном rsync-плане.
+4. Блокировать неполные планы и warnings rsync (исправлено).
 5. Канонизировать symlink перед зеркальным удалением.
-6. Явно помечать усечённые планы и неполные счётчики.
 
 ### P1 — следующий этап
 

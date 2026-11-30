@@ -488,6 +488,12 @@ fn summarize_with_apply(
     plan
 }
 
+// Применять можно только полный план без warnings: иначе пользователь подтверждает
+// не то, что реально выполнит rsync/Robocopy/tar.
+fn can_apply_complete_plan(truncated: bool, warnings: &[String]) -> bool {
+    !truncated && warnings.is_empty()
+}
+
 /// Зеркало не должно захватывать источник или его родителя: rsync --delete и
 /// Robocopy /MIR тогда могут удалить сам источник.
 pub(crate) fn sync_paths_overlap(source: &Endpoint, destination: &Endpoint) -> bool {
@@ -647,7 +653,14 @@ pub fn build_plan(
             let truncated = entries.len() > MAX_PLAN_ENTRIES;
             entries.truncate(MAX_PLAN_ENTRIES);
             warnings.extend(check_stderr_rsync(&String::from_utf8_lossy(&output.stderr)));
-            Ok(summarize(Engine::Rsync, entries, truncated, warnings))
+            let can_apply = can_apply_complete_plan(truncated, &warnings);
+            Ok(summarize_with_apply(
+                Engine::Rsync,
+                entries,
+                truncated,
+                warnings,
+                can_apply,
+            ))
         }
         Engine::Robocopy | Engine::TarPipe => {
             let (Endpoint::Local(from), Endpoint::Local(to)) = (&from, &to) else {
@@ -675,7 +688,6 @@ pub fn build_plan(
             }
             let mut warnings = Vec::new();
             let (mut entries, walk_warnings) = plan_by_walk(from, to, delete);
-            let can_apply = walk_warnings.is_empty();
             warnings.extend(walk_warnings);
             // Удаления в tar-плане не показываем: применить их этим движком нельзя.
             if engine == Engine::TarPipe {
@@ -683,6 +695,7 @@ pub fn build_plan(
             }
             let truncated = entries.len() > MAX_PLAN_ENTRIES;
             entries.truncate(MAX_PLAN_ENTRIES);
+            let can_apply = can_apply_complete_plan(truncated, &warnings);
             if engine == Engine::TarPipe {
                 warnings.push(
                     "tar: файлы перезаписываются целиком, дельты не будет; рядом с источником \
@@ -1493,6 +1506,13 @@ mod tests {
         assert!(!warnings.is_empty());
         let plan = summarize_with_apply(Engine::Robocopy, Vec::new(), false, warnings, false);
         assert!(!plan.can_apply);
+    }
+
+    #[test]
+    fn complete_plan_policy_blocks_warnings_and_truncation() {
+        assert!(can_apply_complete_plan(false, &[]));
+        assert!(!can_apply_complete_plan(true, &[]));
+        assert!(!can_apply_complete_plan(false, &["vanished".to_string()]));
     }
 
     #[test]

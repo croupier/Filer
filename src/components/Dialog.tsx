@@ -207,6 +207,9 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
               </div>
             )}
 
+            {request.plan.truncated && (
+              <p className="text-amber-300">План усечён: счётчики неполные, применение заблокировано.</p>
+            )}
             {!request.plan.canApply && (
               <p className="text-amber-300">План неполный: применение заблокировано.</p>
             )}
