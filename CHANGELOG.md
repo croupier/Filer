@@ -2561,7 +2561,7 @@
 
 **Новое поведение.** Его нет: изменён только блок `#[cfg(test)]`. Правило маршрутизации (`is_auxiliary` + `previous_failed`) и разбор вывода (`OutputAccumulator`, `summarize_step`, `failure_detail`) остались ровно теми же, что в Этапах 99 и 100, — тесты закрывают не недостающие возможности, а недостающие доказательства.
 
-**Проверки.** Только macOS, мутации снимались на зеркале `~/.filer-src` (файл возвращался к слепку `cp`, `git checkout --` в общем дереве не использовался). База: `cargo test --lib` — 174 passed / 0 failed / 17 ignored за 0.15 с. Скрипты прогонов — `.sandbox/mut-189c.sh` (k1–k6), `.sandbox/mut-189d.sh` (k7–k8), `.sandbox/mut-189e.sh` (e1–e9).
+**Проверки.** Только macOS, мутации снимались на зеркале `~/.filer-src` (файл возвращался к слепку `cp`, `git checkout --` в общем дереве не использовался; побег засчитывался только при изменении md5). База: `cargo test --lib` — 174 passed / 0 failed / 17 ignored за 0.15 с. Скрипты прогонов — `.sandbox/mut-189c.sh` (k1–k6), `.sandbox/mut-189d.sh` (k7–k8), `.sandbox/mut-189e.sh` (e1–e9). Полный контур `bash scripts/check.sh all` на `a6efb6d` — `cargo test --lib` 174 passed / 0 failed / 17 ignored за 0.12 с, `npx tsc --noEmit` без вывода, vitest 14 файлов / 86 тестов (лог `macmini:/tmp/filer-check-rust.log`, `macmini:/tmp/filer-check-ts.log`).
 
 | Побег | Что ломает | Вердикт | Убил тест |
 | --- | --- | --- | --- |
