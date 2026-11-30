@@ -43,7 +43,13 @@ pub fn plan_task(task: &Task) -> Option<Vec<ExternalCommand>> {
             let script = if *overwrite {
                 format!("mv -f -- {source} {target}")
             } else {
-                return Some(vec![crate::sync::remote_publish(&host, &from_path, &to_path, false)]);
+                return Some(vec![crate::sync::remote_publish(
+                    &host,
+                    &from_path,
+                    &to_path,
+                    false,
+                    crate::sync::PublishSource::User,
+                )]);
             };
             Some(vec![ssh_command("Переименовать", &host, &script)])
         }
@@ -1351,6 +1357,18 @@ mod tests {
             to: format!("{host}:{path}/c.txt"),
             overwrite: false,
         }));
+        // Неудачная публикация не имеет права трогать источник: trap в скрипте
+        // удалённой публикации когда-то делал rm -rf "$from" без различения
+        // staging и пользовательского файла.
+        assert_eq!(
+            ssh_output(
+                &host,
+                &format!("cat {}", crate::sync::sh_quote(&format!("{path}/b.txt")))
+            )
+            .unwrap()
+            .trim(),
+            "keep"
+        );
         assert!(run(Task::Rename {
             from: renamed.clone(),
             to: format!("{host}:{path}/c.txt"),

@@ -952,7 +952,9 @@ fn staged_remote_commands(
     };
     let publish = match to {
         Endpoint::Local(_) => crate::platform::internal_publish(&staged_path, &target, overwrite),
-        Endpoint::Remote { host, .. } => remote_publish(host, &staged_path, &target, overwrite),
+        Endpoint::Remote { host, .. } => {
+            remote_publish(host, &staged_path, &target, overwrite, PublishSource::Staging)
+        }
     };
     let mut commands = vec![prepare, copy, publish.after_success()];
     if move_files {
@@ -962,13 +964,34 @@ fn staged_remote_commands(
     commands
 }
 
-pub(crate) fn remote_publish(host: &str, from: &str, to: &str, overwrite: bool) -> ExternalCommand {
+/// Чей объект лежит в `$from` при удалённой публикации.
+///
+/// `trap cleanup EXIT` в скрипте публикации обязан знать, имеет ли он право
+/// удалить источник. Для staging это временный путь той же задачи, а для
+/// удалённого переименования — файл пользователя, который при любой ранней
+/// ошибке (`mkdir`, `ln`, обрыв SSH) должен остаться на месте.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PublishSource {
+    /// Временный объект, созданный этой же задачей: удаление безопасно.
+    Staging,
+    /// Объект пользователя: ни при одном исходе скрипт не имеет права его стирать.
+    User,
+}
+
+pub(crate) fn remote_publish(
+    host: &str,
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    source: PublishSource,
+) -> ExternalCommand {
     let script = format!(
         r#"set -e
 from={from}
 to={to}
 overwrite={overwrite}
-cleanup() {{ rm -rf -- "$from"; if [ -n "${{error:-}}" ]; then rm -f -- "$error"; fi; }}
+keep_source={keep_source}
+cleanup() {{ if [ "$keep_source" != "true" ]; then rm -rf -- "$from"; fi; if [ -n "${{error:-}}" ]; then rm -f -- "$error"; fi; }}
 trap cleanup EXIT HUP INT TERM
 if [ "$overwrite" = "false" ]; then
   if [ -d "$from" ] && [ ! -L "$from" ]; then
@@ -1002,6 +1025,7 @@ fi"#,
         from = sh_quote(from),
         to = sh_quote(to),
         overwrite = if overwrite { "true" } else { "false" },
+        keep_source = if matches!(source, PublishSource::User) { "true" } else { "false" },
     );
     crate::remote::ssh_command("Атомарно разместить", host, &script)
 }
@@ -1467,11 +1491,17 @@ mod tests {
 
     #[test]
     fn remote_publish_treats_only_bsd_no_clobber_success_codes_without_stderr_as_success() {
-        let script = remote_publish("macmini", "/tmp/a b/from", "/tmp/out dir/to", true)
-            .args
-            .last()
-            .unwrap()
-            .clone();
+        let script = remote_publish(
+            "macmini",
+            "/tmp/a b/from",
+            "/tmp/out dir/to",
+            true,
+            PublishSource::Staging,
+        )
+        .args
+        .last()
+        .unwrap()
+        .clone();
         assert!(script.contains("cp_status=0"));
         assert!(script.contains(r#"cp -a -n -- "$backup"/. "$to"/ 2>"$error" || cp_status=$?"#));
         assert!(script.contains(r#"if [ "$cp_status" -gt 1 ] || [ -s "$error" ]; then"#));
@@ -1479,14 +1509,52 @@ mod tests {
 
     #[test]
     fn remote_no_clobber_directory_does_not_delete_a_partially_filled_target() {
-        let script = remote_publish("macmini", "/tmp/from", "/tmp/to", false)
-            .args
-            .last()
-            .unwrap()
-            .clone();
+        let script = remote_publish(
+            "macmini",
+            "/tmp/from",
+            "/tmp/to",
+            false,
+            PublishSource::Staging,
+        )
+        .args
+        .last()
+        .unwrap()
+        .clone();
         assert!(script.contains(r#"mkdir -- "$to""#));
         assert!(script.contains(r#"rmdir -- "$to" 2>/dev/null || true"#));
         assert!(!script.contains(r#"rm -rf -- "$to"; exit 1"#));
+    }
+
+    /// Регрессия на trap: раньше скрипт публикации всегда стирал `$from`, и при
+    /// удалённом переименовании это был файл пользователя — ошибка `mkdir` или
+    /// `ln` из-за занятого имени уничтожала источник.
+    #[test]
+    fn remote_publish_never_deletes_a_user_source_on_failure() {
+        let staging = remote_publish(
+            "macmini",
+            "/tmp/stage/x.txt",
+            "/tmp/to/x.txt",
+            false,
+            PublishSource::Staging,
+        )
+        .args
+        .last()
+        .unwrap()
+        .clone();
+        let user = remote_publish(
+            "macmini",
+            "/tmp/to/x.txt",
+            "/tmp/to/y.txt",
+            false,
+            PublishSource::User,
+        )
+        .args
+        .last()
+        .unwrap()
+        .clone();
+        assert!(staging.contains(r#"keep_source=false"#));
+        assert!(user.contains(r#"keep_source=true"#));
+        assert!(user.contains(r#"if [ "$keep_source" != "true" ]; then rm -rf -- "$from"; fi"#));
     }
 
     #[test]
