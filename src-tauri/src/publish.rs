@@ -40,7 +40,10 @@ pub fn parse_args() -> Option<Result<PublishRequest, String>> {
     }))
 }
 
-pub fn run(request: &PublishRequest) -> Result<(), String> {
+/// Публикует временный объект. `Ok` означает, что цель заняла нужное состояние;
+/// список в `Ok` — предупреждения об оставшихся временных объектах. Их видно в
+/// журнале задачи, но операцию они не переводят в ошибку.
+pub fn run(request: &PublishRequest) -> Result<Vec<String>, String> {
     let metadata = fs::symlink_metadata(&request.from)
         .map_err(|error| format!("{}: {error}", request.from.display()))?;
     if metadata.is_dir() {
@@ -50,7 +53,7 @@ pub fn run(request: &PublishRequest) -> Result<(), String> {
     }
 }
 
-fn publish_file(request: &PublishRequest) -> Result<(), String> {
+fn publish_file(request: &PublishRequest) -> Result<Vec<String>, String> {
     if !request.overwrite {
         #[cfg(unix)]
         {
@@ -66,12 +69,12 @@ fn publish_file(request: &PublishRequest) -> Result<(), String> {
                     request.from.display()
                 )
             })?;
-            return Ok(());
+            return Ok(Vec::new());
         }
         #[cfg(windows)]
         {
             move_file_ex(&request.from, &request.to, false)?;
-            return Ok(());
+            return Ok(Vec::new());
         }
     }
     #[cfg(windows)]
@@ -87,10 +90,10 @@ fn publish_file(request: &PublishRequest) -> Result<(), String> {
             )
         })?;
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
-fn publish_directory(request: &PublishRequest) -> Result<(), String> {
+fn publish_directory(request: &PublishRequest) -> Result<Vec<String>, String> {
     if request.overwrite {
         match fs::symlink_metadata(&request.to) {
             Ok(metadata) if metadata.is_dir() => return merge_directory(request),
@@ -104,7 +107,7 @@ fn publish_directory(request: &PublishRequest) -> Result<(), String> {
         #[cfg(windows)]
         {
             move_file_ex(&request.from, &request.to, false)?;
-            return Ok(());
+            return Ok(Vec::new());
         }
         #[cfg(unix)]
         {
@@ -121,7 +124,7 @@ fn publish_directory(request: &PublishRequest) -> Result<(), String> {
                     request.to.display()
                 ));
             }
-            return Ok(());
+            return Ok(Vec::new());
         }
     }
     fs::rename(&request.from, &request.to).map_err(|error| {
@@ -130,10 +133,10 @@ fn publish_directory(request: &PublishRequest) -> Result<(), String> {
             request.to.display()
         )
     })?;
-    Ok(())
+    Ok(Vec::new())
 }
 
-fn merge_directory(request: &PublishRequest) -> Result<(), String> {
+fn merge_directory(request: &PublishRequest) -> Result<Vec<String>, String> {
     let parent = request
         .to
         .parent()
@@ -153,26 +156,52 @@ fn merge_directory(request: &PublishRequest) -> Result<(), String> {
         )
     })?;
     if let Err(error) = fs::rename(&request.from, &request.to) {
-        let _ = fs::rename(&backup, &request.to);
-        return Err(format!(
-            "{}: не удалось разместить новый каталог: {error}",
-            request.to.display()
-        ));
+        // Откат обязан сообщить, где осталась исходная цель: без этого
+        // пользователь видит пустой путь и теряет данные молча.
+        return Err(match fs::rename(&backup, &request.to) {
+            Ok(()) => format!(
+                "{}: не удалось разместить новый каталог: {error}",
+                request.to.display()
+            ),
+            Err(restore) => format!(
+                "{}: не удалось разместить новый каталог: {error}; откат тоже неудачен ({restore}), исходная цель сохранена в {}",
+                request.to.display(),
+                backup.display()
+            ),
+        });
     }
     if let Err(error) = merge_without_overwrite(&backup, &request.to) {
-        let _ = fs::rename(&request.to, &request.from);
-        let _ = fs::rename(&backup, &request.to);
-        return Err(format!(
-            "{}: объединение отменено: {error}",
-            request.to.display()
-        ));
+        // Новый каталог уже на месте, поэтому откат двухстадийный: сначала
+        // увести публикацию, затем вернуть цель из резервной копии.
+        let moved_back = fs::rename(&request.to, &request.from);
+        return Err(match fs::rename(&backup, &request.to) {
+            Ok(()) => format!(
+                "{}: объединение отменено: {error}",
+                request.to.display()
+            ),
+            Err(restore) => format!(
+                "{}: объединение отменено: {error}; возврат цели неудачен ({restore}), исходное содержимое лежит в {}",
+                request.to.display(),
+                backup.display()
+            ),
+        })
+        .or_else(|message| match moved_back {
+            Ok(()) => Err(message),
+            Err(rollback) => Err(format!(
+                "{message}; новый каталог не возвращён во временный путь ({rollback}) и остался в {}",
+                request.to.display()
+            )),
+        });
     }
-    fs::remove_dir_all(&backup).map_err(|error| {
-        format!(
-            "{}: не удалось убрать резервную копию: {error}",
+    // Публикация уже успешна: неубранная резервная копия — мусор, а не потеря
+    // данных, поэтому возвращаем предупреждение вместо ошибки.
+    match fs::remove_dir_all(&backup) {
+        Ok(()) => Ok(Vec::new()),
+        Err(error) => Ok(vec![format!(
+            "Публикация выполнена, но резервная копия осталась: {} ({error}) — удалите её вручную",
             backup.display()
-        )
-    })
+        )]),
+    }
 }
 
 fn merge_without_overwrite(
@@ -383,6 +412,70 @@ mod tests {
             fs::read(root.join("target/shared.txt")).unwrap(),
             b"new-content"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Пути всех резервных копий, оставшихся рядом с целью объединения.
+    #[cfg(unix)]
+    fn merge_backups(root: &std::path::Path) -> Vec<PathBuf> {
+        let mut leftovers = Vec::new();
+        for entry in fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with(".filer-merge-backup-") {
+                leftovers.push(path);
+            }
+        }
+        leftovers
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_reports_leftover_backup_instead_of_cancelling_publication() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = root("publish-merge-backup");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("stage")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("stage/shared.txt"), b"new").unwrap();
+        fs::write(root.join("target/extra.txt"), b"extra").unwrap();
+        let published = run(&PublishRequest {
+            from: root.join("stage"),
+            to: root.join("target"),
+            overwrite: true,
+        })
+        .unwrap();
+        // В нормальном режиме резервная копия не должна оставаться вообще.
+        assert!(published.is_empty());
+        assert!(merge_backups(&root).is_empty());
+
+        // Второй прогон: целевой каталог сделаем недоступным для удаления после
+        // того как публикация уже состоялась. Раньше это выглядело как отмена
+        // операции, хотя данные были на месте.
+        let backup_holder = root.join("target");
+        fs::set_permissions(&backup_holder, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::create_dir_all(root.join("stage")).unwrap();
+        fs::write(root.join("stage/next.txt"), b"next").unwrap();
+        let result = run(&PublishRequest {
+            from: root.join("stage"),
+            to: backup_holder.clone(),
+            overwrite: true,
+        });
+        // Снимаем ограничение до проверок: иначе снятие песочницы упало бы на
+        // самой очистке, а не на проверяемом поведении.
+        fs::set_permissions(&backup_holder, fs::Permissions::from_mode(0o700)).unwrap();
+        let warnings = result.unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Публикация выполнена"));
+        assert_eq!(fs::read(backup_holder.join("shared.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(backup_holder.join("next.txt")).unwrap(), b"next");
+        assert_eq!(merge_backups(&root).len(), 1);
+        // Снятая песочница не должна падать на оставленной копии: возвращаем
+        // ей права и только потом удаляем.
+        for leftover in merge_backups(&root) {
+            fs::set_permissions(&leftover, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

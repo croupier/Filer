@@ -20,8 +20,22 @@ pub(crate) fn test_sandbox(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// Точка входа внутреннего шага публикации: код задачи и текст предупреждений
+/// уходят в stderr дочернего процесса, а код возврата остаётся нулевым, пока
+/// цель заняла нужное состояние. Слово «ошибка» в таких строках не пишем:
+/// разбор вывода задач считает его провалом, и успешная операция выглядела бы
+/// незавершённой.
 pub fn run_internal_publish() -> Option<Result<(), String>> {
-    publish::parse_args().map(|request| request.and_then(|request| publish::run(&request)))
+    publish::parse_args().map(|request| {
+        let request = request?;
+        // Предупреждения идут в тот же поток, что и ошибки утилит ОС: их видно
+        // в журнале задачи, но они не переводят успех в отказ.
+        publish::run(&request).map(|warnings| {
+            for warning in warnings {
+                eprintln!("ПРЕДУПРЕЖДЕНИЕ: {warning}");
+            }
+        })
+    })
 }
 
 pub fn run() {
