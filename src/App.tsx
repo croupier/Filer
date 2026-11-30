@@ -606,7 +606,15 @@ export default function App() {
       addLog('Буфер обмена: в выборе нет объектов', 'warning');
       return;
     }
-    await transferEntries(entries, targetPath, fileClipboard.move);
+    const move = fileClipboard.move;
+    await transferEntries(entries, targetPath, move);
+    if (move) {
+      // Перемещение забирает объекты из источника, поэтому буфер гаснет сразу
+      // после запуска: повторная вставка дала бы вторую операцию над уже
+      // отсутствующими путями.
+      setFileClipboard(null);
+      addLog('Буфер: перемещение запущено, буфер очищен', 'info');
+    }
   }, [addLog, fileClipboard, resolveSelection, singlePanel, targetPath, transferEntries]);
 
   useEffect(() => {

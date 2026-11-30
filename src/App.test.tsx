@@ -103,6 +103,11 @@ beforeEach(() => {
   mocks.runTask.mockReset().mockResolvedValue(undefined);
 });
 
+function quickAction(name: string) {
+  return screen.getByRole('button', { name: (title, element) =>
+    element?.getAttribute('aria-label') === name && element?.closest('[role="dialog"]') === null });
+}
+
 describe('App selection scope', () => {
   it('разворачивает «Выделить всё» только при копировании и ждёт подтверждения', async () => {
     render(<App />);
@@ -189,5 +194,34 @@ describe('App selection scope', () => {
       destination: '/tmp/dst',
       overwrite: true,
     }));
+  });
+
+  it('гасит буфер только после запуска перемещения', async () => {
+    const dialogs = () => screen.queryAllByRole('dialog');
+    const cancel = async () => {
+      await waitFor(() => expect(dialogs()).toHaveLength(1));
+      fireEvent.click(within(dialogs()[0]).getByRole('button', { name: 'Отмена' }));
+      await waitFor(() => expect(dialogs()).toHaveLength(0));
+    };
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+
+    fireEvent.keyDown(window, { key: 'c', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'v', ctrlKey: true });
+    // Копирование из буфера оставляет его живым: исходные объекты на месте, и
+    // повторную операцию пользователь запускает осознанно.
+    await cancel();
+    fireEvent.keyDown(window, { key: 'v', ctrlKey: true });
+    await cancel();
+
+    fireEvent.keyDown(window, { key: 'x', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'v', ctrlKey: true });
+    await cancel();
+    // Перемещение забирает объекты источника, поэтому буфер гаснет вместе с
+    // запуском операции и повторная вставка даёт предупреждение, а не второе
+    // подтверждение.
+    fireEvent.keyDown(window, { key: 'v', ctrlKey: true });
+    await waitFor(() => expect(dialogs()).toHaveLength(0));
   });
 });
