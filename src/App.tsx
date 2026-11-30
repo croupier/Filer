@@ -20,6 +20,7 @@ import { exportBookmarks, importBookmarks, isRemotePath, joinPath, knownDirector
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
+import { isUnmodifiedFileHotkey } from './lib/hotkeys';
 import type { Bookmark, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task } from './types';
 
 const emptySelection: PanelSelection = { path: '', entries: [] };
@@ -667,6 +668,7 @@ export default function App() {
         void syncFlowRef.current(false);
         return;
       }
+      if (!isUnmodifiedFileHotkey(event)) return;
       switch (event.key) {
         case 'Enter':
           if (!event.altKey) return;
