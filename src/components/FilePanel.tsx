@@ -9,6 +9,8 @@ import {
 } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
+  ArrowRight,
   ArrowUp,
   Check,
   ChevronDown,
@@ -44,6 +46,14 @@ import {
   type DirectorySessionCache,
 } from '../lib/directoryCache';
 import { baseName, formatBytes, formatCount, formatDateTime } from '../lib/format';
+import {
+  canGoBack,
+  canGoForward,
+  createNavigationHistory,
+  navigationTarget,
+  pushNavigation,
+  type NavigationHistory,
+} from '../lib/navigationHistory';
 import type {
   DirectoryPage,
   DirectorySortDirection,
@@ -115,6 +125,7 @@ interface LoadOptions {
   keepSelection?: boolean;
   offset?: number;
   force?: boolean;
+  navigation?: 'push' | 'back' | 'forward' | 'none';
 }
 
 export function FilePanel({
@@ -147,6 +158,7 @@ export function FilePanel({
   const [cursor, setCursor] = useState(0);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(300);
+  const [navigationAvailability, setNavigationAvailability] = useState({ back: false, forward: false });
   const anchorRef = useRef(0);
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
   const activeTabIdRef = useRef('');
@@ -166,6 +178,7 @@ export function FilePanel({
   const pendingCursorRef = useRef<number | null>(null);
   const tabCachesRef = useRef(new Map<string, DirectorySessionCache>());
   const tabSessionsRef = useRef(new Map<string, string>());
+  const navigationHistoryRef = useRef(new Map<string, NavigationHistory>());
   const revalidateTimerRef = useRef<number | null>(null);
   const revalidateTabIdRef = useRef<string | null>(null);
   const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
@@ -174,6 +187,25 @@ export function FilePanel({
   sortRef.current = sort;
   showHiddenRef.current = showHidden;
   selectedPathsRef.current = selectedPaths;
+
+  const refreshNavigationAvailability = useCallback((tabId: string) => {
+    const history = navigationHistoryRef.current.get(tabId);
+    setNavigationAvailability({ back: canGoBack(history), forward: canGoForward(history) });
+  }, []);
+
+  const commitNavigation = useCallback((
+    path: string,
+    tabId: string,
+    mode: LoadOptions['navigation'] = 'push',
+  ) => {
+    const current = navigationHistoryRef.current.get(tabId);
+    let next = current ?? createNavigationHistory(path);
+    if (mode === 'push') next = pushNavigation(next, path);
+    else if (mode === 'back') next = { ...next, index: Math.max(0, next.index - 1) };
+    else if (mode === 'forward') next = { ...next, index: Math.min(next.paths.length - 1, next.index + 1) };
+    navigationHistoryRef.current.set(tabId, next);
+    refreshNavigationAvailability(tabId);
+  }, [refreshNavigationAvailability]);
 
   const applyDirectoryPage = useCallback((
     path: string,
@@ -259,6 +291,7 @@ export function FilePanel({
       const cached = options.force ? null : readCachedDirectoryPage(cache, cacheKey, nextOffset);
       if (cached) {
         applyDirectoryPage(path, targetTabId, cached.page, cached.parent, keepSelection, requestedCursor);
+        commitNavigation(path, targetTabId, options.navigation);
         setLoading(false);
         revalidateTabIdRef.current = targetTabId;
         revalidateTimerRef.current = window.setTimeout(() => {
@@ -299,6 +332,7 @@ export function FilePanel({
         if (seq !== requestSeqRef.current || targetTabId !== activeTabIdRef.current) return;
         writeCachedDirectoryPage(cache, cacheKey, page, parent);
         applyDirectoryPage(path, targetTabId, page, parent, keepSelection, requestedCursor);
+        commitNavigation(path, targetTabId, options.navigation);
       } catch (reason) {
         if (seq !== requestSeqRef.current) return;
         const message = reason instanceof Error ? reason.message : String(reason);
@@ -308,8 +342,14 @@ export function FilePanel({
         if (seq === requestSeqRef.current) setLoading(false);
       }
     },
-    [applyDirectoryPage, onLog, panelName],
+    [applyDirectoryPage, commitNavigation, onLog, panelName],
   );
+
+  const moveInHistory = useCallback((direction: 'back' | 'forward') => {
+    const tabId = activeTabIdRef.current;
+    const target = navigationTarget(navigationHistoryRef.current.get(tabId), direction);
+    if (target) void loadDirectory(target, undefined, { navigation: direction });
+  }, [loadDirectory]);
 
   useEffect(() => {
     let cancelled = false;
@@ -345,6 +385,7 @@ export function FilePanel({
     if (revalidateTimerRef.current !== null) window.clearTimeout(revalidateTimerRef.current);
     tabCachesRef.current.clear();
     tabSessionsRef.current.clear();
+    navigationHistoryRef.current.clear();
   }, []);
 
   useEffect(() => {
@@ -496,7 +537,8 @@ export function FilePanel({
   const activateTab = (tab: PanelTab) => {
     activeTabIdRef.current = tab.id;
     setActiveTabId(tab.id);
-    void loadDirectory(tab.path, tab.id);
+    refreshNavigationAvailability(tab.id);
+    void loadDirectory(tab.path, tab.id, { navigation: 'none' });
   };
 
   const addTab = () => {
@@ -510,7 +552,8 @@ export function FilePanel({
     setTabs((current) => [...current, tab]);
     activeTabIdRef.current = tab.id;
     setActiveTabId(tab.id);
-    void loadDirectory(tab.path, tab.id);
+    setNavigationAvailability({ back: false, forward: false });
+    void loadDirectory(tab.path, tab.id, { navigation: 'none' });
     onLog(`${panelName}: открыта новая вкладка`);
   };
 
@@ -523,6 +566,7 @@ export function FilePanel({
     }
     tabCachesRef.current.delete(tabId);
     tabSessionsRef.current.delete(tabId);
+    navigationHistoryRef.current.delete(tabId);
     const index = tabs.findIndex((tab) => tab.id === tabId);
     const nextTabs = tabs.filter((tab) => tab.id !== tabId);
     setTabs(nextTabs);
@@ -530,7 +574,8 @@ export function FilePanel({
       const nextTab = nextTabs[Math.min(index, nextTabs.length - 1)];
       activeTabIdRef.current = nextTab.id;
       setActiveTabId(nextTab.id);
-      void loadDirectory(nextTab.path, nextTab.id);
+      refreshNavigationAvailability(nextTab.id);
+      void loadDirectory(nextTab.path, nextTab.id, { navigation: 'none' });
     }
   };
 
@@ -550,6 +595,8 @@ export function FilePanel({
     appliedPanelCommandRef.current = command.token;
     if (command.kind === 'up') {
       void goUp();
+    } else if (command.kind === 'back' || command.kind === 'forward') {
+      moveInHistory(command.kind);
     } else if (command.kind === 'refresh') {
       void loadDirectory(currentPathRef.current, undefined, { keepSelection: true, force: true });
     } else if (command.kind === 'search' || command.kind === 'filter') {
@@ -565,7 +612,7 @@ export function FilePanel({
     } else if (command.kind === 'open' && command.path) {
       void loadDirectory(command.path);
     }
-  }, [goUp, loadDirectory, panelCommand, side]);
+  }, [goUp, loadDirectory, moveInHistory, panelCommand, side]);
 
   const selectEntry = (event: MouseEvent, entry: FileEntry) => {
     listRef.current?.focus();
@@ -748,6 +795,12 @@ export function FilePanel({
       </div>
 
       <div className="flex h-10 shrink-0 items-center gap-1.5 border-b border-white/7 px-2">
+        <button type="button" title="Назад (Alt+Left)" aria-label="Назад" disabled={!navigationAvailability.back || loading} onClick={() => moveInHistory('back')} className="panel-icon-button">
+          <ArrowLeft size={15} />
+        </button>
+        <button type="button" title="Вперёд (Alt+Right)" aria-label="Вперёд" disabled={!navigationAvailability.forward || loading} onClick={() => moveInHistory('forward')} className="panel-icon-button">
+          <ArrowRight size={15} />
+        </button>
         <button type="button" title="Наверх" aria-label="Наверх" onClick={() => void goUp()} className="panel-icon-button">
           <ArrowUp size={15} />
         </button>

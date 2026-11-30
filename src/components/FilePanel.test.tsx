@@ -105,4 +105,31 @@ describe('FilePanel', () => {
     expect(screen.getByRole('option')).toHaveAttribute('aria-selected', 'true');
     expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('текущая страница'), 'warning');
   });
+
+  it('переходит назад и вперёд по истории активной вкладки', async () => {
+    mocks.listDirectory.mockImplementation(async (path) => ({ ...page(0, 1), entries: [entry(path.split('/').at(-1) || 'home')] }));
+    renderPanel();
+    const pathInput = screen.getByRole('textbox', { name: 'Путь' });
+    await screen.findByText('home');
+    expect(screen.getByRole('button', { name: 'Назад' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Вперёд' })).toBeDisabled();
+
+    fireEvent.change(pathInput, { target: { value: '/tmp/a' } });
+    await waitFor(() => expect(pathInput).toHaveValue('/tmp/a'));
+    fireEvent.keyDown(pathInput, { key: 'Enter' });
+    await waitFor(() => expect(screen.getByRole('option')).toHaveTextContent('a'));
+    const nextInput = screen.getByRole('textbox', { name: 'Путь' });
+    fireEvent.change(nextInput, { target: { value: '/tmp/b' } });
+    await waitFor(() => expect(nextInput).toHaveValue('/tmp/b'));
+    fireEvent.keyDown(nextInput, { key: 'Enter' });
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenLastCalledWith('/tmp/b', expect.objectContaining({ offset: 0 })));
+    await waitFor(() => expect(screen.getByRole('option')).toHaveTextContent('b'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Назад' }));
+    await waitFor(() => expect(screen.getByRole('option')).toHaveTextContent('a'));
+    expect(nextInput).toHaveValue('/tmp/a');
+    fireEvent.click(screen.getByRole('button', { name: 'Вперёд' }));
+    await waitFor(() => expect(screen.getByRole('option')).toHaveTextContent('b'));
+    expect(nextInput).toHaveValue('/tmp/b');
+  });
 });

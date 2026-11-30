@@ -658,6 +658,8 @@ export default function App() {
         ? [
             { label: 'Enter', value: 'Открыть' },
             { label: 'Backspace', value: 'На уровень вверх' },
+            { label: 'Alt+Left', value: 'Назад по истории' },
+            { label: 'Alt+Right', value: 'Вперёд по истории' },
             { label: 'Tab', value: 'Сменить активную панель' },
             { label: 'Ctrl+A', value: 'Выделить текущую страницу' },
             { label: 'Ctrl+F', value: 'Поиск в панели' },
@@ -706,6 +708,16 @@ export default function App() {
           event.preventDefault();
           askAddBookmark();
         }
+        return;
+      }
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowLeft') {
+        event.preventDefault();
+        runPanelCommand('back');
+        return;
+      }
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowRight') {
+        event.preventDefault();
+        runPanelCommand('forward');
         return;
       }
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyS') {

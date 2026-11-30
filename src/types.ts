@@ -41,7 +41,7 @@ export interface PanelSelection {
   entries: FileEntry[];
 }
 
-export type PanelCommandKind = 'up' | 'refresh' | 'search' | 'filter' | 'sort' | 'open';
+export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open';
 
 export interface PanelCommand {
   side: PanelSide;
