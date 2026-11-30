@@ -289,9 +289,28 @@ pub fn join_path(base: &str, name: &str) -> String {
     Path::new(base).join(name).to_string_lossy().into_owned()
 }
 
+/// Каталог, в котором безопасно создать staging для объектов приёмника.
+///
+/// Корневые пути Unix, Windows и UNC не имеют родителя. Если вернуть для них
+/// `.`, временный объект окажется в CWD процесса и на другой файловой системе,
+/// поэтому остаётся использовать саму цель как контейнер для соседнего пути.
+fn staging_parent(destination: &str) -> String {
+    if let Some(parent) = Path::new(destination).parent() {
+        if !parent.as_os_str().is_empty() {
+            return parent.to_string_lossy().into_owned();
+        }
+    }
+    let trimmed = destination.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn staging_path(destination: &str) -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let parent = parent(destination);
+    let parent = staging_parent(destination);
     let separator = if parent.ends_with('/') || parent.ends_with('\\') {
         ""
     } else if parent.contains('\\') {
@@ -442,6 +461,25 @@ mod tests {
     fn relative_path_without_directory_has_current_as_parent() {
         assert_eq!(parent("notes.txt"), ".");
         assert_eq!(file_name("notes.txt"), "notes.txt");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_root_keeps_staging_on_the_target_filesystem() {
+        assert!(staging_path("/").starts_with("/.filer-stage-"));
+        assert!(staging_path("/var/tmp/").starts_with("/var/.filer-stage-"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_roots_keep_staging_on_the_target_volume() {
+        assert!(staging_path(r"C:\").starts_with(r"C:\.filer-stage-"));
+        assert!(staging_path(r"\\server\share").starts_with(r"\\server\share\.filer-stage-"));
+    }
+
+    #[test]
+    fn relative_destination_keeps_staging_beside_its_target() {
+        assert!(staging_path("dst").starts_with("dst"));
     }
 
     /// Обратная косая черта разделитель только в Windows: в POSIX это легальный
