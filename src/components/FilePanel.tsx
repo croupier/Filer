@@ -131,6 +131,9 @@ function uniqueTabLabel(path: string, tabs: PanelTab[], ownId: string, home: str
   return label;
 }
 
+/// Ключ SSH-сессии, к которой принадлежит путь. Локальный каталог и каталог на
+/// другом хосте — разные миры: при смене сессии прежний снимок списка обязан
+/// быть сброшен, иначе панель покажет содержимое чужого сервера.
 function directorySessionKey(path: string) {
   return isRemotePath(path) ? `ssh:${path.slice(0, path.indexOf(':'))}` : 'local';
 }
@@ -258,6 +261,11 @@ export function FilePanel({
       selectedEntryCacheRef.current.clear();
       setSelectionScope(null);
     }
+    // Кэш объектов нужен, чтобы операция знала размер и тип выбранного файла
+    // даже после перехода на другую страницу: заново читать список только ради
+    // метаданных выбранного пути дороже, чем держать последние просмотренные
+    // записи. В кэш попадают все пути новой страницы, но в `selectedEntries`,
+    // а следом в диалог подтверждения, выходят только пути из выделения.
     nextEntries.forEach((entry) => selectedEntryCacheRef.current.set(entry.path, entry));
     const available = new Set(nextEntries.map((entry) => entry.path));
     const retained = keepSelection ? selectedPathsRef.current : new Set<string>();
@@ -344,6 +352,10 @@ export function FilePanel({
       };
       const cacheKey = directoryViewKey(path, settings);
       const sessionKey = directorySessionKey(path);
+      // Кэш привязан к вкладке, а не к сессии: одна вкладка за свою жизнь
+      // успевает посмотреть локальный диск и SSH. Как только сессия меняется,
+      // старые ключи списка перестают описывать этот путь, поэтому кэш гасим
+      // целиком — иначе «Наверх» или повторный вход показали бы чужой снимок.
       if (tabSessionsRef.current.get(targetTabId) !== sessionKey) {
         tabCachesRef.current.set(targetTabId, new Map());
         tabSessionsRef.current.set(targetTabId, sessionKey);
@@ -488,6 +500,10 @@ export function FilePanel({
     void loadDirectory(currentPathRef.current, undefined, { keepSelection: true, force: true });
   }, [reloadToken, loadDirectory]);
 
+  // `entries` в списке зависимостей не читается телом мемизации — он там
+  // намеренно: кэш выбранных записей живёт в ref и обновляется вместе со
+  // страницей, без этой зависимости useMemo вернул бы устаревшие объекты после
+  // перезагрузки списка.
   const selectedEntries = useMemo(() => {
     const selected: FileEntry[] = [];
     selectedPaths.forEach((path) => {
@@ -578,6 +594,10 @@ export function FilePanel({
   const hasPreviousPage = pageOffset > 0;
   const hasNextPage = pageOffset + entries.length < totalEntries;
 
+  /// Переход по страницам того же каталога. `cursor` — строка, на которую
+  /// переносим выделение после загрузки; `Number.MAX_SAFE_INTEGER` в вызовах
+  /// означает «самая последняя строка страницы»: длину нового ответа мы ещё не
+  /// знаем, а `applyDirectoryPage` обрезает курсор до фактического конца списка.
   const goToPage = (offset: number, cursor?: number) => {
     if (!currentPathRef.current) return;
     pendingCursorRef.current = cursor ?? null;
@@ -861,6 +881,12 @@ export function FilePanel({
     }
   };
 
+  // Виртуализация списка: в DOM живут только строки в зоне видимости, иначе
+  // каталог на десятки тысяч файлов вешает WebView. 4px — верхний отступ
+  // контейнера (py-1), плюс строка ROW_HEIGHT под «На уровень вверх», когда
+  // она показана: без этой поправки строки списка считались бы со сдвигом.
+  // Несколько строк за краями видимости рисуем с запасом (VIRTUAL_OVERSCAN),
+  // чтобы при прокрутке не мигали пустые области.
   const virtualContentTop = 4 + (parentPath ? ROW_HEIGHT : 0);
   const virtualScrollTop = Math.max(0, scrollTop - virtualContentTop);
   const virtualStart = Math.max(

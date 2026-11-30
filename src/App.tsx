@@ -179,6 +179,13 @@ export default function App() {
     return () => document.removeEventListener('keydown', handlePanelTab);
   }, []);
 
+  // Панель отдаёт новый объект выделения при каждом изменении списка, поэтому
+  // состояние обновляем только по содержательным различиям. Записи сравниваем
+  // по путям, а не по ссылкам: после перезагрузки страницы FilePanel отдаёт те
+  // же файлы другими объектами, и проверка по идентичности гоняла бы ререндер
+  // всего приложения. Scope (строка поиска, скрытые, всего объектов) проверяем
+  // по полям, а не целиком, — иначе отсутствие объекта и пустой скоуп считались
+  // бы разным состоянием.
   const handleSelectionChange = useCallback((side: PanelSide, selection: PanelSelection) => {
     setSelections((current) => {
       const previous = current[side];

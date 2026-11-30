@@ -30,6 +30,12 @@ export async function homeDirectory() {
   return demoHome;
 }
 
+/// Удалённый путь — только форма `хост:/каталог`, как в scp/rsync.
+/// Двоеточие на позиции 0 или 1 — это диск Windows (`C:\...`) или путь без
+/// хоста; второе двоеточие означает порт/некорректную запись, а не хост. Если
+/// «хост» содержит разделитель, перед нами локальный путь POSIX с двоеточием в
+/// имени каталога (`/tmp/backups:2026`) — его категорически нельзя отправлять
+/// в SSH.
 export function isRemotePath(path: string) {
   const separator = path.indexOf(':');
   if (separator <= 1 || path.slice(separator + 1).includes(':')) return false;
