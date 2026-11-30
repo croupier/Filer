@@ -3,8 +3,10 @@ import {
   cancelRemoteListing,
   expandSelection,
   findLeftoverArtifacts,
+  hostOnlyEntry,
   leftoverSummary,
   listDirectory,
+  remoteHomePath,
   subscribeToListingProgress,
 } from './files';
 import type { DirectoryQuery } from '../types';
@@ -116,5 +118,32 @@ describe('стартовый осмотр остатков прерванных 
       throw new Error('в демо-режиме событий прогресса не бывает');
     });
     expect(unsubscribe()).toBeUndefined();
+  });
+});
+
+// Адрес `macmini:` — не путь, а вход по одному хосту: бэкенд листинга отвечает
+// корректно, но панель без настоящего домашнего пути теряет «Наверх», метку
+// вкладки и содержательную закладку. Разбор проверяется здесь, сборка пути из
+// ответа — тоже; живой `pwd` покрывает удалённый тест `remote_home`.
+describe('вход по одному хосту', () => {
+  it('узнаёт адрес без каталога и не трогает путь с каталогом', () => {
+    expect(hostOnlyEntry('macmini:')).toBe('macmini');
+    expect(hostOnlyEntry('user@macmini:')).toBe('user@macmini');
+    expect(hostOnlyEntry('macmini:/tmp')).toBeNull();
+    expect(hostOnlyEntry('macmini:/')).toBeNull();
+    expect(hostOnlyEntry('macmini')).toBeNull();
+    expect(hostOnlyEntry('C:')).toBeNull();
+    expect(hostOnlyEntry('C:\\Users')).toBeNull();
+    expect(hostOnlyEntry('/tmp/backups:2026')).toBeNull();
+  });
+
+  it('в демо-режиме собирает адрес с домашним каталогом', async () => {
+    vi.useFakeTimers();
+    const pending = remoteHomePath('macmini');
+    await vi.advanceTimersByTimeAsync(60);
+    const resolved = await pending;
+    vi.useRealTimers();
+    expect(resolved).toBe('macmini:/home/demo');
+    expect(hostOnlyEntry(resolved)).toBeNull();
   });
 });

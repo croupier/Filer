@@ -41,10 +41,12 @@ import {
   cancelRemoteListing,
   DIRECTORY_PAGE_SIZE,
   homeDirectory,
+  hostOnlyEntry,
   isRemotePath,
   isTauri,
   listDirectory,
   parentDirectory,
+  remoteHomePath,
   subscribeToListingProgress,
   type ListingProgress,
 } from '../lib/files';
@@ -354,7 +356,7 @@ export function FilePanel({
   }, []);
 
   const loadDirectory = useCallback(
-    async (path: string, tabId?: string, options: LoadOptions = {}) => {
+    async (requestedPath: string, tabId?: string, options: LoadOptions = {}) => {
       const seq = requestSeqRef.current + 1;
       requestSeqRef.current = seq;
       // Прежний обход этой панели больше не нужен: его страница не попадёт в UI,
@@ -365,6 +367,24 @@ export function FilePanel({
       if (superseded) {
         // Молча: отказ означает, что процесс уже завершился сам.
         void cancelRemoteListing(superseded).catch(() => {});
+      }
+      // `macmini:` без каталога — вход по одному хосту: ssh стартует в домашнем
+      // каталоге, и листинг такого адреса верен, но панель хранит не путь, а
+      // способ подключения. Спрашиваем home один раз и дальше идём по настоящему
+      // пути — тогда работают «Наверх» из домашнего каталога, метка вкладки и
+      // закладка. Отказ не теряем: оставляем набранный адрес и предупреждаем.
+      const host = hostOnlyEntry(requestedPath);
+      let path = requestedPath;
+      if (host) {
+        setLoading(true);
+        try {
+          path = await remoteHomePath(host);
+        } catch (reason) {
+          const message = reason instanceof Error ? reason.message : String(reason);
+          onLog(`${panelName}: домашний каталог ${host} не определён — вход в ${requestedPath}: ${message}`, 'warning');
+        }
+        // За время ssh-раундтрипа панель могла успеть уйти на другую папку.
+        if (seq !== requestSeqRef.current) return;
       }
       if (revalidateTimerRef.current !== null) {
         window.clearTimeout(revalidateTimerRef.current);

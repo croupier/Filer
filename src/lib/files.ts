@@ -31,6 +31,28 @@ export async function homeDirectory() {
   return demoHome;
 }
 
+/// Вход по одному хосту: `macmini:` или `user@macmini:` без каталога. Возвращает
+/// хост для такого адреса и `null` для пути с каталогом, локального пути и диска
+/// Windows (`C:` — двоеточие на позиции 1, оно в `isRemotePath` отпадает).
+export function hostOnlyEntry(path: string) {
+  if (!isRemotePath(path)) return null;
+  const separator = path.indexOf(':');
+  return path.slice(separator + 1).trim() === '' ? path.slice(0, separator) : null;
+}
+
+/// Полный адрес домашнего каталога хоста — `macmini:/Users/a`. Нужен потому, что
+/// `ssh host 'script'` стартует именно в home, и листинг `macmini:` возвращает
+/// верный список, но панель при этом хранит пустую часть пути: метка вкладки,
+/// «Наверх» и закладка описывали бы способ подключения, а не каталог.
+export async function remoteHomePath(host: string) {
+  if (isTauri()) {
+    const home = await invoke<string>('remote_home', { host });
+    return `${host}:${home.trim().replace(/\/+$/, '') || '/'}`;
+  }
+  await new Promise((resolve) => window.setTimeout(resolve, 60));
+  return `${host}:${demoHome}`;
+}
+
 /// Удалённый путь — только форма `хост:/каталог`, как в scp/rsync.
 /// Двоеточие на позиции 0 или 1 — это диск Windows (`C:\...`) или путь без
 /// хоста; второе двоеточие означает порт/некорректную запись, а не хост. Если

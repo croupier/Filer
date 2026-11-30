@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   parentDirectory: vi.fn(),
   isTauri: vi.fn(),
   cancelRemoteListing: vi.fn(),
+  remoteHomePath: vi.fn(),
   subscribeToListingProgress: vi.fn(),
 }));
 
@@ -23,6 +24,7 @@ vi.mock('../lib/files', async (importOriginal) => {
     parentDirectory: mocks.parentDirectory,
     isTauri: mocks.isTauri,
     cancelRemoteListing: mocks.cancelRemoteListing,
+    remoteHomePath: mocks.remoteHomePath,
     subscribeToListingProgress: mocks.subscribeToListingProgress,
   };
 });
@@ -77,6 +79,8 @@ beforeEach(() => {
   // зависела бы от порядка тестов.
   mocks.isTauri.mockReset().mockReturnValue(false);
   mocks.cancelRemoteListing.mockReset().mockResolvedValue(true);
+  // Обычных вызовов быть не должно: адрес с каталогом не отправляется за home.
+  mocks.remoteHomePath.mockReset().mockImplementation(async (host: string) => `${host}:/Users/a`);
   mocks.subscribeToListingProgress.mockReset().mockResolvedValue(() => {});
 });
 
@@ -162,6 +166,47 @@ describe('FilePanel', () => {
     ));
     expect(props.onLog).not.toHaveBeenCalledWith(expect.stringContaining('отменён'), 'error');
     expect(screen.queryByText('Удалённый листинг отменён')).toBeNull();
+  });
+
+  // `macmini:` — вход по одному хосту. Панель обязана перейти на настоящий
+  // домашний путь: с пустой частью пути «Наверх» отсутствует, а вкладка и
+  // закладка описывают способ подключения вместо каталога.
+  it('заход по одному хосту раскрывает домашний каталог в адресной строке', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    mocks.remoteHomePath.mockResolvedValue('macmini:/Users/a');
+    mocks.parentDirectory.mockResolvedValue('macmini:/Users');
+
+    const pathInput = screen.getByRole('textbox', { name: 'Путь' });
+    fireEvent.change(pathInput, { target: { value: 'macmini:' } });
+    fireEvent.keyDown(pathInput, { key: 'Enter' });
+
+    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Путь' })).toHaveValue('macmini:/Users/a'));
+    expect(mocks.remoteHomePath).toHaveBeenCalledWith('macmini');
+    expect(mocks.listDirectory).toHaveBeenCalledWith('macmini:/Users/a', expect.anything(), expect.any(String));
+    expect(props.onLog).not.toHaveBeenCalledWith(expect.stringContaining('не определён'), 'warning');
+  });
+
+  // Отказ `remote_home` — не причина терять вход: листинг `macmini:` верен и без
+  // отдельного `pwd`, поэтому идём по набранному адресу и честно предупреждаем.
+  it('без домашнего каталога входит в host: и пишет предупреждение вместо ошибки', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.remoteHomePath.mockRejectedValue(new Error('SSH macmini: соединение не установлено'));
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    const pathInput = screen.getByRole('textbox', { name: 'Путь' });
+    fireEvent.change(pathInput, { target: { value: 'macmini:' } });
+    fireEvent.keyDown(pathInput, { key: 'Enter' });
+
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledWith('macmini:', expect.anything(), expect.any(String)));
+    expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('домашний каталог macmini не определён'),
+      'warning',
+    );
+    expect(screen.getByRole('textbox', { name: 'Путь' })).toHaveValue('macmini:');
+    expect(screen.queryByText('SSH macmini: соединение не установлено')).toBeNull();
   });
 
   it('локальный листинг не предлагает отмену и идёт без id', async () => {

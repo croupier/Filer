@@ -1819,7 +1819,30 @@ mod tests {
             "bad=$(printf 'bad\\nname'); printf x > {quoted}/$bad"
         ));
         assert!(list(&target, 0, 10, "name", "asc", "", false).is_err());
-        assert!(home(&host).unwrap().starts_with('/'));
+        let home_path = home(&host).unwrap();
+        assert!(home_path.starts_with('/'));
+        // Вход по одному хосту раскрывается адресной строкой в `host:<home>`,
+        // поэтому список `host:` и список домашнего каталога обязаны совпадать:
+        // иначе панель показала бы по одному входу два разных содержимого.
+        let by_host = list(&format!("{host}:"), 0, 10, "name", "asc", "", true).unwrap();
+        let by_home = list(
+            &format!("{host}:{home_path}"),
+            0,
+            10,
+            "name",
+            "asc",
+            "",
+            true,
+        )
+        .unwrap();
+        let names = |page: &DirectoryPage| -> Vec<String> {
+            page.entries
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect()
+        };
+        assert_eq!(by_host.total, by_home.total);
+        assert_eq!(names(&by_host), names(&by_home));
         let expected_parent = Path::new(&path)
             .parent()
             .unwrap()
