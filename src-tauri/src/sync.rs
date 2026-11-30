@@ -1245,10 +1245,13 @@ pub fn apply_commands(
                         &tar,
                         &["-xf", &archive, "-C", &destination],
                     ));
-                    commands.extend(crate::platform::plan(&crate::platform::Task::Delete {
-                        paths: vec![archive],
-                        permanent: true,
-                    }));
+                    commands.push(
+                        delete_endpoint(
+                            &Endpoint::Local(PathBuf::from(&archive)),
+                            "Очистить временный архив",
+                        )
+                        .always(),
+                    );
                 }
                 Endpoint::Remote { host, path } => {
                     let staged = remote_sibling(path, &format!(".filer-sync-{stamp}.tar"));
@@ -1259,21 +1262,34 @@ pub fn apply_commands(
                     ));
                     // Эти кавычки разбирает оболочка на той стороне ssh, поэтому
                     // они POSIX-одиночные.
-                    let script = format!(
-                        "tar -xf {} -C {} && rm -f {}",
-                        sh_quote(&staged),
-                        sh_quote(path),
-                        sh_quote(&staged)
-                    );
+                    // Распаковка не чистит архив сама: при ошибке `tar` или отмене
+                    // задачи до `rm` временный файл оставался бы рядом с каталогом
+                    // назначения, а следующий прогон синхронизации увидел бы его в
+                    // списке. Очистка — отдельный шаг, который выполняется и после
+                    // ошибки, и после отмены.
+                    let script = format!("tar -xf {} -C {}", sh_quote(&staged), sh_quote(path));
                     commands.push(ExternalCommand::new(
                         "Синхронизировать (tar: распаковка)",
                         "ssh",
                         &[host, &script],
                     ));
-                    commands.extend(crate::platform::plan(&crate::platform::Task::Delete {
-                        paths: vec![archive],
-                        permanent: true,
-                    }));
+                    commands.push(
+                        delete_endpoint(
+                            &Endpoint::Remote {
+                                host: host.clone(),
+                                path: staged.clone(),
+                            },
+                            "Очистить временный архив на приёмнике",
+                        )
+                        .always(),
+                    );
+                    commands.push(
+                        delete_endpoint(
+                            &Endpoint::Local(PathBuf::from(&archive)),
+                            "Очистить временный архив",
+                        )
+                        .always(),
+                    );
                 }
             }
             for command in commands.iter_mut().skip(1) {
@@ -1420,13 +1436,33 @@ mod tests {
     /// временным путём.
     #[test]
     fn tar_pipe_archive_names_are_unique_per_task() {
-        let first = apply_commands("/tmp/from dir", "/tmp/to dir", false, Engine::TarPipe, false);
-        let second = apply_commands("/tmp/from dir", "/tmp/to dir", false, Engine::TarPipe, false);
+        let first = apply_commands(
+            "/tmp/from dir",
+            "/tmp/to dir",
+            false,
+            Engine::TarPipe,
+            false,
+        );
+        let second = apply_commands(
+            "/tmp/from dir",
+            "/tmp/to dir",
+            false,
+            Engine::TarPipe,
+            false,
+        );
         let archive = |commands: &[ExternalCommand]| commands[0].args[1].clone();
         assert_ne!(
             archive(&first),
             archive(&second),
             "две задачи tar-конвейера используют один архив"
+        );
+        assert!(
+            first.iter().any(|command| {
+                command.run_on_failure
+                    && command.label == "Очистить временный архив"
+                    && command.args.iter().any(|arg| arg.ends_with(".tar"))
+            }),
+            "после неудачной распаковки локальный архив остаётся у источника: {first:?}"
         );
 
         let remote = apply_commands(
@@ -1442,7 +1478,11 @@ mod tests {
             .and_then(|command| command.args.last())
             .unwrap_or_else(|| panic!("нет шага доставки: {remote:?}"))
             .clone();
-        let staged = staged.split(':').nth(1).expect("scp-адрес приёмника").to_string();
+        let staged = staged
+            .split(':')
+            .nth(1)
+            .expect("scp-адрес приёмника")
+            .to_string();
         assert!(
             staged.starts_with("/tmp/.filer-sync-") && staged.ends_with(".tar"),
             "временный архив на приёмнике назван непонятно: {staged}"
@@ -1454,12 +1494,30 @@ mod tests {
         );
         let unpack = remote
             .iter()
-            .find(|command| command.program == "ssh")
+            .find(|command| command.label.ends_with("распаковка)"))
             .and_then(|command| command.args.last())
             .expect("нет шага распаковки");
         assert!(
-            unpack.contains(&staged) && unpack.contains("rm -f"),
-            "распаковка должна использовать тот же путь и убрать его: {unpack}"
+            unpack.contains(&sh_quote(&staged)) && !unpack.contains("rm -f"),
+            "распаковка должна читать тот же путь, а чистить будет отдельный шаг: {unpack}"
+        );
+        let cleanups: Vec<&ExternalCommand> = remote
+            .iter()
+            .filter(|command| command.label.starts_with("Очистить временный архив"))
+            .collect();
+        assert_eq!(cleanups.len(), 2, "нужны две очистки: {remote:?}");
+        for cleanup in cleanups {
+            assert!(
+                cleanup.run_on_failure,
+                "{} должен выполняться и после ошибки, и после отмены",
+                cleanup.label
+            );
+        }
+        assert!(
+            remote.iter().any(|command| command.program == "ssh"
+                && command.run_on_failure
+                && command.args.last().is_some_and(|arg| arg.contains(&staged))),
+            "временный архив на приёмнике никто не убирает: {remote:?}"
         );
     }
 
