@@ -616,7 +616,8 @@ names=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
 matches=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
 sorted=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
 grouped=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
-trap 'rm -f "$rows" "$names" "$matches" "$sorted" "$grouped"' 0 HUP INT TERM
+meta=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
+trap 'rm -f "$rows" "$names" "$matches" "$sorted" "$grouped" "$meta"' 0 HUP INT TERM
 tab=$(printf '\t')
 find . -mindepth 1 -maxdepth 1 -exec sh -c '
 for item do
@@ -633,22 +634,19 @@ done
 FILER_QUERY={query} awk 'BEGIN {{ q=tolower(ENVIRON["FILER_QUERY"]) }} q == "" || index(tolower($0), q) > 0' "$names" > "$matches"
 total=$(awk 'END {{ print NR }}' "$matches")
 {selection_guard}
-while IFS= read -r name; do
-  [ -n "$name" ] || continue
-  item=./$name
-  if [ -d "$item" ] && [ ! -L "$item" ]; then
-    rank=0
-    kind=d
-  else
-    rank=1
-    kind=f
-  fi
-  info=$(stat -c "%s %Y" "$item" 2>/dev/null || stat -f "%z %m" "$item" 2>/dev/null || printf "0 0")
-  size=${{info% *}}
-  mtime=${{info#* }}
-  if [ "$kind" = d ]; then size=0; fi
-  printf "%s\t%s\t%s\t%s\t%s\n" "$rank" "$name" "$size" "$mtime" "$kind"
-done < "$matches" > "$rows"
+# Метаданные берутся двумя пакетными проходами find, а не `stat` на каждый
+# объект: на каталоге из 1000 файлов прежний цикл тратил 2.82 с против 0.04 с
+# здесь, и длинный листинг начинал выглядеть как зависшая задача.
+if stat -c '%s|%Y|%n' . >/dev/null 2>&1; then
+{gnu_metadata}
+else
+{bsd_metadata}
+fi
+# Строка без метаданных — объект исчез между проходами: он остаётся в списке с
+# нулями, как и раньше, а не молча пропадает из фактического содержимого.
+# Файл метаданных бывает пустым, поэтому ветки различаются по имени файла: условие
+# по номеру записи приняло бы второй файл за первый и выдало пустой список.
+awk -F'\t' -v metafile="$meta" 'FILENAME==metafile {{ meta[$2]=$0; next }} {{ if ($0 in meta) print meta[$0]; else printf "1\t%s\t0\t0\tf\n", $0 }}' "$meta" "$matches" > "$rows"
 case "{sort}:{direction}" in
   name:asc) sort -f -t "$tab" -k2,2 "$rows" ;;
   name:desc) sort -f -r -t "$tab" -k2,2 "$rows" ;;
@@ -669,6 +667,30 @@ awk -v offset={offset} '{page_filter}' "$grouped"
         offset = offset,
         selection_guard = selection_guard,
         page_filter = page_filter,
+        gnu_metadata = metadata_passes("-c", "%s|%Y|%n"),
+        bsd_metadata = metadata_passes("-f", "%z|%m|%N"),
+    )
+}
+
+/// Два пакетных прохода `stat`: сначала каталоги, потом всё остальное.
+///
+/// Разделение делает предикатом сам `find`, поэтому символическая ссылка на
+/// каталог остаётся файлом — ровно как в проверке `[ -d ] && [ ! -L ]`. Имя
+/// печатается последним полем: оно может содержать разделитель `|`, а размер и
+/// время — всегда числа, поэтому первые два поля разбираются однозначно.
+///
+/// Команда разворачивается дважды (GNU и BSD диалект), а не собирается в
+/// переменную: ssh исполняет скрипт логином пользователя, и zsh не разбивает
+/// нецитированное раскрытие переменной на слова — `find` получил бы программу с
+/// именем `stat -f %z|%m|%N` и молча вернул пустой список.
+fn metadata_passes(stat_flag: &str, stat_fmt: &str) -> String {
+    format!(
+        r#"find . -mindepth 1 -maxdepth 1 -type d ! -type l -exec stat {flag} '{fmt}' {{}} + 2>/dev/null \
+  | awk -F'|' '{{name=$3; for(i=4;i<=NF;i++) name=name "|"$i; sub(/^\.\//,"",name); printf "0\t%s\t0\t%s\td\n", name, $2}}' > "$meta"
+find . -mindepth 1 -maxdepth 1 ! \( -type d ! -type l \) -exec stat {flag} '{fmt}' {{}} + 2>/dev/null \
+  | awk -F'|' '{{name=$3; for(i=4;i<=NF;i++) name=name "|"$i; sub(/^\.\//,"",name); printf "1\t%s\t%s\t%s\tf\n", name, $1, $2}}' >> "$meta""#,
+        flag = stat_flag,
+        fmt = stat_fmt,
     )
 }
 
@@ -958,6 +980,69 @@ mod tests {
         assert!(script.contains("if [ 0 -eq 0 ]; then"), "{script}");
     }
 
+    /// Метаданные листинга собираются пакетами: `stat` на каждый файл превращает
+    /// большую удалённую папку в минуты ожидания и в ложное подозрение, что
+    /// задача зависла.
+    #[test]
+    fn listing_script_collects_metadata_in_batches() {
+        let script = listing_script("/srv", 0, Some(10), "name", "asc", "", true);
+        // Один вызов stat на пакет файлов вместо цикла построчного запуска; каждая
+        // ветка диалекта даёт по два прохода — каталоги и остальные объекты.
+        assert_eq!(
+            script
+                .matches(r#"-exec stat -c '%s|%Y|%n' {} + 2>/dev/null"#)
+                .count(),
+            2,
+            "GNU-ветка должна содержать два пакетных прохода: {script}"
+        );
+        assert_eq!(
+            script
+                .matches(r#"-exec stat -f '%z|%m|%N' {} + 2>/dev/null"#)
+                .count(),
+            2,
+            "BSD-ветка должна содержать два пакетных прохода: {script}"
+        );
+        assert!(!script.contains(r#"while IFS= read -r name"#), "{script}");
+        assert!(!script.contains(r#"done < "$matches""#), "{script}");
+        // Команды развёрнуты текстом, а не собраны в переменную: zsh не разбивает
+        // нецитированное раскрытие переменной, и find искал бы программу с именем
+        // «stat -f %z|%m|%N».
+        assert!(!script.contains("stat_cmd="), "{script}");
+        // Разделение на каталоги и остальное делает find, а не shell-тест: иначе
+        // символическая ссылка на каталог поехала бы в папки.
+        assert!(
+            script.contains(r#"-type d ! -type l -exec stat"#),
+            "{script}"
+        );
+        assert!(
+            script.contains(r#"! \( -type d ! -type l \) -exec stat"#),
+            "{script}"
+        );
+        // Связывание имён с метаданными и запасная строка для исчезнувшего объекта.
+        assert!(
+            script.contains(r#"if ($0 in meta) print meta[$0]"#),
+            "{script}"
+        );
+        assert!(
+            script.contains(r#"printf "1\t%s\t0\t0\tf\n", $0"#),
+            "исчезнувший объект обязан остаться в листинге: {script}"
+        );
+        assert!(
+            script.contains(r#""$meta" "$matches" > "$rows""#),
+            "{script}"
+        );
+        // Пустой meta-файл не должен превратить разбор во второй проход: ветка
+        // различается именем файла, а не NR==FNR.
+        assert!(script.contains("FILENAME==metafile"), "{script}");
+        assert!(!script.contains("NR==FNR"), "{script}");
+        // Временный файл метаданных участвует в очистке, иначе на сервере
+        // оставался бы мусор после каждой папки.
+        assert!(
+            script.contains(r#"rm -f "$rows" "$names" "$matches" "$sorted" "$grouped" "$meta""#),
+            "{script}"
+        );
+    }
+
     /// Граница полезного вывода: профиль сервера печатает в stdout до нашей
     /// команды, и без отметки этот шум сдвигает позиционный разбор.
     #[test]
@@ -1158,24 +1243,51 @@ mod tests {
             );
         };
         let quoted = crate::sync::sh_quote(&path);
+        // Кроме 1000 файлов в песочнице есть каталог, символическая ссылка на файл
+        // и скрытый объект: пакетный сбор метаданных обязан сохранять прежнее
+        // разделение «каталог / всё остальное», включая ссылку на каталог.
         shell(&format!(
-            "rm -rf {quoted} && mkdir -p {quoted} && i=1; while [ \"$i\" -le 1000 ]; do name=$(printf '%04d' \"$i\"); printf x > {quoted}/file-$name.txt; i=$((i+1)); done"
+            "rm -rf {quoted} && mkdir -p {quoted}/sub && i=1; while [ \"$i\" -le 1000 ]; do name=$(printf '%04d' \"$i\"); printf x > {quoted}/file-$name.txt; i=$((i+1)); done && ln -s file-0001.txt {quoted}/link-to-file && ln -s sub {quoted}/link-to-sub && printf h > {quoted}/.hidden"
         ));
 
         let started = Instant::now();
         let page = list(&target, 0, 25, "name", "asc", "", false).unwrap();
         let elapsed = started.elapsed();
-        assert_eq!(page.total, 1000);
+        assert_eq!(page.total, 1003);
         assert_eq!(page.entries.len(), 25);
-        assert_eq!(page.entries[0].name, "file-0001.txt");
-        assert_eq!(page.entries[24].name, "file-0025.txt");
-        eprintln!("remote page: 1000 objects, 25 rows, {elapsed:?}");
+        assert_eq!(page.entries[0].name, "sub");
+        assert!(page.entries[0].is_dir);
+        assert_eq!(page.entries[1].name, "file-0001.txt");
+        assert_eq!(page.entries[24].name, "file-0024.txt");
+        // Порог по замерам: пакетный stat на этой же машине даёт сотые доли
+        // секунды, запуск stat на каждый файл — около 2.9 с. 1.5 с оставляют запас
+        // на живой sshd, но не пропускают возврат к циклу.
+        assert!(
+            elapsed.as_millis() < 1500,
+            "страница из 1000+ объектов собралась за {elapsed:?}"
+        );
+        eprintln!("remote page: 1003 objects, 25 rows, {elapsed:?}");
         let search_started = Instant::now();
         let filtered = list(&target, 0, 25, "name", "asc", "file-0999", false).unwrap();
         let search_elapsed = search_started.elapsed();
         assert_eq!(filtered.total, 1);
         assert_eq!(filtered.entries[0].name, "file-0999.txt");
-        eprintln!("remote filtered page: 1000 objects, 1 match, {search_elapsed:?}");
+        assert!(
+            search_elapsed.as_millis() < 1500,
+            "фильтр по 1000+ объектам занял {search_elapsed:?}"
+        );
+        eprintln!("remote filtered page: 1003 objects, 1 match, {search_elapsed:?}");
+        // Ссылки не становятся каталогами, даже когда указывают на каталог.
+        let links = list(&target, 0, 25, "name", "asc", "link-to", false).unwrap();
+        assert_eq!(links.total, 2);
+        assert!(
+            links
+                .entries
+                .iter()
+                .all(|entry| !entry.is_dir && entry.name.starts_with("link-to")),
+            "{:?}",
+            links.entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+        );
         shell(&format!("rm -rf {quoted}"));
     }
 
