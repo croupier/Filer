@@ -155,7 +155,10 @@ fn merge_without_overwrite(backup: &std::path::Path, target: &std::path::Path) -
             .args([
                 backup.to_string_lossy().as_ref(),
                 target.to_string_lossy().as_ref(),
-                "/E", "/XX", "/XO", "/XN", "/R:1", "/W:1", "/NFL", "/NDL", "/NP", "/NJH",
+                // /XC нужен для файлов с одинаковой датой и разным размером:
+                // без него резервная копия цели могла бы вернуть старое содержимое
+                // поверх уже опубликованного файла источника.
+                "/E", "/XC", "/XX", "/XO", "/XN", "/R:1", "/W:1", "/NFL", "/NDL", "/NP", "/NJH",
             ])
             .status()
             .map_err(|error| format!("Robocopy: {error}"))?;
@@ -190,6 +193,16 @@ mod tests {
 
     fn root(tag: &str) -> PathBuf {
         crate::test_sandbox(tag)
+    }
+
+    /// Выставляет обоим файлам одну и ту же мету времени.
+    ///
+    /// Нужен, чтобы проверить «изменённый» файл: у Robocopy такие пары имеют
+    /// одинаковую дату и разный размер, и без /XC резервная копия цели
+    /// перетёрла бы только что опубликованное содержимое источника.
+    fn set_mtime(path: &std::path::Path, when: std::time::SystemTime) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(when).unwrap();
     }
 
     #[test]
@@ -252,6 +265,29 @@ mod tests {
         assert_eq!(fs::read(root.join("target/existing.txt")).unwrap(), b"existing");
         assert_eq!(fs::read(root.join("target/new.txt")).unwrap(), b"new-only");
         assert!(!root.join("stage").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn merge_keeps_source_content_when_only_size_changed_under_same_time() {
+        let root = root("publish-merge-changed");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("stage")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        let source = root.join("stage/shared.txt");
+        let existing = root.join("target/shared.txt");
+        fs::write(&source, b"new-content").unwrap();
+        fs::write(&existing, b"old").unwrap();
+        let same_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        set_mtime(&source, same_time);
+        set_mtime(&existing, same_time);
+        run(&PublishRequest {
+            from: root.join("stage"),
+            to: root.join("target"),
+            overwrite: true,
+        })
+        .unwrap();
+        assert_eq!(fs::read(root.join("target/shared.txt")).unwrap(), b"new-content");
         fs::remove_dir_all(root).unwrap();
     }
 }
