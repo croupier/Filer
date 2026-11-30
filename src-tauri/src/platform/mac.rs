@@ -1,4 +1,4 @@
-//! Площадка macOS: POSIX-утилиты, а корзина и показ — через Finder.
+//! Площадка macOS: POSIX-утилиты, корзина — через NSFileManager, показ — через Finder.
 
 use super::{ExternalCommand, Task};
 
@@ -38,17 +38,7 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
                 if *permanent {
                     ExternalCommand::new("Удалить", "rm", &["-rf", "--", path])
                 } else {
-                    ExternalCommand::new(
-                        "В корзину",
-                        "osascript",
-                        &[
-                            "-e",
-                            &format!(
-                                "tell application \"Finder\" to delete POSIX file {}",
-                                applescript_quote(path)
-                            ),
-                        ],
-                    )
+                    trash_command(path)
                 }
             })
             .collect(),
@@ -91,10 +81,24 @@ pub fn is_error_line(line: &str) -> bool {
     )
 }
 
-/// AppleScript не знает экранирования оболочки: кавычки удваиваются только
-/// внутренним для строки способом.
-fn applescript_quote(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+fn trash_command(path: &str) -> ExternalCommand {
+    let path_literal = serde_json::to_string(path).expect("путь всегда сериализуется в JSON");
+    let script = format!(
+        r#"ObjC.import("Foundation");
+const source = {path_literal};
+const url = $.NSURL.fileURLWithPath(source);
+const ok = $.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, null);
+if (!ok) {{
+    console.log("error: не удалось переместить в корзину: " + source);
+    throw new Error("trash failed");
+}}
+"#
+    );
+    ExternalCommand::new(
+        "В корзину",
+        "osascript",
+        &["-l", "JavaScript", "-e", &script],
+    )
 }
 
 #[cfg(test)]
@@ -102,20 +106,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recycle_goes_through_finder() {
+    fn recycle_uses_native_file_manager() {
         let commands = plan(&Task::Delete {
             paths: vec!["/tmp/a b".into()],
             permanent: false,
         });
         assert_eq!(commands[0].program, "osascript");
-        assert!(commands[0].args[1].contains("POSIX file \"/tmp/a b\""));
+        assert_eq!(commands[0].args[0], "-l");
+        assert_eq!(commands[0].args[1], "JavaScript");
+        assert!(commands[0].args[3].contains("NSFileManager"));
+        assert!(commands[0].args[3].contains("trashItemAtURLResultingItemURLError"));
+        assert!(!commands[0].args[3].contains("tell application"));
     }
 
     #[test]
-    fn escapes_quotes_for_applescript() {
-        assert_eq!(
-            applescript_quote("/tmp/\"weird\""),
-            "\"/tmp/\\\"weird\\\"\""
+    fn trash_script_escapes_path_as_json() {
+        let commands = plan(&Task::Delete {
+            paths: vec!["/tmp/\"weird\"\\name\nfile".into()],
+            permanent: false,
+        });
+        assert!(
+            commands[0].args[3].contains("const source = \"/tmp/\\\"weird\\\"\\\\name\\nfile\";")
         );
     }
 
@@ -508,15 +519,15 @@ mod tests {
             !exists(&inside("out/b.txt")),
             "rm -rf не удалил файл с диска"
         );
-        // Корзина на macOS идёт через Finder: если Apple Events из-под ssh не
-        // проходят, это увидим здесь как падение шага, а не как молчание.
+        // Корзина на macOS идёт через NSFileManager: если системный API не
+        // сработает, это увидим здесь как падение шага, а не как молчание.
         step(Task::Delete {
             paths: vec![inside("in/c.txt")],
             permanent: false,
         });
         assert!(
             !exists(&inside("in/c.txt")),
-            "osascript не убрал файл из каталога"
+            "NSFileManager не убрал файл из каталога"
         );
         shell(&format!("rm -rf {root}"));
     }
