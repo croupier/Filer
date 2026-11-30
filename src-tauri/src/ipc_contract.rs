@@ -1,0 +1,273 @@
+//! Реальные IPC-контракты команд. Запрос уходит через макет вебвью тем же путём,
+//! что и вызов из фронтенда, поэтому имена аргументов и форма ответа проверяются
+//! без GUI и без моков на стороне TypeScript.
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+    use std::fs;
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+    use tauri::webview::InvokeRequest;
+    use tauri::{App, WebviewWindowBuilder};
+
+    fn ipc_app() -> App<tauri::test::MockRuntime> {
+        mock_builder()
+            .manage(crate::jobs::Jobs::default())
+            .invoke_handler(tauri::generate_handler![
+                crate::files::home_directory,
+                crate::files::known_directory,
+                crate::files::parent_directory,
+                crate::files::list_directory,
+                crate::files::prepare_transfer,
+                crate::files::prepare_rename,
+                crate::files::prepare_create,
+                crate::files::find_leftover_artifacts,
+                crate::capacity::local_transfer_capacity,
+                crate::remote::remote_parent_directory,
+                crate::sync::sync_plan,
+            ])
+            .build(mock_context(noop_assets()))
+            .expect("мок-приложение не собралось")
+    }
+
+    fn invoke(command: &str, args: Value) -> Result<Value, Value> {
+        let app = ipc_app();
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("мок-окно не создано");
+        let request = InvokeRequest {
+            cmd: command.to_owned(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .expect("некорректный URL мока"),
+            body: InvokeBody::Json(args),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_owned(),
+        };
+        get_ipc_response(&window, request)
+            .map(|body| body.deserialize::<Value>().expect("ответ не JSON"))
+    }
+
+    #[test]
+    fn home_directory_answers_with_a_non_empty_path() {
+        let value = invoke("home_directory", json!({})).expect("home_directory должен ответить");
+        assert!(
+            value.is_string(),
+            "домашний каталог должен быть строкой: {value}"
+        );
+        assert!(
+            !value.as_str().unwrap().is_empty(),
+            "домашний каталог пустой"
+        );
+    }
+
+    #[test]
+    fn list_directory_answers_with_the_frontend_page_shape() {
+        let root = crate::test_sandbox("ipc-list");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), b"x").unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+
+        let page = invoke(
+            "list_directory",
+            json!({
+                "path": root.to_string_lossy(),
+                "offset": 0,
+                "limit": 10,
+                "sort": "name",
+                "direction": "asc",
+                "query": "",
+                "showHidden": true,
+            }),
+        )
+        .expect("list_directory должен ответить");
+
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["offset"], 0);
+        assert_eq!(page["limit"], 10);
+        let first = &page["entries"][0];
+        for key in [
+            "name",
+            "path",
+            "isDir",
+            "size",
+            "modified",
+            "readOnly",
+            "hidden",
+            "extension",
+            "unavailable",
+        ] {
+            assert!(
+                first.get(key).is_some(),
+                "в FileEntry нет поля {key}: {first}"
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn list_directory_reports_an_error_instead_of_an_empty_page() {
+        let missing = crate::test_sandbox("ipc-missing").join("nope");
+        let error = invoke(
+            "list_directory",
+            json!({
+                "path": missing.to_string_lossy(),
+                "offset": 0,
+                "limit": 10,
+                "sort": "name",
+                "direction": "asc",
+                "query": "",
+                "showHidden": true,
+            }),
+        )
+        .expect_err("несуществующий каталог не должен выглядеть пустым");
+        let text = error
+            .as_str()
+            .unwrap_or_else(|| panic!("ошибка не строкой: {error}"));
+        assert!(!text.trim().is_empty(), "пустое сообщение ошибки листинга");
+    }
+
+    #[test]
+    fn prepare_transfer_reads_the_camel_case_argument_name() {
+        let root = crate::test_sandbox("ipc-transfer");
+        let source = root.join("src");
+        let destination = root.join("dst");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        let file = source.join("a.txt");
+        fs::write(&file, b"x").unwrap();
+
+        let preflight = invoke(
+            "prepare_transfer",
+            json!({
+                "sources": [file.to_string_lossy()],
+                "destination": destination.to_string_lossy(),
+                "moveFiles": true,
+            }),
+        )
+        .expect("prepare_transfer должен принять moveFiles");
+        assert_eq!(preflight["conflicts"], json!([]));
+        assert_eq!(preflight["blocked"], json!([]));
+
+        let snake_case = invoke(
+            "prepare_transfer",
+            json!({
+                "sources": [file.to_string_lossy()],
+                "destination": destination.to_string_lossy(),
+                "move_files": true,
+            }),
+        );
+        fs::remove_dir_all(&root).unwrap();
+        assert!(
+            snake_case.is_err(),
+            "snake_case-имя аргумента принято молча: {snake_case:?}"
+        );
+    }
+
+    /// Имена вызовов фронтенда обязаны существовать в реестре Tauri: при расхождении
+    /// панель падает только в живом GUI. Обратное направление — команды без вызова —
+    /// держит список, чтобы мёртвый код не накапливался молча.
+    #[test]
+    fn frontend_only_calls_registered_commands() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri лежит в корне проекта")
+            .to_path_buf();
+        let lib = fs::read_to_string(root.join("src-tauri/src/lib.rs")).unwrap();
+        let registered = parse_handlers(&lib);
+
+        let mut called = std::collections::BTreeSet::new();
+        let mut stack = vec![root.join("src")];
+        while let Some(directory) = stack.pop() {
+            for entry in fs::read_dir(&directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                if !name.ends_with(".ts") && !name.ends_with(".tsx") {
+                    continue;
+                }
+                if name.contains(".test.") {
+                    continue;
+                }
+                for invoke in parse_invokes(&fs::read_to_string(&path).unwrap()) {
+                    called.insert(invoke);
+                }
+            }
+        }
+
+        // Порог по количеству команд путал бы законное удаление со сломанным
+        // разбором, поэтому проверяем якоря: их отсутствие и означает сбой парсера.
+        for anchor in ["list_directory", "run_task", "sync_plan"] {
+            assert!(
+                registered.contains(anchor),
+                "реестр не разобрался: {registered:?}"
+            );
+            assert!(called.contains(anchor), "вызовы не разобрались: {called:?}");
+        }
+
+        let unregistered: Vec<&String> = called.difference(&registered).collect();
+        assert!(
+            unregistered.is_empty(),
+            "фронтенд зовёт незарегистрированные команды: {unregistered:?}"
+        );
+
+        // remote_home нужен, когда удалённая вкладка открывается по одному хосту;
+        // сейчас домашний каталог приходит вместе с листингом `host:`.
+        let unused: Vec<&String> = registered.difference(&called).collect();
+        assert_eq!(
+            unused,
+            vec!["remote_home"],
+            "в реестре появились мёртвые команды"
+        );
+    }
+
+    fn parse_handlers(lib: &str) -> std::collections::BTreeSet<String> {
+        let marker = "generate_handler![";
+        let start = lib.find(marker).expect("в lib.rs нет generate_handler");
+        let rest = &lib[start + marker.len()..];
+        let end = rest.find("])").expect("блок generate_handler не закрыт");
+        rest[..end]
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.rsplit("::").next().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Имена из `invoke('name', …)` и `invoke<T>('name', …)`.
+    fn parse_invokes(source: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut at = 0usize;
+        while let Some(found) = source[at..].find("invoke") {
+            let mut cursor = at + found + "invoke".len();
+            at = cursor;
+            if source[cursor..].starts_with('<') {
+                let Some(close) = source[cursor..].find('>') else {
+                    continue;
+                };
+                cursor += close + 1;
+            }
+            let Some(after_paren) = source[cursor..].trim_start().strip_prefix('(') else {
+                continue;
+            };
+            let Some(quoted) = after_paren.trim_start().strip_prefix('\'') else {
+                continue;
+            };
+            let Some(end) = quoted.find('\'') else {
+                continue;
+            };
+            names.push(quoted[..end].to_owned());
+        }
+        names
+    }
+}

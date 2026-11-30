@@ -6,6 +6,9 @@ mod publish;
 mod remote;
 mod sync;
 
+#[cfg(test)]
+mod ipc_contract;
+
 /// Тесты пишут только в песочницу проекта, а не в системный временный каталог.
 #[cfg(test)]
 pub(crate) fn test_sandbox(tag: &str) -> std::path::PathBuf {
