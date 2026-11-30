@@ -96,7 +96,7 @@
 
 Якоря этапа: `cap_lines` `jobs.rs:1082`, `struct OutputAccumulator` `:1092`, `absorb_bytes` `:1102`, `absorb_line` `:1106`, `into_lines` `:1123`, `collect_lines` `:1138`, `is_cancelled` `:1157`, `struct StepSummary` `:1295`, `summarize_step` `:1301`, `failure_detail` `:1316`. Тесты: `accumulator_keeps_later_lines_after_undecodable_bytes` `:2827`, `accumulator_returns_the_first_error_from_the_dropped_head` `:2840`, `accumulator_skips_blanks_and_keeps_an_unterminated_tail` `:2858`, `failure_detail_prefers_a_line_from_output_over_the_exit_hint` `:2870`, `step_summary_pairs_robocopy_bytes_with_a_skipped_warning` `:2883`, `step_summary_leaves_progress_unknown_and_keeps_the_error_line` `:2901`.
 
-Чем это не закрыто: мутационные пороги на новых функциях не снимались (таблица выше относится к `RunJournal`), поэтому устойчивость шести тестов к конкретным побега не измерена. Обрыв трубы посреди строки и таймаут бездействия требуют живого процесса и остаются на живом контуре (`:1337` подаёт в накопитель только готовые байты). Побайтовый прогресс внутри шага сводка не даёт — `parse_transfer_stats` считает итог по завершении команды, это задача #179.
+Чем это не закрыто: мутационные пороги на новых функциях не снимались (таблица выше относится к `RunJournal`), поэтому устойчивость шести тестов к конкретным побегам не измерена. Обрыв трубы посреди строки и таймаут бездействия требуют живого процесса и остаются на живом контуре (`:1337` подаёт в накопитель только готовые байты). Побайтовый прогресс внутри шага сводка не даёт — `parse_transfer_stats` считает итог по завершении команды, это задача #179.
 
 ## Известные зоны риска
 
