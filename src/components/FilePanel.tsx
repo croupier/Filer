@@ -46,6 +46,7 @@ import {
   type DirectorySessionCache,
 } from '../lib/directoryCache';
 import { baseName, formatBytes, formatCount, formatDateTime } from '../lib/format';
+import { WORKSPACE_TAB_LIMIT, type WorkspaceTab } from '../lib/workspace';
 import {
   canGoBack,
   canGoForward,
@@ -80,6 +81,9 @@ interface FilePanelProps {
   /** Команда глобального тулбара: применяется только панелью, указанной в side. */
   selectionCommand?: { side: PanelSide; kind: 'all' | 'none'; token: number };
   panelCommand?: PanelCommand;
+  initialPaths?: string[];
+  initialActiveIndex?: number;
+  onTabsChange?: (side: PanelSide, tabs: WorkspaceTab[]) => void;
 }
 
 interface PanelTab {
@@ -140,6 +144,9 @@ export function FilePanel({
   reloadToken = 0,
   selectionCommand,
   panelCommand,
+  initialPaths,
+  initialActiveIndex = 0,
+  onTabsChange,
 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
   const [activeTabId, setActiveTabId] = useState('');
@@ -181,6 +188,8 @@ export function FilePanel({
   const navigationHistoryRef = useRef(new Map<string, NavigationHistory>());
   const revalidateTimerRef = useRef<number | null>(null);
   const revalidateTabIdRef = useRef<string | null>(null);
+  const initialPathsRef = useRef(initialPaths);
+  const initialActiveIndexRef = useRef(initialActiveIndex);
   const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
   const remoteHost = isRemotePath(currentPath) ? currentPath.slice(0, currentPath.indexOf(':')) : null;
   queryRef.current = query;
@@ -360,13 +369,21 @@ export function FilePanel({
         homeRef.current = home;
         const parent = await parentDirectory(home);
         if (cancelled) return;
-        const firstId = createId();
-        const initialTabs: PanelTab[] = [{ id: firstId, label: 'Домашняя', path: home }];
-        if (parent) initialTabs.push({ id: createId(), label: tabLabel(parent), path: parent });
+        const savedPaths = initialPathsRef.current
+          ?.filter((path) => path.length > 0 && !path.includes('\0'))
+          .slice(0, WORKSPACE_TAB_LIMIT) ?? [];
+        const paths = savedPaths.length > 0 ? savedPaths : [home, parent].filter((path): path is string => Boolean(path));
+        const initialTabs: PanelTab[] = [];
+        for (const path of paths) {
+          const id = createId();
+          initialTabs.push({ id, path, label: uniqueTabLabel(path, initialTabs, id, home) });
+        }
+        const activeIndex = Math.max(0, Math.min(initialActiveIndexRef.current, initialTabs.length - 1));
+        const firstId = initialTabs[activeIndex].id;
         activeTabIdRef.current = firstId;
         setActiveTabId(firstId);
         setTabs(initialTabs);
-        await loadDirectory(home, firstId);
+        await loadDirectory(initialTabs[activeIndex].path, firstId, { navigation: 'none' });
       } catch (reason) {
         if (cancelled) return;
         const message = reason instanceof Error ? reason.message : String(reason);
@@ -380,6 +397,11 @@ export function FilePanel({
       cancelled = true;
     };
   }, [loadDirectory, onLog, panelName]);
+
+  useEffect(() => {
+    if (!activeTabId || tabs.length === 0) return;
+    onTabsChange?.(side, tabs.map((tab) => ({ path: tab.path, active: tab.id === activeTabId })));
+  }, [activeTabId, onTabsChange, side, tabs]);
 
   useEffect(() => () => {
     if (revalidateTimerRef.current !== null) window.clearTimeout(revalidateTimerRef.current);

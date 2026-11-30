@@ -42,7 +42,11 @@ function page(offset = 0, total = 401): DirectoryPage {
   };
 }
 
-function renderPanel() {
+function renderPanel(options: {
+  initialPaths?: string[];
+  initialActiveIndex?: number;
+  onTabsChange?: (side: 'left' | 'right', tabs: { path: string; active: boolean }[]) => void;
+} = {}) {
   const props = {
     side: 'left' as const,
     active: true,
@@ -51,6 +55,7 @@ function renderPanel() {
     onLog: vi.fn(),
     onOpenEntry: vi.fn(),
     onSelectionChange: vi.fn(),
+    ...options,
   };
   return { ...render(<FilePanel {...props} />), props };
 }
@@ -131,5 +136,17 @@ describe('FilePanel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Вперёд' }));
     await waitFor(() => expect(screen.getByRole('option')).toHaveTextContent('b'));
     expect(nextInput).toHaveValue('/tmp/b');
+  });
+
+  it('восстанавливает сохранённые вкладки и активную вкладку', async () => {
+    const onTabsChange = vi.fn();
+    renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 1, onTabsChange });
+
+    await screen.findByRole('button', { name: 'b' });
+    expect(screen.getByRole('textbox', { name: 'Путь' })).toHaveValue('/tmp/b');
+    await waitFor(() => expect(onTabsChange).toHaveBeenCalledWith('left', [
+      { path: '/tmp/a', active: false },
+      { path: '/tmp/b', active: true },
+    ]));
   });
 });

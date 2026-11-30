@@ -21,6 +21,14 @@ import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs'
 import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
 import { isUnmodifiedFileHotkey } from './lib/hotkeys';
+import {
+  emptyWorkspace,
+  parseWorkspace,
+  updateWorkspacePanel,
+  WORKSPACE_KEY,
+  type WorkspaceState,
+  type WorkspaceTab,
+} from './lib/workspace';
 import type { Bookmark, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task } from './types';
 
 const emptySelection: PanelSelection = { path: '', entries: [] };
@@ -62,6 +70,15 @@ function loadBookmarks(): Bookmark[] {
   }
 }
 
+function loadWorkspaceState(): WorkspaceState {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(WORKSPACE_KEY) ?? 'null');
+    return parseWorkspace(value) ?? emptyWorkspace();
+  } catch {
+    return emptyWorkspace();
+  }
+}
+
 export default function App() {
   const [activePanel, setActivePanel] = useState<PanelSide>('left');
   const [selections, setSelections] = useState<Record<PanelSide, PanelSelection>>({
@@ -92,6 +109,11 @@ export default function App() {
   const [showHidden, setShowHidden] = useState(true);
   const [singlePanel, setSinglePanel] = useState(false);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
+  const [workspace, setWorkspace] = useState<WorkspaceState>(loadWorkspaceState);
+
+  useEffect(() => {
+    localStorage.setItem(WORKSPACE_KEY, JSON.stringify(workspace));
+  }, [workspace]);
 
   useEffect(() => {
     localStorage.setItem(BOOKMARK_KEY, JSON.stringify(bookmarks));
@@ -131,6 +153,10 @@ export default function App() {
         previous.entries.every((entry, index) => entry.path === selection.entries[index]?.path);
       return unchanged ? current : { ...current, [side]: selection };
     });
+  }, []);
+
+  const handleTabsChange = useCallback((side: PanelSide, tabs: WorkspaceTab[]) => {
+    setWorkspace((current) => updateWorkspacePanel(current, side, tabs));
   }, []);
 
   const otherSide: PanelSide = activePanel === 'left' ? 'right' : 'left';
@@ -1060,6 +1086,9 @@ export default function App() {
           onLog={addLog}
           onOpenEntry={openEntry}
           onSelectionChange={handleSelectionChange}
+          initialPaths={workspace.left.paths}
+          initialActiveIndex={workspace.left.active}
+          onTabsChange={handleTabsChange}
           reloadToken={reloadToken}
           selectionCommand={selectionCommand}
           panelCommand={panelCommand}
@@ -1086,6 +1115,9 @@ export default function App() {
           onLog={addLog}
           onOpenEntry={openEntry}
           onSelectionChange={handleSelectionChange}
+          initialPaths={workspace.right.paths}
+          initialActiveIndex={workspace.right.active}
+          onTabsChange={handleTabsChange}
           reloadToken={reloadToken}
           selectionCommand={selectionCommand}
           panelCommand={panelCommand}
