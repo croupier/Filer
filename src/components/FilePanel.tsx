@@ -35,10 +35,20 @@ import {
   X,
 } from 'lucide-react';
 import { DIRECTORY_PAGE_SIZE, homeDirectory, isRemotePath, listDirectory, parentDirectory } from '../lib/files';
+import {
+  DIRECTORY_REVALIDATE_DELAY,
+  directoryPagesEqual,
+  directoryViewKey,
+  readCachedDirectoryPage,
+  writeCachedDirectoryPage,
+  type DirectorySessionCache,
+} from '../lib/directoryCache';
 import { baseName, formatBytes, formatCount, formatDateTime } from '../lib/format';
 import type {
+  DirectoryPage,
   DirectorySortDirection,
   DirectorySortKey,
+  DirectoryViewSettings,
   FileEntry,
   LogLevel,
   PanelCommand,
@@ -96,10 +106,15 @@ function uniqueTabLabel(path: string, tabs: PanelTab[], ownId: string, home: str
   return label;
 }
 
+function directorySessionKey(path: string) {
+  return isRemotePath(path) ? `ssh:${path.slice(0, path.indexOf(':'))}` : 'local';
+}
+
 interface LoadOptions {
   /** Обновление той же папки: выделение и строку поиска сохраняем. */
   keepSelection?: boolean;
   offset?: number;
+  force?: boolean;
 }
 
 export function FilePanel({
@@ -149,6 +164,10 @@ export function FilePanel({
   const appliedCommandRef = useRef(0);
   const appliedPanelCommandRef = useRef(0);
   const pendingCursorRef = useRef<number | null>(null);
+  const tabCachesRef = useRef(new Map<string, DirectorySessionCache>());
+  const tabSessionsRef = useRef(new Map<string, string>());
+  const revalidateTimerRef = useRef<number | null>(null);
+  const revalidateTabIdRef = useRef<string | null>(null);
   const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
   const remoteHost = isRemotePath(currentPath) ? currentPath.slice(0, currentPath.indexOf(':')) : null;
   queryRef.current = query;
@@ -156,74 +175,130 @@ export function FilePanel({
   showHiddenRef.current = showHidden;
   selectedPathsRef.current = selectedPaths;
 
+  const applyDirectoryPage = useCallback((
+    path: string,
+    targetTabId: string,
+    page: DirectoryPage,
+    parent: string | null,
+    keepSelection: boolean,
+    requestedCursor: number | null,
+  ) => {
+    const nextEntries = page.entries;
+    const previousOffset = pageOffsetRef.current;
+    const previousPath = currentPathRef.current;
+    if (!keepSelection) selectedEntryCacheRef.current.clear();
+    nextEntries.forEach((entry) => selectedEntryCacheRef.current.set(entry.path, entry));
+    const available = new Set(nextEntries.map((entry) => entry.path));
+    const retained = keepSelection ? selectedPathsRef.current : new Set<string>();
+    selectedEntryCacheRef.current.forEach((_entry, entryPath) => {
+      if (!available.has(entryPath) && !retained.has(entryPath)) selectedEntryCacheRef.current.delete(entryPath);
+    });
+    setEntries(nextEntries);
+    if (requestedCursor !== null) {
+      const index = Math.min(requestedCursor, Math.max(0, nextEntries.length - 1));
+      setCursor(index);
+      anchorRef.current = index;
+    } else if (page.offset !== previousOffset) {
+      setCursor(0);
+      anchorRef.current = 0;
+    }
+    setTotalEntries(page.total);
+    setPageOffset(page.offset);
+    pageOffsetRef.current = page.offset;
+    setPageLimit(page.limit);
+    setParentPath(parent);
+    setCurrentPath(path);
+    currentPathRef.current = path;
+    setPathDraft(path);
+    if (page.offset !== previousOffset || path !== previousPath) {
+      setScrollTop(0);
+      listRef.current?.scrollTo({ top: 0 });
+    }
+    if (!keepSelection) {
+      setSelectedPaths(new Set());
+      setQuery('');
+      queryRef.current = '';
+    }
+    setTabs((current) =>
+      current.map((tab) =>
+        tab.id === targetTabId
+          ? { ...tab, path, label: uniqueTabLabel(path, current, tab.id, homeRef.current) }
+          : tab,
+      ),
+    );
+  }, []);
+
   const loadDirectory = useCallback(
     async (path: string, tabId?: string, options: LoadOptions = {}) => {
       const seq = requestSeqRef.current + 1;
       requestSeqRef.current = seq;
+      if (revalidateTimerRef.current !== null) {
+        window.clearTimeout(revalidateTimerRef.current);
+        revalidateTimerRef.current = null;
+        revalidateTabIdRef.current = null;
+      }
       const targetTabId = tabId ?? activeTabIdRef.current;
       const requestedCursor = pendingCursorRef.current;
       pendingCursorRef.current = null;
-      setLoading(true);
+      const keepSelection = options.keepSelection === true;
+      const nextOffset = options.offset ?? (keepSelection ? pageOffsetRef.current : 0);
+      const settings: DirectoryViewSettings = {
+        sort: sortRef.current.key,
+        direction: sortRef.current.direction,
+        query: keepSelection ? queryRef.current : '',
+        showHidden: showHiddenRef.current,
+      };
+      const cacheKey = directoryViewKey(path, settings);
+      const sessionKey = directorySessionKey(path);
+      if (tabSessionsRef.current.get(targetTabId) !== sessionKey) {
+        tabCachesRef.current.set(targetTabId, new Map());
+        tabSessionsRef.current.set(targetTabId, sessionKey);
+      }
+      const cache = tabCachesRef.current.get(targetTabId)!;
       setError(null);
+      const cached = options.force ? null : readCachedDirectoryPage(cache, cacheKey, nextOffset);
+      if (cached) {
+        applyDirectoryPage(path, targetTabId, cached.page, cached.parent, keepSelection, requestedCursor);
+        setLoading(false);
+        revalidateTabIdRef.current = targetTabId;
+        revalidateTimerRef.current = window.setTimeout(() => {
+          revalidateTimerRef.current = null;
+          revalidateTabIdRef.current = null;
+          void (async () => {
+            try {
+              const fresh = await listDirectory(path, {
+                ...settings,
+                offset: nextOffset,
+                limit: DIRECTORY_PAGE_SIZE,
+              });
+              if (seq !== requestSeqRef.current || targetTabId !== activeTabIdRef.current) return;
+              if (tabSessionsRef.current.get(targetTabId) !== sessionKey) return;
+              const current = readCachedDirectoryPage(cache, cacheKey, nextOffset);
+              if (current && directoryPagesEqual(current.page, fresh)) return;
+              writeCachedDirectoryPage(cache, cacheKey, fresh);
+              applyDirectoryPage(path, targetTabId, fresh, cached.parent, true, null);
+            } catch (reason) {
+              if (seq !== requestSeqRef.current || targetTabId !== activeTabIdRef.current) return;
+              const message = reason instanceof Error ? reason.message : String(reason);
+              onLog(`${panelName}: фоновая сверка не удалась: ${message}`, 'warning');
+            }
+          })();
+        }, DIRECTORY_REVALIDATE_DELAY);
+        return;
+      }
+      setLoading(true);
       try {
-        const keepSelection = options.keepSelection === true;
-        const nextOffset = options.offset ?? (keepSelection ? pageOffsetRef.current : 0);
         const [page, parent] = await Promise.all([
           listDirectory(path, {
+            ...settings,
             offset: nextOffset,
             limit: DIRECTORY_PAGE_SIZE,
-            sort: sortRef.current.key,
-            direction: sortRef.current.direction,
-            query: keepSelection ? queryRef.current : '',
-            showHidden: showHiddenRef.current,
           }),
           parentDirectory(path).catch(() => null),
         ]);
-        // Быстрый двойной клик или переключение вкладок: отвечает только последний запрос.
-        if (seq !== requestSeqRef.current) return;
-        const nextEntries = page.entries;
-        const previousOffset = pageOffsetRef.current;
-        const previousPath = currentPathRef.current;
-        if (!keepSelection) selectedEntryCacheRef.current.clear();
-        nextEntries.forEach((entry) => selectedEntryCacheRef.current.set(entry.path, entry));
-        const available = new Set(nextEntries.map((entry) => entry.path));
-        const retained = keepSelection ? selectedPathsRef.current : new Set<string>();
-        selectedEntryCacheRef.current.forEach((_entry, path) => {
-          if (!available.has(path) && !retained.has(path)) selectedEntryCacheRef.current.delete(path);
-        });
-        setEntries(nextEntries);
-        if (requestedCursor !== null) {
-          const index = Math.min(requestedCursor, Math.max(0, nextEntries.length - 1));
-          setCursor(index);
-          anchorRef.current = index;
-        } else if (page.offset !== previousOffset) {
-          setCursor(0);
-          anchorRef.current = 0;
-        }
-        setTotalEntries(page.total);
-        setPageOffset(page.offset);
-        pageOffsetRef.current = page.offset;
-        setPageLimit(page.limit);
-        setParentPath(parent);
-        setCurrentPath(path);
-        currentPathRef.current = path;
-        setPathDraft(path);
-        if (page.offset !== previousOffset || path !== previousPath) {
-          setScrollTop(0);
-          listRef.current?.scrollTo({ top: 0 });
-        }
-        if (!keepSelection) {
-          setSelectedPaths(new Set());
-          setQuery('');
-          queryRef.current = '';
-        }
-        setTabs((current) =>
-          current.map((tab) =>
-            tab.id === targetTabId
-              ? { ...tab, path, label: uniqueTabLabel(path, current, tab.id, homeRef.current) }
-              : tab,
-          ),
-        );
+        if (seq !== requestSeqRef.current || targetTabId !== activeTabIdRef.current) return;
+        writeCachedDirectoryPage(cache, cacheKey, page, parent);
+        applyDirectoryPage(path, targetTabId, page, parent, keepSelection, requestedCursor);
       } catch (reason) {
         if (seq !== requestSeqRef.current) return;
         const message = reason instanceof Error ? reason.message : String(reason);
@@ -233,7 +308,7 @@ export function FilePanel({
         if (seq === requestSeqRef.current) setLoading(false);
       }
     },
-    [onLog, panelName],
+    [applyDirectoryPage, onLog, panelName],
   );
 
   useEffect(() => {
@@ -266,6 +341,12 @@ export function FilePanel({
     };
   }, [loadDirectory, onLog, panelName]);
 
+  useEffect(() => () => {
+    if (revalidateTimerRef.current !== null) window.clearTimeout(revalidateTimerRef.current);
+    tabCachesRef.current.clear();
+    tabSessionsRef.current.clear();
+  }, []);
+
   useEffect(() => {
     setPathDraft(currentPath);
   }, [currentPath]);
@@ -275,10 +356,10 @@ export function FilePanel({
     activeTab?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [activeTabId]);
 
-  // Внешнее обновление (Ctrl+R, конец фоновой задачи): перечитываем ту же папку.
+  // Внешнее обновление (Ctrl+R, конец фоновой задачи): принудительно перечитываем ту же папку.
   useEffect(() => {
     if (!reloadToken || !currentPathRef.current) return;
-    void loadDirectory(currentPathRef.current, undefined, { keepSelection: true });
+    void loadDirectory(currentPathRef.current, undefined, { keepSelection: true, force: true });
   }, [reloadToken, loadDirectory]);
 
   const selectedEntries = useMemo(() => {
@@ -435,6 +516,13 @@ export function FilePanel({
 
   const closeTab = (tabId: string) => {
     if (tabs.length === 1) return;
+    if (revalidateTabIdRef.current === tabId && revalidateTimerRef.current !== null) {
+      window.clearTimeout(revalidateTimerRef.current);
+      revalidateTimerRef.current = null;
+      revalidateTabIdRef.current = null;
+    }
+    tabCachesRef.current.delete(tabId);
+    tabSessionsRef.current.delete(tabId);
     const index = tabs.findIndex((tab) => tab.id === tabId);
     const nextTabs = tabs.filter((tab) => tab.id !== tabId);
     setTabs(nextTabs);
@@ -463,7 +551,7 @@ export function FilePanel({
     if (command.kind === 'up') {
       void goUp();
     } else if (command.kind === 'refresh') {
-      void loadDirectory(currentPathRef.current, undefined, { keepSelection: true });
+      void loadDirectory(currentPathRef.current, undefined, { keepSelection: true, force: true });
     } else if (command.kind === 'search' || command.kind === 'filter') {
       if (command.kind === 'filter') setQuery('');
       const input = document.querySelector<HTMLInputElement>(`[data-search-input="${side}"]`);
@@ -663,7 +751,7 @@ export function FilePanel({
         <button type="button" title="Наверх" aria-label="Наверх" onClick={() => void goUp()} className="panel-icon-button">
           <ArrowUp size={15} />
         </button>
-        <button type="button" title="Обновить" aria-label="Обновить" onClick={() => void loadDirectory(currentPath, undefined, { keepSelection: true })} className="panel-icon-button">
+        <button type="button" title="Обновить" aria-label="Обновить" onClick={() => void loadDirectory(currentPath, undefined, { keepSelection: true, force: true })} className="panel-icon-button">
           <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
         </button>
         <div className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md border border-white/8 bg-[#0d1118] px-2 focus-within:border-blue-400/45">

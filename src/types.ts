@@ -17,13 +17,16 @@ export interface FileEntry {
 export type DirectorySortKey = 'name' | 'size' | 'modified';
 export type DirectorySortDirection = 'asc' | 'desc';
 
-export interface DirectoryQuery {
-  offset: number;
-  limit: number;
+export interface DirectoryViewSettings {
   sort: DirectorySortKey;
   direction: DirectorySortDirection;
   query: string;
   showHidden: boolean;
+}
+
+export interface DirectoryQuery extends DirectoryViewSettings {
+  offset: number;
+  limit: number;
 }
 
 export interface DirectoryPage {
