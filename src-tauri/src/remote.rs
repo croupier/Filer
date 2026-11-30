@@ -455,10 +455,11 @@ if LC_ALL=ru_RU.UTF-8 locale charmap >/dev/null 2>&1; then
 fi
 {cd}
 rows=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
-filtered=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
+names=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
+matches=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
 sorted=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
 grouped=$(mktemp "${{TMPDIR:-/tmp}}/filer-list.XXXXXX")
-trap 'rm -f "$rows" "$filtered" "$sorted" "$grouped"' 0 HUP INT TERM
+trap 'rm -f "$rows" "$names" "$matches" "$sorted" "$grouped"' 0 HUP INT TERM
 tab=$(printf '\t')
 find . -mindepth 1 -maxdepth 1 -exec sh -c '
 for item do
@@ -469,6 +470,14 @@ for item do
   if [ {show_hidden} -eq 0 ]; then
     case "$name" in .*) continue ;; esac
   fi
+  printf "%s\n" "$name"
+done
+' sh {{}} + > "$names"
+FILER_QUERY={query} awk 'BEGIN {{ q=tolower(ENVIRON["FILER_QUERY"]) }} q == "" || index(tolower($0), q) > 0' "$names" > "$matches"
+total=$(awk 'END {{ print NR }}' "$matches")
+while IFS= read -r name; do
+  [ -n "$name" ] || continue
+  item=./$name
   if [ -d "$item" ] && [ ! -L "$item" ]; then
     rank=0
     kind=d
@@ -481,17 +490,14 @@ for item do
   mtime=${{info#* }}
   if [ "$kind" = d ]; then size=0; fi
   printf "%s\t%s\t%s\t%s\t%s\n" "$rank" "$name" "$size" "$mtime" "$kind"
-done
-' sh {{}} + > "$rows"
-FILER_QUERY={query} awk -F "$tab" 'BEGIN {{ q=tolower(ENVIRON["FILER_QUERY"]) }} q == "" || index(tolower($2), q) > 0' "$rows" > "$filtered"
-total=$(awk 'END {{ print NR }}' "$filtered")
+done < "$matches" > "$rows"
 case "{sort}:{direction}" in
-  name:asc) sort -f -t "$tab" -k2,2 "$filtered" ;;
-  name:desc) sort -f -r -t "$tab" -k2,2 "$filtered" ;;
-  size:asc) sort -n -t "$tab" -k3,3 "$filtered" ;;
-  size:desc) sort -n -r -t "$tab" -k3,3 "$filtered" ;;
-  modified:asc) sort -n -t "$tab" -k4,4 "$filtered" ;;
-  modified:desc) sort -n -r -t "$tab" -k4,4 "$filtered" ;;
+  name:asc) sort -f -t "$tab" -k2,2 "$rows" ;;
+  name:desc) sort -f -r -t "$tab" -k2,2 "$rows" ;;
+  size:asc) sort -n -t "$tab" -k3,3 "$rows" ;;
+  size:desc) sort -n -r -t "$tab" -k3,3 "$rows" ;;
+  modified:asc) sort -n -t "$tab" -k4,4 "$rows" ;;
+  modified:desc) sort -n -r -t "$tab" -k4,4 "$rows" ;;
 esac > "$sorted"
 sort -s -t "$tab" -k1,1n "$sorted" > "$grouped"
 printf "%s\0%s\0" "$(pwd)" "$total"
@@ -817,6 +823,12 @@ mod tests {
         assert_eq!(page.entries[0].name, "file-0001.txt");
         assert_eq!(page.entries[24].name, "file-0025.txt");
         eprintln!("remote page: 1000 objects, 25 rows, {elapsed:?}");
+        let search_started = Instant::now();
+        let filtered = list(&target, 0, 25, "name", "asc", "file-0999", false).unwrap();
+        let search_elapsed = search_started.elapsed();
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.entries[0].name, "file-0999.txt");
+        eprintln!("remote filtered page: 1000 objects, 1 match, {search_elapsed:?}");
         shell(&format!("rm -rf {quoted}"));
     }
 
