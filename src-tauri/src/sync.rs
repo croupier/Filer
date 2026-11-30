@@ -446,6 +446,63 @@ fn walk(root: &Path, warnings: &mut Vec<String>) -> BTreeMap<String, Item> {
     result
 }
 
+/// Время изменения регулярного файла. Для каталога, симлинка и несуществующего
+/// пути возвращаем None: движок их мог и не трогать, выдумывать конфликт нельзя.
+fn file_mtime(path: &Path) -> Option<u64> {
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some(
+        metadata
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
+}
+
+/// Позиции плана, где файл приёмника новее исходного. Все три движка (rsync без
+/// `--update`, Robocopy без `/XN`, `tar -xf`) такую цель перезаписывают молча, и
+/// подтверждение в диалоге должно называть потерянные файлы, а не только число
+/// «обновляется». Считаем по плану, а не по всему дереву: усечения здесь нет,
+/// список строится до `truncate`.
+fn newer_on_receiver(from: &Path, to: &Path, entries: &[PlanEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|entry| entry.action == Action::Update && !entry.is_dir)
+        .filter(|entry| {
+            match (
+                file_mtime(&from.join(&entry.path)),
+                file_mtime(&to.join(&entry.path)),
+            ) {
+                (Some(source), Some(target)) => target > source,
+                _ => false,
+            }
+        })
+        .map(|entry| entry.path.clone())
+        .collect()
+}
+
+/// Как показать конфликт в диалоге: первые имена видны сразу, остальные —
+/// счётчиком. Пустой список не превращаем в предупреждение.
+fn newer_files_warning(paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let shown = paths.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+    let rest = paths.len().saturating_sub(4);
+    let rest = if rest > 0 {
+        format!(", и ещё {rest}")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "приёмник новее источника: {shown}{rest} — синхронизация заменит их более старыми копиями"
+    ))
+}
+
 fn summarize_with_apply(
     engine: Engine,
     entries: Vec<PlanEntry>,
@@ -720,10 +777,23 @@ pub fn build_plan(
                 });
             }
             let (mut entries, mut warnings) = parse_rsync_plan(&text);
+            // Время приёмника известно только когда оба конца локальные: rsync в
+            // `--out-format` mtime цели не печатает, а спрашивать его у второго
+            // сервера отдельным запросом — умножать и без того медленный план.
+            let newer = match (&from, &to) {
+                (Endpoint::Local(source), Endpoint::Local(target)) => {
+                    newer_on_receiver(source, target, &entries)
+                }
+                _ => Vec::new(),
+            };
             let truncated = entries.len() > MAX_PLAN_ENTRIES;
             entries.truncate(MAX_PLAN_ENTRIES);
             warnings.extend(check_stderr_rsync(&String::from_utf8_lossy(&output.stderr)));
             let can_apply = can_apply_complete_plan(truncated, &warnings);
+            // Предупреждение идём уже после решения о применимости: направление
+            // синхронизации выбирает пользователь, и без замен операция теряет
+            // смысл. Блокировать применение может только неполный план.
+            warnings.extend(newer_files_warning(&newer));
             Ok(summarize_with_apply(
                 Engine::Rsync,
                 entries,
@@ -763,9 +833,11 @@ pub fn build_plan(
             if engine == Engine::TarPipe {
                 entries.retain(|entry| entry.action != Action::Delete);
             }
+            let newer = newer_on_receiver(from, to, &entries);
             let truncated = entries.len() > MAX_PLAN_ENTRIES;
             entries.truncate(MAX_PLAN_ENTRIES);
             let can_apply = can_apply_complete_plan(truncated, &warnings);
+            warnings.extend(newer_files_warning(&newer));
             if engine == Engine::TarPipe {
                 warnings.push(
                     "tar: файлы перезаписываются целиком, дельты не будет; рядом с источником \
@@ -1883,6 +1955,130 @@ mod tests {
         assert!(changed
             .iter()
             .any(|entry| entry.action == Action::Update && entry.path == "same.txt"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Больше половины работы этого сценария — сами файлы, поэтому проверка
+    /// пишется в песочнице проекта, а не на фикстурах.
+    #[test]
+    fn newer_receiver_files_are_named_before_overwrite() {
+        use std::fs::{FileTimes, OpenOptions};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH as EPOCH};
+
+        let root = crate::test_sandbox("sync-newer");
+        let _ = fs::remove_dir_all(&root);
+        let from = root.join("src");
+        let to = root.join("dst");
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+
+        let older = EPOCH + Duration::from_secs(1_577_836_800);
+        let newer = older + Duration::from_secs(86_400);
+        let put = |dir: &Path, name: &str, len: usize, time: SystemTime| {
+            let path = dir.join(name);
+            fs::write(&path, vec![b'x'; len]).unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(time))
+                .unwrap();
+        };
+        // `lossy.txt` приёмник хранит новее — именно здесь синхронизация теряет
+        // свежие данные. `source-wins.txt` новее с исходной стороны, а
+        // `same-time.txt` различается только размером: ни там, ни там конфликта нет.
+        for (name, source_len, target_len, source_time, target_time) in [
+            ("lossy.txt", 3usize, 5usize, older, newer),
+            ("source-wins.txt", 5, 3, newer, older),
+            ("same-time.txt", 3, 9, older, older),
+        ] {
+            put(&from, name, source_len, source_time);
+            put(&to, name, target_len, target_time);
+        }
+
+        let (entries, warnings) = plan_by_walk(&from, &to, false);
+        assert!(warnings.is_empty(), "предупреждения: {warnings:?}");
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.action == Action::Update)
+                .count(),
+            3,
+            "план должен считать все три файла изменяемыми: {entries:?}"
+        );
+        assert_eq!(
+            newer_on_receiver(&from, &to, &entries),
+            vec!["lossy.txt".to_string()]
+        );
+        let text = newer_files_warning(&newer_on_receiver(&from, &to, &entries)).unwrap();
+        assert!(
+            text.contains("lossy.txt") && text.contains("более старыми копиями"),
+            "{text}"
+        );
+        assert!(newer_files_warning(&[]).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn newer_warning_hides_names_beyond_the_first_four() {
+        let paths: Vec<String> = (1..=6).map(|index| format!("f{index}.txt")).collect();
+        let text = newer_files_warning(&paths).unwrap();
+        assert!(
+            text.contains("f1.txt, f2.txt, f3.txt, f4.txt, и ещё 2"),
+            "{text}"
+        );
+        assert!(!text.contains("f5.txt"), "{text}");
+        let single = newer_files_warning(&["only.txt".to_string()]).unwrap();
+        assert!(
+            single.contains("only.txt") && !single.contains("и ещё"),
+            "{single}"
+        );
+    }
+
+    #[test]
+    #[ignore = "нужен установленный rsync"]
+    fn local_plan_surfaces_newer_receiver_files_through_the_engine() {
+        use std::fs::{FileTimes, OpenOptions};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let root = crate::test_sandbox("sync-newer-plan");
+        let _ = fs::remove_dir_all(&root);
+        let from = root.join("src");
+        let to = root.join("dst");
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        let older = UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+        for (name, len, time) in [
+            ("keep.txt", 5usize, older + Duration::from_secs(86_400)),
+            ("plain.txt", 7, older),
+        ] {
+            let path = to.join(name);
+            fs::write(&path, vec![b'd'; len]).unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(time))
+                .unwrap();
+            let source = from.join(name);
+            fs::write(&source, vec![b's'; len + 1]).unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(&source)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(older))
+                .unwrap();
+        }
+
+        let plan =
+            build_plan(&from.to_string_lossy(), &to.to_string_lossy(), false, false).unwrap();
+        let warning = plan
+            .warnings
+            .iter()
+            .find(|warning| warning.contains("новее источника"))
+            .expect("план обязан назвать перезаписанные свежие файлы");
+        assert!(warning.contains("keep.txt"), "{warning}");
+        assert!(plan.can_apply, "предупреждение не блокирует применение");
         let _ = fs::remove_dir_all(&root);
     }
 
