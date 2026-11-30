@@ -340,6 +340,9 @@ fn find_remote_transfer(
     let to = Endpoint::parse(destination);
     let mut conflicts = Vec::new();
     let mut blocked = Vec::new();
+    // Дубликаты имён ловим до сетевых запросов: два источника попали бы в один
+    // путь приёмника, и второй молча стёр бы результат первого.
+    let collisions = crate::platform::duplicated_basenames(sources);
     for source in sources {
         let from = Endpoint::parse(source);
         let source_path = match &from {
@@ -351,6 +354,13 @@ fn find_remote_transfer(
             .ok_or_else(|| format!("{source}: у источника нет имени"))?
             .to_string_lossy()
             .into_owned();
+        if collisions.iter().any(|collision| *collision == name) {
+            blocked.push(TransferBlock {
+                source: source.clone(),
+                reason: format!("в операции несколько источников с именем {name}"),
+            });
+            continue;
+        }
         let source_is_dir = match &from {
             Endpoint::Local(path) => fs::metadata(path)
                 .map_err(|error| format!("{}: {error}", path.display()))?
@@ -839,6 +849,25 @@ mod tests {
         })
         .unwrap();
         assert!(recycle.is_empty());
+
+        // Два источника с одинаковым именем пришли бы в один путь приёмника.
+        // Блокировка считается до обращений к файловой системе и к ssh.
+        let collision = find_remote_transfer(
+            &[
+                "macmini:/tmp/left/notes.txt".into(),
+                "macmini:/tmp/right/notes.txt".into(),
+            ],
+            "macmini:/tmp/dst",
+            false,
+        )
+        .unwrap();
+        assert_eq!(collision.blocked.len(), 2);
+        assert!(collision.conflicts.is_empty());
+        assert!(collision.blocked.iter().all(|entry| {
+            entry
+                .reason
+                .contains("несколько источников с именем notes.txt")
+        }));
     }
 
     #[test]

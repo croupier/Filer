@@ -514,6 +514,10 @@ fn find_transfer(
 
     let mut conflicts = Vec::new();
     let mut blocked = Vec::new();
+    // Повтор имени в одном наборе источников означает столкновение уже после
+    // копирования: второй объект придёт на путь первого. Проверяем до остального,
+    // чтобы диалог показывал причину, а не поздний отказ публикации.
+    let collisions = crate::platform::duplicated_basenames(sources);
     for source in sources {
         let source_path = PathBuf::from(source);
         let source_metadata = fs::metadata(&source_path)
@@ -525,6 +529,14 @@ fn find_transfer(
             .ok_or_else(|| format!("{}: у источника нет имени", source_path.display()))?
             .to_string_lossy()
             .into_owned();
+
+        if collisions.iter().any(|collision| *collision == name) {
+            blocked.push(TransferBlock {
+                source: source.clone(),
+                reason: format!("в операции несколько источников с именем {name}"),
+            });
+            continue;
+        }
 
         if source_metadata.is_dir() && destination_real.starts_with(&source_real) {
             blocked.push(TransferBlock {
@@ -937,6 +949,44 @@ mod tests {
         assert!(preflight.conflicts.is_empty());
         assert_eq!(preflight.blocked.len(), 1);
         assert!(preflight.blocked[0].reason.contains("один и тот же объект"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Два источника с одинаковым именем приходят в одну точку приёмника:
+    /// второй перетирает первый, и задача всё равно сообщает об успехе.
+    #[test]
+    fn duplicate_source_names_are_blocked_before_transfer() {
+        let root = crate::test_sandbox("duplicate-names");
+        let _ = fs::remove_dir_all(&root);
+        let left = root.join("left");
+        let right = root.join("right");
+        let destination = root.join("dst");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(left.join("notes.txt"), b"left").unwrap();
+        fs::write(right.join("notes.txt"), b"right").unwrap();
+        fs::write(right.join("unique.log"), b"only").unwrap();
+
+        let preflight = find_transfer(
+            &[
+                left.join("notes.txt").to_string_lossy().into_owned(),
+                right.join("notes.txt").to_string_lossy().into_owned(),
+                right.join("unique.log").to_string_lossy().into_owned(),
+            ],
+            &destination.to_string_lossy(),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(preflight.blocked.len(), 2);
+        assert!(preflight.blocked.iter().all(|entry| {
+            entry
+                .reason
+                .contains("несколько источников с именем notes.txt")
+        }));
+        // Конфликт не рождается: объекты даже не доходят до публикации.
+        assert!(preflight.conflicts.is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
 

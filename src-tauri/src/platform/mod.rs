@@ -289,6 +289,28 @@ pub fn join_path(base: &str, name: &str) -> String {
     Path::new(base).join(name).to_string_lossy().into_owned()
 }
 
+/// Имена, которые встречаются в наборе источников чаще одного раза.
+///
+/// Приёмник получает каждый объект под его собственным именем, поэтому два
+/// источника с одинаковым именем сталкиваются в одной точке: файл перетирается,
+/// а каталог ещё и прячется внутрь уже размещённого. Конфликт виден только по
+/// факту — задача возвращает код успеха, часть данных потеряна, поэтому набор
+/// с повтором имени блокируется целиком на пред-проверке.
+pub fn duplicated_basenames(sources: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut duplicated = Vec::new();
+    for source in sources {
+        let name = file_name(source);
+        if name.is_empty() {
+            continue;
+        }
+        if !seen.insert(name.clone()) && !duplicated.contains(&name) {
+            duplicated.push(name);
+        }
+    }
+    duplicated
+}
+
 /// Каталог, в котором безопасно создать staging для объектов приёмника.
 ///
 /// Корневые пути Unix, Windows и UNC не имеют родителя. Если вернуть для них
@@ -451,6 +473,24 @@ mod tests {
     #[test]
     fn powershell_quotes_embedded_apostrophes() {
         assert_eq!(ps_quote(r"C:\it's a file.txt"), r"'C:\it''s a file.txt'");
+    }
+
+    #[test]
+    fn repeated_source_names_are_reported_once() {
+        let sources = [
+            "/tmp/a/notes.txt".to_string(),
+            "/tmp/b/archive.zip".to_string(),
+            "/tmp/c/notes.txt".to_string(),
+            "/tmp/d/other.log".to_string(),
+            "/tmp/e/notes.txt".to_string(),
+        ];
+        assert_eq!(
+            duplicated_basenames(&sources),
+            vec!["notes.txt".to_string()]
+        );
+        assert!(duplicated_basenames(&sources[..2]).is_empty());
+        // Корень и путь без имени не должны рождать пустое «повторяющееся имя».
+        assert!(duplicated_basenames(&["/".to_string(), "/".to_string()]).is_empty());
     }
 
     /// Ошибка POSIX не обязана начинаться с имени утилиты: rsync и сетевой стек
