@@ -21,6 +21,26 @@ pub(crate) fn test_sandbox(tag: &str) -> std::path::PathBuf {
 pub fn run() {
     tauri::Builder::default()
         .manage(jobs::Jobs::default())
+        .setup(|app| {
+            let config = app
+                .config()
+                .app
+                .windows
+                .first()
+                .cloned()
+                .ok_or("В конфигурации нет основного окна")?;
+            #[cfg(windows)]
+            let mut builder = tauri::WebviewWindowBuilder::from_config(app, &config)?;
+            #[cfg(not(windows))]
+            let builder = tauri::WebviewWindowBuilder::from_config(app, &config)?;
+            #[cfg(windows)]
+            {
+                // Оба Windows drop-target перехватывают HTML5 DnD; отключаем их ради внутреннего переноса.
+                builder = builder.drag_and_drop(false).disable_drag_drop_handler();
+            }
+            builder.build()?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             files::home_directory,
             files::known_directory,

@@ -86,6 +86,7 @@ interface FilePanelProps {
   initialActiveIndex?: number;
   onTabsChange?: (side: PanelSide, tabs: WorkspaceTab[]) => void;
   onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean) => void;
+  dropActive?: boolean;
 }
 
 interface PanelTab {
@@ -164,6 +165,7 @@ export function FilePanel({
   initialActiveIndex = 0,
   onTabsChange,
   onTransferEntries,
+  dropActive = false,
 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
   const [activeTabId, setActiveTabId] = useState('');
@@ -812,6 +814,7 @@ export function FilePanel({
   return (
     <section
       data-file-panel={side}
+      data-drop-active={dropActive || undefined}
       onMouseDown={() => onActivate(side)}
       onFocusCapture={() => onActivate(side)}
       onDragOver={(event) => {
@@ -822,7 +825,7 @@ export function FilePanel({
       onDragLeave={() => setDragOver(false)}
       onDrop={dropEntries}
       className={`${hidden ? 'hidden' : 'flex'} min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border bg-[#121720] transition-colors ${
-        dragOver ? 'border-blue-400/70 bg-blue-500/5' : active ? 'border-blue-400/45 shadow-[0_0_0_1px_rgba(96,165,250,0.08)]' : 'border-white/9'
+        dragOver || dropActive ? 'border-blue-400/70 bg-blue-500/5' : active ? 'border-blue-400/45 shadow-[0_0_0_1px_rgba(96,165,250,0.08)]' : 'border-white/9'
       }`}
       aria-label={panelName}
     >

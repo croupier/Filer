@@ -114,6 +114,7 @@ export default function App() {
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
   const [workspace, setWorkspace] = useState<WorkspaceState>(loadWorkspaceState);
   const [fileClipboard, setFileClipboard] = useState<{ entries: FileEntry[]; move: boolean } | null>(null);
+  const [externalDropSide, setExternalDropSide] = useState<PanelSide | null>(null);
 
   useEffect(() => {
     localStorage.setItem(WORKSPACE_KEY, JSON.stringify(workspace));
@@ -501,7 +502,8 @@ export default function App() {
   }, [addLog, fileClipboard, singlePanel, targetPath, transferEntries]);
 
   useEffect(() => {
-    if (!isTauri()) return;
+    // На Windows WebView2 drag-drop handler отключён ради внутреннего HTML5 DnD.
+    if (!isTauri() || /Windows/i.test(navigator.userAgent)) return;
     let disposed = false;
     let unsubscribe: (() => void) | null = null;
     void (async () => {
@@ -510,9 +512,17 @@ export default function App() {
         unsubscribe = await getCurrentWebview().onDragDropEvent((event) => {
           if (disposed) return;
           const payload = event.payload;
-          if (payload.type !== 'drop') return;
+          if (payload.type === 'leave') {
+            setExternalDropSide(null);
+            return;
+          }
           const position = payload.position.toLogical(scaleFactor);
           const side = panelSideAtPoint(position.x, position.y);
+          if (payload.type === 'enter' || payload.type === 'over') {
+            setExternalDropSide(side);
+            return;
+          }
+          setExternalDropSide(null);
           if (!side) return;
           const destination = selectionsRef.current[side].path;
           if (!destination) {
@@ -1197,6 +1207,7 @@ export default function App() {
           initialActiveIndex={workspace.left.active}
           onTabsChange={handleTabsChange}
           onTransferEntries={transferEntries}
+          dropActive={externalDropSide === 'left'}
           reloadToken={reloadToken}
           selectionCommand={selectionCommand}
           panelCommand={panelCommand}
@@ -1227,6 +1238,7 @@ export default function App() {
           initialActiveIndex={workspace.right.active}
           onTabsChange={handleTabsChange}
           onTransferEntries={transferEntries}
+          dropActive={externalDropSide === 'right'}
           reloadToken={reloadToken}
           selectionCommand={selectionCommand}
           panelCommand={panelCommand}
