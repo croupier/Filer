@@ -211,32 +211,31 @@ fn probe_with(program: &str, flag: &str) -> Detected {
     Detected::Program(String::from_utf8_lossy(&sink).to_string())
 }
 
-/// Проверка окружения: локальные утилиты и, для сетевого конца, удалённые.
-pub fn probe_capabilities(destination: &Endpoint) -> Capabilities {
+/// Проверка окружения: локальные утилиты и все удалённые концы передачи.
+/// Для remote→local важно проверить источник, а не только назначение.
+pub fn probe_capabilities(source: &Endpoint, destination: &Endpoint) -> Capabilities {
     let mut caps = Capabilities::default();
     caps.rsync_local = probe("rsync") != Detected::Missing;
     caps.ssh = probe("ssh") != Detected::Missing;
-    if let Endpoint::Remote { host, path } = destination {
-        if caps.ssh {
-            // Проверка идёт на том же соединении, что и передача: `which` дешевле,
-            // чем dry-run, и не зависит от прав на каталог.
-            let output = Command::new("ssh")
-                .arg("-o")
-                .arg("BatchMode=yes")
-                .arg("-o")
-                .arg("ConnectTimeout=8")
-                .arg(host)
-                .arg("command -v rsync >/dev/null 2>&1 && echo yes")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output();
-            caps.rsync_remote = output
-                .map(|value| String::from_utf8_lossy(&value.stdout).contains("yes"))
-                .unwrap_or(false);
-            let _ = path;
+    if !caps.ssh {
+        return caps;
+    }
+
+    let mut remote_cache = HashMap::new();
+    let mut has_remote = false;
+    for endpoint in [source, destination] {
+        let Endpoint::Remote { host, .. } = endpoint else {
+            continue;
+        };
+        has_remote = true;
+        // Endpoint::parse уже валидирует host, но функция публичная: не запускаем
+        // ssh даже для вручную сконструированного option-like значения.
+        if !valid_ssh_host(host) || !remote_rsync_cached(host, &mut remote_cache) {
+            caps.rsync_remote = false;
+            return caps;
         }
     }
+    caps.rsync_remote = has_remote;
     caps
 }
 
@@ -609,7 +608,7 @@ pub fn build_plan(
             "источник и приёмник не должны совпадать или быть вложенными друг в друга".into(),
         );
     }
-    let caps = probe_capabilities(&to);
+    let caps = probe_capabilities(&from, &to);
     let engine = choose_engine(&from, &to, &caps);
     if checksum && engine != Engine::Rsync {
         return Err("сравнение по содержимому доступно только для rsync".into());
@@ -719,8 +718,8 @@ pub async fn sync_plan(
     tauri::async_runtime::spawn_blocking(move || {
         build_plan(&source, &destination, delete, checksum)
     })
-        .await
-        .map_err(|error| format!("План прерван: {error}"))?
+    .await
+    .map_err(|error| format!("План прерван: {error}"))?
 }
 
 /// Перемещение с удалённым концом: сначала копирование, затем удаление
@@ -1898,6 +1897,48 @@ mod tests {
             (0, 0),
             "повторный план по сети должен быть пустым: {after:?}"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "нужен ssh localhost и rsync на тестовой macOS"]
+    fn remote_to_local_sync_plan_uses_rsync() {
+        let root = crate::test_sandbox("sync-remote-to-local");
+        let destination = root.join("dst");
+        fs::create_dir_all(&destination).unwrap();
+        let remote_dir = format!(
+            "/tmp/filer-x-check/sync-remote-to-local-{}",
+            std::process::id()
+        );
+        let ssh = |label: &str, script: String| {
+            ExternalCommand::new(label, "ssh", &["localhost", &script])
+        };
+        apply(&[ssh(
+            "Prepare",
+            format!(
+                "rm -rf {dir} && mkdir -p {dir} && printf new > {dir}/new.txt",
+                dir = sh_quote(&remote_dir)
+            ),
+        )]);
+
+        let source = format!("localhost:{remote_dir}");
+        let plan = build_plan(&source, &destination.to_string_lossy(), false, false).unwrap();
+        assert_eq!(plan.engine, Engine::Rsync, "{plan:?}");
+        assert!(
+            plan.entries.iter().any(|entry| entry.path == "new.txt"),
+            "{plan:?}"
+        );
+
+        apply(&apply_commands(
+            &source,
+            &destination.to_string_lossy(),
+            false,
+            plan.engine,
+            false,
+        ));
+        assert_eq!(fs::read(destination.join("new.txt")).unwrap(), b"new");
+
+        apply(&[ssh("Cleanup", format!("rm -rf {}", sh_quote(&remote_dir)))]);
         fs::remove_dir_all(&root).unwrap();
     }
 }
