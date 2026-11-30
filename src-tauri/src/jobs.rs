@@ -9,6 +9,8 @@ use crate::platform::{is_error_line, plan, ExternalCommand, Task};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -26,6 +28,10 @@ const MAX_OUTPUT_LINES: usize = 2000;
 /// держит наследник. Самого копирования это не касается: ждём закрытия вывода уже
 /// завершившегося процесса, поэтому живой долгий файл не пострадает.
 const EXIT_PIPE_GRACE: Duration = Duration::from_secs(10);
+
+/// Сколько даём группе процессов доработать шаг после SIGTERM, прежде чем
+/// добивать её SIGKILL: rsync по TERM убирает неполный файл в приёмнике.
+const CANCEL_KILL_GRACE: Duration = Duration::from_millis(1500);
 
 /// Интервал опроса watchdog'а: с такой задержкой замечаются и выход процесса, и
 /// отмена задачи.
@@ -725,11 +731,18 @@ fn run_one_inner(
     on_idle: Option<IdleCallback>,
     respect_cancel: bool,
 ) -> Result<CommandOutput, String> {
-    let mut child = Command::new(&command.program)
+    let mut builder = Command::new(&command.program);
+    builder
         .args(&command.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Отдельная группа процессов — единственный способ на Unix остановить не
+    // только оболочку, но и её детей: `sh -c` с rsync/tar переживает сигнал,
+    // продолжает писать в приёмник и держит открытыми трубы после «отмены».
+    #[cfg(unix)]
+    builder.process_group(0);
+    let mut child = builder
         .spawn()
         .map_err(|error| format!("не удалось запустить {}: {error}", command.program))?;
 
@@ -737,7 +750,11 @@ fn run_one_inner(
     {
         let mut slot = slot.lock();
         if respect_cancel && slot.cancelled {
+            // Прямое гарантированное завершение плюс сигнал группе: если бы
+            // `taskkill` или `/bin/kill` оказались недоступны, шаг завис бы здесь
+            // вместо того чтобы оставить живой процесс, пишущий в приёмник.
             let _ = child.kill();
+            terminate(pid);
             let _ = child.wait();
             return Err("задача отменена".to_string());
         }
@@ -939,27 +956,49 @@ fn is_cancelled(slot: &SharedSlot) -> bool {
     slot.lock().cancelled
 }
 
-/// Убиваем всё дерево процессов: cmd и PowerShell оставляют живых детей.
+/// Убиваем всё дерево процессов: `cmd` и PowerShell оставляют живых детей, а
+/// оболочка шага на Unix продолжает работу, если сигнал послан только ей.
 fn terminate(pid: u32) {
+    // pid 0 и 1 — это наша собственная группа и init: сигнал им уничтожил бы
+    // приложение или систему, поэтому такие значения не трогаем вовсе.
+    if pid <= 1 {
+        return;
+    }
     let text = pid.to_string();
-    let on_windows = std::env::consts::OS == "windows";
-    let program = if on_windows { "taskkill.exe" } else { "kill" };
-    let args: Vec<&str> = if on_windows {
-        vec!["/PID", &text, "/T", "/F"]
-    } else {
-        vec!["-TERM", &text]
-    };
-    let Ok(mut killer) = Command::new(program)
+    if std::env::consts::OS == "windows" {
+        let _ = run_killer("taskkill.exe", &["/PID", &text, "/T", "/F"]);
+        return;
+    }
+    // На Unix процесс запускается в собственной группе, поэтому её идентификатор
+    // равен pid, а отрицательное значение адресует всех членов группы.
+    let group = format!("-{pid}");
+    if !run_killer("kill", &["-0", &group]) {
+        return;
+    }
+    run_killer("kill", &["-TERM", &group]);
+    // Эскалация в отдельном потоке: отмена не должна ждать, пока упрямый
+    // наследник освободит трубы. Группа проверяется снова — за время паузы она
+    // могла уйти сама, и тогда освободившийся идентификтор занят чужим процессом.
+    std::thread::spawn(move || {
+        std::thread::sleep(CANCEL_KILL_GRACE);
+        if run_killer("kill", &["-0", &group]) {
+            run_killer("kill", &["-KILL", &group]);
+        }
+    });
+}
+
+/// Запускает утилиту сигнала и ждёт её завершения: иначе на POSIX каждая отмена
+/// оставляла бы зомби-процесс killer. Результат — действительно ли доставлен
+/// сигнал, а не только запущен `kill`.
+fn run_killer(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    // Ждём саму утилиту: иначе на POSIX каждая отмена оставляла бы зомби.
-    let _ = killer.wait();
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 /// Сводка Robocopy состоит из трёх строк по шесть чисел: каталоги, файлы,
@@ -1183,6 +1222,78 @@ mod tests {
         assert!(slot.cancel().is_none());
         assert_eq!(receiver.recv_timeout(Duration::from_secs(1)), Ok(false));
         thread.join().unwrap();
+    }
+
+    /// Отмена обязана останавливать не только оболочку шага, но и её детей:
+    /// живой `sh -c` переживает сигнал, а rsync или tar продолжает писать в
+    /// приёмник и держит трубы после «отменённой» задачи.
+    #[test]
+    #[cfg(unix)]
+    fn cancel_stops_the_whole_process_group() {
+        let pidfile = std::env::temp_dir().join(format!(
+            "filer-tree-{}-{}.pid",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|value| value.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let pid_text = pidfile.to_string_lossy().into_owned();
+        let command = ExternalCommand::new(
+            "дерево",
+            "sh",
+            &[
+                "-c",
+                "sleep 30 & echo $! > \"$1\"; wait",
+                "filer-tree",
+                &pid_text,
+            ],
+        );
+        let slot = Arc::new(SlotState::default());
+        let worker = slot.clone();
+        let handle = std::thread::spawn(move || run_one_inner(&command, &worker, None, true));
+
+        let grandchild = wait_for_recorded_pid(&pidfile);
+        let pid = slot.cancel().expect("процесс задачи зарегистрировал pid");
+        terminate(pid);
+
+        for _ in 0..60 {
+            if !posix_process_alive(grandchild) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_file(&pidfile);
+        assert!(
+            !posix_process_alive(grandchild),
+            "наследник {grandchild} выжил после отмены группы {pid}"
+        );
+        let _ = handle.join();
+    }
+
+    #[cfg(unix)]
+    fn wait_for_recorded_pid(path: &std::path::Path) -> u32 {
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    return pid;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("оболочка не записала pid наследника в {path:?}");
+    }
+
+    #[cfg(unix)]
+    fn posix_process_alive(pid: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
     }
 
     #[test]
