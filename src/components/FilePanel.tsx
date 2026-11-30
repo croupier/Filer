@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type DragEvent,
   type KeyboardEvent,
   type MouseEvent,
 } from 'react';
@@ -84,6 +85,7 @@ interface FilePanelProps {
   initialPaths?: string[];
   initialActiveIndex?: number;
   onTabsChange?: (side: PanelSide, tabs: WorkspaceTab[]) => void;
+  onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean) => void;
 }
 
 interface PanelTab {
@@ -93,6 +95,13 @@ interface PanelTab {
 }
 
 type SortDirection = DirectorySortDirection;
+
+const FILER_DRAG_MIME = 'application/x-filer-paths';
+
+interface FileDragPayload {
+  sourceSide: PanelSide;
+  entries: FileEntry[];
+}
 
 /// Высота строки списка — нужна, чтобы считать размер страницы для PageUp/PageDown.
 const ROW_HEIGHT = 30;
@@ -124,6 +133,13 @@ function directorySessionKey(path: string) {
   return isRemotePath(path) ? `ssh:${path.slice(0, path.indexOf(':'))}` : 'local';
 }
 
+function isFileEntry(value: unknown): value is FileEntry {
+  return typeof value === 'object' && value !== null
+    && typeof (value as { path?: unknown }).path === 'string'
+    && typeof (value as { name?: unknown }).name === 'string'
+    && typeof (value as { isDir?: unknown }).isDir === 'boolean';
+}
+
 interface LoadOptions {
   /** Обновление той же папки: выделение и строку поиска сохраняем. */
   keepSelection?: boolean;
@@ -147,6 +163,7 @@ export function FilePanel({
   initialPaths,
   initialActiveIndex = 0,
   onTabsChange,
+  onTransferEntries,
 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
   const [activeTabId, setActiveTabId] = useState('');
@@ -166,6 +183,7 @@ export function FilePanel({
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(300);
   const [navigationAvailability, setNavigationAvailability] = useState({ back: false, forward: false });
+  const [dragOver, setDragOver] = useState(false);
   const anchorRef = useRef(0);
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
   const activeTabIdRef = useRef('');
@@ -663,6 +681,31 @@ export function FilePanel({
     });
   };
 
+  const startEntryDrag = (event: DragEvent<HTMLDivElement>, entry: FileEntry) => {
+    const dragged = selectedPaths.has(entry.path) ? selectedEntries : [entry];
+    const payload: FileDragPayload = { sourceSide: side, entries: dragged };
+    event.dataTransfer.setData(FILER_DRAG_MIME, JSON.stringify(payload));
+    event.dataTransfer.setData('text/plain', dragged.map((item) => item.path).join('\n'));
+    event.dataTransfer.effectAllowed = 'copyMove';
+  };
+
+  const dropEntries = (event: DragEvent<HTMLElement>) => {
+    event.preventDefault();
+    setDragOver(false);
+    const destination = currentPathRef.current;
+    if (!destination || !onTransferEntries) return;
+    try {
+      const payload: unknown = JSON.parse(event.dataTransfer.getData(FILER_DRAG_MIME));
+      if (typeof payload !== 'object' || payload === null) return;
+      const candidate = payload as { sourceSide?: unknown; entries?: unknown };
+      if (candidate.sourceSide === side || !Array.isArray(candidate.entries)) return;
+      const entries = candidate.entries.filter(isFileEntry);
+      if (entries.length > 0) onTransferEntries(entries, destination, event.shiftKey === true);
+    } catch {
+      // Чужой drag не содержит наш контракт и не должен запускать файловую операцию.
+    }
+  };
+
   const changeSort = (key: DirectorySortKey) => {
     setSort((current) => ({
       key,
@@ -771,8 +814,15 @@ export function FilePanel({
       data-file-panel={side}
       onMouseDown={() => onActivate(side)}
       onFocusCapture={() => onActivate(side)}
+      onDragOver={(event) => {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = event.shiftKey ? 'move' : 'copy';
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={dropEntries}
       className={`${hidden ? 'hidden' : 'flex'} min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border bg-[#121720] transition-colors ${
-        active ? 'border-blue-400/45 shadow-[0_0_0_1px_rgba(96,165,250,0.08)]' : 'border-white/9'
+        dragOver ? 'border-blue-400/70 bg-blue-500/5' : active ? 'border-blue-400/45 shadow-[0_0_0_1px_rgba(96,165,250,0.08)]' : 'border-white/9'
       }`}
       aria-label={panelName}
     >
@@ -923,6 +973,8 @@ export function FilePanel({
                     aria-setsize={totalEntries}
                     data-cursor={isCursor || undefined}
                     title={entry.unavailable ? `${entry.path} — метаданные недоступны` : entry.path}
+                    draggable={!entry.unavailable}
+                    onDragStart={(event) => startEntryDrag(event, entry)}
                     onClick={(event) => selectEntry(event, entry)}
                     onDoubleClick={() => openEntry(entry)}
                     style={{ position: 'absolute', top: index * ROW_HEIGHT, height: ROW_HEIGHT }}

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DirectoryPage, FileEntry } from '../types';
 import { FilePanel } from './FilePanel';
@@ -46,6 +46,7 @@ function renderPanel(options: {
   initialPaths?: string[];
   initialActiveIndex?: number;
   onTabsChange?: (side: 'left' | 'right', tabs: { path: string; active: boolean }[]) => void;
+  onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean) => void;
 } = {}) {
   const props = {
     side: 'left' as const,
@@ -148,5 +149,29 @@ describe('FilePanel', () => {
       { path: '/tmp/a', active: false },
       { path: '/tmp/b', active: true },
     ]));
+  });
+
+  it('передаёт внутренний drag в существующий сценарий переноса', async () => {
+    const onTransferEntries = vi.fn();
+    renderPanel({ onTransferEntries });
+    await screen.findByText('file-0');
+    const dragged = entry('file-0');
+    const stored: Record<string, string> = {};
+    const dataTransfer = {
+      setData: vi.fn((type: string, value: string) => { stored[type] = value; }),
+      getData: vi.fn((type: string) => stored[type] ?? ''),
+      effectAllowed: 'copyMove',
+      dropEffect: 'copy',
+    };
+
+    fireEvent.dragStart(screen.getByRole('option'), { dataTransfer });
+    expect(stored['application/x-filer-paths']).toContain('"sourceSide":"left"');
+    stored['application/x-filer-paths'] = JSON.stringify({ sourceSide: 'right', entries: [dragged] });
+    const panel = screen.getByRole('region', { name: 'Левая панель' });
+    const dropEvent = createEvent.drop(panel, { dataTransfer });
+    Object.defineProperty(dropEvent, 'shiftKey', { value: true });
+    fireEvent(panel, dropEvent);
+
+    expect(onTransferEntries).toHaveBeenCalledWith([dragged], '/tmp/home', true);
   });
 });

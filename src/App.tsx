@@ -378,6 +378,74 @@ export default function App() {
     [runTransfer],
   );
 
+  const transferEntries = useCallback(
+    async (entries: FileEntry[], destination: string, move: boolean) => {
+      const label = move ? 'Переместить' : 'Скопировать';
+      if (entries.length === 0) {
+        addLog(`${label}: сначала выделите объект`, 'warning');
+        return;
+      }
+      if (!destination) {
+        addLog(`${label}: в панели-приёмнике не открыт каталог`, 'warning');
+        return;
+      }
+      let preflight: Awaited<ReturnType<typeof prepareTransfer>>;
+      try {
+        preflight = await prepareTransfer(
+          entries.map((entry) => entry.path),
+          destination,
+          move,
+        );
+      } catch (error) {
+        addLog(`${label}: ${error instanceof Error ? error.message : String(error)}`, 'error');
+        return;
+      }
+
+      const blocked = new Set(preflight.blocked.map((entry) => entry.source));
+      preflight.blocked.forEach((entry) => {
+        const name = entries.find((candidate) => candidate.path === entry.source)?.name ?? entry.source;
+        addLog(`${label}: ${name} пропущен — ${entry.reason}`, 'warning');
+      });
+      const eligible = entries.filter((entry) => !blocked.has(entry.path));
+      if (eligible.length === 0) return;
+
+      const conflicts = preflight.conflicts;
+      if (conflicts.length === 0) {
+        confirmTransfer(eligible, destination, move, false);
+        return;
+      }
+
+      const taken = new Set(conflicts.map((conflict) => conflict.source));
+      const rest = eligible.filter((entry) => !taken.has(entry.path));
+      const names = conflicts.slice(0, 3).map((conflict) => conflict.name).join(', ');
+      const mergesDirectories = !move && conflicts.some((conflict) => conflict.sourceIsDir);
+      setDialog({
+        kind: 'choice',
+        title: 'Имена уже заняты',
+        message: `${formatCount(conflicts.length)} уже есть в ${destination}: ${names}${
+          conflicts.length > 3 ? ' и ещё' : ''
+        }. Перезаписать их или пропустить?${mergesDirectories ? ' Каталоги будут объединены.' : ''}`,
+        actions: [
+          {
+            label: 'Перезаписать',
+            danger: true,
+            closeOnAction: false,
+            onSubmit: () => confirmTransfer(eligible, destination, move, true),
+          },
+          {
+            label: 'Пропустить',
+            closeOnAction: rest.length === 0,
+            onSubmit: () =>
+              rest.length > 0
+                ? confirmTransfer(rest, destination, move, false)
+                : addLog(`${label}: все выбранные объекты уже в приёмнике`, 'warning'),
+          },
+        ],
+      });
+    },
+    [addLog, confirmTransfer],
+  );
+
   const transfer = useCallback(
     async (move: boolean) => {
       const label = move ? 'Переместить' : 'Скопировать';
@@ -393,61 +461,9 @@ export default function App() {
         addLog(`${label}: во второй панели не открыт каталог`, 'warning');
         return;
       }
-      let preflight: Awaited<ReturnType<typeof prepareTransfer>>;
-      try {
-        preflight = await prepareTransfer(
-          selectedEntries.map((entry) => entry.path),
-          targetPath,
-          move,
-        );
-      } catch (error) {
-        addLog(`${label}: ${error instanceof Error ? error.message : String(error)}`, 'error');
-        return;
-      }
-
-      const blocked = new Set(preflight.blocked.map((entry) => entry.source));
-      preflight.blocked.forEach((entry) => {
-        const name = selectedEntries.find((candidate) => candidate.path === entry.source)?.name ?? entry.source;
-        addLog(`${label}: ${name} пропущен — ${entry.reason}`, 'warning');
-      });
-      const eligible = selectedEntries.filter((entry) => !blocked.has(entry.path));
-      if (eligible.length === 0) return;
-
-      const conflicts = preflight.conflicts;
-      if (conflicts.length === 0) {
-        confirmTransfer(eligible, targetPath, move, false);
-        return;
-      }
-
-      const taken = new Set(conflicts.map((conflict) => conflict.source));
-      const rest = eligible.filter((entry) => !taken.has(entry.path));
-      const names = conflicts.slice(0, 3).map((conflict) => conflict.name).join(', ');
-      const mergesDirectories = !move && conflicts.some((conflict) => conflict.sourceIsDir);
-      setDialog({
-        kind: 'choice',
-        title: 'Имена уже заняты',
-        message: `${formatCount(conflicts.length)} уже есть в ${targetPath}: ${names}${
-          conflicts.length > 3 ? ' и ещё' : ''
-        }. Перезаписать их или пропустить?${mergesDirectories ? ' Каталоги будут объединены.' : ''}`,
-        actions: [
-          {
-            label: 'Перезаписать',
-            danger: true,
-            closeOnAction: false,
-            onSubmit: () => confirmTransfer(eligible, targetPath, move, true),
-          },
-          {
-            label: 'Пропустить',
-            closeOnAction: rest.length === 0,
-            onSubmit: () =>
-              rest.length > 0
-                ? confirmTransfer(rest, targetPath, move, false)
-                : addLog(`${label}: все выбранные объекты уже в приёмнике`, 'warning'),
-          },
-        ],
-      });
+      await transferEntries(selectedEntries, targetPath, move);
     },
-    [addLog, confirmTransfer, selectedEntries, singlePanel, targetPath],
+    [addLog, selectedEntries, singlePanel, targetPath, transferEntries],
   );
 
   const askDelete = useCallback(
@@ -1089,6 +1105,7 @@ export default function App() {
           initialPaths={workspace.left.paths}
           initialActiveIndex={workspace.left.active}
           onTabsChange={handleTabsChange}
+          onTransferEntries={transferEntries}
           reloadToken={reloadToken}
           selectionCommand={selectionCommand}
           panelCommand={panelCommand}
@@ -1118,6 +1135,7 @@ export default function App() {
           initialPaths={workspace.right.paths}
           initialActiveIndex={workspace.right.active}
           onTabsChange={handleTabsChange}
+          onTransferEntries={transferEntries}
           reloadToken={reloadToken}
           selectionCommand={selectionCommand}
           panelCommand={panelCommand}
