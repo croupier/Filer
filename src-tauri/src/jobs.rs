@@ -334,6 +334,69 @@ impl Jobs {
         }
     }
 
+    /// Пауза без AppHandle: запрещённые переходы молча игнорируются, разрешённый
+    /// возвращает событие для рассылки. Доводку Pausing → Paused делает воркер.
+    fn request_pause(&self, id: &str) -> Option<JobEvent> {
+        let status = self.status(id)?;
+        if is_terminal(status) || status == JobStatus::Queued || status == JobStatus::Paused {
+            return None;
+        }
+        let slot = self.slot(id)?;
+        slot.request_pause();
+        self.apply(id, |event| event.status = JobStatus::Pausing)
+    }
+
+    /// Возобновление без AppHandle: до первого шага задача снова «Started», после —
+    /// «Running», иначе статус в панели не соответствовал бы реальному шагу.
+    fn request_resume(&self, id: &str) -> Option<JobEvent> {
+        let status = self.status(id)?;
+        if is_terminal(status) || status == JobStatus::Queued {
+            return None;
+        }
+        let slot = self.slot(id)?;
+        slot.resume();
+        self.apply(id, |event| {
+            event.status = if event.step == 0 {
+                JobStatus::Started
+            } else {
+                JobStatus::Running
+            };
+        })
+    }
+
+    /// Отмена без AppHandle. Pid возвращается наружу, потому что `terminate` поднимает
+    /// процесс ОС и в тесты не входит. Снятая из очереди задача получает событие сразу,
+    /// исполняемая — только когда воркер увидит флаг отмены.
+    fn request_cancel(&self, id: &str) -> Result<(Option<JobEvent>, Option<u32>), String> {
+        let Some(status) = self.status(id) else {
+            return Ok((None, None));
+        };
+        if is_terminal(status) {
+            return Ok((None, None));
+        }
+        let (pid, queued) = {
+            let mut state = self.lock(&self.state);
+            let queued = state.queue.iter().any(|(queued_id, _)| queued_id == id);
+            if queued {
+                state.queue.retain(|(queued_id, _)| queued_id != id);
+            }
+            let slot = state
+                .slots
+                .get(id)
+                .cloned()
+                .ok_or("Задача не зарегистрирована")?;
+            let pid = slot.cancel();
+            if queued {
+                state.slots.remove(id);
+            }
+            (pid, queued)
+        };
+        let event = queued
+            .then(|| self.apply(id, |event| event.status = JobStatus::Cancelled))
+            .flatten();
+        Ok((event, pid))
+    }
+
     fn finish_active(&self, id: &str) {
         let mut state = self.lock(&self.state);
         if state.active.as_deref() == Some(id) {
@@ -370,75 +433,28 @@ pub fn list_jobs(app: AppHandle) -> Vec<JobEvent> {
 
 #[tauri::command]
 pub fn pause_job(app: AppHandle, id: String) -> Result<(), String> {
-    let jobs = app.state::<Jobs>();
-    let Some(status) = jobs.status(&id) else {
-        return Ok(());
-    };
-    if is_terminal(status) || status == JobStatus::Queued || status == JobStatus::Paused {
-        return Ok(());
+    if let Some(event) = app.state::<Jobs>().request_pause(&id) {
+        emit_event(&app, &event);
     }
-    let Some(slot) = jobs.slot(&id) else {
-        return Ok(());
-    };
-    slot.request_pause();
-    jobs.publish(&app, &id, |event| event.status = JobStatus::Pausing);
     Ok(())
 }
 
 #[tauri::command]
 pub fn resume_job(app: AppHandle, id: String) -> Result<(), String> {
-    let jobs = app.state::<Jobs>();
-    let Some(status) = jobs.status(&id) else {
-        return Ok(());
-    };
-    if is_terminal(status) || status == JobStatus::Queued {
-        return Ok(());
+    if let Some(event) = app.state::<Jobs>().request_resume(&id) {
+        emit_event(&app, &event);
     }
-    let Some(slot) = jobs.slot(&id) else {
-        return Ok(());
-    };
-    slot.resume();
-    jobs.publish(&app, &id, |event| {
-        event.status = if event.step == 0 {
-            JobStatus::Started
-        } else {
-            JobStatus::Running
-        };
-    });
     Ok(())
 }
 
 #[tauri::command]
 pub fn cancel_job(app: AppHandle, id: String) -> Result<(), String> {
-    let jobs = app.state::<Jobs>();
-    let Some(status) = jobs.status(&id) else {
-        return Ok(());
-    };
-    if is_terminal(status) {
-        return Ok(());
-    }
-    let (pid, queued) = {
-        let mut state = jobs.lock(&jobs.state);
-        let queued = state.queue.iter().any(|(queued_id, _)| queued_id == &id);
-        if queued {
-            state.queue.retain(|(queued_id, _)| queued_id != &id);
-        }
-        let slot = state
-            .slots
-            .get(&id)
-            .cloned()
-            .ok_or("Задача не зарегистрирована")?;
-        let pid = slot.cancel();
-        if queued {
-            state.slots.remove(&id);
-        }
-        (pid, queued)
-    };
+    let (event, pid) = app.state::<Jobs>().request_cancel(&id)?;
     if let Some(pid) = pid {
         terminate(pid);
     }
-    if queued {
-        jobs.publish(&app, &id, |event| event.status = JobStatus::Cancelled);
+    if let Some(event) = event {
+        emit_event(&app, &event);
     }
     Ok(())
 }
@@ -1262,6 +1278,182 @@ mod tests {
         );
         assert_eq!(record.failed, 2);
         assert_eq!(record.status, JobStatus::Failed);
+    }
+
+    /// Задача в очереди без живого процесса: переходы состояния проверяются по
+    /// состоянию реестра, а не по выполнению внешних команд.
+    fn touch_job(jobs: &Jobs, path: &str) -> String {
+        jobs.enqueue(Task::Touch {
+            path: path.into(),
+            update_existing: false,
+        })
+        .0
+    }
+
+    /// Игнор должен быть именно молчаливым: если бы запрещённый переход поднимал
+    /// ревизию, фронтенд получил бы событие-призрак в истории.
+    #[test]
+    fn forbidden_transitions_emit_nothing_and_keep_revision() {
+        let jobs = Jobs::default();
+        let id = touch_job(&jobs, "/tmp/first.txt");
+        let before = jobs.snapshots()[0].revision;
+
+        assert!(
+            jobs.request_pause(&id).is_none(),
+            "задачу из очереди нельзя ставить на паузу"
+        );
+        assert!(
+            jobs.request_resume(&id).is_none(),
+            "задачу из очереди нельзя возобновлять"
+        );
+
+        jobs.apply(&id, |event| event.status = JobStatus::Paused);
+        assert!(
+            jobs.request_pause(&id).is_none(),
+            "пауза уже поставленной задачи не даёт нового события"
+        );
+
+        jobs.apply(&id, |event| event.status = JobStatus::Done);
+        assert!(jobs.request_pause(&id).is_none());
+        assert!(jobs.request_resume(&id).is_none());
+        let (event, pid) = jobs
+            .request_cancel(&id)
+            .expect("терминальная отмена не ошибается");
+        assert!(event.is_none() && pid.is_none());
+
+        assert_eq!(
+            jobs.snapshots()[0].revision,
+            before + 2,
+            "игнорируемые управления подняли ревизию"
+        );
+        assert_eq!(jobs.snapshots()[0].status, JobStatus::Done);
+    }
+
+    #[test]
+    fn pause_marks_the_slot_and_emits_pausing() {
+        let jobs = Jobs::default();
+        let id = touch_job(&jobs, "/tmp/first.txt");
+        jobs.apply(&id, |event| {
+            event.status = JobStatus::Running;
+            event.step = 2;
+        });
+
+        let event = jobs
+            .request_pause(&id)
+            .expect("running-задача уходит на паузу");
+        assert_eq!(event.status, JobStatus::Pausing);
+        assert_eq!(event.step, 2, "пауза не должна сбрасывать прогресс шага");
+        assert!(
+            jobs.slot(&id).unwrap().lock().pause_requested,
+            "слот не получил флаг паузы: воркер её не заметит"
+        );
+    }
+
+    /// До первого шага задача ещё не выполняла команд, поэтому возобновление
+    /// возвращает её в «Started»: иначе панель покажет «выполняется» у старта.
+    #[test]
+    fn resume_reports_started_before_the_first_step_and_running_after() {
+        let jobs = Jobs::default();
+        let id = touch_job(&jobs, "/tmp/first.txt");
+        jobs.apply(&id, |event| event.status = JobStatus::Pausing);
+        assert_eq!(
+            jobs.request_resume(&id).expect("паузу снимают").status,
+            JobStatus::Started
+        );
+
+        jobs.apply(&id, |event| {
+            event.status = JobStatus::Pausing;
+            event.step = 3;
+        });
+        let event = jobs.request_resume(&id).expect("паузу снимают повторно");
+        assert_eq!(event.status, JobStatus::Running);
+        assert_eq!(event.step, 3);
+
+        let slot = jobs.slot(&id).unwrap();
+        assert!(
+            !slot.lock().paused && !slot.lock().pause_requested,
+            "после возобновления слот остался ждать"
+        );
+        assert!(
+            slot.wait_while_paused(),
+            "воркер заблокирован на снятой паузе"
+        );
+    }
+
+    #[test]
+    fn cancel_of_a_queued_job_drops_it_from_the_queue_and_keeps_history() {
+        let jobs = Jobs::default();
+        let first = touch_job(&jobs, "/tmp/first.txt");
+        let second = touch_job(&jobs, "/tmp/second.txt");
+
+        let (event, pid) = jobs.request_cancel(&first).expect("отмена очереди прошла");
+        assert!(pid.is_none(), "у задачи из очереди нет процесса");
+        assert_eq!(
+            event.expect("снятая задача получает событие").status,
+            JobStatus::Cancelled
+        );
+
+        let state = jobs.lock(&jobs.state);
+        let queued: Vec<&String> = state.queue.iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            queued,
+            vec![&second],
+            "отменённая задача осталась в очереди"
+        );
+        assert!(
+            !state.slots.contains_key(&first),
+            "слот снятой задачи остался в реестре"
+        );
+        drop(state);
+        assert_eq!(jobs.snapshots()[0].status, JobStatus::Cancelled);
+        assert_eq!(jobs.snapshots()[1].status, JobStatus::Queued);
+    }
+
+    /// Исполняемую задачу останавливает воркер: команда лишь возвращает pid и ставит
+    /// флаг, иначе в журнале появились бы две записи об одной отмене.
+    #[test]
+    fn cancel_of_a_running_job_returns_a_pid_without_an_event() {
+        let jobs = Jobs::default();
+        let id = touch_job(&jobs, "/tmp/first.txt");
+        // Воркер забирает задачу из очереди до запуска команд, поэтому у исполняемой
+        // задачи в очереди уже нет: иначе отмена считалась бы снятием с очереди.
+        jobs.lock(&jobs.state)
+            .queue
+            .retain(|(queued_id, _)| queued_id != &id);
+        jobs.apply(&id, |event| {
+            event.status = JobStatus::Running;
+            event.step = 1;
+        });
+        jobs.slot(&id).unwrap().lock().pid = Some(4242);
+
+        let (event, pid) = jobs.request_cancel(&id).expect("отмена запущенной задачи");
+        assert_eq!(pid, Some(4242));
+        assert!(event.is_none(), "команда не должна сама завершать запись");
+
+        let binding = jobs.slot(&id).unwrap();
+        let slot = binding.lock();
+        assert!(slot.cancelled && !slot.pause_requested);
+        drop(slot);
+        assert_eq!(jobs.snapshots()[0].status, JobStatus::Running);
+    }
+
+    #[test]
+    fn controls_on_a_lost_slot_silently_ignore_or_report() {
+        let jobs = Jobs::default();
+        let id = touch_job(&jobs, "/tmp/first.txt");
+        jobs.apply(&id, |event| {
+            event.status = JobStatus::Running;
+            event.step = 1;
+        });
+        jobs.lock(&jobs.state).slots.remove(&id);
+
+        assert!(jobs.request_pause(&id).is_none());
+        assert!(jobs.request_resume(&id).is_none());
+        assert_eq!(
+            jobs.request_cancel(&id).err().as_deref(),
+            Some("Задача не зарегистрирована"),
+            "отмена без слота не должна проходить молча"
+        );
     }
 
     #[test]
