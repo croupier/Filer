@@ -1,0 +1,113 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import type { SyncPlan } from '../types';
+import { Dialog, type DialogRequest } from './Dialog';
+
+const plan: SyncPlan = {
+  engine: 'rsync',
+  entries: [{ action: 'add', path: 'new.txt', isDir: false, size: 1 }],
+  truncated: false,
+  added: 1,
+  updated: 0,
+  deleted: 0,
+  extra: 0,
+  bytes: 1,
+  warnings: [],
+  canApply: true,
+};
+
+describe('Dialog', () => {
+  it('запускает подтверждённую операцию и закрывает диалог', () => {
+    const onSubmit = vi.fn();
+    const onClose = vi.fn();
+    const request: DialogRequest = {
+      kind: 'confirm',
+      title: 'Копировать?',
+      message: 'Один файл',
+      submitLabel: 'Копировать',
+      onSubmit,
+    };
+    render(<Dialog request={request} onClose={onClose} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Копировать' }));
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it('не закрывает choice-диалог, если действие открывает следующий confirm', () => {
+    const onSubmit = vi.fn();
+    const onClose = vi.fn();
+    const request: DialogRequest = {
+      kind: 'choice',
+      title: 'Имя занято',
+      message: 'Перезаписать?',
+      actions: [{ label: 'Перезаписать', danger: true, closeOnAction: false, onSubmit }],
+    };
+    render(<Dialog request={request} onClose={onClose} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Перезаписать' }));
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('оставляет все действия sync-плана видимыми', () => {
+    const onClose = vi.fn();
+    const request: DialogRequest = {
+      kind: 'plan',
+      title: 'Синхронизация',
+      source: '/tmp/src',
+      destination: '/tmp/dst',
+      engine: 'rsync',
+      plan,
+      checksum: false,
+      actions: [
+        { label: 'Синхронизировать', onSubmit: vi.fn() },
+        { label: 'Зеркалировать с удалением', danger: true, onSubmit: vi.fn() },
+        { label: 'Сравнить содержимое', onSubmit: vi.fn() },
+      ],
+    };
+    render(<Dialog request={request} onClose={onClose} />);
+
+    expect(screen.getByRole('button', { name: 'Синхронизировать' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Зеркалировать с удалением' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Сравнить содержимое' })).toBeVisible();
+  });
+
+  it('не закрывает prompt после асинхронной проверки, если запрошен переход к confirm', async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const onClose = vi.fn();
+    const request: DialogRequest = {
+      kind: 'prompt',
+      title: 'Переименовать',
+      label: 'Новое имя',
+      initial: 'old.txt',
+      submitLabel: 'Переименовать',
+      closeOnSubmit: false,
+      onSubmit,
+    };
+    render(<Dialog request={request} onClose={onClose} />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'new.txt' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Переименовать' }));
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith('new.txt'));
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('показывает блокировку неполного плана и не выдумывает кнопку применения', () => {
+    const request: DialogRequest = {
+      kind: 'plan',
+      title: 'Синхронизация',
+      source: '/tmp/src',
+      destination: '/tmp/dst',
+      engine: 'rsync',
+      plan: { ...plan, canApply: false, warnings: ['Обрыв связи'] },
+      checksum: false,
+      actions: [],
+    };
+    render(<Dialog request={request} onClose={vi.fn()} />);
+
+    expect(screen.getByText('План неполный: применение заблокировано.')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Синхронизировать' })).not.toBeInTheDocument();
+  });
+});
