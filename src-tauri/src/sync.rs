@@ -1279,10 +1279,13 @@ pub fn apply_commands(
                 report_skipped: false,
                 requires_success: false,
                 run_on_failure: false,
-                // rsync пишет прямо в каталог приёмника и по файлам: прерванный
-                // прогон оставляет там уже переданные объекты.
+                // rsync пишет прямо в каталог приёмника: прерванный прогон
+                // оставляет уже переданные объекты. Проверено 30.11.2026 на
+                // openrsync: недописанных файлов нет — текущий объект живёт в
+                // `.имя.XXXXXX` и удаляется вместе с оборванной передачей.
                 writes_receiver: true,
                 partial_write: true,
+                torn_write: false,
                 removes_source: false,
             }]
         }
@@ -1318,10 +1321,13 @@ pub fn apply_commands(
                 requires_success: false,
                 run_on_failure: false,
                 // Robocopy пишет в каталог приёмника по файлам: прерванный прогон
-                // оставляет уже скопированные объекты, и журнал должен сказать об
+                // оставляет уже скопированные объекты, а текущий файл остаётся
+                // недописанным, потому что Robocopy создаёт его по целевому имени
+                // без временного файла и переименования. Журнал обязан сказать об
                 // этом вместо «код возврата 23».
                 writes_receiver: true,
                 partial_write: true,
+                torn_write: true,
                 removes_source: false,
             }]
         }
@@ -1356,9 +1362,10 @@ pub fn apply_commands(
                             &tar,
                             &["-xf", &archive, "-C", &destination],
                         )
-                        // Распаковка идёт по файлам в готовый каталог: обрыв
-                        // означает частично обновлённый приёмник.
-                        .partial_write(),
+                        // Распаковка создаёт файлы по целевым именам: обрыв
+                        // оставляет и уже распакованные объекты, и недописанный
+                        // текущий — проверено 30.11.2026 на bsdtar.
+                        .torn_write(),
                     );
                     commands.push(
                         delete_endpoint(
@@ -1389,9 +1396,10 @@ pub fn apply_commands(
                             "ssh",
                             &[host, &script],
                         )
-                        // TAR распадается в уже существующий каталог по файлам:
-                        // прерванная распаковка оставляет частично обновлённый приёмник.
-                        .partial_write(),
+                        // TAR распадается на приёмнике по целевым именам: обрыв
+                        // оставляет частично обновлённый каталог и недописанный
+                        // файл на середине.
+                        .torn_write(),
                     );
                     commands.push(
                         delete_endpoint(
@@ -1468,6 +1476,7 @@ pub(crate) fn ssh_wrap(host: &str, command: &ExternalCommand) -> ExternalCommand
         run_on_failure: command.run_on_failure,
         writes_receiver: command.writes_receiver,
         partial_write: command.partial_write,
+        torn_write: command.torn_write,
         removes_source: command.removes_source,
     }
 }

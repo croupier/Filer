@@ -574,9 +574,12 @@ fn drain_cleanup(
 struct VisibleChanges {
     /// Успешные шаги, записавшие объект по пути приёмника.
     published: usize,
-    /// Оборвавшиеся неатомарные шаги записи: часть данных уже легла по видимому
-    /// пути, и приёмник нельзя считать ни целым, ни обновлённым.
+    /// Оборвавшиеся шаги передачи: приёмник обновлён не целиком, часть объектов
+    /// уже легла по видимому пути.
     partial_breaks: usize,
+    /// Из них шаги, пишущие по целевому имени без временного файла: там мог
+    /// остаться недописанный объект.
+    torn_breaks: usize,
     /// Успешно удалённые источники — их уже не откатить.
     sources_removed: usize,
 }
@@ -593,6 +596,27 @@ fn planned_changes(commands: &[ExternalCommand]) -> (usize, usize) {
             .filter(|command| command.removes_source)
             .count(),
     )
+}
+
+/// Заносит исход шага в счётчик видимых изменений.
+///
+/// Отдельная функция нужна живым fault-injection-тестам: они прогоняют настоящие
+/// команды и обязаны считать состояние данных точно так же, как это делает цикл
+/// `execute`, иначе тест проверяет не рабочий код.
+fn record_change(changes: &mut VisibleChanges, command: &ExternalCommand, step_ok: bool) {
+    if command.writes_receiver {
+        if step_ok {
+            changes.published += 1;
+        } else if command.partial_write {
+            changes.partial_breaks += 1;
+            if command.torn_write {
+                changes.torn_breaks += 1;
+            }
+        }
+    }
+    if command.removes_source && step_ok {
+        changes.sources_removed += 1;
+    }
 }
 
 /// Что осталось на диске, если задача не дошла до `Done`.
@@ -617,7 +641,7 @@ fn state_note(commands: &[ExternalCommand], changes: VisibleChanges) -> Option<S
         );
     } else if changes.published == 0 {
         parts.push(
-            "приёмник изменён частично: неатомарная запись в видимый путь оборвалась, перечитайте список перед повтором"
+            "приёмник обновлён не целиком: передача оборвалась на середине, перечитайте список перед повтором"
                 .to_string(),
         );
     } else if changes.published >= planned_publish {
@@ -627,7 +651,7 @@ fn state_note(commands: &[ExternalCommand], changes: VisibleChanges) -> Option<S
         );
     } else if changes.partial_breaks > 0 {
         parts.push(format!(
-            "приёмник обновлён частично: опубликовано {} из {} объектов, неатомарная запись оборвалась на середине",
+            "приёмник обновлён частично: опубликовано {} из {} объектов, передача оборвалась на середине, перечитайте список перед повтором",
             changes.published, planned_publish
         ));
     } else {
@@ -635,6 +659,11 @@ fn state_note(commands: &[ExternalCommand], changes: VisibleChanges) -> Option<S
             "приёмник обновлён частично: опубликовано {} из {} объектов",
             changes.published, planned_publish
         ));
+    }
+    // Отдельная оговорка для движков, пишущих по целевому имени: там обрыв
+    // означает файл нулевой или половинной длины, а не просто отсутствие объекта.
+    if changes.torn_breaks > 0 {
+        parts.push("по целевым путям возможны недописанные файлы".to_string());
     }
     if planned_removal > 0 && changes.published == 0 && changes.partial_breaks == 0 {
         parts.push("источник на месте: данные не дублируются".to_string());
@@ -752,27 +781,18 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                     failed += 1;
                     previous_failed = true;
                 }
-                if command.writes_receiver {
-                    if step_ok {
-                        changes.published += 1;
-                    } else if command.partial_write {
-                        changes.partial_breaks += 1;
-                    }
-                }
-                if command.removes_source && step_ok {
-                    changes.sources_removed += 1;
-                }
+                record_change(&mut changes, command, step_ok);
                 warnings.extend(result.warnings);
                 errors.extend(command_errors);
                 output.extend(result.lines);
             }
             Err(reason) => {
+                // Отмена тоже обрывает неатомарную запись: недописанный объект
+                // остаётся в приёмнике, даже если сама ошибка не идёт в журнал.
+                record_change(&mut changes, command, false);
                 if !is_cancelled(slot) {
                     failed += 1;
                     previous_failed = true;
-                    if command.partial_write {
-                        changes.partial_breaks += 1;
-                    }
                     errors.push(format!("{}: {}", command.label, explain_os_error(&reason)));
                 }
             }
@@ -1756,7 +1776,7 @@ mod tests {
         .writes_receiver()];
         let note = state_note(&atomic, VisibleChanges::default()).unwrap_or_default();
         assert!(note.contains("приёмник не изменён"), "{note}");
-        assert!(!note.contains("изменён частично"), "{note}");
+        assert!(!note.contains("передача оборвалась"), "{note}");
 
         // Движок синхронизации пишет прямо в каталог приёмника по файлам:
         // оборванный шаг означает частично перезаписанные данные.
@@ -1775,8 +1795,11 @@ mod tests {
             ..VisibleChanges::default()
         };
         let note = state_note(&direct, broken).unwrap_or_default();
-        assert!(note.contains("приёмник изменён частично"), "{note}");
+        assert!(note.contains("приёмник обновлён не целиком"), "{note}");
         assert!(note.contains("перечитайте список"), "{note}");
+        // rsync пишет объект через временный файл, поэтому обрыв передачи не
+        // означает недописанный файл по целевому имени — оговорка не нужна.
+        assert!(!note.contains("недописанные файлы"), "{note}");
         // Неатомарный сбой не даёт обещать, что источник цел: `mv` между
         // разделами удаляет исходник только после полной копии, а rsync его
         // не трогает, но журнал не должен это подразумевать молча.
@@ -1822,13 +1845,14 @@ mod tests {
             VisibleChanges {
                 published: 1,
                 partial_breaks: 0,
+                torn_breaks: 0,
                 sources_removed: 0,
             },
         )
         .unwrap_or_default();
         assert!(note.contains("опубликовано 1 из 2 объектов"), "{note}");
         assert!(
-            !note.contains("неатомарная запись"),
+            !note.contains("недописанные файлы"),
             "атомарный сбой не выглядит как недописанный файл: {note}"
         );
         assert!(note.contains("данные лежат в двух местах"), "{note}");
@@ -1840,6 +1864,7 @@ mod tests {
             VisibleChanges {
                 published: 2,
                 partial_breaks: 0,
+                torn_breaks: 0,
                 sources_removed: 1,
             },
         )
@@ -1854,8 +1879,9 @@ mod tests {
             "частичное удаление не должно выглядеть полным простоем: {note}"
         );
 
-        // Тот же счётчик опубликованных, но шаг записал данные неатомарно: к
-        // «опубликовано 1 из 2» добавляется предупреждение о недописанном объекте.
+        // Тот же счётчик опубликованных, но второй шаг пишет по целевому имени
+        // без временного файла: к «опубликовано 1 из 2» добавляется оговорка про
+        // недописанный объект.
         let mixed = vec![
             ExternalCommand::new(
                 "Атомарно разместить",
@@ -1863,23 +1889,479 @@ mod tests {
                 &["--publish", "1", "a", "true"],
             )
             .writes_receiver(),
-            ExternalCommand::new("Синхронизировать (rsync)", "rsync", &["-a", "b/", "dst/"])
-                .partial_write(),
+            ExternalCommand::new(
+                "Синхронизировать (tar: распаковка)",
+                "tar",
+                &["-xf", "t.tar"],
+            )
+            .torn_write(),
         ];
         let note = state_note(
             &mixed,
             VisibleChanges {
                 published: 1,
                 partial_breaks: 1,
+                torn_breaks: 1,
                 sources_removed: 0,
             },
         )
         .unwrap_or_default();
         assert!(note.contains("опубликовано 1 из 2 объектов"), "{note}");
+        assert!(note.contains("передача оборвалась на середине"), "{note}");
         assert!(
-            note.contains("неатомарная запись оборвалась на середине"),
+            note.contains("по целевым путям возможны недописанные файлы"),
             "{note}"
         );
+    }
+
+    // ────────────────────────── живая fault-injection ──────────────────────────
+    //
+    // Флаги движков и формулировка `state_note` стоят ровно столько, сколько
+    // проверено на настоящих процессах: ниже планы прогоняются тем же порядком,
+    // что и рабочая задача, а состояние приёмника читается с диска, а не из
+    // представлений о поведении tar, rsync и `cp`.
+
+    /// Корень песочницы: `/tmp/filer-x-check/fault`, `FILER_FAULT_DIR` переносит
+    /// её на другой раздел, когда нужно проверить поведение вне рабочего тома.
+    #[cfg(unix)]
+    fn fault_dir() -> std::path::PathBuf {
+        std::env::var("FILER_FAULT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("/tmp/filer-x-check/fault"))
+    }
+
+    /// Песочница одной проверки, удаляемая вместе со всем содержимым, в том
+    /// числе когда утверждение упало на середине.
+    #[cfg(unix)]
+    struct FaultSandbox(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl FaultSandbox {
+        fn new(label: &str) -> Self {
+            static NONCE: AtomicU64 = AtomicU64::new(0);
+            let dir = fault_dir().join(format!(
+                "{label}-{}-{}",
+                std::process::id(),
+                NONCE.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&dir)
+                .unwrap_or_else(|error| panic!("не удалось создать песочницу {dir:?}: {error}"));
+            FaultSandbox(dir)
+        }
+
+        fn join(&self, name: &str) -> std::path::PathBuf {
+            self.0.join(name)
+        }
+
+        fn text(&self, name: &str) -> String {
+            self.join(name).to_string_lossy().into_owned()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FaultSandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_blob(path: &std::path::Path, bytes: usize) {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let chunk = vec![0xA5u8; 64 * 1024];
+        let mut left = bytes;
+        while left > 0 {
+            let take = left.min(chunk.len());
+            file.write_all(&chunk[..take])
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            left -= take;
+        }
+    }
+
+    /// Что легло в приёмник: относительные имена и размеры, отсортированные.
+    /// Каталоги помечены `u64::MAX`, чтобы тест различал объект и папку.
+    #[cfg(unix)]
+    fn tree(root: &std::path::Path) -> Vec<(String, u64)> {
+        let mut found = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap_or(path.as_path())
+                    .display()
+                    .to_string();
+                if path.is_dir() {
+                    found.push((name, u64::MAX));
+                    stack.push(path);
+                } else if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+                    found.push((name, metadata.len()));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[cfg(unix)]
+    struct FaultRun {
+        errors: Vec<String>,
+        warnings: Vec<String>,
+        changes: VisibleChanges,
+        cancelled: bool,
+    }
+
+    #[cfg(unix)]
+    impl FaultRun {
+        /// Та самая строка журнала, которую видит пользователь после обрыва.
+        fn note(&self) -> String {
+            self.warnings
+                .iter()
+                .find(|line| line.starts_with("Состояние данных: "))
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn text(&self) -> String {
+            self.errors.join("\n")
+        }
+    }
+
+    /// Прогон плана тем же порядком, что и цикл `execute`: зависимости шагов,
+    /// отмена, очистка и бухгалтерия видимых изменений. Свой порядок подсчёта
+    /// тест проверял бы не тот код, который исполняется в приложении.
+    #[cfg(unix)]
+    fn run_fault_plan(commands: &[ExternalCommand], slot: &SharedSlot) -> FaultRun {
+        let mut run = FaultRun {
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            changes: VisibleChanges::default(),
+            cancelled: false,
+        };
+        let mut previous_failed = false;
+        for (index, command) in commands.iter().enumerate() {
+            if is_cancelled(slot) {
+                run.cancelled = true;
+                drain_cleanup(commands, index, slot, &mut run.warnings);
+                break;
+            }
+            if !command_allowed(command, previous_failed) {
+                run.warnings.push(format!(
+                    "{}: пропущено после ошибки предыдущего шага",
+                    command.label
+                ));
+                continue;
+            }
+            match run_fault_step(command, slot) {
+                Ok(lines) => {
+                    let command_errors: Vec<String> = lines
+                        .iter()
+                        .filter(|line| is_error_line(line))
+                        .map(|line| format!("{}: {}", command.label, explain_os_error(line)))
+                        .collect();
+                    previous_failed = !command_errors.is_empty();
+                    record_change(&mut run.changes, command, !previous_failed);
+                    run.errors.extend(command_errors);
+                }
+                Err(reason) => {
+                    record_change(&mut run.changes, command, false);
+                    if !is_cancelled(slot) {
+                        previous_failed = true;
+                        run.errors.push(format!(
+                            "{}: {}",
+                            command.label,
+                            explain_os_error(&reason)
+                        ));
+                    }
+                }
+            }
+            if is_cancelled(slot) {
+                run.cancelled = true;
+                drain_cleanup(commands, index + 1, slot, &mut run.warnings);
+                break;
+            }
+        }
+        if run.cancelled || !run.errors.is_empty() {
+            push_state_note(commands, run.changes, &mut run.warnings);
+        }
+        run
+    }
+
+    /// Один шаг плана. Внутренний CLI публикации живёт в бинарнике приложения,
+    /// тестовый harness флага не знает, поэтому тот же код вызывается напрямую.
+    #[cfg(unix)]
+    fn run_fault_step(command: &ExternalCommand, slot: &SharedSlot) -> Result<Vec<String>, String> {
+        if command.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG) {
+            let request = crate::publish::PublishRequest {
+                from: command.args[1].clone().into(),
+                to: command.args[2].clone().into(),
+                overwrite: command.args[3] == "true",
+            };
+            return crate::publish::run(&request).map(|leftovers| {
+                leftovers
+                    .into_iter()
+                    .map(|line| format!("{}: {line}", command.label))
+                    .collect()
+            });
+        }
+        run_one(command, slot).map(|result| result.lines)
+    }
+
+    /// Усечённый архив — «разрыв трубы» в чистом виде: шаг завершается ненулевым
+    /// кодом, часть объектов уже легла в приёмник, и журнал обязан сказать и то,
+    /// и другое. Проверено 30.11.2026 на bsdtar 3.5.3: обрезанный поток даёт код
+    /// 1, строку про усечение и останавливается на середине набора.
+    #[test]
+    #[cfg(unix)]
+    fn truncated_tar_reports_a_partial_receiver() {
+        let sandbox = FaultSandbox::new("tar");
+        let src = sandbox.join("src");
+        let dst = sandbox.join("dst");
+        std::fs::create_dir_all(&src).expect("создан источник");
+        std::fs::create_dir_all(&dst).expect("создан приёмник");
+        for index in 1..=6usize {
+            write_blob(&src.join(format!("f{index}.bin")), 20 * 1024);
+        }
+
+        let slot = Arc::new(SlotState::default());
+        let whole = sandbox.text("whole.tar");
+        let packed = ExternalCommand::new(
+            "Собрать архив",
+            "tar",
+            &["-cf", &whole, "-C", &sandbox.text("src"), "."],
+        );
+        run_one(&packed, &slot).expect("tar собрал архив");
+        let bytes = std::fs::read(&whole).expect("архив на диске");
+        assert!(
+            bytes.len() > 60 * 1024,
+            "архив подозрительно мал: {}",
+            bytes.len()
+        );
+        let cut = sandbox.text("cut.tar");
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).expect("усечённый архив записан");
+
+        let unpack = ExternalCommand::new(
+            "Синхронизировать (tar: распаковка)",
+            "tar",
+            &["-xf", &cut, "-C", &sandbox.text("dst")],
+        )
+        .torn_write();
+        let run = run_fault_plan(&[unpack], &slot);
+        let note = run.note();
+        assert!(!run.errors.is_empty(), "усечённый tar обязан дать ошибку");
+        assert!(
+            run.text().contains("код возврата"),
+            "код возврата tar должен попасть в журнал: {:?}",
+            run.errors
+        );
+        let landed = tree(&dst);
+        assert!(
+            !landed.is_empty() && landed.len() < 6,
+            "распаковка не остановилась на середине: {landed:?}"
+        );
+        assert_eq!(run.changes.partial_breaks, 1);
+        assert_eq!(run.changes.torn_breaks, 1);
+        assert!(note.contains("передача оборвалась на середине"), "{note}");
+        assert!(
+            note.contains("по целевым путям возможны недописанные файлы"),
+            "tar пишет прямо по целевому имени: {note}"
+        );
+    }
+
+    /// Живой обрыв передачи: приёмник обновлён не целиком, перечитывать список
+    /// обязательно. Открытый вопрос, который закрывает тест, — оставляют ли
+    /// движки недописанные файлы по видимому пути. Проверено 30.11.2026 на
+    /// openrsync: текущий объект живёт в `.имя.XXXXXX`, после SIGTERM там не
+    /// остаётся ничего, а переданные файлы имеют ровно исходный размер.
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "нужен rsync с --bwlimit: обрыв ставится на живую передачу"]
+    fn killed_rsync_leaves_only_whole_files() {
+        let sandbox = FaultSandbox::new("rsync");
+        let src = sandbox.join("src");
+        std::fs::create_dir_all(&src).expect("создан источник");
+        let file_size = 64 * 1024;
+        for index in 0..20usize {
+            write_blob(&src.join(format!("f{index:02}.bin")), file_size);
+        }
+
+        let mut plan = crate::sync::apply_commands(
+            &sandbox.text("src"),
+            &sandbox.text("dst"),
+            false,
+            crate::sync::Engine::Rsync,
+            false,
+        );
+        assert_eq!(plan.len(), 1, "rsync-движок должен давать один шаг");
+        // Без ограничения потока 1.28 МБ уходят быстрее, чем тест успевает
+        // дотянуться до отмены, и проверка превратилась бы в прогон до конца.
+        plan[0].args.splice(1..1, ["--bwlimit=64".to_string()]);
+
+        let slot = Arc::new(SlotState::default());
+        let worker = slot.clone();
+        let handle = std::thread::spawn(move || run_fault_plan(&plan, &worker));
+        std::thread::sleep(Duration::from_secs(6));
+        let pid = slot
+            .cancel()
+            .expect("передача уже завершилась: увеличьте объём или --bwlimit");
+        terminate(pid);
+        let run = handle.join().expect("поток задачи не паниковал");
+
+        assert!(run.cancelled, "отмена не увидена циклом: {:?}", run.errors);
+        assert!(
+            run.errors.is_empty(),
+            "отменённый шаг не должен писать ошибку: {:?}",
+            run.errors
+        );
+        assert_eq!(run.changes.published, 0);
+        assert_eq!(run.changes.partial_breaks, 1);
+        assert_eq!(run.changes.torn_breaks, 0);
+        let note = run.note();
+        assert!(note.contains("приёмник обновлён не целиком"), "{note}");
+        assert!(note.contains("перечитайте список"), "{note}");
+        assert!(
+            !note.contains("недописанные файлы"),
+            "rsync публикует объект через временный путь: {note}"
+        );
+
+        let landed = tree(&sandbox.join("dst"));
+        let temp: Vec<String> = landed
+            .iter()
+            .map(|(name, _)| name.clone())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(
+            temp.is_empty(),
+            "после обрыва в приёмнике остались временные половицы: {temp:?}"
+        );
+        assert!(
+            landed.len() < 20,
+            "передача дошла до конца, обрыва не было: {}",
+            landed.len()
+        );
+        assert!(
+            !landed.is_empty(),
+            "за 6 секунд не легло ни одного файла — контур проверки сломан"
+        );
+        for (name, size) in &landed {
+            assert_eq!(
+                *size, file_size as u64,
+                "по видимому пути лежит недописанный файл {name}"
+            );
+        }
+    }
+
+    /// 8-мегабайтный том и 20-мегабайтный источник: копия упирается в ENOSPC.
+    /// Проверено 30.11.2026 на hdiutil 8 и macOS 27: `cp` падает с «No space
+    /// left on device», а staged-перенос не оставляет в приёмнике ни записи, ни
+    /// временного каталога — недописанный файл живёт внутри `.filer-stage-*`,
+    /// который шаг очистки убирает даже после ошибки.
+    #[test]
+    #[cfg(target_os = "macos")]
+    #[ignore = "нужен hdiutil: образ монтируется в песочницу /tmp/filer-x-check"]
+    fn enospc_on_staged_copy_leaves_receiver_untouched() {
+        let sandbox = FaultSandbox::new("enospc");
+        let mountpoint = sandbox.join("mnt");
+        std::fs::create_dir_all(&mountpoint).expect("точка монтирования создана");
+        let image = sandbox.text("disk.dmg");
+        let created = hdiutil(&[
+            "create",
+            "-size",
+            "8m",
+            "-fs",
+            "HFS+",
+            "-volname",
+            "FILERFAULT",
+            &image,
+        ]);
+        assert_eq!(created.0, 0, "hdiutil create: {}", created.1);
+        let attached = hdiutil(&[
+            "attach",
+            "-nobrowse",
+            "-mountpoint",
+            &mountpoint.to_string_lossy(),
+            &image,
+        ]);
+        assert_eq!(attached.0, 0, "hdiutil attach: {}", attached.1);
+        let mounted = MountedDisk {
+            mountpoint: mountpoint.clone(),
+        };
+
+        let src_dir = sandbox.join("src");
+        std::fs::create_dir_all(&src_dir).expect("источник создан");
+        let source = sandbox.text("src/big.bin");
+        write_blob(&src_dir.join("big.bin"), 20 * 1024 * 1024);
+        let before = tree(&mountpoint);
+
+        let plan = crate::platform::posix_transfer_commands(
+            &[source.clone()],
+            &mountpoint.to_string_lossy(),
+            false,
+            true,
+        );
+        let slot = Arc::new(SlotState::default());
+        let run = run_fault_plan(&plan, &slot);
+
+        assert!(
+            !run.errors.is_empty(),
+            "копия 20 МБ на 8-мегабайтный том обязана упасть"
+        );
+        assert!(
+            run.text().contains("Закончилось свободное место"),
+            "ENOSPC должен быть объяснён по-человечески: {:?}",
+            run.errors
+        );
+        let note = run.note();
+        assert!(
+            note.contains("приёмник не изменён"),
+            "staged-перенос не публикует половину: {note}"
+        );
+        assert_eq!(
+            tree(&mountpoint),
+            before,
+            "после ENOSPC в приёмнике остался осадок"
+        );
+        assert!(
+            std::path::Path::new(&source).exists(),
+            "неудачная копия не трогает источник"
+        );
+        drop(mounted);
+    }
+
+    #[cfg(target_os = "macos")]
+    struct MountedDisk {
+        mountpoint: std::path::PathBuf,
+    }
+
+    /// Том размонтируется и при упавшей проверке: иначе следующий прогон находит
+    /// занятую точку монтирования, а в системе остаётся висеть образ. Утверждений
+    /// здесь нет намеренно — паника внутри Drop при уже идущем unwrap убила бы
+    /// процесс вместо отчёта о тесте.
+    #[cfg(target_os = "macos")]
+    impl Drop for MountedDisk {
+        fn drop(&mut self) {
+            let _ = hdiutil(&["detach", "-force", &self.mountpoint.to_string_lossy()]);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn hdiutil(args: &[&str]) -> (i32, String) {
+        let output = std::process::Command::new("hdiutil")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("hdiutil не запускается");
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr),
+        )
     }
 
     #[test]
