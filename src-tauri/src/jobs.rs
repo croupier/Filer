@@ -5,7 +5,7 @@
 //! всего выделения.
 
 use crate::capacity::explain_os_error;
-use crate::platform::{is_error_line, plan, ExternalCommand, Task};
+use crate::platform::{explain_exit_code, is_error_line, plan, ExternalCommand, Task};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read};
@@ -828,11 +828,17 @@ fn run_one_inner(
         };
         Ok(CommandOutput { lines, warnings })
     } else {
-        let detail = lines
-            .iter()
-            .find(|line| is_error_line(line))
-            .cloned()
-            .unwrap_or_else(|| format!("код возврата {:?}", status.code()));
+        let hint = explain_exit_code(&command.program, status.code());
+        let code_text = match status.code() {
+            Some(code) => format!("код возврата {code}"),
+            None => "процесс завершён сигналом".to_string(),
+        };
+        let detail = match (lines.iter().find(|line| is_error_line(line)).cloned(), hint) {
+            (Some(line), Some(hint)) => format!("{line} ({code_text}: {hint})"),
+            (Some(line), None) => line,
+            (None, Some(hint)) => format!("{code_text}: {hint}"),
+            (None, None) => code_text,
+        };
         Err(detail)
     }
 }

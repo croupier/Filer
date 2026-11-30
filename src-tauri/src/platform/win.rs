@@ -296,6 +296,38 @@ pub fn is_error_line(line: &str) -> bool {
     }
 }
 
+/// Robocopy кодирует результат побитово, и код выше трёх — не одна ошибка, а
+/// набор состояний. Без расшифровки шаге остаётся сообщить «код возврата 8»,
+/// а пользователю — гадать, скопировалась ли часть файлов и что проверять.
+/// Возвращает пустоту для 0–3: они уже считаются успехом или понятным пропуском.
+pub fn robocopy_exit_hint(code: i32) -> Option<String> {
+    // 0 — нечего копировать, 1 — файлы скопированы, 2 — лишние объекты в
+    // приёмнике, 3 — сумма 1 и 2. Всё это штатные исходы.
+    if code <= 3 {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if code & 8 != 0 {
+        parts.push("часть файлов не скопирована (ошибки доступа, блокировки или диска)");
+    }
+    if code & 16 != 0 {
+        parts.push("фатальная ошибка: неверный путь, имя или нехватка ресурсов");
+    }
+    if code & 4 != 0 {
+        parts.push("источник и приёмник рассогласованы — объекты есть не с обеих сторон");
+    }
+    if code & 2 != 0 {
+        parts.push("в приёмнике остались лишние объекты");
+    }
+    if code & 1 != 0 {
+        parts.push("часть файлов скопирована до ошибки");
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("; "))
+}
+
 fn valid_cmdlet_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '-' | '.' | '_')
 }
@@ -303,6 +335,30 @@ fn valid_cmdlet_char(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn robocopy_codes_above_three_explain_what_survived() {
+        for code in 0..=3 {
+            assert!(robocopy_exit_hint(code).is_none(), "код {code} штатный");
+        }
+        let mismatch = robocopy_exit_hint(4).unwrap_or_default();
+        assert!(mismatch.contains("рассогласованы"), "{mismatch}");
+        let partial = robocopy_exit_hint(5).unwrap_or_default();
+        assert!(
+            partial.contains("рассогласованы") && partial.contains("часть файлов скопирована"),
+            "{partial}"
+        );
+        let fatal = robocopy_exit_hint(16).unwrap_or_default();
+        assert!(fatal.contains("неверный путь"), "{fatal}");
+        let access = robocopy_exit_hint(8).unwrap_or_default();
+        assert!(access.contains("ошибки доступа"), "{access}");
+        // 9 = 8|1: часть файлов всё-таки легла в приёмник.
+        let mixed = robocopy_exit_hint(9).unwrap_or_default();
+        assert!(
+            mixed.contains("ошибки доступа") && mixed.contains("часть файлов скопирована"),
+            "{mixed}"
+        );
+    }
 
     #[test]
     fn copies_a_single_file_with_robocopy_flags() {

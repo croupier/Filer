@@ -226,6 +226,17 @@ pub fn is_error_line(line: &str) -> bool {
     }
 }
 
+/// Что означает ненулевой код возврата конкретной утилиты ОС. `None` — код без
+/// дополнительного смысла, обычная ошибка. Разбор привязан к имени программы, а
+/// не к текущей ОС: спланированный на Windows шаг разбирается так же в тестах.
+pub fn explain_exit_code(program: &str, code: Option<i32>) -> Option<String> {
+    let code = code?;
+    if program.to_ascii_lowercase().contains("robocopy") {
+        return win::robocopy_exit_hint(code);
+    }
+    None
+}
+
 /// Разбор отпечатка из вывода хеш-утилиты. Форматы разные: POSIX-версии печатают
 /// «отпечаток  путь», BSD — «SHA256 (файл) = отпечаток», certutil разбивает hex
 /// пробелами. Берём токен длиной ровно в известный отпечаток: произвольная
@@ -455,6 +466,15 @@ pub fn posix_touch(path: &str, update_existing: bool) -> ExternalCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn robocopy_codes_explain_but_other_programs_stay_silent() {
+        let hint = explain_exit_code("Robocopy.exe", Some(8)).unwrap_or_default();
+        assert!(hint.contains("часть файлов не скопирована"), "{hint}");
+        assert!(explain_exit_code("Robocopy.exe", Some(1)).is_none());
+        assert!(explain_exit_code("powershell.exe", Some(8)).is_none());
+        assert!(explain_exit_code("Robocopy.exe", None).is_none());
+    }
 
     #[test]
     fn hash_ignores_surrounding_text() {
