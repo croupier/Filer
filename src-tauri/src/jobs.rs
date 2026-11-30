@@ -1240,7 +1240,7 @@ mod tests {
     #[test]
     fn updates_for_an_unknown_job_emit_nothing() {
         let jobs = Jobs::default();
-        let (id, _) = jobs.enqueue(Task::Touch {
+        let _ = jobs.enqueue(Task::Touch {
             path: "/tmp/first.txt".into(),
             update_existing: false,
         });

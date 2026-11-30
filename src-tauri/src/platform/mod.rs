@@ -231,10 +231,91 @@ pub fn is_error_line(line: &str) -> bool {
 /// не к текущей ОС: спланированный на Windows шаг разбирается так же в тестах.
 pub fn explain_exit_code(program: &str, code: Option<i32>) -> Option<String> {
     let code = code?;
-    if program.to_ascii_lowercase().contains("robocopy") {
+    // План может сослаться и на полное имя (`/usr/bin/ssh`,
+    // `C:\Windows\System32\tar.exe`), поэтому сравниваем базовое имя без `.exe`.
+    let name = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let name: &str = name.strip_suffix(".exe").unwrap_or(&name);
+    if name.starts_with("robocopy") {
         return win::robocopy_exit_hint(code);
     }
+    if matches!(name, "ssh" | "scp" | "sftp") {
+        return ssh_family_hint(name, code);
+    }
+    if name == "rsync" {
+        return rsync_hint(code);
+    }
+    if name == "tar" || name == "bsdtar" || name == "gtar" {
+        return tar_hint(code);
+    }
     None
+}
+
+/// SSH-обёртка и её переносчики: у них один и тот же смысл у 255, и он не
+/// похож на ошибку файла.
+fn ssh_family_hint(name: &str, code: i32) -> Option<String> {
+    match code {
+        255 => Some(
+            "сессия SSH оборвалась или не установилась: передача не дошла до конца, целевой объект не опубликован, источник не удалён"
+                .to_string(),
+        ),
+        1 if name == "scp" => Some(
+            "scp сообщил об ошибке протокола: файл в приёмнике не дописан, публикация не выполнена"
+                .to_string(),
+        ),
+        1 if name == "sftp" => Some("sftp: ошибка протокола передачи".to_string()),
+        _ => None,
+    }
+}
+
+/// Коды возврата rsync по man-страницам GNU rsync 3.4.1 (WSL) и openrsync из
+/// macOS — сверены 30.11.2026. Семейства расходятся в кодах 1 и 2: `/usr/bin/
+/// rsync` в macOS это openrsync, у которого 1 — любая ошибка, а 2 — удалённая
+/// версия старше локальной; остальные коды openrsync не выдаёт, и они читаются
+/// как GNU. Таблица нужна не как справочник, а ради следствия для приёмника:
+/// коды 23, 24, 25, 30 означают «данные ушли не все», и после них старый список
+/// показывать нельзя.
+fn rsync_hint(code: i32) -> Option<String> {
+    let hint = match code {
+        1 => "rsync: ошибка передачи (openrsync на macOS так сообщает о любом сбое, GNU rsync — о синтаксической ошибке или неверных опциях); причину читай из stderr",
+        2 => "rsync: несовместимость протокола — openrsync означает, что удалённая версия старше локальной, GNU rsync — что опции несовместимы; обновление не выполнено",
+        3 => "rsync: не удалось выбрать входные или выходные файлы и каталоги — источник или приёмник недоступен",
+        4 => "rsync: действие не поддерживается (например, опция есть у клиента, но нет у сервера)",
+        5 => "rsync: не удалось запустить клиент-серверный протокол",
+        6 => "rsync: удалённый демон не может дописать свой лог-файл",
+        10 => "rsync: ошибка сокета — сеть оборвалась во время передачи",
+        11 => "rsync: ошибка ввода-вывода — источник или приёмник не читается/не пишется",
+        12 => {
+            "rsync: поток данных усечён или испорчен (обрыв трубы на одной из половин)"
+        }
+        13 => "rsync: ошибка при выводе собственных сообщений — причину смотреть в stderr",
+        14 => "rsync: ошибка межпроцессного взаимодействия",
+        20 => "rsync: процесс прерван сигналом (SIGUSR1 или SIGINT) — так выглядит отмена",
+        21 => "rsync: ошибка waitpid — дочерний процесс не завершился корректно",
+        22 => "rsync: не хватило памяти на буферы обмена",
+        23 => "rsync: передача частичная — часть объектов не скопирована",
+        24 => "rsync: источник изменился во время чтения (объекты исчезли), приёмник обновлён не по всем",
+        25 => "rsync: лимит --max-delete остановил удаления — приёмник синхронизирован не полностью",
+        30 => "rsync: таймаут обмена данными — часть объектов не передана",
+        35 => "rsync: таймаут при подготовке соединения с демоном",
+        _ => return None,
+    };
+    Some(hint.to_string())
+}
+
+/// GNU tar и bsdtar коды трактуют по-разному (у GNU 1 — предупреждение, у bsdtar
+/// 1 — ошибка), поэтому формулировка не утверждает успех, а описывает следствие
+/// для архива.
+fn tar_hint(code: i32) -> Option<String> {
+    let hint = match code {
+        1 => "tar: проблемы при чтении (например, файл изменился во время архивации) — в архиве могла попасть не та версия",
+        2 => "tar: фатальная ошибка, архив усечён и распаковывается не целиком",
+        _ => return None,
+    };
+    Some(hint.to_string())
 }
 
 /// Разбор отпечатка из вывода хеш-утилиты. Форматы разные: POSIX-версии печатают
@@ -261,11 +342,22 @@ const UNIX_ERROR_MARKERS: &[&str] = &[
     "connection reset",
     "connection closed",
     "connection timed out",
+    "connection abort",
     "host key verification failed",
     "no route to host",
     "network is unreachable",
     "command not found",
     "no space left on device",
+    // Обрыв трубы и усечённый поток: без этих строк задача, у которой ребёнок
+    // умер по SIGPIPE или сервер закрыл соединение посреди передачи, выглядела бы
+    // как обычный вывод без ошибок.
+    "broken pipe",
+    "unexpected end of file",
+    "unexpected eof",
+    "error in rsync protocol data stream",
+    "client_loop: send disconnect",
+    "received disconnect",
+    "operation timed out",
 ];
 
 pub fn unix_error_line(tools: &[&str], line: &str) -> bool {
@@ -474,6 +566,98 @@ mod tests {
         assert!(explain_exit_code("Robocopy.exe", Some(1)).is_none());
         assert!(explain_exit_code("powershell.exe", Some(8)).is_none());
         assert!(explain_exit_code("Robocopy.exe", None).is_none());
+    }
+
+    /// Обрыв SSH — самый частый сетевой сбой, и «код возврата 255» без объяснения
+    /// читается как потеря данных. Программа могла быть указана полным путём.
+    #[test]
+    fn ssh_family_codes_explain_a_dropped_session() {
+        for program in [
+            "ssh",
+            "/usr/bin/ssh",
+            "scp",
+            "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
+        ] {
+            let hint = explain_exit_code(program, Some(255)).unwrap_or_default();
+            assert!(hint.contains("сессия SSH"), "{program}: {hint}");
+            assert!(hint.contains("не опубликован"), "{program}: {hint}");
+        }
+        let scp = explain_exit_code("scp", Some(1)).unwrap_or_default();
+        assert!(scp.contains("не дописан"), "{scp}");
+        assert!(explain_exit_code("ssh", Some(1)).is_none());
+        assert!(explain_exit_code("sftp", Some(2)).is_none());
+    }
+
+    /// Частичная передача и усечённый поток должны называться своими словами:
+    /// от них зависит, считается ли приёмник изменённым.
+    #[test]
+    fn rsync_and_tar_codes_name_partial_transfers() {
+        assert!(explain_exit_code("rsync", Some(23))
+            .unwrap_or_default()
+            .contains("передача частичная"));
+        assert!(explain_exit_code("rsync", Some(12))
+            .unwrap_or_default()
+            .contains("усечён"));
+        assert!(explain_exit_code("rsync", Some(10))
+            .unwrap_or_default()
+            .contains("сеть оборвалась"));
+        assert!(explain_exit_code("rsync", Some(24))
+            .unwrap_or_default()
+            .contains("обновлён не по всем"));
+        // 1 и 2 расходятся между openrsync и GNU rsync, поэтому формулировка
+        // перечисляет оба смысла, а не выбирает один.
+        assert!(explain_exit_code("rsync", Some(1))
+            .unwrap_or_default()
+            .contains("openrsync"));
+        assert!(explain_exit_code("rsync", Some(2))
+            .unwrap_or_default()
+            .contains("старше локальной"));
+        // Отмена по сигналу отличается от сетевого сбоя: приёмник целенаправленно
+        // не дописан, и журнал не должен намекать на потерю данных сервером.
+        assert!(explain_exit_code("rsync", Some(20))
+            .unwrap_or_default()
+            .contains("отмена"));
+        assert!(explain_exit_code("rsync", Some(0)).is_none());
+        assert!(explain_exit_code("rsync", Some(7)).is_none());
+        assert!(explain_exit_code("rsync", Some(99)).is_none());
+        assert!(explain_exit_code("/usr/bin/tar", Some(2))
+            .unwrap_or_default()
+            .contains("усечён"));
+        assert!(explain_exit_code("bsdtar", Some(1))
+            .unwrap_or_default()
+            .contains("проблемы при чтении"));
+    }
+
+    /// Обрыв трубы приходит не только кодом: `client_loop: send disconnect:
+    /// Broken pipe` и `unexpected end of file` печатаются в stderr как обычный
+    /// текст и обязаны попадать в журнал как ошибка.
+    #[test]
+    fn broken_pipes_and_truncated_streams_are_error_lines() {
+        let tools = ["ssh", "rsync", "tar", "scp"];
+        assert!(unix_error_line(
+            &tools,
+            "client_loop: send disconnect: Broken pipe"
+        ));
+        assert!(unix_error_line(
+            &tools,
+            "rsync: connection unexpectedly closed (0 bytes received so far) [sender]"
+        ));
+        assert!(unix_error_line(
+            &tools,
+            "rsync error: error in rsync protocol data stream (code 12) at io.c(232)"
+        ));
+        assert!(unix_error_line(&tools, "tar: Unexpected EOF in archive"));
+        // Без префикса утилиты это спасает только маркер: так пишет gzip в середине
+        // конвейера, когда приёмник оборвался на усечённом архиве.
+        assert!(unix_error_line(
+            &tools,
+            "gzip: stdin: unexpected end of file"
+        ));
+        assert!(unix_error_line(
+            &tools,
+            "Read from remote host 10.0.0.5: Operation timed out"
+        ));
+        assert!(!unix_error_line(&tools, "sending incremental file list"));
     }
 
     #[test]
