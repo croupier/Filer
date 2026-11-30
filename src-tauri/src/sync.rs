@@ -1064,6 +1064,12 @@ pub(crate) fn remote_publish(
     overwrite: bool,
     source: PublishSource,
 ) -> ExternalCommand {
+    // Резервную копию приёмника и файл ошибок раньше именовал `$$` — pid того
+    // shell-процесса. Две одновременные публикации в один каталог получали бы
+    // одинаковые имена: вторая наткнулась бы на чужую копию, а trap первой стёр
+    // бы её файлы. Метка задачи уникальна внутри процесса и переживает повторный
+    // вызов, но не зависит от состояния удалённой машины.
+    let stamp = archive_stamp();
     let script = format!(
         r#"set -e
 from={from}
@@ -1083,8 +1089,8 @@ if [ "$overwrite" = "false" ]; then
   fi
 else
   if [ -d "$to" ] && [ ! -L "$to" ]; then
-    backup={to}.filer-merge-backup-$$
-    error={to}.filer-merge-error-$$
+    backup={to}.filer-merge-backup-{stamp}
+    error={to}.filer-merge-error-{stamp}
     mv -- "$to" "$backup"
     if ! mv -- "$from" "$to"; then mv -- "$backup" "$to"; exit 1; fi
     cp_status=0
@@ -1104,6 +1110,7 @@ fi"#,
         from = sh_quote(from),
         to = sh_quote(to),
         overwrite = if overwrite { "true" } else { "false" },
+        stamp = stamp,
         keep_source = if matches!(source, PublishSource::User) {
             "true"
         } else {
@@ -1711,6 +1718,48 @@ mod tests {
         assert!(script.contains("cp_status=0"));
         assert!(script.contains(r#"cp -a -n -- "$backup"/. "$to"/ 2>"$error" || cp_status=$?"#));
         assert!(script.contains(r#"if [ "$cp_status" -gt 1 ] || [ -s "$error" ]; then"#));
+    }
+
+    /// Регрессия на коллизию имён: `$$` — это pid shell-процесса на той стороне,
+    /// и две одновременные публикации в один приёмник получали бы одинаковые
+    /// резервную копию и файл ошибок. Чужой trap стёр бы их посреди операции.
+    #[test]
+    fn remote_publish_temp_names_are_unique_per_call() {
+        fn names() -> (String, String) {
+            let script = remote_publish(
+                "macmini",
+                "/tmp/stage/x.txt",
+                "/tmp/to/x.txt",
+                true,
+                PublishSource::Staging,
+            )
+            .args
+            .last()
+            .unwrap()
+            .clone();
+            let line = |prefix: &str| {
+                script
+                    .lines()
+                    .find(|entry| entry.trim_start().starts_with(prefix))
+                    .unwrap_or_else(|| panic!("скрипт не объявляет {prefix}"))
+                    .trim()
+                    .to_owned()
+            };
+            assert!(
+                !script.contains("$$"),
+                "pid shell-процесса вернулся в имена"
+            );
+            (line("backup="), line("error="))
+        }
+
+        let (first_backup, first_error) = names();
+        let (second_backup, second_error) = names();
+        // Префиксы не меняем: по ним стартовый осмотр находит осадок после
+        // жёсткого завершения задачи.
+        assert!(first_backup.starts_with(r#"backup='/tmp/to/x.txt'.filer-merge-backup-"#));
+        assert!(first_error.starts_with(r#"error='/tmp/to/x.txt'.filer-merge-error-"#));
+        assert_ne!(first_backup, second_backup);
+        assert_ne!(first_error, second_error);
     }
 
     #[test]
