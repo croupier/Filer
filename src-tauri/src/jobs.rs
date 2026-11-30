@@ -997,31 +997,23 @@ fn run_one_inner(
         ));
     }
 
-    if let Some(stats) = parse_transfer_stats(&lines) {
+    let summary = summarize_step(&command.label, command.report_skipped, &lines);
+    if let Some(stats) = summary.stats {
         slot.add_stats(stats);
     }
 
     let status = status.map_err(|error| error.to_string())?;
     if command.succeeded(status.code()) {
-        let warnings = if command.report_skipped {
-            skipped_transfer_warning(&command.label, &lines)
-        } else {
-            Vec::new()
-        };
-        Ok(CommandOutput { lines, warnings })
+        Ok(CommandOutput {
+            lines,
+            warnings: summary.warnings,
+        })
     } else {
-        let hint = explain_exit_code(&command.program, status.code());
-        let code_text = match status.code() {
-            Some(code) => format!("код возврата {code}"),
-            None => "процесс завершён сигналом".to_string(),
-        };
-        let detail = match (lines.iter().find(|line| is_error_line(line)).cloned(), hint) {
-            (Some(line), Some(hint)) => format!("{line} ({code_text}: {hint})"),
-            (Some(line), None) => line,
-            (None, Some(hint)) => format!("{code_text}: {hint}"),
-            (None, None) => code_text,
-        };
-        Err(detail)
+        Err(failure_detail(
+            &command.program,
+            status.code(),
+            summary.error.as_deref(),
+        ))
     }
 }
 
@@ -1093,15 +1085,60 @@ fn cap_lines(lines: &mut Vec<String>) {
     }
 }
 
-/// Построчный разбор трубы: отмечаем время последней строки для watchdog'а и
-/// держим хвост объёма. Из отброшенного сохраняем первую ошибку, иначе обрезанный
-/// лог превратился бы в молчаливый успех.
+/// Построчный разбор вывода без приложения: кодировка, пустые строки, хвост
+/// объёма и первая ошибка. Тайминг активности остаётся у вызывающего кода —
+/// watchdog'у нужны `Instant` и атомарный счётчик, логике разбора только байты.
+#[derive(Default)]
+struct OutputAccumulator {
+    kept: VecDeque<String>,
+    first_error: Option<String>,
+    dropped: usize,
+}
+
+impl OutputAccumulator {
+    /// Сырой фрагмент строки из трубы. Консольные утилиты Windows пишут в
+    /// OEM-кодировке, поэтому биты декодируем с потерями: иначе кириллица в пути
+    /// оборвала бы разбор всего остального лога вместе с его ошибками.
+    fn absorb_bytes(&mut self, raw: &[u8]) {
+        self.absorb_line(&String::from_utf8_lossy(raw));
+    }
+
+    fn absorb_line(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        if self.first_error.is_none() && is_error_line(line) {
+            self.first_error = Some(line.to_string());
+        }
+        if self.kept.len() == MAX_OUTPUT_LINES {
+            self.kept.pop_front();
+            self.dropped += 1;
+        }
+        self.kept.push_back(line.to_string());
+    }
+
+    /// Хвост не длиннее `MAX_OUTPUT_LINES`. Из отброшенного начала возвращаем
+    /// первую ошибку, иначе обрезанный лог превратился бы в молчаливый успех.
+    fn into_lines(self) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::with_capacity(self.kept.len() + 2);
+        if self.dropped > 0 {
+            lines.push(format!("пропущено строк вывода: {}", self.dropped));
+            if !self.kept.iter().any(|line| is_error_line(line)) {
+                lines.extend(self.first_error.clone());
+            }
+        }
+        lines.extend(self.kept);
+        lines
+    }
+}
+
+/// Читает трубу построчно: сам вывод разбирает `OutputAccumulator`, здесь
+/// отмечается только время последней строки для watchdog'а.
 fn collect_lines<R: Read>(pipe: R, activity: Arc<AtomicU64>, started: Instant) -> Vec<String> {
     let mut reader = std::io::BufReader::new(pipe);
     let mut buffer: Vec<u8> = Vec::new();
-    let mut kept: VecDeque<String> = VecDeque::with_capacity(MAX_OUTPUT_LINES);
-    let mut first_error: Option<String> = None;
-    let mut dropped = 0usize;
+    let mut accumulator = OutputAccumulator::default();
 
     loop {
         buffer.clear();
@@ -1109,35 +1146,12 @@ fn collect_lines<R: Read>(pipe: R, activity: Arc<AtomicU64>, started: Instant) -
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 activity.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                // Консольные утилиты Windows пишут в OEM-кодировке, поэтому биты
-                // декодируем с потерями: иначе кириллица в пути оборвала бы разбор
-                // всего остального лога вместе с его ошибками.
-                let decoded = String::from_utf8_lossy(&buffer);
-                let line = decoded.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                if first_error.is_none() && is_error_line(line) {
-                    first_error = Some(line.to_string());
-                }
-                if kept.len() == MAX_OUTPUT_LINES {
-                    kept.pop_front();
-                    dropped += 1;
-                }
-                kept.push_back(line.to_string());
+                accumulator.absorb_bytes(&buffer);
             }
         }
     }
 
-    let mut lines: Vec<String> = Vec::with_capacity(kept.len() + 2);
-    if dropped > 0 {
-        lines.push(format!("пропущено строк вывода: {dropped}"));
-        if !kept.iter().any(|line| is_error_line(line)) {
-            lines.extend(first_error);
-        }
-    }
-    lines.extend(kept);
-    lines
+    accumulator.into_lines()
 }
 
 fn is_cancelled(slot: &SharedSlot) -> bool {
@@ -1272,6 +1286,44 @@ fn parse_byte_count(value: &str) -> Option<u64> {
         _ => return None,
     };
     Some((value * multiplier).round() as u64)
+}
+
+/// Что даёт разбор вывода одного шага: байты для прогресса, предупреждения и
+/// первая ошибка. Собирается за один проход и без обращения к приложению, чтобы
+/// каждый побег разбора (robocopy, rsync, tar) проверялся на фейковом выводе.
+#[derive(Debug)]
+struct StepSummary {
+    stats: Option<TransferStats>,
+    warnings: Vec<String>,
+    error: Option<String>,
+}
+
+fn summarize_step(label: &str, report_skipped: bool, lines: &[String]) -> StepSummary {
+    StepSummary {
+        stats: parse_transfer_stats(lines),
+        warnings: if report_skipped {
+            skipped_transfer_warning(label, lines)
+        } else {
+            Vec::new()
+        },
+        error: lines.iter().find(|line| is_error_line(line)).cloned(),
+    }
+}
+
+/// Причина падения шага: строка ошибки из вывода, код возврата и подсказка
+/// утилиты. Ошибки в хвосте может не оказаться (ее срезало ограничением), тогда
+/// пользователь видит хотя бы код и то, что он значит для приёмника.
+fn failure_detail(program: &str, code: Option<i32>, error: Option<&str>) -> String {
+    let code_text = match code {
+        Some(code) => format!("код возврата {code}"),
+        None => "процесс завершён сигналом".to_string(),
+    };
+    match (error, explain_exit_code(program, code)) {
+        (Some(line), Some(hint)) => format!("{line} ({code_text}: {hint})"),
+        (Some(line), None) => line.to_string(),
+        (None, Some(hint)) => format!("{code_text}: {hint}"),
+        (None, None) => code_text,
+    }
 }
 
 fn emit_event(app: &AppHandle, event: &JobEvent) {
@@ -2769,5 +2821,93 @@ mod tests {
         .map(str::to_string);
 
         assert!(skipped_transfer_warning("Скопировать", &lines).is_empty());
+    }
+
+    #[test]
+    fn accumulator_keeps_later_lines_after_undecodable_bytes() {
+        let mut accumulator = OutputAccumulator::default();
+        accumulator.absorb_bytes(b"ERROR: \xff \xd0\xbf\xd1\x83\xd1\x82\xd1\x8c\r\n");
+        accumulator.absorb_bytes("обычная строка\n".as_bytes());
+        let lines = accumulator.into_lines();
+
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("ERROR: "));
+        assert_eq!(lines[1], "обычная строка");
+        assert!(!lines.iter().any(|line| line.contains('\r')));
+    }
+
+    #[test]
+    fn accumulator_returns_the_first_error_from_the_dropped_head() {
+        let mut accumulator = OutputAccumulator::default();
+        accumulator.absorb_line("ERROR: диск недоступен");
+        for index in 0..(MAX_OUTPUT_LINES + 3) {
+            accumulator.absorb_line(&format!("строка {index}"));
+        }
+        let lines = accumulator.into_lines();
+
+        assert_eq!(lines.len(), MAX_OUTPUT_LINES + 2);
+        assert_eq!(lines[0], "пропущено строк вывода: 4");
+        assert_eq!(lines[1], "ERROR: диск недоступен");
+        assert_eq!(
+            lines.last().unwrap(),
+            &format!("строка {}", MAX_OUTPUT_LINES + 2)
+        );
+    }
+
+    #[test]
+    fn accumulator_skips_blanks_and_keeps_an_unterminated_tail() {
+        let mut accumulator = OutputAccumulator::default();
+        accumulator.absorb_bytes("готово\n\n\r\n".as_bytes());
+        accumulator.absorb_bytes("хвост без перевода строки".as_bytes());
+
+        assert_eq!(
+            accumulator.into_lines(),
+            vec!["готово".to_string(), "хвост без перевода строки".to_string()]
+        );
+    }
+
+    #[test]
+    fn failure_detail_prefers_a_line_from_output_over_the_exit_hint() {
+        let detail = failure_detail("rsync", Some(23), Some("rsync: error: read failure"));
+        assert!(detail.starts_with("rsync: error: read failure (код возврата 23: "));
+        assert_eq!(
+            failure_detail("sh", Some(2), Some("rm: permission denied")),
+            "rm: permission denied"
+        );
+        assert_eq!(failure_detail("sh", Some(2), None), "код возврата 2");
+        assert!(failure_detail("rsync", Some(23), None).starts_with("код возврата 23: rsync:"));
+        assert_eq!(failure_detail("sh", None, None), "процесс завершён сигналом");
+    }
+
+    #[test]
+    fn step_summary_pairs_robocopy_bytes_with_a_skipped_warning() {
+        let lines = [
+            "Каталоги : 1 1 0 0 0 0",
+            "Файлы : 1 0 1 0 0 0",
+            "Байты : 1536 1024 512 0 0 0",
+        ]
+        .map(str::to_string);
+
+        let summary = summarize_step("Скопировать", true, &lines);
+        assert_eq!(
+            summary.stats.map(|stats| (stats.done, stats.total)),
+            Some((1024, Some(1536)))
+        );
+        assert_eq!(summary.warnings.len(), 1);
+        assert!(summary.warnings[0].contains("Скопировать: Robocopy пропустил файлов: 1"));
+        assert!(summary.error.is_none());
+    }
+
+    #[test]
+    fn step_summary_leaves_progress_unknown_and_keeps_the_error_line() {
+        let lines = vec![
+            "rsync: error: read failure".to_string(),
+            "unstructured progress".to_string(),
+        ];
+
+        let summary = summarize_step("Синхронизировать", true, &lines);
+        assert!(summary.stats.is_none());
+        assert!(summary.warnings.is_empty());
+        assert_eq!(summary.error.as_deref(), Some("rsync: error: read failure"));
     }
 }
