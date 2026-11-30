@@ -1,27 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowLeftRight,
   CheckCircle2,
   ChevronRight,
   CircleHelp,
   Copy,
-  Info,
   Move,
   PanelsTopLeft,
   RefreshCw,
   Settings,
-  TerminalSquare,
   Trash2,
-  X,
-  XCircle,
 } from 'lucide-react';
+import { BottomDock } from './components/BottomDock';
 import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
 import { exportBookmarks, importBookmarks, isRemotePath, joinPath, knownDirectory, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
-import { cancelJob, runTask, subscribeToJobs, syncPlan, type JobEvent } from './lib/jobs';
+import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
+import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
 import type { Bookmark, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task } from './types';
 
@@ -45,7 +42,6 @@ function shortList(entries: FileEntry[]) {
   return entries.length > 2 ? `${names} и ещё ${entries.length - 2}` : names;
 }
 
-const busy = (job: JobEvent | null) => job !== null && (job.status === 'started' || job.status === 'running');
 const BOOKMARK_KEY = 'filer.bookmarks.v1';
 
 function loadBookmarks(): Bookmark[] {
@@ -80,9 +76,6 @@ export default function App() {
     },
   ]);
   const logId = useRef(1);
-  const logEndRef = useRef<HTMLDivElement>(null);
-  const [job, setJob] = useState<JobEvent | null>(null);
-  const jobRef = useRef<JobEvent | null>(null);
   const [dialog, setDialog] = useState<DialogRequest | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [selectionCommand, setSelectionCommand] = useState<{
@@ -107,10 +100,6 @@ export default function App() {
     const entry: LogEntry = { id: logId.current++, time: currentTime(), level, message };
     setLogs((current) => [...current.slice(-99), entry]);
   }, []);
-
-  useEffect(() => {
-    logEndRef.current?.scrollIntoView({ block: 'nearest' });
-  }, [logs]);
 
   useEffect(() => {
     const handlePanelTab = (event: KeyboardEvent) => {
@@ -149,6 +138,42 @@ export default function App() {
 
   const refreshPanels = useCallback(() => setReloadToken((token) => token + 1), []);
 
+  const handleJobEvent = useCallback((event: JobEvent) => {
+    if (event.status === 'done') {
+      event.warnings.slice(0, 3).forEach((warning) => addLog(warning, 'warning'));
+      // total — число внешних команд, а не файлов: rsync идёт одной командой
+      // на тысячу объектов, и «объектов 1» вводило бы в заблуждение.
+      addLog(`${event.label}: готово, шагов ${event.total}`, 'success');
+      refreshPanels();
+    } else if (event.status === 'failed') {
+      event.errors.slice(0, 3).forEach((error) => addLog(error, 'error'));
+      addLog(
+        `${event.label}: ошибки — ${event.errors.length}; завершено шагов: ${event.succeeded} из ${event.total}`,
+        'error',
+      );
+      refreshPanels();
+    } else if (event.status === 'cancelled') {
+      addLog(
+        `${event.label}: отменено; завершено шагов: ${event.succeeded} из ${event.total}. Изменения завершённых шагов сохранены.`,
+        'warning',
+      );
+      refreshPanels();
+    }
+  }, [addLog, refreshPanels]);
+
+  const handleJobIdle = useCallback((idle: JobIdleEvent) => {
+    addLog(
+      `${idle.label}: нет вывода ${idle.quietSeconds} с; задача продолжает работать, отмена — Esc`,
+      'warning',
+    );
+  }, [addLog]);
+
+  const handleJobError = useCallback((error: unknown) => {
+    addLog(`Задачи: ${error instanceof Error ? error.message : String(error)}`, 'error');
+  }, [addLog]);
+
+  const { jobs, activeJob, pause, resume, cancel } = useJobs(handleJobEvent, handleJobIdle, handleJobError);
+
   const runPanelCommand = useCallback(
     (kind: PanelCommand['kind'], path?: string) => {
       setPanelCommand((current) => ({ side: activePanel, kind, path, token: current.token + 1 }));
@@ -158,19 +183,14 @@ export default function App() {
 
   const startTask = useCallback(
     async (task: Task, description: string) => {
-      const current = jobRef.current;
-      if (current && busy(current)) {
-        addLog(`${description}: предыдущая задача ещё выполняется`, 'warning');
-        return;
-      }
       try {
         await runTask(task);
-        addLog(`${description} · запущено`);
+        addLog(activeJob ? `${description} · добавлено в очередь` : `${description} · запущено`);
       } catch (error) {
         addLog(`${description}: ${error instanceof Error ? error.message : String(error)}`, 'error');
       }
     },
-    [addLog],
+    [activeJob, addLog],
   );
 
   const openKnownDirectory = useCallback(
@@ -258,40 +278,6 @@ export default function App() {
     }
     openEntry(selectedEntries[0]);
   }, [addLog, openEntry, selectedEntries]);
-
-  useEffect(
-    () =>
-      subscribeToJobs((event) => {
-        jobRef.current = event;
-        setJob(event);
-        if (event.status === 'done') {
-          event.warnings.slice(0, 3).forEach((warning) => addLog(warning, 'warning'));
-          // total — число внешних команд, а не файлов: rsync идёт одной командой
-          // на тысячу объектов, и «объектов 1» вводило бы в заблуждение.
-          addLog(`${event.label}: готово, шагов ${event.total}`, 'success');
-          refreshPanels();
-        } else if (event.status === 'failed') {
-          event.errors.slice(0, 3).forEach((error) => addLog(error, 'error'));
-          addLog(
-            `${event.label}: ошибки — ${event.errors.length}; завершено шагов: ${event.succeeded} из ${event.total}`,
-            'error',
-          );
-          refreshPanels();
-        } else if (event.status === 'cancelled') {
-          addLog(
-            `${event.label}: отменено; завершено шагов: ${event.succeeded} из ${event.total}. Изменения завершённых шагов сохранены.`,
-            'warning',
-          );
-          refreshPanels();
-        }
-      }, (idle) => {
-        addLog(
-          `${idle.label}: нет вывода ${idle.quietSeconds} с; задача продолжает работать, отмена — Esc`,
-          'warning',
-        );
-      }),
-    [addLog, refreshPanels],
-  );
 
   const runTransfer = useCallback(
     (entries: FileEntry[], destination: string, move: boolean, overwrite: boolean) => {
@@ -640,6 +626,7 @@ export default function App() {
             { label: 'Локально', value: 'Откройте каталог в адресной строке' },
             { label: 'SSH', value: 'Введите host:/path или user@host:/path' },
             { label: 'Большие каталоги', value: 'Список открывается постранично; Ctrl+A выделяет текущую страницу' },
+            { label: 'Кэш каталога', value: 'Повторное открытие показывает кэш и проверяет страницу в фоне; Ctrl+R обновляет принудительно' },
             { label: 'Перенос', value: 'Выделите объект и нажмите F5 или F6' },
             { label: 'Синхронизация', value: 'Alt+S показывает план до применения' },
             { label: 'Безопасность', value: 'Перезапись и удаление требуют подтверждения' },
@@ -652,8 +639,8 @@ export default function App() {
       if (dialog) return;
       const target = event.target;
       if (target instanceof HTMLElement && target.closest('input, textarea, [contenteditable="true"]')) return;
-      if (event.key === 'Escape' && job && busy(job)) {
-        void cancelJob(job.id);
+      if (event.key === 'Escape' && activeJob) {
+        void cancel(activeJob.id);
         return;
       }
       if (event.ctrlKey || event.metaKey) {
@@ -714,7 +701,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
-  }, [activePanel, askAddBookmark, askCreate, askDelete, askProperties, askRename, dialog, job, refreshPanels, transfer]);
+  }, [activePanel, activeJob, askAddBookmark, askCreate, askDelete, askProperties, askRename, cancel, dialog, refreshPanels, transfer]);
 
   const handleMenuAction = useCallback(
     (action: string, path: string[]) => {
@@ -1053,51 +1040,36 @@ export default function App() {
         </div>
       </div>
 
-      <section className="flex h-[116px] shrink-0 flex-col bg-[#0d1118]" aria-label="Журнал событий">
-        <div className="flex h-8 shrink-0 items-center gap-2 border-b border-white/6 px-3">
-          <TerminalSquare size={13} className="text-slate-500" />
-          <span className="text-[11px] font-medium text-slate-400">Журнал</span>
-          <span className="rounded bg-white/5 px-1.5 text-[9px] tabular-nums text-slate-600">{logs.length}</span>
-          <button
-            type="button"
-            onClick={() => setLogs([])}
-            className="ml-auto flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-slate-600 transition-colors hover:bg-white/5 hover:text-slate-300"
-          >
-            <X size={11} />
-            Очистить
-          </button>
-        </div>
-        <div className="min-h-0 flex-1 overflow-auto px-3 py-1.5 font-mono text-[10.5px] leading-5">
-          {logs.length === 0 ? (
-            <div className="flex h-full items-center justify-center text-slate-700">Журнал пуст</div>
-          ) : (
-            logs.map((entry) => <LogRow key={entry.id} entry={entry} />)
-          )}
-          <div ref={logEndRef} />
-        </div>
-      </section>
+      <BottomDock
+        logs={logs}
+        jobs={jobs}
+        onClearLogs={() => setLogs([])}
+        onPause={pause}
+        onResume={resume}
+        onCancel={cancel}
+      />
 
       <footer className="flex h-7 shrink-0 items-center gap-3 border-t border-white/8 bg-[#111720] px-3 text-[10px] text-slate-500">
-        <span className={`flex items-center gap-1.5 ${busy(job) ? 'text-blue-300' : 'text-emerald-400'}`}>
-          <span className={`h-1.5 w-1.5 rounded-full ${busy(job) ? 'animate-pulse bg-blue-400' : 'bg-emerald-400'}`} />
-          {busy(job) ? 'Выполняется' : 'Готово'}
+        <span className={`flex items-center gap-1.5 ${activeJob ? 'text-blue-300' : 'text-emerald-400'}`}>
+          <span className={`h-1.5 w-1.5 rounded-full ${activeJob ? 'animate-pulse bg-blue-400' : 'bg-emerald-400'}`} />
+          {activeJob ? 'Есть активная задача' : 'Готово'}
         </span>
         <span className="h-3 w-px bg-white/8" />
         <span className="min-w-0 flex-1 truncate">{activeSelection.path || 'Локальная файловая система'}</span>
-        {job && busy(job) && (
+        {activeJob && (
           <span className="flex items-center gap-2 text-blue-300">
             <span className="tabular-nums">
-              {job.label} {job.step}/{job.total}
+              {activeJob.label} {activeJob.step}/{activeJob.total}
             </span>
             <span className="h-1 w-24 overflow-hidden rounded-full bg-white/10">
               <span
                 className="block h-full rounded-full bg-blue-400/70 transition-[width] duration-200"
-                style={{ width: `${Math.round((job.step / Math.max(job.total, 1)) * 100)}%` }}
+                style={{ width: `${Math.round((activeJob.step / Math.max(activeJob.total, 1)) * 100)}%` }}
               />
             </span>
             <button
               type="button"
-              onClick={() => void cancelJob(job.id)}
+              onClick={() => void cancel(activeJob.id)}
               className="rounded border border-red-400/25 px-1.5 py-0.5 text-red-300 transition-colors hover:bg-red-500/12"
             >
               Отменить (Esc)
@@ -1169,24 +1141,5 @@ function CommandButton({ icon: Icon, label, shortcut, danger, onClick }: Command
       <CheckCircle2 size={10} className="text-emerald-400" aria-label="Функция подключена" />
       <span className="ml-1 text-[9px] text-slate-600">{shortcut}</span>
     </button>
-  );
-}
-
-function LogRow({ entry }: { entry: LogEntry }) {
-  const config: Record<LogLevel, { icon: typeof Info; className: string }> = {
-    info: { icon: Info, className: 'text-slate-400' },
-    success: { icon: CheckCircle2, className: 'text-emerald-400' },
-    warning: { icon: AlertTriangle, className: 'text-amber-400' },
-    error: { icon: XCircle, className: 'text-red-400' },
-  };
-  const { icon: Icon, className } = config[entry.level];
-  return (
-    <div className="log-entry flex items-start gap-2">
-      <span className="shrink-0 tabular-nums text-slate-600">{entry.time}</span>
-      <Icon size={12} className={`mt-1 shrink-0 ${className}`} />
-      <span className={entry.level === 'error' ? 'text-red-300' : entry.level === 'warning' ? 'text-amber-200' : 'text-slate-400'}>
-        {entry.message}
-      </span>
-    </div>
   );
 }

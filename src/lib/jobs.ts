@@ -69,34 +69,30 @@ export async function syncPlan(
   return invoke<SyncPlan>('sync_plan', { source, destination, delete: deleteFiles, checksum });
 }
 
-/// Подписка на прогресс задач. Возвращает функцию отписки, как в useEffect.
-export function subscribeToJobs(
+/// Подписка готова только после регистрации обоих listener'ов.
+export async function subscribeToJobs(
   handler: (event: JobEvent) => void,
   idleHandler?: (event: JobIdleEvent) => void,
-) {
+): Promise<() => void> {
   if (!isTauri()) return () => {};
 
   let disposed = false;
-  const unlisteners: (() => void)[] = [];
-
-  void listen<JobEvent>('job://progress', ({ payload }) => {
+  const unlistenProgress = await listen<JobEvent>('job://progress', ({ payload }) => {
     if (!disposed) handler(payload);
-  }).then((dispose) => {
-    if (disposed) dispose();
-    else unlisteners.push(dispose);
   });
-
-  if (idleHandler) {
-    void listen<JobIdleEvent>('job://idle', ({ payload }) => {
-      if (!disposed) idleHandler(payload);
-    }).then((dispose) => {
-      if (disposed) dispose();
-      else unlisteners.push(dispose);
-    });
+  if (disposed) {
+    unlistenProgress();
+    return () => {};
   }
+  const unlistenIdle = idleHandler
+    ? await listen<JobIdleEvent>('job://idle', ({ payload }) => {
+        if (!disposed) idleHandler(payload);
+      })
+    : null;
 
   return () => {
     disposed = true;
-    unlisteners.forEach((dispose) => dispose());
+    unlistenProgress();
+    unlistenIdle?.();
   };
 }
