@@ -4,6 +4,7 @@ import App from './App';
 
 const mocks = vi.hoisted(() => ({
   expandSelection: vi.fn(),
+  checkTransferCapacity: vi.fn(),
   prepareTransfer: vi.fn(),
   runTask: vi.fn(),
 }));
@@ -14,6 +15,7 @@ vi.mock('./lib/files', async (importOriginal) => {
     ...actual,
     isTauri: () => false,
     expandSelection: mocks.expandSelection,
+    checkTransferCapacity: mocks.checkTransferCapacity,
     prepareTransfer: mocks.prepareTransfer,
   };
 });
@@ -75,6 +77,14 @@ beforeEach(() => {
     },
   ]);
   mocks.prepareTransfer.mockReset().mockResolvedValue({ conflicts: [], blocked: [] });
+  mocks.checkTransferCapacity.mockReset().mockResolvedValue({
+    requiredBytes: 3,
+    availableBytes: 1_000,
+    freeInodes: 100,
+    estimatedEntries: 2,
+    warnings: [],
+    blockedReason: null,
+  });
   mocks.runTask.mockReset().mockResolvedValue(undefined);
 });
 
@@ -99,6 +109,7 @@ describe('App selection scope', () => {
 
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent('2 объекта');
+    expect(dialog).toHaveTextContent('Оценка объёма');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Скопировать' }));
 
     await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith({

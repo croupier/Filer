@@ -18,7 +18,7 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { exportBookmarks, expandSelection, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, openTerminal, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
+import { checkTransferCapacity, exportBookmarks, expandSelection, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, openTerminal, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
@@ -32,7 +32,7 @@ import {
   type WorkspaceState,
   type WorkspaceTab,
 } from './lib/workspace';
-import type { Bookmark, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task } from './types';
+import type { Bookmark, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity } from './types';
 
 const emptySelection: PanelSelection = { path: '', entries: [] };
 
@@ -52,6 +52,23 @@ function directoryOf(path: string) {
 function shortList(entries: FileEntry[]) {
   const names = entries.slice(0, 2).map((entry) => entry.name).join(', ');
   return entries.length > 2 ? `${names} и ещё ${entries.length - 2}` : names;
+}
+
+function capacitySummary(capacity?: TransferCapacity) {
+  if (!capacity) return '';
+  if (capacity.requiredBytes === null) {
+    return capacity.availableBytes === null
+      ? ''
+      : ` Свободно: ${formatBytes(capacity.availableBytes)}; объём передачи не оценён.`;
+  }
+  const required = `Оценка объёма: ${formatBytes(capacity.requiredBytes)}`;
+  const available = capacity.availableBytes === null
+    ? ''
+    : `; свободно ${formatBytes(capacity.availableBytes)}`;
+  const inodes = capacity.estimatedEntries !== null && capacity.freeInodes !== null
+    ? `; объектов ${formatCount(capacity.estimatedEntries)}, свободных inodes ${formatCount(capacity.freeInodes)}`
+    : '';
+  return ` ${required}${available}${inodes}.`;
 }
 
 const BOOKMARK_KEY = 'filer.bookmarks.v1';
@@ -395,7 +412,7 @@ export default function App() {
   );
 
   const confirmTransfer = useCallback(
-    (entries: FileEntry[], destination: string, move: boolean, overwrite: boolean) => {
+    (entries: FileEntry[], destination: string, move: boolean, overwrite: boolean, capacity?: TransferCapacity) => {
       const label = move ? 'Переместить' : 'Скопировать';
       setDialog({
         kind: 'confirm',
@@ -403,7 +420,7 @@ export default function App() {
         title: `${label}?`,
         message: `${shortList(entries)} · ${formatCount(entries.length)} → ${destination}. ${
           overwrite ? 'Совпадающие объекты будут заменены.' : 'Существующие объекты не будут перезаписаны.'
-        }`,
+        }${capacitySummary(capacity)}`,
         submitLabel: label,
         onSubmit: () => runTransfer(entries, destination, move, overwrite),
       });
@@ -442,9 +459,25 @@ export default function App() {
       const eligible = entries.filter((entry) => !blocked.has(entry.path));
       if (eligible.length === 0) return;
 
+      let capacity: TransferCapacity | undefined;
+      try {
+        capacity = await checkTransferCapacity(
+          eligible.map((entry) => entry.path),
+          destination,
+          move,
+        );
+        capacity.warnings.forEach((warning) => addLog(`${label}: ${warning}`, 'warning'));
+        if (capacity.blockedReason) {
+          addLog(`${label}: ${capacity.blockedReason}`, 'error');
+          return;
+        }
+      } catch (error) {
+        addLog(`${label}: проверка места пропущена — ${error instanceof Error ? error.message : String(error)}`, 'warning');
+      }
+
       const conflicts = preflight.conflicts;
       if (conflicts.length === 0) {
-        confirmTransfer(eligible, destination, move, false);
+        confirmTransfer(eligible, destination, move, false, capacity);
         return;
       }
 
@@ -463,14 +496,14 @@ export default function App() {
             label: 'Перезаписать',
             danger: true,
             closeOnAction: false,
-            onSubmit: () => confirmTransfer(eligible, destination, move, true),
+            onSubmit: () => confirmTransfer(eligible, destination, move, true, capacity),
           },
           {
             label: 'Пропустить',
             closeOnAction: rest.length === 0,
             onSubmit: () =>
               rest.length > 0
-                ? confirmTransfer(rest, destination, move, false)
+                ? confirmTransfer(rest, destination, move, false, capacity)
                 : addLog(`${label}: все выбранные объекты уже в приёмнике`, 'warning'),
           },
         ],

@@ -1,5 +1,6 @@
 //! Просмотр удалённых каталогов через нативный OpenSSH.
 
+use crate::capacity::{capacity_for_path, evaluate_capacity, estimate_path, parse_df_blocks, parse_df_inodes, Capacity, TransferCapacity};
 use crate::files::{
     ensure_selection_limit, Conflict, CreatePreflight, DirectoryPage, LocalEntry, RenamePreflight,
     TransferBlock, TransferPreflight, DEFAULT_DIRECTORY_LIMIT, MAX_DIRECTORY_LIMIT,
@@ -178,6 +179,85 @@ pub async fn prepare_remote_transfer(
     spawn_blocking(move || find_remote_transfer(&sources, &destination, move_files))
         .await
         .map_err(|error| format!("Пред-проверка прервана: {error}"))?
+}
+
+#[tauri::command]
+pub async fn remote_transfer_capacity(
+    sources: Vec<String>,
+    destination: String,
+    move_files: bool,
+) -> Result<TransferCapacity, String> {
+    spawn_blocking(move || find_remote_capacity(&sources, &destination, move_files))
+        .await
+        .map_err(|error| format!("SSH-проверка места прервана: {error}"))?
+}
+
+fn find_remote_capacity(
+    sources: &[String],
+    destination: &str,
+    _move_files: bool,
+) -> Result<TransferCapacity, String> {
+    let mut required_bytes = Some(0u64);
+    let mut estimated_entries = Some(0u64);
+    for source in sources {
+        let estimate = match Endpoint::parse(source) {
+            Endpoint::Local(path) => estimate_path(Path::new(&path))?,
+            Endpoint::Remote { host, path } => {
+                estimated_entries = None;
+                remote_size(&host, &path)?.map(|bytes| crate::capacity::SizeEstimate { bytes, entries: 0 })
+            }
+        };
+        match estimate {
+            Some(estimate) => {
+                if let Some(total) = required_bytes.as_mut() {
+                    *total = total.saturating_add(estimate.bytes);
+                }
+                if let Some(total) = estimated_entries.as_mut() {
+                    *total = total.saturating_add(estimate.entries);
+                }
+            }
+            None => {
+                required_bytes = None;
+                estimated_entries = None;
+            }
+        }
+    }
+    let capacity = match Endpoint::parse(destination) {
+        Endpoint::Local(path) => capacity_for_path(&path.to_string_lossy()),
+        Endpoint::Remote { host, path } => remote_capacity(&host, &path),
+    };
+    let inodes_applicable = !matches!(Endpoint::parse(destination), Endpoint::Local(_)) || !cfg!(windows);
+    Ok(evaluate_capacity(
+        required_bytes,
+        estimated_entries,
+        capacity,
+        inodes_applicable,
+    ))
+}
+
+fn remote_size(host: &str, path: &str) -> Result<Option<u64>, String> {
+    let script = format!("du -sk -- {}", crate::sync::sh_quote(path));
+    let output = ssh_output(host, &script)?;
+    let blocks = output
+        .split_whitespace()
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| format!("SSH {host}: не удалось разобрать объём источника"))?;
+    Ok(blocks.checked_mul(1024))
+}
+
+fn remote_capacity(host: &str, path: &str) -> Result<Capacity, String> {
+    let quoted = crate::sync::sh_quote(path);
+    let blocks = ssh_output(host, &format!("df -Pk -- {quoted}"))?;
+    let available_bytes = parse_df_blocks(&blocks)
+        .ok_or_else(|| format!("SSH {host}: не удалось разобрать свободное место"))?;
+    let free_inodes = ssh_output(host, &format!("df -Pi -- {quoted}"))
+        .ok()
+        .and_then(|output| parse_df_inodes(&output));
+    Ok(Capacity {
+        available_bytes,
+        free_inodes,
+    })
 }
 
 #[tauri::command]
@@ -829,6 +909,9 @@ mod tests {
         assert!(with_hidden.entries.iter().any(|entry| entry.name == "read me.txt"));
         let all = list_all(&target, "", true).unwrap();
         assert_eq!(all.len(), 29);
+        let capacity = find_remote_capacity(&[target.clone()], &target, false).unwrap();
+        assert!(capacity.required_bytes.unwrap() > 0);
+        assert!(capacity.available_bytes.is_some());
         shell(&format!(
             "bad=$(printf 'bad\\nname'); printf x > {quoted}/$bad"
         ));

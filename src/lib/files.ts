@@ -7,6 +7,7 @@ import type {
   FileEntry,
   RenamePreflight,
   SelectionScope,
+  TransferCapacity,
   TransferPreflight,
 } from '../types';
 
@@ -142,6 +143,27 @@ export async function prepareTransfer(
     return invoke<TransferPreflight>('prepare_transfer', { sources, destination, moveFiles });
   }
   return { conflicts: [], blocked: [] };
+}
+
+export async function checkTransferCapacity(
+  sources: string[],
+  destination: string,
+  moveFiles: boolean,
+): Promise<TransferCapacity> {
+  if (isTauri()) {
+    const args = { sources, destination, moveFiles };
+    return isRemotePath(destination) || sources.some(isRemotePath)
+      ? invoke<TransferCapacity>('remote_transfer_capacity', args)
+      : invoke<TransferCapacity>('local_transfer_capacity', args);
+  }
+  return {
+    requiredBytes: null,
+    availableBytes: null,
+    freeInodes: null,
+    estimatedEntries: null,
+    warnings: [],
+    blockedReason: null,
+  };
 }
 
 export async function prepareRename(from: string, to: string): Promise<RenamePreflight> {

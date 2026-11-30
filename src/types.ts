@@ -82,6 +82,15 @@ export interface TransferPreflight {
   blocked: TransferBlock[];
 }
 
+export interface TransferCapacity {
+  requiredBytes: number | null;
+  availableBytes: number | null;
+  freeInodes: number | null;
+  estimatedEntries: number | null;
+  warnings: string[];
+  blockedReason: string | null;
+}
+
 export interface RenamePreflight {
   exists: boolean;
   same: boolean;

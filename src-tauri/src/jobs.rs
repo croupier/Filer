@@ -4,6 +4,7 @@
 //! шаг прогресса, поэтому отмена и статус получаются на уровне файла, а не
 //! всего выделения.
 
+use crate::capacity::explain_os_error;
 use crate::platform::{is_error_line, plan, ExternalCommand, Task};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -583,7 +584,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                     .lines
                     .iter()
                     .filter(|line| is_error_line(line))
-                    .map(|line| format!("{}: {line}", command.label))
+                    .map(|line| format!("{}: {}", command.label, explain_os_error(line)))
                     .collect();
                 if command_errors.is_empty() {
                     succeeded += 1;
@@ -600,7 +601,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 if !is_cancelled(slot) {
                     failed += 1;
                     previous_failed = true;
-                    errors.push(format!("{}: {reason}", command.label));
+                    errors.push(format!("{}: {}", command.label, explain_os_error(&reason)));
                 }
             }
         }

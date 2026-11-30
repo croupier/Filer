@@ -1,3 +1,4 @@
+mod capacity;
 mod files;
 mod jobs;
 mod platform;
@@ -47,6 +48,7 @@ pub fn run() {
             files::export_bookmarks,
             files::import_bookmarks,
             files::list_directory,
+            capacity::local_transfer_capacity,
             files::resolve_local_selection,
             files::parent_directory,
             files::prepare_transfer,
@@ -55,6 +57,7 @@ pub fn run() {
             remote::remote_home,
             remote::list_remote_directory,
             remote::resolve_remote_selection,
+            remote::remote_transfer_capacity,
             remote::remote_parent_directory,
             remote::prepare_remote_transfer,
             remote::prepare_remote_rename,
