@@ -406,6 +406,25 @@ mod tests {
             b"source-long"
         );
 
+        let merge_source = root.join("merge-src");
+        let merge_parent = root.join("merge-parent");
+        let merge_target = merge_parent.join("merge-src");
+        fs::create_dir_all(merge_source.join("sub")).unwrap();
+        fs::create_dir_all(merge_target.join("sub")).unwrap();
+        fs::write(merge_source.join("sub/shared.txt"), b"source").unwrap();
+        fs::write(merge_source.join("new.txt"), b"new").unwrap();
+        fs::write(merge_target.join("sub/shared.txt"), b"target").unwrap();
+        fs::write(merge_target.join("existing.txt"), b"existing").unwrap();
+        succeeded(&run(Task::Move {
+            sources: vec![merge_source.to_string_lossy().into_owned()],
+            destination: merge_parent.to_string_lossy().into_owned(),
+            overwrite: true,
+        }));
+        assert!(!merge_source.exists());
+        assert_eq!(fs::read(merge_target.join("sub/shared.txt")).unwrap(), b"source");
+        assert_eq!(fs::read(merge_target.join("existing.txt")).unwrap(), b"existing");
+        assert_eq!(fs::read(merge_target.join("new.txt")).unwrap(), b"new");
+
         let rename_source = source.join("rename me.txt");
         let rename_target = source.join("renamed.txt");
         fs::write(&rename_source, b"source").unwrap();

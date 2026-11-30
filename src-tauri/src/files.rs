@@ -494,7 +494,7 @@ pub async fn prepare_transfer(
 fn find_transfer(
     sources: &[String],
     destination: &str,
-    move_files: bool,
+    _move_files: bool,
 ) -> Result<TransferPreflight, String> {
     let destination_path = PathBuf::from(destination);
     let destination_metadata = fs::metadata(&destination_path)
@@ -548,11 +548,6 @@ fn find_transfer(
                     blocked.push(TransferBlock {
                         source: source.clone(),
                         reason: "в приёмнике объект с тем же именем, но другого типа".into(),
-                    });
-                } else if move_files && source_is_dir {
-                    blocked.push(TransferBlock {
-                        source: source.clone(),
-                        reason: "каталог с таким именем уже есть; объединение при перемещении пока не выполняется".into(),
                     });
                 } else {
                     conflicts.push(Conflict {
@@ -920,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn different_types_and_move_directory_merges_are_blocked() {
+    fn different_types_are_blocked_and_directory_moves_become_conflicts() {
         let root = crate::test_sandbox("blocked-conflicts");
         let _ = fs::remove_dir_all(&root);
         let source = root.join("src");
@@ -939,10 +934,10 @@ mod tests {
         )
         .unwrap();
 
-        assert!(preflight.conflicts.is_empty());
-        assert_eq!(preflight.blocked.len(), 3);
+        assert_eq!(preflight.conflicts.len(), 2);
+        assert_eq!(preflight.blocked.len(), 1);
         assert!(preflight.blocked[0].reason.contains("другого типа"));
-        assert!(preflight.blocked[2].reason.contains("объединение"));
+        assert!(preflight.conflicts.iter().all(|conflict| conflict.source_is_dir && conflict.target_is_dir));
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -337,7 +337,7 @@ fn find_remote_create(path: &str, directory: bool) -> Result<CreatePreflight, St
 fn find_remote_transfer(
     sources: &[String],
     destination: &str,
-    move_files: bool,
+    _move_files: bool,
 ) -> Result<TransferPreflight, String> {
     let to = Endpoint::parse(destination);
     let mut conflicts = Vec::new();
@@ -412,11 +412,6 @@ fn find_remote_transfer(
                 blocked.push(TransferBlock {
                     source: source.clone(),
                     reason: "в приёмнике объект с тем же именем, но другого типа".into(),
-                });
-            } else if move_files && source_is_dir {
-                blocked.push(TransferBlock {
-                    source: source.clone(),
-                    reason: "каталог с таким именем уже есть; объединение при перемещении пока не выполняется".into(),
                 });
             } else {
                 conflicts.push(Conflict {
@@ -1207,6 +1202,34 @@ mod tests {
             .unwrap()
             .trim(),
             "move-local"
+        );
+
+        let merge_source = root.join("merge-src");
+        fs::create_dir_all(merge_source.join("sub")).unwrap();
+        fs::write(merge_source.join("sub/shared.txt"), b"source").unwrap();
+        fs::write(merge_source.join("new.txt"), b"new").unwrap();
+        let merge_target = format!("{path}/merge-src");
+        let merge_quoted = crate::sync::sh_quote(&merge_target);
+        shell(&format!(
+            "mkdir -p {merge_quoted}/sub && printf target > {merge_quoted}/sub/shared.txt && printf existing > {merge_quoted}/existing.txt"
+        ));
+        run_task(crate::platform::Task::Move {
+            sources: vec![merge_source.to_string_lossy().into_owned()],
+            destination: target.clone(),
+            overwrite: true,
+        });
+        assert!(!merge_source.exists());
+        assert_eq!(
+            ssh_output(&host, &format!("cat {merge_quoted}/sub/shared.txt")).unwrap().trim(),
+            "source"
+        );
+        assert_eq!(
+            ssh_output(&host, &format!("cat {merge_quoted}/existing.txt")).unwrap().trim(),
+            "existing"
+        );
+        assert_eq!(
+            ssh_output(&host, &format!("cat {merge_quoted}/new.txt")).unwrap().trim(),
+            "new"
         );
 
         let remote_file = format!("{path}/remote.txt");

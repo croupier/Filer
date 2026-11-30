@@ -77,10 +77,14 @@ fn publish_file(request: &PublishRequest) -> Result<(), String> {
 }
 
 fn publish_directory(request: &PublishRequest) -> Result<(), String> {
-    if request.overwrite && fs::symlink_metadata(&request.to).is_ok() {
-        return Err("Перезапись существующего каталога требует безопасного объединения; операция остановлена.".into());
-    }
-    if !request.overwrite {
+    if request.overwrite {
+        match fs::symlink_metadata(&request.to) {
+            Ok(metadata) if metadata.is_dir() => return merge_directory(request),
+            Ok(_) => return Err("Цель существует и не является каталогом; операция остановлена.".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", request.to.display())),
+        }
+    } else {
         #[cfg(windows)]
         {
             move_file_ex(&request.from, &request.to, false)?;
@@ -100,6 +104,66 @@ fn publish_directory(request: &PublishRequest) -> Result<(), String> {
     fs::rename(&request.from, &request.to)
         .map_err(|error| format!("{}: не удалось атомарно переместить каталог: {error}", request.to.display()))?;
     Ok(())
+}
+
+fn merge_directory(request: &PublishRequest) -> Result<(), String> {
+    let parent = request.to.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let backup = parent.join(format!(".filer-merge-backup-{}-{nonce}", std::process::id()));
+    fs::rename(&request.to, &backup)
+        .map_err(|error| format!("{}: не удалось сохранить резервную копию: {error}", request.to.display()))?;
+    if let Err(error) = fs::rename(&request.from, &request.to) {
+        let _ = fs::rename(&backup, &request.to);
+        return Err(format!("{}: не удалось разместить новый каталог: {error}", request.to.display()));
+    }
+    if let Err(error) = merge_without_overwrite(&backup, &request.to) {
+        let _ = fs::rename(&request.to, &request.from);
+        let _ = fs::rename(&backup, &request.to);
+        return Err(format!("{}: объединение отменено: {error}", request.to.display()));
+    }
+    fs::remove_dir_all(&backup)
+        .map_err(|error| format!("{}: не удалось убрать резервную копию: {error}", backup.display()))
+}
+
+fn merge_without_overwrite(backup: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::process::Command;
+        let output = Command::new("cp")
+            .args(["-a", "-n", "--"])
+            .arg(backup.join("."))
+            .arg(target)
+            .output()
+            .map_err(|error| format!("cp: {error}"))?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() || (output.status.code() == Some(1) && stderr.trim().is_empty()) {
+            return Ok(());
+        }
+        return Err(format!(
+            "cp завершился с кодом {}: {}",
+            output.status.code().unwrap_or(-1),
+            stderr.trim()
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::process::Command;
+        let status = Command::new("Robocopy.exe")
+            .args([
+                backup.to_string_lossy().as_ref(),
+                target.to_string_lossy().as_ref(),
+                "/E", "/XX", "/XO", "/XN", "/R:1", "/W:1", "/NFL", "/NDL", "/NP", "/NJH",
+            ])
+            .status()
+            .map_err(|error| format!("Robocopy: {error}"))?;
+        if matches!(status.code(), Some(0..=3)) {
+            return Ok(());
+        }
+        return Err(format!("Robocopy завершился с кодом {}", status.code().unwrap_or(-1)));
+    }
 }
 
 #[cfg(windows)]
@@ -165,6 +229,29 @@ mod tests {
         fs::write(&file_to, b"old").unwrap();
         run(&PublishRequest { from: file_from, to: file_to, overwrite: true }).unwrap();
         assert_eq!(fs::read(root.join("target.txt")).unwrap(), b"new");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn merges_directory_with_source_winning_and_keeps_existing_files() {
+        let root = root("publish-merge");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("stage/sub")).unwrap();
+        fs::create_dir_all(root.join("target/sub")).unwrap();
+        fs::write(root.join("stage/sub/shared.txt"), b"new").unwrap();
+        fs::write(root.join("stage/new.txt"), b"new-only").unwrap();
+        fs::write(root.join("target/sub/shared.txt"), b"old").unwrap();
+        fs::write(root.join("target/existing.txt"), b"existing").unwrap();
+        run(&PublishRequest {
+            from: root.join("stage"),
+            to: root.join("target"),
+            overwrite: true,
+        })
+        .unwrap();
+        assert_eq!(fs::read(root.join("target/sub/shared.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(root.join("target/existing.txt")).unwrap(), b"existing");
+        assert_eq!(fs::read(root.join("target/new.txt")).unwrap(), b"new-only");
+        assert!(!root.join("stage").exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -484,13 +484,13 @@ export default function App() {
       const taken = new Set(conflicts.map((conflict) => conflict.source));
       const rest = eligible.filter((entry) => !taken.has(entry.path));
       const names = conflicts.slice(0, 3).map((conflict) => conflict.name).join(', ');
-      const mergesDirectories = !move && conflicts.some((conflict) => conflict.sourceIsDir);
+      const mergesDirectories = conflicts.some((conflict) => conflict.sourceIsDir && conflict.targetIsDir);
       setDialog({
         kind: 'choice',
         title: 'Имена уже заняты',
         message: `${formatCount(conflicts.length)} уже есть в ${destination}: ${names}${
           conflicts.length > 3 ? ' и ещё' : ''
-        }. Перезаписать их или пропустить?${mergesDirectories ? ' Каталоги будут объединены.' : ''}`,
+        }. Перезаписать их или пропустить?${mergesDirectories ? ' Каталоги будут объединены; файлы источника имеют приоритет.' : ''}`,
         actions: [
           {
             label: 'Перезаписать',

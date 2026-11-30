@@ -968,7 +968,7 @@ pub(crate) fn remote_publish(host: &str, from: &str, to: &str, overwrite: bool) 
 from={from}
 to={to}
 overwrite={overwrite}
-cleanup() {{ rm -rf -- "$from"; }}
+cleanup() {{ rm -rf -- "$from"; if [ -n "${{error:-}}" ]; then rm -f -- "$error"; fi; }}
 trap cleanup EXIT HUP INT TERM
 if [ "$overwrite" = "false" ]; then
   if [ -d "$from" ] && [ ! -L "$from" ]; then
@@ -981,10 +981,18 @@ if [ "$overwrite" = "false" ]; then
   fi
 else
   if [ -d "$to" ] && [ ! -L "$to" ]; then
-    echo 'error: directory overwrite requires merge' >&2
-    exit 1
+    backup={to}.filer-merge-backup-$$
+    error={to}.filer-merge-error-$$
+    mv -- "$to" "$backup"
+    if ! mv -- "$from" "$to"; then mv -- "$backup" "$to"; exit 1; fi
+    if ! cp -a -n -- "$backup"/. "$to"/ 2>"$error"; then
+      if [ -s "$error" ]; then rm -f -- "$error"; rm -rf -- "$to"; mv -- "$backup" "$to"; exit 1; fi
+    fi
+    rm -f -- "$error"
+    rm -rf -- "$backup"
+  else
+    mv -f -- "$from" "$to"
   fi
-  mv -f -- "$from" "$to"
 fi"#,
         from = sh_quote(from),
         to = sh_quote(to),

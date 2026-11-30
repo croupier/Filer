@@ -54,7 +54,22 @@ vi.mock('./components/FilePanel', () => ({
             }
           : { path: '/tmp/dst', entries: [] })}
       >
-        {side === 'left' ? 'Выделить всё слева' : 'Открыть приёмник'}
+        {side === 'left' ? 'Выделить всё слева' : 'Открыть правый приёмник'}
+      </button>
+      <button
+        type="button"
+        onClick={() => onSelectionChange(side, side === 'left'
+          ? {
+              path: '/tmp/src',
+              entries: [{
+                name: 'tree', path: '/tmp/src/tree', isDir: true, size: null, modified: 1,
+                readOnly: false, hidden: false, extension: null, unavailable: false,
+              }],
+              scope: { query: '', showHidden: true, total: 1 },
+            }
+          : { path: '/tmp/dst', entries: [] })}
+      >
+        {side === 'left' ? 'Выделить каталог слева' : 'Открыть правый приёмник для каталога'}
       </button>
     </div>
   ),
@@ -92,7 +107,7 @@ describe('App selection scope', () => {
   it('разворачивает «Выделить всё» только при копировании и ждёт подтверждения', async () => {
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Открыть приёмник' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
 
     expect(mocks.expandSelection).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
@@ -117,6 +132,37 @@ describe('App selection scope', () => {
       sources: ['/tmp/src/a.txt', '/tmp/src/b.txt'],
       destination: '/tmp/dst',
       overwrite: false,
+    }));
+  });
+
+  it('предлагает объединение каталогов при move и запускает его после подтверждения', async () => {
+    mocks.expandSelection.mockResolvedValue([{
+      name: 'tree', path: '/tmp/src/tree', isDir: true, size: null, modified: 1,
+      readOnly: false, hidden: false, extension: null, unavailable: false,
+    }]);
+    mocks.prepareTransfer.mockResolvedValue({
+      conflicts: [{
+        name: 'tree', source: '/tmp/src/tree', target: '/tmp/dst/tree',
+        sourceIsDir: true, targetIsDir: true,
+      }],
+      blocked: [],
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить каталог слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+    fireEvent.click(screen.getByRole('button', { name: /Переместить.*F6/ }));
+
+    const choice = await screen.findByRole('dialog', { name: 'Имена уже заняты' });
+    expect(choice).toHaveTextContent('Каталоги будут объединены');
+    fireEvent.click(within(choice).getByRole('button', { name: 'Перезаписать' }));
+
+    const confirmation = await screen.findByRole('dialog', { name: 'Переместить?' });
+    fireEvent.click(within(confirmation).getByRole('button', { name: 'Переместить' }));
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith({
+      kind: 'move',
+      sources: ['/tmp/src/tree'],
+      destination: '/tmp/dst',
+      overwrite: true,
     }));
   });
 });
