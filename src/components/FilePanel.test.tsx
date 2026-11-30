@@ -1,0 +1,108 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { DirectoryPage, FileEntry } from '../types';
+import { FilePanel } from './FilePanel';
+
+const mocks = vi.hoisted(() => ({
+  homeDirectory: vi.fn(),
+  listDirectory: vi.fn(),
+  parentDirectory: vi.fn(),
+}));
+
+vi.mock('../lib/files', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/files')>();
+  return {
+    ...actual,
+    homeDirectory: mocks.homeDirectory,
+    listDirectory: mocks.listDirectory,
+    parentDirectory: mocks.parentDirectory,
+  };
+});
+
+function entry(name: string): FileEntry {
+  return {
+    name,
+    path: `/tmp/home/${name}`,
+    isDir: false,
+    size: 1,
+    modified: 1,
+    readOnly: false,
+    hidden: false,
+    extension: null,
+    unavailable: false,
+  };
+}
+
+function page(offset = 0, total = 401): DirectoryPage {
+  return {
+    entries: [entry(`file-${offset}`)],
+    total,
+    offset,
+    limit: 200,
+  };
+}
+
+function renderPanel() {
+  const props = {
+    side: 'left' as const,
+    active: true,
+    showHidden: true,
+    onActivate: vi.fn(),
+    onLog: vi.fn(),
+    onOpenEntry: vi.fn(),
+    onSelectionChange: vi.fn(),
+  };
+  return { ...render(<FilePanel {...props} />), props };
+}
+
+beforeEach(() => {
+  mocks.homeDirectory.mockReset().mockResolvedValue('/tmp/home');
+  mocks.parentDirectory.mockReset().mockResolvedValue('/tmp');
+  mocks.listDirectory.mockReset().mockImplementation(async (_path, query) => page(query.offset));
+});
+
+describe('FilePanel', () => {
+  it('при повторном открытии сразу показывает кэш и откладывает IPC-сверку', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    expect(mocks.listDirectory).toHaveBeenCalledOnce();
+    mocks.listDirectory.mockClear();
+
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Путь' }), { key: 'Enter' });
+
+    expect(screen.getByText('file-0')).toBeVisible();
+    expect(mocks.listDirectory).not.toHaveBeenCalled();
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledOnce());
+  });
+
+  it('кнопка Обновить принудительно обходит кэш', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    mocks.listDirectory.mockClear();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Обновить' }));
+
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledOnce());
+    expect(mocks.listDirectory.mock.calls[0]?.[1]).toMatchObject({ offset: 0, limit: 200 });
+  });
+
+  it('переходит на следующую страницу большим каталогом через backend offset', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Следующая страница' }));
+
+    await screen.findByText('file-200');
+    expect(mocks.listDirectory).toHaveBeenLastCalledWith('/tmp/home', expect.objectContaining({ offset: 200 }));
+  });
+
+  it('Ctrl+A выделяет текущую страницу и предупреждает о неполном охвате', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+
+    expect(screen.getByRole('option')).toHaveAttribute('aria-selected', 'true');
+    expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('текущая страница'), 'warning');
+  });
+});

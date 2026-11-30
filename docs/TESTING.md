@@ -26,7 +26,7 @@ pnpm test:watch
 pnpm build
 ```
 
-Текущее покрытие: 5 файлов, 18 тестов. Следующий слой — `FilePanel`, диалоги подтверждений и `App`.
+Текущее покрытие: 7 файлов, 27 тестов, включая `FilePanel` и диалоги подтверждений. Следующий слой — полный flow `App` и Tauri IPC.
 
 ### 3. Tauri IPC
 
@@ -62,8 +62,7 @@ pnpm build
 
 ## Ближайшие тесты
 
-1. `FilePanel`: cache-hit, force refresh, page navigation, hidden selection.
-2. Диалоги: copy/move/rename/create/delete/sync cancel и confirm.
-3. `App`: очередь, snapshot recovery, отсутствие дублей журнала.
-4. Tauri IPC: `list_directory`, `list_remote_directory`, `run_task`, `list_jobs`.
-5. Fault injection: disk full, обрыв SSH, зависший pipe, завершение с потомками.
+1. `App`: очередь, snapshot recovery, отсутствие дублей журнала.
+2. Tauri IPC: `list_directory`, `list_remote_directory`, `run_task`, `list_jobs`.
+3. `FilePanel`: hidden selection, tab switch и сохранение прокрутки.
+4. Fault injection: disk full, обрыв SSH, зависший pipe, завершение с потомками.
