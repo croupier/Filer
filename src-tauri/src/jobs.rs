@@ -2838,6 +2838,146 @@ mod tests {
         );
     }
 
+    /// Служебный шаг, который вышел нулём, но напечатал ошибку в вывод: так
+    /// делают rsync и rclone, когда пропускают файл, не считая это отказом.
+    /// Ветка «процесс завершился» в `execute` отдельная от «процесс не стартовал»,
+    /// поэтому маршрут такой строки закрепляю отдельно — иначе ошибка уборки
+    /// молча переводит задачу в отказ ровно в одном из двух случаев.
+    #[test]
+    #[cfg(unix)]
+    fn auxiliary_error_line_from_a_clean_exit_stays_a_warning() {
+        let slot = Arc::new(SlotState::default());
+        let cleanup = ExternalCommand::new(
+            "Служебная уборка",
+            "sh",
+            &[
+                "-c",
+                "printf '%s\\n' \"$1\"",
+                "filer-aux",
+                "rsync: change_dir \"/tmp/нет-такого\" failed: No such file or directory",
+            ],
+        )
+        .always();
+        let run = run_fault_plan(&[cleanup], &slot);
+
+        assert!(
+            run.errors.is_empty(),
+            "нулевой код служебного шага не имеет права давать ошибки: {:?}",
+            run.errors
+        );
+        let explains = run.warnings.iter().any(|line| {
+            line.contains("шаг служебный")
+                && line.contains("Служебная уборка")
+                && line.contains("rsync: change_dir")
+        });
+        assert!(
+            explains,
+            "ошибка из вывода служебного шага обязана остаться предупреждением с причиной: {:?}",
+            run.warnings
+        );
+
+        let mut journal = RunJournal::default();
+        journal.record_step(true);
+        journal.extend_warnings(run.warnings);
+        assert_eq!(
+            journal.terminal_status(false),
+            JobStatus::Done,
+            "строка ошибки в выводе уборки не переводит задачу в отказ"
+        );
+    }
+
+    /// Зеркало предыдущего теста: та же строка ошибки в выводе при нулевом коде,
+    /// но шаг обычный, а не служебный. Без него мутация `if !step_ok` (служебный
+    /// флаг перестает участвовать) зелёна, и настоящая потеря файлов на ровном
+    /// месте превращается в предупреждение, а очередь продолжает работу.
+    #[test]
+    #[cfg(unix)]
+    fn meaningful_error_line_from_a_clean_exit_fails_the_step_and_stops_the_queue() {
+        let slot = Arc::new(SlotState::default());
+        let copy = ExternalCommand::new(
+            "Скопировать",
+            "sh",
+            &[
+                "-c",
+                "printf '%s\\n' \"$1\"",
+                "filer-copy",
+                "rsync: mkstemp \"/tmp/нет-такого\" failed: Permission denied",
+            ],
+        );
+        // Без `after_success` шаг выполнился бы и после ошибки — правило
+        // `command_allowed`, поэтому пропуск проверяется именно на таком шаге.
+        let after = echo_command("ПОСЛЕ-ОШИБКИ-НЕ-ДОЛЖНО-ЗАПУСТИТЬСЯ").after_success();
+        let run = run_fault_plan(&[copy, after], &slot);
+
+        assert_eq!(
+            run.errors.len(),
+            1,
+            "строка ошибки значимого шага обязана остаться ошибкой: {:?}",
+            run.errors
+        );
+        assert!(run.errors[0].contains("rsync: mkstemp"), "{:?}", run.errors);
+        assert!(
+            run.warnings
+                .iter()
+                .any(|line| line.contains("пропущено после ошибки")),
+            "ошибка из вывода взводит previous_failed: {:?}",
+            run.warnings
+        );
+
+        let mut journal = RunJournal::default();
+        journal.record_step(false);
+        journal.extend_errors(run.errors);
+        assert_eq!(
+            journal.terminal_status(false),
+            JobStatus::Failed,
+            "пропущенный объект не делает задачу выполненной"
+        );
+    }
+
+    /// Отказ на старте процесса (бинарника нет) — вторая ветка `execute`, отдельная
+    /// от «шаг вышел, но в выводе ошибка». Мутация `previous_failed = true` ->
+    /// `false` в этой ветке проходила зелёной: следующий за отказом gated-шаг
+    /// начинался поверх сломанной передачи и трогал приёмник, который уже считается
+    /// неполным.
+    #[test]
+    #[cfg(unix)]
+    fn unstartable_step_skips_the_next_step_of_the_plan() {
+        let slot = Arc::new(SlotState::default());
+        let missing =
+            ExternalCommand::new("Отсутствующая утилита", "filer-нет-такого-бинарника", &[]);
+        let after = echo_command("ПОСЛЕ-ОТСУТСТВУЮЩЕЙ-УТИЛИТЫ-НЕ-ДОЛЖНО-ЗАПУСТИТЬСЯ")
+            .after_success();
+        let run = run_fault_plan(&[missing, after], &slot);
+
+        assert_eq!(
+            run.errors.len(),
+            1,
+            "шаг, который не стартовал, обязан дать ровно одну ошибку: {:?}",
+            run.errors
+        );
+        assert!(
+            run.errors[0].contains("не удалось запустить"),
+            "в журнале обязана быть причина отказа старта: {:?}",
+            run.errors
+        );
+        assert!(
+            run.warnings.iter().any(|line| {
+                line.contains("эхо") && line.contains("пропущено после ошибки")
+            }),
+            "отказ на старте взводит previous_failed: {:?}",
+            run.warnings
+        );
+
+        let mut journal = RunJournal::default();
+        journal.record_step(false);
+        journal.extend_errors(run.errors);
+        assert_eq!(
+            journal.terminal_status(false),
+            JobStatus::Failed,
+            "незапущенный шаг не делает задачу выполненной"
+        );
+    }
+
     #[test]
     fn cancelled_task_does_not_start_another_command() {
         let slot = Arc::new(SlotState::default());
