@@ -833,7 +833,7 @@ fn list_impl(
     // Единственный момент, когда у панели ещё нет счётчика: ssh может строить
     // соединение секунду, и без этого события чип остаётся голым «Загрузка».
     progress("connect", 0, None);
-    let output = ssh_output_tracked(&host, &script, guard.as_ref(), &mut |stage, value| {
+    let bytes = ssh_bytes_tracked(&host, &script, guard.as_ref(), &mut |stage, value| {
         // Знаменатель — число видимых имён: именно по нему идёт и фильтр, и
         // проходы метаданных. Число совпадений (`total` скрипта) знаменателем
         // быть не может: при поиске оно меньше объёма работы.
@@ -849,7 +849,13 @@ fn list_impl(
             _ => {}
         }
     })?;
-    parse_listing_page(&host, &output, offset, limit.unwrap_or(usize::MAX))
+    // Отметка и шум профиля отсекаются в байтах, до строгого декодинга: имя вне
+    // UTF-8 должно быть названо своей записью, а не превращено в ошибку на весь
+    // ответ (#172).
+    let payload =
+        cut_output_marker(&bytes).ok_or_else(|| ListingParseError::MissingMarker.message(&host))?;
+    parse_listing_page(&host, payload, offset, limit.unwrap_or(usize::MAX))
+        .map_err(|error| error.message(&host))
 }
 
 /// Скрипт удалённого листинга собирается отдельно от запуска ssh: порядок
@@ -1036,17 +1042,51 @@ fn marked_script(script: &str) -> String {
     format!("printf '%s\\n' {OUTPUT_MARKER}\n{script}")
 }
 
-/// Всё, что сервер напечатал до отметки, отбрасывается.
+/// Граница полезного ответа в байтах: всё до первого вхождения отметки и её
+/// перевод строки отбрасываются, наружу возвращается начало данных.
+///
+/// Правило живёт в байтовой области, а не в строке: листинг режет ответ до
+/// декодинга, иначе имя файла вне UTF-8 (#172) помешало бы отсечь даже шум
+/// профиля. Отметка — ASCII, поэтому найденное вхождение не попадает внутрь
+/// многобайтовой последовательности и индекс остаётся границей символа.
 ///
 /// Ищется первое вхождение: данные листинга тоже могут содержать строку отметки
 /// (файл с таким именем), и второе вхождение приняло бы данные за границу.
-fn strip_shell_prelude(host: &str, stdout: &str) -> Result<String, String> {
-    match stdout.split_once(OUTPUT_MARKER) {
-        Some((_, payload)) => Ok(payload.trim_start_matches(['\r', '\n']).to_string()),
-        None => Err(format!(
-            "SSH {host}: ответ пришёл без отметки вывода — команда не выполнилась на сервере"
-        )),
+fn cut_output_marker(bytes: &[u8]) -> Option<&[u8]> {
+    let marker = OUTPUT_MARKER.as_bytes();
+    let start = bytes
+        .windows(marker.len())
+        .position(|window| window == marker)?
+        + marker.len();
+    let mut payload = &bytes[start..];
+    while payload
+        .first()
+        .is_some_and(|byte| matches!(byte, b'\r' | b'\n'))
+    {
+        payload = &payload[1..];
     }
+    Some(payload)
+}
+
+/// Всё, что сервер напечатал до отметки, отбрасывается.
+fn strip_shell_prelude(host: &str, stdout: &str) -> Result<String, String> {
+    let missing =
+        format!("SSH {host}: ответ пришёл без отметки вывода — команда не выполнилась на сервере");
+    let payload = cut_output_marker(stdout.as_bytes()).ok_or(missing)?;
+    // Отметка — ASCII, и вход уже проходил строгой декодинг, поэтому срез
+    // заведомо валидный UTF-8. Отдельная ошибка здесь честнее тихой подмены.
+    String::from_utf8(payload.to_vec())
+        .map_err(|_| format!("SSH {host}: отметка вывода разрезала байт данных"))
+}
+
+/// Ответ сервера байты → текст: сначала строгий UTF-8, потом отсечение шума
+/// профиля. Команды, которым нужен весь вывод одним куском (`pwd`, `df`), идут
+/// через этот шов; листинг разбирает байты сам, чтобы имя вне UTF-8 было видно
+/// по конкретной записи, а не по всему ответу.
+fn decode_remote_stdout(host: &str, bytes: Vec<u8>) -> Result<String, String> {
+    let stdout = String::from_utf8(bytes)
+        .map_err(|_| format!("SSH {host}: вывод содержит не-UTF8 данные; операция остановлена"))?;
+    strip_shell_prelude(host, &stdout)
 }
 
 fn ssh_output(host: &str, script: &str) -> Result<String, String> {
@@ -1061,12 +1101,15 @@ fn ssh_output(host: &str, script: &str) -> Result<String, String> {
 ///
 /// Отменяемым делает обход только `guard`: pid процесса записывается в реестр
 /// сразу после запуска, и `cancel_listing` останавливает группу процессов.
-fn ssh_output_tracked(
+///
+/// Наружу уходят сырые байты stdout: у листинга своя политика не-UTF8 имён
+/// (#172), и она не должна навязываться на уровне запуска процесса.
+fn ssh_bytes_tracked(
     host: &str,
     script: &str,
     guard: Option<&ListingGuard>,
     on_progress: &mut dyn FnMut(&str, usize),
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     if !crate::sync::valid_ssh_host(host) {
         return Err(format!("Недопустимый SSH-хост: {host}"));
     }
@@ -1183,62 +1226,170 @@ fn ssh_output_tracked(
         let detail = error_detail(&stderr_lines);
         return Err(format!("SSH {host}: {}", detail.trim()));
     }
-    let stdout = String::from_utf8(bytes)
-        .map_err(|_| format!("SSH {host}: вывод содержит не-UTF8 данные; операция остановлена"))?;
-    strip_shell_prelude(host, &stdout)
+    Ok(bytes)
 }
 
+fn ssh_output_tracked(
+    host: &str,
+    script: &str,
+    guard: Option<&ListingGuard>,
+    on_progress: &mut dyn FnMut(&str, usize),
+) -> Result<String, String> {
+    let bytes = ssh_bytes_tracked(host, script, guard, on_progress)?;
+    decode_remote_stdout(host, bytes)
+}
+
+/// Срез байтов не умеет `trim_end_matches` (методы `trim_*` для `[T]` ещё
+/// нестабильны), а хвостовые `\r` и `\n` у полей ответа есть всегда.
+fn trim_trailing<'a>(line: &'a [u8], endings: &[u8]) -> &'a [u8] {
+    let mut end = line.len();
+    while end > 0 && endings.contains(&line[end - 1]) {
+        end -= 1;
+    }
+    &line[..end]
+}
+
+/// Чем именно испорчена страница листинга.
+///
+/// Причины разнесены, потому что решение «заблокировать страницу или экранировать
+/// имя» принимает вызывающий, а не парсер: управляющий символ в имени опасен
+/// всегда, а не-UTF8 — только пока панель не умеет показывать такие имена (#172).
+#[derive(Debug)]
+enum ListingParseError {
+    MissingMarker,
+    CurrentDirNotUnicode,
+    UnsafeCurrentDir(String),
+    MissingTotal,
+    BadTotal,
+    ExtraFields,
+    BadFieldCount { row: usize, got: usize },
+    NonUtf8Name { row: usize },
+    BadRank { row: usize },
+    BadShape { row: usize, name: String },
+    ControlInPath { row: usize, name: String },
+    PageTooLong { count: usize },
+}
+
+impl ListingParseError {
+    /// Номер записи в сообщении — не украшение: без него пользователь видит
+    /// «что-то не так со списком» и не может сказать, какой файл зацикливает
+    /// листинг каталога.
+    fn message(&self, host: &str) -> String {
+        match self {
+            // Тот же текст, что и у строкового шва: причина для пользователя не
+            // зависит от того, на каком слое потерялась отметка.
+            Self::MissingMarker => format!(
+                "SSH {host}: ответ пришёл без отметки вывода — команда не выполнилась на сервере"
+            ),
+            Self::CurrentDirNotUnicode => {
+                format!("SSH {host}: имя текущего каталога не декодируется как UTF-8")
+            }
+            Self::UnsafeCurrentDir(raw) => {
+                format!("SSH {host}: не вернулся безопасный текущий каталог: {raw:?}")
+            }
+            Self::MissingTotal => format!("SSH {host}: нет общего числа объектов"),
+            Self::BadTotal => format!("SSH {host}: некорректное общее число объектов"),
+            Self::ExtraFields => format!("SSH {host}: лишние NUL-поля в ответе каталога"),
+            Self::BadFieldCount { row, got } => {
+                format!("SSH {host}: запись №{row} содержит {got} таб-полей вместо пяти")
+            }
+            Self::NonUtf8Name { row } => format!(
+                "SSH {host}: имя в записи №{row} не декодируется как UTF-8; операция остановлена"
+            ),
+            Self::BadRank { row } => {
+                format!("SSH {host}: некорректный тип объекта в записи №{row}")
+            }
+            Self::BadShape { row, name } => {
+                format!("SSH {host}: неразобрана или небезопасна запись списка №{row}: {name:?}")
+            }
+            Self::ControlInPath { row, name } => {
+                format!("SSH {host}: имя в записи №{row} содержит управляющий символ: {name:?}")
+            }
+            Self::PageTooLong { count } => {
+                format!("SSH {host}: страница каталога превышает лимит ({count})")
+            }
+        }
+    }
+}
+
+/// Страница листинга разбирается из байтов, а не из готовой строки: строгий
+/// `String::from_utf8` на всём ответе отверг бы каталог из-за одного имени и не
+/// сказал бы, из-за какого именно.
 fn parse_listing_page(
     host: &str,
-    output: &str,
+    output: &[u8],
     offset: usize,
     limit: usize,
-) -> Result<DirectoryPage, String> {
-    let mut fields = output.split('\0');
-    let resolved = fields
+) -> Result<DirectoryPage, ListingParseError> {
+    let mut fields = output.split(|byte| *byte == b'\0');
+    let resolved_raw = fields
         .next()
-        .ok_or_else(|| format!("SSH {host}: пустой ответ каталога"))?
-        .trim_end_matches(['\r', '\n']);
+        .ok_or_else(|| ListingParseError::UnsafeCurrentDir(String::new()))?;
+    let resolved_raw = trim_trailing(resolved_raw, b"\r\n");
+    let resolved =
+        std::str::from_utf8(resolved_raw).map_err(|_| ListingParseError::CurrentDirNotUnicode)?;
     if resolved.is_empty() || resolved.chars().any(char::is_control) {
-        return Err(format!(
-            "SSH {host}: не вернулся безопасный текущий каталог: {resolved:?}"
-        ));
+        return Err(ListingParseError::UnsafeCurrentDir(resolved.to_string()));
     }
-    let total = fields
-        .next()
-        .ok_or_else(|| format!("SSH {host}: нет общего числа объектов"))?
-        .trim()
-        .parse::<usize>()
-        .map_err(|_| format!("SSH {host}: некорректное общее число объектов"))?;
+    let total = std::str::from_utf8(
+        fields
+            .next()
+            .ok_or(ListingParseError::MissingTotal)?
+            .trim_ascii(),
+    )
+    .ok()
+    .and_then(|value| value.parse::<usize>().ok())
+    .ok_or(ListingParseError::BadTotal)?;
     let rows = fields.next().unwrap_or_default();
     if fields.next().is_some() {
-        return Err(format!("SSH {host}: лишние NUL-поля в ответе каталога"));
+        return Err(ListingParseError::ExtraFields);
     }
 
     let mut entries = Vec::new();
-    for row in rows.lines().filter(|row| !row.is_empty()) {
-        let parts: Vec<&str> = row.split('\t').collect();
-        if parts.len() != 5 {
-            return Err(format!("SSH {host}: неразобрана запись списка"));
+    let mut row_number = 0usize;
+    for row in rows.split(|byte| *byte == b'\n') {
+        let row = trim_trailing(row, b"\r");
+        if row.is_empty() {
+            continue;
         }
-        let rank = parts[0]
+        row_number += 1;
+        let parts: Vec<&[u8]> = row.split(|byte| *byte == b'\t').collect();
+        if parts.len() != 5 {
+            return Err(ListingParseError::BadFieldCount {
+                row: row_number,
+                got: parts.len(),
+            });
+        }
+        // Имя — единственное поле, куда байты пользователя приходят напрямую,
+        // поэтому оно проверяется раньше остальных и с указанием записи.
+        let name = std::str::from_utf8(parts[1])
+            .map_err(|_| ListingParseError::NonUtf8Name { row: row_number })?;
+        // Служебные поля печатает скрипт: мусор в них означает сломанный скрипт,
+        // а не особое имя, и разбирается как пустое значение.
+        let rank = std::str::from_utf8(parts[0]).unwrap_or_default();
+        let size = std::str::from_utf8(parts[2]).unwrap_or("0");
+        let modified = std::str::from_utf8(parts[3]).unwrap_or_default();
+        let kind = std::str::from_utf8(parts[4]).unwrap_or_default();
+        let rank = rank
             .parse::<u8>()
-            .map_err(|_| format!("SSH {host}: некорректный тип объекта"))?;
-        let name = parts[1];
-        let size = parts[2];
-        let modified = parts[3];
-        let kind = parts[4];
+            .map_err(|_| ListingParseError::BadRank { row: row_number })?;
         let is_dir = kind == "d";
         if !matches!(kind, "d" | "f")
             || rank != if is_dir { 0 } else { 1 }
             || name.is_empty()
             || name == "."
             || name == ".."
-            || name.chars().any(char::is_control)
         {
-            return Err(format!(
-                "SSH {host}: неразобрана или небезопасна запись списка"
-            ));
+            return Err(ListingParseError::BadShape {
+                row: row_number,
+                name: name.to_string(),
+            });
+        }
+        if name.chars().any(char::is_control) {
+            return Err(ListingParseError::ControlInPath {
+                row: row_number,
+                name: name.to_string(),
+            });
         }
         let base = format!("{host}:{}", resolved.trim_end_matches('/'));
         let full = if resolved == "/" {
@@ -1266,7 +1417,9 @@ fn parse_listing_page(
         });
     }
     if entries.len() > limit {
-        return Err(format!("SSH {host}: страница каталога превышает лимит"));
+        return Err(ListingParseError::PageTooLong {
+            count: entries.len(),
+        });
     }
     Ok(DirectoryPage {
         entries,
@@ -1698,7 +1851,7 @@ mod tests {
     #[test]
     fn parses_remote_rows_and_preserves_spaces() {
         let output = "/home/alex\n\x002\x00\n0\tfolder\t0\t1700000001\td\n1\tread me.txt\t12\t1700000000\tf\n";
-        let page = parse_listing_page("macmini", output, 0, 2).unwrap();
+        let page = parse_listing_page("macmini", output.as_bytes(), 0, 2).unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.entries.len(), 2);
         assert_eq!(page.entries[0].name, "folder");
@@ -1712,9 +1865,106 @@ mod tests {
     #[test]
     fn ambiguous_remote_listing_is_rejected() {
         let newline_name = "/home/alex\n\x001\x00\n1\tx\n..\t1\t1700000000\tf\n";
-        assert!(parse_listing_page("macmini", newline_name, 0, 10).is_err());
+        assert!(parse_listing_page("macmini", newline_name.as_bytes(), 0, 10).is_err());
         let parent_name = "/home/alex\n\x001\x00\n1\t..\t1\t1700000000\tf\n";
-        assert!(parse_listing_page("macmini", parent_name, 0, 10).is_err());
+        assert!(parse_listing_page("macmini", parent_name.as_bytes(), 0, 10).is_err());
+    }
+
+    /// Строгий декодинг остаётся доступным отдельно от запуска ssh: байты с
+    /// невалидной последовательностью проверяются без живого соединения.
+    #[test]
+    fn strict_stdout_decode_keeps_the_payload_and_names_the_failure() {
+        // Хвостовый перевод строки остаётся: граница ответа — отметка, а не
+        // форматирование, и каждое поле обрезает свой хвост само.
+        assert_eq!(
+            decode_remote_stdout("macmini", b"FILER-OUTPUT-1\n/srv/a\n".to_vec()).unwrap(),
+            "/srv/a\n"
+        );
+        let broken =
+            decode_remote_stdout("macmini", b"FILER-OUTPUT-1\n\xff\xfe".to_vec()).unwrap_err();
+        assert!(broken.contains("не-UTF8"), "{broken}");
+        let unmarked =
+            decode_remote_stdout("macmini", b"Connection closed by remote host".to_vec())
+                .unwrap_err();
+        assert!(unmarked.contains("без отметки"), "{unmarked}");
+    }
+
+    /// Имя вне UTF-8 не должно выглядеть как «неразобрана запись списка»: у
+    /// вызывающего должен быть номер записи и причина, чтобы решать, блокировать
+    /// страницу или экранировать имя.
+    #[test]
+    fn broken_listing_rows_are_attributed_to_a_row_and_a_cause() {
+        let four_columns = b"/home/alex\n\02\0\n1\tshort.txt\t12\t1700000000\n";
+        let error = parse_listing_page("macmini", four_columns, 0, 10).unwrap_err();
+        assert!(matches!(
+            error,
+            ListingParseError::BadFieldCount { row: 1, got: 4 }
+        ));
+
+        let late_bytes =
+            b"/home/alex\n\02\0\n1\tok.txt\t12\t1700000000\tf\n1\t\xff\xfe\t12\t1700000000\tf\n";
+        let error = parse_listing_page("macmini", late_bytes, 0, 10).unwrap_err();
+        assert!(matches!(error, ListingParseError::NonUtf8Name { row: 2 }));
+        let message = error.message("macmini");
+        assert!(message.contains("№2"), "{message}");
+
+        let bell = b"/home/alex\n\01\0\n1\tbe\x07l.txt\t12\t1700000000\tf\n";
+        let error = parse_listing_page("macmini", bell, 0, 10).unwrap_err();
+        assert!(matches!(
+            error,
+            ListingParseError::ControlInPath { row: 1, .. }
+        ));
+        assert!(
+            error.message("macmini").contains("управляющий символ"),
+            "{}",
+            error.message("macmini")
+        );
+
+        let bad_rank = b"/home/alex\n\01\0\nx\tfile.txt\t12\t1700000000\tf\n";
+        assert!(matches!(
+            parse_listing_page("macmini", bad_rank, 0, 10).unwrap_err(),
+            ListingParseError::BadRank { row: 1 }
+        ));
+
+        let broken_dir = b"\xff\xfe\n\01\0\n";
+        assert!(matches!(
+            parse_listing_page("macmini", broken_dir, 0, 10).unwrap_err(),
+            ListingParseError::CurrentDirNotUnicode
+        ));
+    }
+
+    /// Парсер получает нарезанные байты, а не весь ответ ssh: шум профиля и
+    /// отметка обязаны сниматься до разбора. Если это потеряется, листинг падёт
+    /// на первом же каталоге, и заметен такой регресс будет только на живой сети,
+    /// поэтому граница проверяется здесь, на готовых байтах.
+    #[test]
+    fn listing_payload_is_cut_from_the_marker_before_parsing() {
+        let noisy =
+            b"Welcome to Ubuntu\r\nFILER-OUTPUT-1\n/home/alex\n\01\0\n1\tok.txt\t12\t1700000000\tf\n";
+        let page = parse_listing_page("macmini", cut_output_marker(noisy).unwrap(), 0, 10).unwrap();
+        assert_eq!(page.entries[0].name, "ok.txt");
+
+        // Имя вне UTF-8 остаётся названным по записи: граница ищется в байтах,
+        // а не после строгого декодинга всего ответа.
+        let broken = b"MOTD FILER-OUTPUT-1\n/home/alex\n\01\0\n1\t\xff\xfe\t12\t1700000000\tf\n";
+        let error =
+            parse_listing_page("macmini", cut_output_marker(broken).unwrap(), 0, 10).unwrap_err();
+        assert!(
+            matches!(error, ListingParseError::NonUtf8Name { row: 1 }),
+            "{error:?}"
+        );
+
+        // Файл с именем равным отметке: граница — первое вхождение, второе
+        // остаётся данными каталога.
+        let doubled = b"FILER-OUTPUT-1\nFILER-OUTPUT-1\n\01\0\n";
+        assert_eq!(
+            cut_output_marker(doubled),
+            Some(&b"FILER-OUTPUT-1\n\01\0\n"[..])
+        );
+        assert_eq!(cut_output_marker(b"Connection closed by remote host"), None);
+        assert!(ListingParseError::MissingMarker
+            .message("macmini")
+            .contains("без отметки"));
     }
 
     #[test]
