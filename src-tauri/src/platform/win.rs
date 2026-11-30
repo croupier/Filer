@@ -137,7 +137,9 @@ fn transfer_commands(
             names.push(file_name(&sources[index]));
             index += 1;
         }
-        commands.push(robocopy_command(&from, &staging, &names, false, false, true));
+        commands.push(robocopy_command(
+            &from, &staging, &names, false, false, true,
+        ));
     }
     for source in sources {
         let name = super::file_name(source);
@@ -457,7 +459,9 @@ mod tests {
                 if failed && command.requires_success && !command.run_on_failure {
                     continue;
                 }
-                let ok = if command.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG) {
+                let ok = if command.args.first().map(String::as_str)
+                    == Some(crate::publish::PUBLISH_FLAG)
+                {
                     crate::publish::run(&crate::publish::PublishRequest {
                         from: command.args[1].clone().into(),
                         to: command.args[2].clone().into(),
@@ -471,7 +475,12 @@ mod tests {
                         .unwrap();
                     let ok = command.succeeded(output.status.code());
                     if !ok {
-                        eprintln!("{}: {}\n{}", command.program, output.status, String::from_utf8_lossy(&output.stdout));
+                        eprintln!(
+                            "{}: {}\n{}",
+                            command.program,
+                            output.status,
+                            String::from_utf8_lossy(&output.stdout)
+                        );
                     }
                     ok
                 };

@@ -918,7 +918,10 @@ fn staged_remote_commands(
     let staging = crate::platform::staging_path(&destination_path);
     let staged = match to {
         Endpoint::Local(_) => Endpoint::Local(PathBuf::from(&staging)),
-        Endpoint::Remote { host, .. } => Endpoint::Remote { host: host.clone(), path: staging.clone() },
+        Endpoint::Remote { host, .. } => Endpoint::Remote {
+            host: host.clone(),
+            path: staging.clone(),
+        },
     };
     let prepare = match to {
         Endpoint::Local(path) => crate::platform::plan(&Task::Mkdir {
@@ -952,9 +955,13 @@ fn staged_remote_commands(
     };
     let publish = match to {
         Endpoint::Local(_) => crate::platform::internal_publish(&staged_path, &target, overwrite),
-        Endpoint::Remote { host, .. } => {
-            remote_publish(host, &staged_path, &target, overwrite, PublishSource::Staging)
-        }
+        Endpoint::Remote { host, .. } => remote_publish(
+            host,
+            &staged_path,
+            &target,
+            overwrite,
+            PublishSource::Staging,
+        ),
     };
     let mut commands = vec![prepare, copy, publish.after_success()];
     if move_files {
@@ -1025,7 +1032,11 @@ fi"#,
         from = sh_quote(from),
         to = sh_quote(to),
         overwrite = if overwrite { "true" } else { "false" },
-        keep_source = if matches!(source, PublishSource::User) { "true" } else { "false" },
+        keep_source = if matches!(source, PublishSource::User) {
+            "true"
+        } else {
+            "false"
+        },
     );
     crate::remote::ssh_command("Атомарно разместить", host, &script)
 }
@@ -1043,11 +1054,9 @@ fn delete_endpoint(endpoint: &Endpoint, label: &str) -> ExternalCommand {
             command
         })
         .expect("локальное удаление всегда даёт одну команду"),
-        Endpoint::Remote { host, path } => crate::remote::ssh_command(
-            label,
-            host,
-            &format!("rm -rf -- {}", sh_quote(path)),
-        ),
+        Endpoint::Remote { host, path } => {
+            crate::remote::ssh_command(label, host, &format!("rm -rf -- {}", sh_quote(path)))
+        }
     }
 }
 
@@ -1458,7 +1467,9 @@ mod tests {
         let commands = remote_move_commands_with(&upload, true).unwrap();
         assert_eq!(commands.len(), 5);
         assert_eq!(commands[1].program, "rsync");
-        assert!(!commands[1].args.contains(&"--remove-source-files".to_string()));
+        assert!(!commands[1]
+            .args
+            .contains(&"--remove-source-files".to_string()));
         assert_eq!(commands[2].program, "ssh");
         assert_eq!(commands[3].label, "Удалить источник после переноса");
         assert!(commands[3].requires_success);

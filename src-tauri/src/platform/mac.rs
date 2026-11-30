@@ -421,8 +421,14 @@ mod tests {
             overwrite: true,
         }));
         assert!(!merge_source.exists());
-        assert_eq!(fs::read(merge_target.join("sub/shared.txt")).unwrap(), b"source");
-        assert_eq!(fs::read(merge_target.join("existing.txt")).unwrap(), b"existing");
+        assert_eq!(
+            fs::read(merge_target.join("sub/shared.txt")).unwrap(),
+            b"source"
+        );
+        assert_eq!(
+            fs::read(merge_target.join("existing.txt")).unwrap(),
+            b"existing"
+        );
         assert_eq!(fs::read(merge_target.join("new.txt")).unwrap(), b"new");
 
         let rename_source = source.join("rename me.txt");

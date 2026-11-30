@@ -323,16 +323,23 @@ pub fn staging_path(destination: &str) -> String {
         .unwrap_or_default()
         .as_nanos();
     let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("{parent}{separator}.filer-stage-{}-{nonce}-{sequence}", std::process::id())
+    format!(
+        "{parent}{separator}.filer-stage-{}-{nonce}-{sequence}",
+        std::process::id()
+    )
 }
 
 pub fn internal_publish(from: &str, to: &str, overwrite: bool) -> ExternalCommand {
-    let executable = std::env::current_exe()
-        .unwrap_or_else(|_| std::path::PathBuf::from("filer"));
+    let executable = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("filer"));
     ExternalCommand::new(
         "Атомарно разместить",
         executable.to_string_lossy().as_ref(),
-        &[crate::publish::PUBLISH_FLAG, from, to, if overwrite { "true" } else { "false" }],
+        &[
+            crate::publish::PUBLISH_FLAG,
+            from,
+            to,
+            if overwrite { "true" } else { "false" },
+        ],
     )
 }
 
@@ -358,7 +365,11 @@ pub fn posix_transfer_commands(
     if sources.is_empty() {
         return Vec::new();
     }
-    let label = if move_files { "Переместить" } else { "Скопировать" };
+    let label = if move_files {
+        "Переместить"
+    } else {
+        "Скопировать"
+    };
     let staging = staging_path(destination);
     let mut commands = vec![ExternalCommand::new(
         "Подготовить временный каталог",
@@ -378,14 +389,17 @@ pub fn posix_transfer_commands(
         commands.push(internal_publish(&staged, &target, overwrite).after_success());
         if move_files {
             commands.push(
-                ExternalCommand::new("Удалить источник после переноса", "rm", &["-rf", "--", source])
-                    .after_success(),
+                ExternalCommand::new(
+                    "Удалить источник после переноса",
+                    "rm",
+                    &["-rf", "--", source],
+                )
+                .after_success(),
             );
         }
     }
     commands.push(
-        ExternalCommand::new("Очистить временный каталог", "rm", &["-rf", "--", &staging])
-            .always(),
+        ExternalCommand::new("Очистить временный каталог", "rm", &["-rf", "--", &staging]).always(),
     );
     commands
 }

@@ -1092,8 +1092,13 @@ mod tests {
         trim_history(&mut records);
 
         assert_eq!(records.len(), MAX_JOB_HISTORY);
-        assert_eq!(records.front().map(|event| event.id.as_str()), Some("job-0"));
-        assert!(records.iter().all(|event| event.status != JobStatus::Queued || event.id == "job-0"));
+        assert_eq!(
+            records.front().map(|event| event.id.as_str()),
+            Some("job-0")
+        );
+        assert!(records
+            .iter()
+            .all(|event| event.status != JobStatus::Queued || event.id == "job-0"));
     }
 
     #[test]

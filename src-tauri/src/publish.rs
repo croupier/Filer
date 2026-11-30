@@ -18,7 +18,9 @@ pub fn parse_args() -> Option<Result<PublishRequest, String>> {
         return None;
     }
     let (Some(from), Some(to), Some(overwrite)) = (args.next(), args.next(), args.next()) else {
-        return Some(Err("Использование: --internal-publish <источник> <цель> <overwrite>".into()));
+        return Some(Err(
+            "Использование: --internal-publish <источник> <цель> <overwrite>".into(),
+        ));
     };
     if args.next().is_some() {
         return Some(Err("Лишние аргументы --internal-publish".into()));
@@ -52,10 +54,18 @@ fn publish_file(request: &PublishRequest) -> Result<(), String> {
     if !request.overwrite {
         #[cfg(unix)]
         {
-            fs::hard_link(&request.from, &request.to)
-                .map_err(|error| format!("{}: цель уже существует или недоступна: {error}", request.to.display()))?;
-            fs::remove_file(&request.from)
-                .map_err(|error| format!("{}: не удалось убрать временный файл: {error}", request.from.display()))?;
+            fs::hard_link(&request.from, &request.to).map_err(|error| {
+                format!(
+                    "{}: цель уже существует или недоступна: {error}",
+                    request.to.display()
+                )
+            })?;
+            fs::remove_file(&request.from).map_err(|error| {
+                format!(
+                    "{}: не удалось убрать временный файл: {error}",
+                    request.from.display()
+                )
+            })?;
             return Ok(());
         }
         #[cfg(windows)]
@@ -70,8 +80,12 @@ fn publish_file(request: &PublishRequest) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        fs::rename(&request.from, &request.to)
-            .map_err(|error| format!("{}: не удалось атомарно заменить цель: {error}", request.to.display()))?;
+        fs::rename(&request.from, &request.to).map_err(|error| {
+            format!(
+                "{}: не удалось атомарно заменить цель: {error}",
+                request.to.display()
+            )
+        })?;
     }
     Ok(())
 }
@@ -80,7 +94,9 @@ fn publish_directory(request: &PublishRequest) -> Result<(), String> {
     if request.overwrite {
         match fs::symlink_metadata(&request.to) {
             Ok(metadata) if metadata.is_dir() => return merge_directory(request),
-            Ok(_) => return Err("Цель существует и не является каталогом; операция остановлена.".into()),
+            Ok(_) => {
+                return Err("Цель существует и не является каталогом; операция остановлена.".into())
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("{}: {error}", request.to.display())),
         }
@@ -92,43 +108,77 @@ fn publish_directory(request: &PublishRequest) -> Result<(), String> {
         }
         #[cfg(unix)]
         {
-            fs::create_dir(&request.to)
-                .map_err(|error| format!("{}: цель уже существует или недоступна: {error}", request.to.display()))?;
+            fs::create_dir(&request.to).map_err(|error| {
+                format!(
+                    "{}: цель уже существует или недоступна: {error}",
+                    request.to.display()
+                )
+            })?;
             if let Err(error) = fs::rename(&request.from, &request.to) {
                 let _ = fs::remove_dir(&request.to);
-                return Err(format!("{}: не удалось опубликовать каталог: {error}", request.to.display()));
+                return Err(format!(
+                    "{}: не удалось опубликовать каталог: {error}",
+                    request.to.display()
+                ));
             }
             return Ok(());
         }
     }
-    fs::rename(&request.from, &request.to)
-        .map_err(|error| format!("{}: не удалось атомарно переместить каталог: {error}", request.to.display()))?;
+    fs::rename(&request.from, &request.to).map_err(|error| {
+        format!(
+            "{}: не удалось атомарно переместить каталог: {error}",
+            request.to.display()
+        )
+    })?;
     Ok(())
 }
 
 fn merge_directory(request: &PublishRequest) -> Result<(), String> {
-    let parent = request.to.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let parent = request
+        .to
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let backup = parent.join(format!(".filer-merge-backup-{}-{nonce}", std::process::id()));
-    fs::rename(&request.to, &backup)
-        .map_err(|error| format!("{}: не удалось сохранить резервную копию: {error}", request.to.display()))?;
+    let backup = parent.join(format!(
+        ".filer-merge-backup-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::rename(&request.to, &backup).map_err(|error| {
+        format!(
+            "{}: не удалось сохранить резервную копию: {error}",
+            request.to.display()
+        )
+    })?;
     if let Err(error) = fs::rename(&request.from, &request.to) {
         let _ = fs::rename(&backup, &request.to);
-        return Err(format!("{}: не удалось разместить новый каталог: {error}", request.to.display()));
+        return Err(format!(
+            "{}: не удалось разместить новый каталог: {error}",
+            request.to.display()
+        ));
     }
     if let Err(error) = merge_without_overwrite(&backup, &request.to) {
         let _ = fs::rename(&request.to, &request.from);
         let _ = fs::rename(&backup, &request.to);
-        return Err(format!("{}: объединение отменено: {error}", request.to.display()));
+        return Err(format!(
+            "{}: объединение отменено: {error}",
+            request.to.display()
+        ));
     }
-    fs::remove_dir_all(&backup)
-        .map_err(|error| format!("{}: не удалось убрать резервную копию: {error}", backup.display()))
+    fs::remove_dir_all(&backup).map_err(|error| {
+        format!(
+            "{}: не удалось убрать резервную копию: {error}",
+            backup.display()
+        )
+    })
 }
 
-fn merge_without_overwrite(backup: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+fn merge_without_overwrite(
+    backup: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::process::Command;
@@ -139,7 +189,8 @@ fn merge_without_overwrite(backup: &std::path::Path, target: &std::path::Path) -
             .output()
             .map_err(|error| format!("cp: {error}"))?;
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if output.status.success() || (output.status.code() == Some(1) && stderr.trim().is_empty()) {
+        if output.status.success() || (output.status.code() == Some(1) && stderr.trim().is_empty())
+        {
             return Ok(());
         }
         return Err(format!(
@@ -158,21 +209,36 @@ fn merge_without_overwrite(backup: &std::path::Path, target: &std::path::Path) -
                 // /XC нужен для файлов с одинаковой датой и разным размером:
                 // без него резервная копия цели могла бы вернуть старое содержимое
                 // поверх уже опубликованного файла источника.
-                "/E", "/XC", "/XX", "/XO", "/XN", "/R:1", "/W:1", "/NFL", "/NDL", "/NP", "/NJH",
+                "/E",
+                "/XC",
+                "/XX",
+                "/XO",
+                "/XN",
+                "/R:1",
+                "/W:1",
+                "/NFL",
+                "/NDL",
+                "/NP",
+                "/NJH",
             ])
             .status()
             .map_err(|error| format!("Robocopy: {error}"))?;
         if matches!(status.code(), Some(0..=3)) {
             return Ok(());
         }
-        return Err(format!("Robocopy завершился с кодом {}", status.code().unwrap_or(-1)));
+        return Err(format!(
+            "Robocopy завершился с кодом {}",
+            status.code().unwrap_or(-1)
+        ));
     }
 }
 
 #[cfg(windows)]
 fn move_file_ex(from: &std::path::Path, to: &std::path::Path, replace: bool) -> Result<(), String> {
     use windows::core::HSTRING;
-    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
 
     let from = HSTRING::from(from.as_os_str());
     let to = HSTRING::from(to.as_os_str());
@@ -213,13 +279,23 @@ mod tests {
         let from = root.join("stage.txt");
         let to = root.join("target.txt");
         fs::write(&from, b"new").unwrap();
-        run(&PublishRequest { from: from.clone(), to: to.clone(), overwrite: false }).unwrap();
+        run(&PublishRequest {
+            from: from.clone(),
+            to: to.clone(),
+            overwrite: false,
+        })
+        .unwrap();
         assert!(!from.exists());
         assert_eq!(fs::read(&to).unwrap(), b"new");
 
         fs::write(&from, b"other").unwrap();
         fs::write(&to, b"keep").unwrap();
-        assert!(run(&PublishRequest { from: from.clone(), to: to.clone(), overwrite: false }).is_err());
+        assert!(run(&PublishRequest {
+            from: from.clone(),
+            to: to.clone(),
+            overwrite: false
+        })
+        .is_err());
         assert!(from.exists());
         assert_eq!(fs::read(to).unwrap(), b"keep");
         fs::remove_dir_all(root).unwrap();
@@ -233,14 +309,24 @@ mod tests {
         fs::write(root.join("stage/sub/a.txt"), b"a").unwrap();
         let from = root.join("stage");
         let to = root.join("target");
-        run(&PublishRequest { from, to: to.clone(), overwrite: false }).unwrap();
+        run(&PublishRequest {
+            from,
+            to: to.clone(),
+            overwrite: false,
+        })
+        .unwrap();
         assert_eq!(fs::read(to.join("sub/a.txt")).unwrap(), b"a");
 
         let file_from = root.join("next.txt");
         let file_to = root.join("target.txt");
         fs::write(&file_from, b"new").unwrap();
         fs::write(&file_to, b"old").unwrap();
-        run(&PublishRequest { from: file_from, to: file_to, overwrite: true }).unwrap();
+        run(&PublishRequest {
+            from: file_from,
+            to: file_to,
+            overwrite: true,
+        })
+        .unwrap();
         assert_eq!(fs::read(root.join("target.txt")).unwrap(), b"new");
         fs::remove_dir_all(root).unwrap();
     }
@@ -261,8 +347,14 @@ mod tests {
             overwrite: true,
         })
         .unwrap();
-        assert_eq!(fs::read(root.join("target/sub/shared.txt")).unwrap(), b"new");
-        assert_eq!(fs::read(root.join("target/existing.txt")).unwrap(), b"existing");
+        assert_eq!(
+            fs::read(root.join("target/sub/shared.txt")).unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            fs::read(root.join("target/existing.txt")).unwrap(),
+            b"existing"
+        );
         assert_eq!(fs::read(root.join("target/new.txt")).unwrap(), b"new-only");
         assert!(!root.join("stage").exists());
         fs::remove_dir_all(root).unwrap();
@@ -287,7 +379,10 @@ mod tests {
             overwrite: true,
         })
         .unwrap();
-        assert_eq!(fs::read(root.join("target/shared.txt")).unwrap(), b"new-content");
+        assert_eq!(
+            fs::read(root.join("target/shared.txt")).unwrap(),
+            b"new-content"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

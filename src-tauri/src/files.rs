@@ -153,8 +153,8 @@ pub async fn list_directory(
     spawn_blocking(move || {
         read_directory_page(&path, offset, limit, &sort, &direction, &query, show_hidden)
     })
-        .await
-        .map_err(|error| format!("Чтение каталога прервано: {error}"))?
+    .await
+    .map_err(|error| format!("Чтение каталога прервано: {error}"))?
 }
 
 #[tauri::command]
@@ -197,7 +197,11 @@ pub(crate) fn ensure_directory_limit(count: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn read_directory_filtered(path: &str, query: &str, show_hidden: bool) -> Result<Vec<LocalEntry>, String> {
+fn read_directory_filtered(
+    path: &str,
+    query: &str,
+    show_hidden: bool,
+) -> Result<Vec<LocalEntry>, String> {
     let query = query.trim().to_lowercase();
     let directory = PathBuf::from(path);
     let entries =
@@ -590,7 +594,9 @@ fn is_hidden(name: &str, metadata: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_create, check_rename, find_transfer, read_directory_filtered, TransferPreflight};
+    use super::{
+        check_create, check_rename, find_transfer, read_directory_filtered, TransferPreflight,
+    };
     use std::fs;
 
     fn paths(root: &std::path::Path, names: &[&str]) -> Vec<String> {
@@ -679,16 +685,9 @@ mod tests {
         fs::write(root.join("gamma.txt"), b"gg").unwrap();
         fs::write(root.join(".hidden"), b"h").unwrap();
 
-        let first = super::read_directory_page(
-            &root.to_string_lossy(),
-            0,
-            2,
-            "name",
-            "asc",
-            "",
-            false,
-        )
-        .unwrap();
+        let first =
+            super::read_directory_page(&root.to_string_lossy(), 0, 2, "name", "asc", "", false)
+                .unwrap();
         assert_eq!(first.total, 4);
         assert_eq!(first.offset, 0);
         assert_eq!(first.limit, 2);
@@ -701,16 +700,9 @@ mod tests {
             vec!["folder", "alpha.txt"]
         );
 
-        let second = super::read_directory_page(
-            &root.to_string_lossy(),
-            2,
-            2,
-            "name",
-            "asc",
-            "",
-            false,
-        )
-        .unwrap();
+        let second =
+            super::read_directory_page(&root.to_string_lossy(), 2, 2, "name", "asc", "", false)
+                .unwrap();
         assert_eq!(second.total, 4);
         assert_eq!(
             second
@@ -721,42 +713,24 @@ mod tests {
             vec!["beta.txt", "gamma.txt"]
         );
 
-        let filtered = super::read_directory_page(
-            &root.to_string_lossy(),
-            0,
-            10,
-            "size",
-            "desc",
-            "mm",
-            true,
-        )
-        .unwrap();
+        let filtered =
+            super::read_directory_page(&root.to_string_lossy(), 0, 10, "size", "desc", "mm", true)
+                .unwrap();
         assert_eq!(filtered.total, 1);
         assert_eq!(filtered.entries[0].name, "gamma.txt");
 
-        let with_hidden = super::read_directory_page(
-            &root.to_string_lossy(),
-            0,
-            10,
-            "name",
-            "asc",
-            "",
-            true,
-        )
-        .unwrap();
+        let with_hidden =
+            super::read_directory_page(&root.to_string_lossy(), 0, 10, "name", "asc", "", true)
+                .unwrap();
         assert_eq!(with_hidden.total, 5);
-        assert!(with_hidden.entries.iter().any(|entry| entry.name == ".hidden"));
+        assert!(with_hidden
+            .entries
+            .iter()
+            .any(|entry| entry.name == ".hidden"));
 
-        let past_end = super::read_directory_page(
-            &root.to_string_lossy(),
-            999,
-            2,
-            "name",
-            "asc",
-            "",
-            false,
-        )
-        .unwrap();
+        let past_end =
+            super::read_directory_page(&root.to_string_lossy(), 999, 2, "name", "asc", "", false)
+                .unwrap();
         assert_eq!(past_end.offset, 4);
         assert!(past_end.entries.is_empty());
         fs::remove_dir_all(&root).unwrap();
@@ -937,7 +911,10 @@ mod tests {
         assert_eq!(preflight.conflicts.len(), 2);
         assert_eq!(preflight.blocked.len(), 1);
         assert!(preflight.blocked[0].reason.contains("другого типа"));
-        assert!(preflight.conflicts.iter().all(|conflict| conflict.source_is_dir && conflict.target_is_dir));
+        assert!(preflight
+            .conflicts
+            .iter()
+            .all(|conflict| conflict.source_is_dir && conflict.target_is_dir));
         fs::remove_dir_all(&root).unwrap();
     }
 

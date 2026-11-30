@@ -90,9 +90,9 @@ pub fn evaluate_capacity(
         ..TransferCapacity::default()
     };
     if required_bytes.is_none() {
-        result.warnings.push(
-            "Не удалось оценить объём передачи; проверка свободного места пропущена.".into(),
-        );
+        result
+            .warnings
+            .push("Не удалось оценить объём передачи; проверка свободного места пропущена.".into());
     }
     if inodes_applicable && estimated_entries.is_none() {
         result
@@ -109,11 +109,11 @@ pub fn evaluate_capacity(
                     .push("Не удалось определить свободные inodes; проверка пропущена.".into());
             }
             let mut reasons = Vec::new();
-            if let (Some(required), Some(available)) = (required_bytes, Some(capacity.available_bytes)) {
+            if let (Some(required), Some(available)) =
+                (required_bytes, Some(capacity.available_bytes))
+            {
                 if required > available {
-                    reasons.push(format!(
-                        "нужно {required} байт, свободно {available}"
-                    ));
+                    reasons.push(format!("нужно {required} байт, свободно {available}"));
                 }
             }
             if let (Some(required), Some(free)) = (estimated_entries, capacity.free_inodes) {
@@ -122,7 +122,8 @@ pub fn evaluate_capacity(
                 }
             }
             if !reasons.is_empty() {
-                result.blocked_reason = Some(format!("Недостаточно ресурсов: {}", reasons.join("; ")));
+                result.blocked_reason =
+                    Some(format!("Недостаточно ресурсов: {}", reasons.join("; ")));
             }
         }
         Err(error) => result.warnings.push(error),
@@ -131,8 +132,8 @@ pub fn evaluate_capacity(
 }
 
 pub fn estimate_path(path: &Path) -> Result<Option<SizeEstimate>, String> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if !metadata.is_dir() {
         return Ok(Some(SizeEstimate {
             bytes: metadata.len(),
@@ -185,9 +186,8 @@ pub fn capacity_for_path(path: &str) -> Result<Capacity, String> {
 #[cfg(unix)]
 fn unix_capacity(path: &str) -> Result<Capacity, String> {
     let blocks = run_command("df", &["-Pk", path])?;
-    let available_bytes = parse_df_blocks(&blocks).ok_or_else(|| {
-        format!("{path}: не удалось разобрать свободное место из df")
-    })?;
+    let available_bytes = parse_df_blocks(&blocks)
+        .ok_or_else(|| format!("{path}: не удалось разобрать свободное место из df"))?;
     let free_inodes = match run_command("df", &["-Pi", path]) {
         Ok(output) => parse_df_inodes(&output),
         Err(_) => None,
@@ -290,11 +290,13 @@ mod tests {
     fn parses_bsd_and_linux_df_output() {
         let bsd = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3 1000 100 900 10% /\n";
         assert_eq!(parse_df_blocks(bsd), Some(900 * 1024));
-        let linux = "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/sda1 1000 100 900 10% /\n";
+        let linux =
+            "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/sda1 1000 100 900 10% /\n";
         assert_eq!(parse_df_blocks(linux), Some(900 * 1024));
         let bsd_inodes = "Filesystem 512-blocks Used Available Capacity iused ifree %iused Mounted on\n/dev/disk3 1000 100 900 10% 5 95 5% /\n";
         assert_eq!(parse_df_inodes(bsd_inodes), Some(95));
-        let linux_inodes = "Filesystem Inodes IUsed IFree IUse% Mounted on\n/dev/sda1 100 5 95 5% /\n";
+        let linux_inodes =
+            "Filesystem Inodes IUsed IFree IUse% Mounted on\n/dev/sda1 100 5 95 5% /\n";
         assert_eq!(parse_df_inodes(linux_inodes), Some(95));
     }
 
@@ -303,11 +305,26 @@ mod tests {
         let blocked = evaluate_capacity(
             Some(2_000),
             Some(20),
-            Ok(Capacity { available_bytes: 1_000, free_inodes: Some(10) }),
+            Ok(Capacity {
+                available_bytes: 1_000,
+                free_inodes: Some(10),
+            }),
             true,
         );
-        assert!(blocked.blocked_reason.as_deref().unwrap_or("").contains("Недостаточно"));
-        let unknown = evaluate_capacity(None, None, Ok(Capacity { available_bytes: 1, free_inodes: None }), true);
+        assert!(blocked
+            .blocked_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("Недостаточно"));
+        let unknown = evaluate_capacity(
+            None,
+            None,
+            Ok(Capacity {
+                available_bytes: 1,
+                free_inodes: None,
+            }),
+            true,
+        );
         assert!(unknown.blocked_reason.is_none());
         assert_eq!(unknown.warnings.len(), 3);
     }
@@ -333,11 +350,17 @@ mod tests {
         let source = root.join("source.bin");
         fs::write(&source, vec![0u8; 100]).unwrap();
         let destination = root.to_string_lossy().into_owned();
-        let copy = local_capacity(&[source.to_string_lossy().into_owned()], &destination, false).unwrap();
+        let copy = local_capacity(
+            &[source.to_string_lossy().into_owned()],
+            &destination,
+            false,
+        )
+        .unwrap();
         assert_eq!(copy.required_bytes, Some(100));
         assert!(copy.available_bytes.is_some());
         assert!(copy.blocked_reason.is_none());
-        let staged_move = local_capacity(&[source.to_string_lossy().into_owned()], &destination, true).unwrap();
+        let staged_move =
+            local_capacity(&[source.to_string_lossy().into_owned()], &destination, true).unwrap();
         assert_eq!(staged_move.required_bytes, Some(100));
         fs::remove_dir_all(root).unwrap();
     }
