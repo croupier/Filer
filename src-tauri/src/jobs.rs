@@ -508,6 +508,32 @@ fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
+/// Выполняет оставшиеся шаги очистки после отмены задачи.
+///
+/// Временный каталог создаётся ещё до публикации, поэтому досрочный выход из
+/// цикла оставляет `.filer-stage-*` внутри приёмника. Очисткой помечены только
+/// удаления временных путей, так что отменённая задача не получает доступа ни к
+/// данным пользователя, ни к публикации результата.
+fn drain_cleanup(
+    commands: &[ExternalCommand],
+    from: usize,
+    slot: &SharedSlot,
+    warnings: &mut Vec<String>,
+) {
+    for command in commands.iter().skip(from) {
+        if !command.run_on_failure {
+            continue;
+        }
+        if let Err(reason) = run_cleanup(command, slot) {
+            warnings.push(format!(
+                "{}: очистка после отмены не выполнена: {reason}",
+                command.label
+            ));
+        }
+    }
+    cap_lines(warnings);
+}
+
 fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &SharedSlot) {
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -519,6 +545,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
 
     for (index, command) in commands.iter().enumerate() {
         if is_cancelled(slot) {
+            drain_cleanup(commands, index, slot, &mut warnings);
             jobs.publish(app, id, |event| {
                 event.status = JobStatus::Cancelled;
                 event.label = command.label.clone();
@@ -545,6 +572,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 event.failed = failed;
             });
             if !slot.wait_while_paused() {
+                drain_cleanup(commands, index, slot, &mut warnings);
                 jobs.publish(app, id, |event| {
                     event.status = JobStatus::Cancelled;
                     event.errors = errors;
@@ -577,7 +605,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 },
             );
         });
-        match run_one_inner(command, slot, Some(on_idle)) {
+        match run_one_inner(command, slot, Some(on_idle), true) {
             Ok(result) => {
                 let command_errors: Vec<String> = result
                     .lines
@@ -605,6 +633,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
             }
         }
         if is_cancelled(slot) {
+            drain_cleanup(commands, index + 1, slot, &mut warnings);
             jobs.publish(app, id, |event| {
                 event.status = JobStatus::Cancelled;
                 event.label = command.label.clone();
@@ -634,6 +663,7 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 event.failed = failed;
             });
             if !slot.wait_while_paused() {
+                drain_cleanup(commands, index + 1, slot, &mut warnings);
                 jobs.publish(app, id, |event| {
                     event.status = JobStatus::Cancelled;
                     event.errors = errors;
@@ -680,13 +710,20 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
 }
 
 fn run_one(command: &ExternalCommand, slot: &SharedSlot) -> Result<CommandOutput, String> {
-    run_one_inner(command, slot, None)
+    run_one_inner(command, slot, None, true)
+}
+
+/// Запускает шаг очистки после отмены: отменённая передача всё равно обязана
+/// убрать временный каталог, иначе он останется в приёмнике мусором.
+fn run_cleanup(command: &ExternalCommand, slot: &SharedSlot) -> Result<CommandOutput, String> {
+    run_one_inner(command, slot, None, false)
 }
 
 fn run_one_inner(
     command: &ExternalCommand,
     slot: &SharedSlot,
     on_idle: Option<IdleCallback>,
+    respect_cancel: bool,
 ) -> Result<CommandOutput, String> {
     let mut child = Command::new(&command.program)
         .args(&command.args)
@@ -699,7 +736,7 @@ fn run_one_inner(
     let pid = child.id();
     {
         let mut slot = slot.lock();
-        if slot.cancelled {
+        if respect_cancel && slot.cancelled {
             let _ = child.kill();
             let _ = child.wait();
             return Err("задача отменена".to_string());
@@ -1026,6 +1063,20 @@ mod tests {
         collect_bytes(text.as_bytes())
     }
 
+    /// Кроссплатформенное удаление одного файла: используется, чтобы проверить,
+    /// какие шаги живой очереди выполняются после отмены.
+    fn remove_command(path: &std::path::Path) -> ExternalCommand {
+        let text = path.to_string_lossy().into_owned();
+        #[cfg(windows)]
+        {
+            ExternalCommand::new("удалить", "cmd.exe", &["/c", "del", "/Q", &text])
+        }
+        #[cfg(not(windows))]
+        {
+            ExternalCommand::new("удалить", "rm", &["-f", "--", &text])
+        }
+    }
+
     fn echo_command(text: &str) -> ExternalCommand {
         #[cfg(windows)]
         {
@@ -1232,6 +1283,44 @@ mod tests {
         assert!(result.lines.iter().any(|line| line.contains("FILER-ECHO")));
         assert!(start.elapsed() < EXIT_PIPE_GRACE);
         assert!(slot.lock().pid.is_none());
+    }
+
+    /// Отменённая передача уже создала временный каталог, и его удаление обязано
+    /// дожить до конца очереди. Обычные шаги при этом запускаться не должны:
+    /// иначе отмена превратилась бы в публикацию или удаление данных.
+    #[test]
+    fn cancelled_job_still_runs_cleanup_steps() {
+        let root = crate::test_sandbox("jobs-cancel-cleanup");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let staged = root.join("filer-stage-leftover");
+        let published = root.join("result.txt");
+        std::fs::write(&staged, b"temp").unwrap();
+        std::fs::write(&published, b"keep").unwrap();
+
+        let slot = Arc::new(SlotState::default());
+        let _ = slot.cancel();
+        let commands = vec![remove_command(&published), remove_command(&staged).always()];
+        let mut warnings = Vec::new();
+        drain_cleanup(&commands, 0, &slot, &mut warnings);
+
+        assert!(
+            !staged.exists(),
+            "временный путь обязан исчезнуть после отмены"
+        );
+        assert!(
+            published.exists(),
+            "обычный шаг нельзя запускать после отмены"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Шаг, помеченный очисткой, выполняется и из середины очереди.
+        std::fs::write(&staged, b"temp").unwrap();
+        std::fs::write(&published, b"keep").unwrap();
+        drain_cleanup(&commands, 1, &slot, &mut warnings);
+        assert!(!staged.exists());
+        assert!(published.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
