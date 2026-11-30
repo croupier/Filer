@@ -446,15 +446,6 @@ fn walk(root: &Path, warnings: &mut Vec<String>) -> BTreeMap<String, Item> {
     result
 }
 
-fn summarize(
-    engine: Engine,
-    entries: Vec<PlanEntry>,
-    truncated: bool,
-    warnings: Vec<String>,
-) -> Plan {
-    summarize_with_apply(engine, entries, truncated, warnings, true)
-}
-
 fn summarize_with_apply(
     engine: Engine,
     entries: Vec<PlanEntry>,
@@ -1797,14 +1788,14 @@ mod tests {
                 size: Some(99),
             },
         ];
-        let plan = summarize(Engine::Rsync, entries, false, Vec::new());
+        let plan = summarize_with_apply(Engine::Rsync, entries, false, Vec::new(), true);
         assert_eq!((plan.added, plan.updated, plan.deleted), (1, 1, 1));
         assert_eq!(plan.bytes, 15);
     }
 
     #[test]
     fn plan_json_matches_frontend_shape() {
-        let plan = summarize(
+        let plan = summarize_with_apply(
             Engine::TarPipe,
             vec![PlanEntry {
                 action: Action::Add,
@@ -1814,6 +1805,7 @@ mod tests {
             }],
             true,
             vec!["предупреждение".to_string()],
+            true,
         );
         let value = serde_json::to_value(&plan).unwrap();
         assert_eq!(value["engine"], "tar_pipe");
