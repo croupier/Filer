@@ -696,29 +696,98 @@ fn push_state_note(
     }
 }
 
+/// Журнал одного прогона: ошибки, предупреждения, вывод и счётчики шагов живут
+/// здесь, а `execute` превращает снимок журнала в событие очереди.
+///
+/// Разделение нужно тестам: содержимое и порядок событий проверяются без
+/// `AppHandle` и без живого процесса, а `AppHandle` остаётся только рассылкой.
+#[derive(Default)]
+struct RunJournal {
+    errors: Vec<String>,
+    warnings: Vec<String>,
+    output: Vec<String>,
+    succeeded: usize,
+    failed: usize,
+    /// Шаг последнего разосланного события: пропущенные после ошибки команды
+    /// ничего не публикуют, поэтому терминальное событие обязано остаться на
+    /// последнем выполненном шаге, иначе полоса дорисовалась бы до ста процентов.
+    reported_step: usize,
+}
+
+impl RunJournal {
+    fn push_error(&mut self, line: String) {
+        self.errors.push(line);
+        cap_lines(&mut self.errors);
+    }
+
+    fn push_warning(&mut self, line: String) {
+        self.warnings.push(line);
+        cap_lines(&mut self.warnings);
+    }
+
+    fn extend_errors(&mut self, lines: Vec<String>) {
+        self.errors.extend(lines);
+        cap_lines(&mut self.errors);
+    }
+
+    fn extend_warnings(&mut self, lines: Vec<String>) {
+        self.warnings.extend(lines);
+        cap_lines(&mut self.warnings);
+    }
+
+    fn extend_output(&mut self, lines: Vec<String>) {
+        self.output.extend(lines);
+        cap_lines(&mut self.output);
+    }
+
+    fn record_step(&mut self, ok: bool) {
+        if ok {
+            self.succeeded += 1;
+        } else {
+            self.failed += 1;
+        }
+    }
+
+    /// Отмена важнее ошибок: при отмене приёмник мог остаться целым, и «упало»
+    /// было бы неправдой; успех без ошибок не может стать «отменено».
+    fn terminal_status(&self, cancelled: bool) -> JobStatus {
+        if cancelled {
+            JobStatus::Cancelled
+        } else if self.errors.is_empty() {
+            JobStatus::Done
+        } else {
+            JobStatus::Failed
+        }
+    }
+
+    /// Снимок журнала в запись очереди. Накаплированное копируется нарочно: один
+    /// и тот же снимок публикуется и после паузы, и после отмены, и перенос
+    /// оставил бы в журнале пустую строку там, где шаг уже описан.
+    fn write_into(&mut self, status: JobStatus, label: &str, step: usize, event: &mut JobEvent) {
+        self.reported_step = self.reported_step.max(step);
+        event.status = status;
+        event.label = label.to_string();
+        event.step = self.reported_step;
+        event.errors = self.errors.clone();
+        event.warnings = self.warnings.clone();
+        event.output = self.output.clone();
+        event.succeeded = self.succeeded;
+        event.failed = self.failed;
+    }
+}
+
 fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &SharedSlot) {
-    let mut errors: Vec<String> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    let mut output: Vec<String> = Vec::new();
-    let mut succeeded = 0usize;
-    let mut failed = 0usize;
+    let mut journal = RunJournal::default();
     let mut previous_failed = false;
     let mut changes = VisibleChanges::default();
     let jobs = app.state::<Jobs>();
 
     for (index, command) in commands.iter().enumerate() {
         if is_cancelled(slot) {
-            drain_cleanup(commands, index, slot, &mut warnings);
-            push_state_note(commands, changes, &mut warnings);
+            drain_cleanup(commands, index, slot, &mut journal.warnings);
+            push_state_note(commands, changes, &mut journal.warnings);
             jobs.publish(app, id, |event| {
-                event.status = JobStatus::Cancelled;
-                event.label = command.label.clone();
-                event.step = index;
-                event.errors = errors;
-                event.warnings = warnings;
-                event.output = output;
-                event.succeeded = succeeded;
-                event.failed = failed;
+                journal.write_into(JobStatus::Cancelled, &command.label, index, event)
             });
             return;
         }
@@ -726,35 +795,22 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
         if pause_requested {
             slot.begin_pause();
             jobs.publish(app, id, |event| {
-                event.status = JobStatus::Paused;
-                event.label = command.label.clone();
-                event.step = index;
-                event.errors = errors.clone();
-                event.warnings = warnings.clone();
-                event.output = output.clone();
-                event.succeeded = succeeded;
-                event.failed = failed;
+                journal.write_into(JobStatus::Paused, &command.label, index, event)
             });
             if !slot.wait_while_paused() {
-                drain_cleanup(commands, index, slot, &mut warnings);
-                push_state_note(commands, changes, &mut warnings);
+                drain_cleanup(commands, index, slot, &mut journal.warnings);
+                push_state_note(commands, changes, &mut journal.warnings);
                 jobs.publish(app, id, |event| {
-                    event.status = JobStatus::Cancelled;
-                    event.errors = errors;
-                    event.warnings = warnings;
-                    event.output = output;
-                    event.succeeded = succeeded;
-                    event.failed = failed;
+                    journal.write_into(JobStatus::Cancelled, &command.label, index, event)
                 });
                 return;
             }
         }
         if !command_allowed(command, previous_failed) {
-            warnings.push(format!(
+            journal.push_warning(format!(
                 "{}: пропущено после ошибки предыдущего шага",
                 command.label
             ));
-            cap_lines(&mut warnings);
             continue;
         }
         let idle_app = app.clone();
@@ -779,93 +835,53 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                     .map(|line| format!("{}: {}", command.label, explain_os_error(line)))
                     .collect();
                 let step_ok = command_errors.is_empty();
-                if step_ok {
-                    succeeded += 1;
-                    previous_failed = false;
-                } else {
-                    failed += 1;
-                    previous_failed = true;
-                }
+                journal.record_step(step_ok);
+                previous_failed = !step_ok;
                 record_change(&mut changes, command, step_ok);
-                warnings.extend(result.warnings);
-                errors.extend(command_errors);
-                output.extend(result.lines);
+                journal.extend_warnings(result.warnings);
+                journal.extend_errors(command_errors);
+                journal.extend_output(result.lines);
             }
             Err(reason) => {
                 // Отмена тоже обрывает неатомарную запись: недописанный объект
                 // остаётся в приёмнике, даже если сама ошибка не идёт в журнал.
                 record_change(&mut changes, command, false);
                 if !is_cancelled(slot) {
-                    failed += 1;
+                    journal.record_step(false);
                     previous_failed = true;
-                    errors.push(format!("{}: {}", command.label, explain_os_error(&reason)));
+                    journal.push_error(format!("{}: {}", command.label, explain_os_error(&reason)));
                 }
             }
         }
         if is_cancelled(slot) {
-            drain_cleanup(commands, index + 1, slot, &mut warnings);
-            push_state_note(commands, changes, &mut warnings);
+            drain_cleanup(commands, index + 1, slot, &mut journal.warnings);
+            push_state_note(commands, changes, &mut journal.warnings);
             jobs.publish(app, id, |event| {
-                event.status = JobStatus::Cancelled;
-                event.label = command.label.clone();
-                event.step = index + 1;
-                event.errors = errors;
-                event.warnings = warnings;
-                event.output = output;
-                event.succeeded = succeeded;
-                event.failed = failed;
+                journal.write_into(JobStatus::Cancelled, &command.label, index + 1, event)
             });
             return;
         }
-        cap_lines(&mut errors);
-        cap_lines(&mut warnings);
-        cap_lines(&mut output);
         let pause_requested = index + 1 < commands.len() && slot.lock().pause_requested;
         if pause_requested {
             slot.begin_pause();
             jobs.publish(app, id, |event| {
-                event.status = JobStatus::Paused;
-                event.label = command.label.clone();
-                event.step = index + 1;
-                event.errors = errors.clone();
-                event.warnings = warnings.clone();
-                event.output = output.clone();
-                event.succeeded = succeeded;
-                event.failed = failed;
+                journal.write_into(JobStatus::Paused, &command.label, index + 1, event)
             });
             if !slot.wait_while_paused() {
-                drain_cleanup(commands, index + 1, slot, &mut warnings);
-                push_state_note(commands, changes, &mut warnings);
+                drain_cleanup(commands, index + 1, slot, &mut journal.warnings);
+                push_state_note(commands, changes, &mut journal.warnings);
                 jobs.publish(app, id, |event| {
-                    event.status = JobStatus::Cancelled;
-                    event.errors = errors;
-                    event.warnings = warnings;
-                    event.output = output;
-                    event.succeeded = succeeded;
-                    event.failed = failed;
+                    journal.write_into(JobStatus::Cancelled, &command.label, index + 1, event)
                 });
                 return;
             }
         }
         jobs.publish(app, id, |event| {
-            event.status = JobStatus::Running;
-            event.label = command.label.clone();
-            event.step = index + 1;
-            event.errors = errors.clone();
-            event.warnings = warnings.clone();
-            event.output = output.clone();
-            event.succeeded = succeeded;
-            event.failed = failed;
+            journal.write_into(JobStatus::Running, &command.label, index + 1, event)
         });
     }
 
-    let status = if is_cancelled(slot) {
-        JobStatus::Cancelled
-    } else if errors.is_empty() {
-        JobStatus::Done
-    } else {
-        JobStatus::Failed
-    };
+    let status = journal.terminal_status(is_cancelled(slot));
     let label = commands
         .last()
         .map(|command| command.label.clone())
@@ -873,16 +889,11 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
     // Успех ничего не должен объяснять: фразы ниже описывают только незавершённую
     // задачу, иначе в журнале появлялось бы «изменён частично» там, где всё дошло.
     if !matches!(status, JobStatus::Done) {
-        push_state_note(commands, changes, &mut warnings);
+        push_state_note(commands, changes, &mut journal.warnings);
     }
     jobs.publish(app, id, |event| {
-        event.status = status;
-        event.label = label;
-        event.errors = errors;
-        event.warnings = warnings;
-        event.output = output;
-        event.succeeded = succeeded;
-        event.failed = failed;
+        let step = journal.reported_step;
+        journal.write_into(status, &label, step, event)
     });
 }
 
@@ -1434,6 +1445,117 @@ mod tests {
             update_existing: false,
         })
         .0
+    }
+
+    /// Снимок журнала в событие без `AppHandle`: ровно то, что делает воркер на
+    /// каждом шаге.
+    fn journal_event(
+        journal: &mut RunJournal,
+        status: JobStatus,
+        label: &str,
+        step: usize,
+    ) -> JobEvent {
+        let jobs = Jobs::default();
+        let id = touch_job(&jobs, "/tmp/journal.txt");
+        jobs.apply(&id, |event| journal.write_into(status, label, step, event))
+            .expect("задача в очереди есть")
+    }
+
+    /// Обрезка живёт в журнале, а не в `execute`: без неё лог нативной утилиты
+    /// уехал бы в панель целиком.
+    #[test]
+    fn journal_keeps_the_tail_of_every_stream() {
+        let mut journal = RunJournal::default();
+        for index in 0..(MAX_OUTPUT_LINES + 5) {
+            journal.push_error(format!("ошибка {index}"));
+            journal.push_warning(format!("предупреждение {index}"));
+            journal.extend_output(vec![format!("шаг {index}")]);
+        }
+        let event = journal_event(&mut journal, JobStatus::Failed, "Копирование", 3);
+        assert_eq!(event.errors.len(), MAX_OUTPUT_LINES);
+        assert_eq!(
+            event.errors.last().map(String::as_str),
+            Some(format!("ошибка {}", MAX_OUTPUT_LINES + 4).as_str())
+        );
+        assert_eq!(event.warnings.len(), MAX_OUTPUT_LINES);
+        assert_eq!(event.output.len(), MAX_OUTPUT_LINES);
+    }
+
+    #[test]
+    fn terminal_status_prefers_cancellation_and_needs_errors_to_fail() {
+        let mut journal = RunJournal::default();
+        assert_eq!(journal.terminal_status(false), JobStatus::Done);
+        assert_eq!(journal.terminal_status(true), JobStatus::Cancelled);
+        journal.push_error("шаг: диск переполнен".into());
+        assert_eq!(journal.terminal_status(false), JobStatus::Failed);
+        assert_eq!(journal.terminal_status(true), JobStatus::Cancelled);
+    }
+
+    /// Пропущенные после ошибки команды событий не публикуют, поэтому терминальный
+    /// шаг обязан остаться на последнем разосланном: иначе полоса на упавшей задаче
+    /// выглядела бы доведённой до конца.
+    #[test]
+    fn reported_step_never_moves_backwards() {
+        let mut journal = RunJournal::default();
+        journal.record_step(true);
+        let running = journal_event(&mut journal, JobStatus::Running, "Копирование", 2);
+        assert_eq!(running.step, 2);
+        journal.extend_errors(vec!["шаг 2: диск переполнен".into()]);
+        journal.record_step(false);
+        let stalled = journal_event(&mut journal, JobStatus::Running, "Копирование", 1);
+        assert_eq!(
+            stalled.step, 2,
+            "обратный шаг не должен вернуть прогресс назад"
+        );
+        let failed = journal_event(&mut journal, JobStatus::Failed, "Копирование", 2);
+        assert_eq!(failed.step, 2, "пропущенные шаги не двигают прогресс");
+        assert_eq!(failed.status, JobStatus::Failed);
+    }
+
+    #[test]
+    fn journal_snapshot_fills_the_record_and_closes_a_terminal_one() {
+        let mut journal = RunJournal::default();
+        journal.record_step(true);
+        journal.record_step(false);
+        journal.push_error("шаг 2: обрыв".into());
+        let event = journal_event(&mut journal, JobStatus::Failed, "Перенос", 2);
+        assert_eq!((event.succeeded, event.failed), (1, 1));
+        assert_eq!(event.label, "Перенос");
+        assert_eq!(event.step, 2);
+        assert_eq!(event.errors, vec!["шаг 2: обрыв".to_string()]);
+        assert!(
+            event.finished_at.is_some(),
+            "терминальный статус обязан закрыть задачу"
+        );
+    }
+
+    /// Один и тот же журнал публикуется дважды (пауза, потом отмена): второй снимок
+    /// не имеет права прийти пустым там, где шаги уже описаны.
+    #[test]
+    fn repeated_snapshots_keep_the_journal_between_steps() {
+        let jobs = Jobs::default();
+        let id = touch_job(&jobs, "/tmp/journal.txt");
+        let mut journal = RunJournal::default();
+        journal.extend_warnings(vec!["пропущено после ошибки предыдущего шага".into()]);
+        journal.extend_errors(vec!["шаг: не удалось запустить robocopy".into()]);
+        journal.extend_output(vec!["Скопировано 0 байт".into()]);
+        let paused = jobs
+            .apply(&id, |event| {
+                journal.write_into(JobStatus::Paused, "Копирование", 1, event)
+            })
+            .expect("задача в очереди есть");
+        let cancelled = jobs
+            .apply(&id, |event| {
+                journal.write_into(JobStatus::Cancelled, "Копирование", 1, event)
+            })
+            .expect("задача в очереди есть");
+        assert_eq!(
+            cancelled.warnings, paused.warnings,
+            "снимок после паузы не должен пустеть"
+        );
+        assert_eq!(cancelled.errors, paused.errors);
+        assert_eq!(cancelled.output, paused.output);
+        assert_eq!(cancelled.revision, paused.revision + 1);
     }
 
     /// Игнор должен быть именно молчаливым: если бы запрещённый переход поднимал

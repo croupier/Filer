@@ -2455,6 +2455,30 @@
 
 **Откат.** `git revert 20a6c58` — внешний контракт `list_directory` и тип `DirectoryPage` не менялись, откат возвращает строковый парсер с блокировкой на уровне всего ответа; счётчики — 152 passed / 17 ignored.
 
+### Этап 98. Журнал задачи собирается в `RunJournal` без приложения
+
+**Причина.** После Этапа 97 очередь отдаёт задачи app-free методом, но содержимое события — ошибки, предупреждения, вывод, счётчики и шаг — по-прежнему собиралось внутри `execute`, которому нужны `AppHandle` и живой процесс. Из-за этого три молчаливых поведения проверялись только живым прогоном: обрезка хвоста каждого стрима, обратный шаг после пропущенных команд и повторный снимок журнала после паузы. Патч подготовила линия «Backend tests and UI speed» (`.sandbox/patches/patch-vs-670f95e.jobs.diff`, только `src-tauri/src/jobs.rs`), исполнитель применил, перемерил контур и заново снял мутации.
+
+**Изменённые файлы.** `src-tauri/src/jobs.rs` (+219/−97 относительно `863e86a`).
+
+- `struct RunJournal` — ошибки, предупреждения, вывод, `succeeded`/`failed` и `reported_step` одного прогона.
+- `push_error`, `push_warning`, `extend_errors`, `extend_warnings`, `extend_output` — `cap_lines` вызывается внутри каждого добавления, поэтому лимит нельзя забыть в вызывающем коде.
+- `record_step(ok)` и `terminal_status(cancelled)` — отмена важнее ошибок, а успех без ошибок не превращается в «отменено».
+- `write_into(status, label, step, event)` — снимок копируется нарочно: один и тот же журнал уходит и на паузе, и на отмене; `reported_step = reported_step.max(step)` не даёт прогрессу шагнуть назад.
+- `execute` остался обёрткой: `AppHandle` нужен только для рассылки (`jobs.publish`, idle-колбэк), решения о содержимом события принимает журнал.
+
+**Новое поведение.**
+
+1. Хвост каждого стрима остаётся в событии, а не весь лог нативной утилиты: `journal_keeps_the_tail_of_every_stream`.
+2. Пропущенные после ошибки команды не двигают полосу прогресса — терминальный шаг равен последнему разосланному: `reported_step_never_moves_backwards`.
+3. Снимок после паузы не пустеет там, где шаги уже описаны: `repeated_snapshots_keep_the_journal_between_steps`, плюс `terminal_status_prefers_cancellation_and_needs_errors_to_fail` и `journal_snapshot_fills_the_record_and_closes_a_terminal_one` (терминальный статус обязан закрыть задачу `finished_at`).
+
+**Проверки.** Только macOS: `bash scripts/check.sh all` — `cargo test --lib` 160 passed, 0 failed, 17 ignored за 0.12 с, `tsc --noEmit` без ошибок, vitest 14 файлов / 86 тестов, весь контур 4.13 с. Живой прогон `cargo test --lib -- --ignored --test-threads=1` с `FILER_MAC_SSH=localhost:/tmp/filer-x-check/live` и `FILER_SYNC_REMOTE=localhost:/tmp/filer-x-check/e2e` — 17 passed за 35.81 с. Мутационный контроль снят заново, по одной правке на тест, каждая роняет ровно свой: удаление `cap_lines` из `push_error` — `journal_keeps_the_tail_of_every_stream` (паника `jobs.rs:1474`); `if cancelled` → `if !cancelled` — `terminal_status_prefers_cancellation_and_needs_errors_to_fail` (`:1487`); `self.succeeded += 1` → `self.failed += 1` — `journal_snapshot_fills_the_record_and_closes_a_terminal_one` (`:1522`); `reported_step.max(step)` → `step` — `reported_step_never_moves_backwards` (`:1506`). Возврат из `/tmp/jobs.rs.good` побайтный, контрольный прогон снова 160 passed. В исходниках 187 атрибутов `#[test]`, 17 `#[ignore]`: под macOS компилируются 177, проходят 160, десять остаются windows-only. На Windows команды тестирования не запускались.
+
+**Остаточные риски и backlog.** `execute` по-прежнему держит `AppHandle` для рассылки, поэтому связь «событие ушло → панель обновилась» проверяется только живым прогоном и browser-проверкой (#60 — по отдельной команде пользователя). Формат `JobEvent` и IPC-контракт не менялись, фронтенд правки не требует. Молчаливая гонка `pathDraft`/`path` (#174) этой правкой не закрыта.
+
+**Откат.** `git revert` этого коммита меняет только способ сборки журнала внутри `execute`: счётчики возвращаются к 155 passed / 17 ignored, живые тесты остаются 17 passed.
+
 ## Релиз 0.2.0
 
 **Код-база.** `775f769` — «Этап 91: метаданные удалённого листинга собираются пакетами». После него в ветку попали только служебные шаги, не меняющие поведение файловых операций: `1425636` (`scripts/check.sh` — тестовый контур macOS одним вызовом), `574e29c` (`.gitattributes` — shell-скрипты хранятся с LF) и `f1d0448` (замеры масштабирования удалённого листинга в документации). Коммит фиксации версии идёт следующим и закрывает тег `v0.2.0`.
