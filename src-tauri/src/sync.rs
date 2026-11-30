@@ -1225,8 +1225,11 @@ pub fn apply_commands(
             // кавычки в путях, Windows PowerShell 5.1 портит бинарный поток, а
             // код возврата у конвейера берётся от последней стадии — частичная
             // передача выглядела бы успехом. Поэтому шаги по отдельности.
+            // Метка одна на обе половины пути: по отдельности имена локального
+            // архива и его копии на приёмнике всё равно описывают одну задачу.
+            let stamp = archive_stamp();
             let archive = Path::new(&crate::platform::parent(&source))
-                .join(format!(".filer-sync-{}.tar", std::process::id()))
+                .join(format!(".filer-sync-{stamp}.tar"))
                 .to_string_lossy()
                 .into_owned();
             let mut commands = vec![ExternalCommand::new(
@@ -1248,8 +1251,7 @@ pub fn apply_commands(
                     }));
                 }
                 Endpoint::Remote { host, path } => {
-                    let staged =
-                        remote_sibling(path, &format!(".filer-sync-{}.tar", std::process::id()));
+                    let staged = remote_sibling(path, &format!(".filer-sync-{stamp}.tar"));
                     commands.push(ExternalCommand::new(
                         "Синхронизировать (tar: доставка)",
                         "scp",
@@ -1290,6 +1292,20 @@ fn remote_sibling(path: &str, name: &str) -> String {
         Some((_, "")) | None => format!("/{name}"),
         Some((head, _)) => format!("{head}/{name}"),
     }
+}
+
+/// Метка временного архива синхронизации. Одного pid мало: все задачи одного
+/// процесса делят его, и вторая синхронизация перетирает архив первой до того,
+/// как та успеет распаковать. Наносекунды теоретически совпадают на грубых
+/// часах, поэтому добавлен счётчик.
+fn archive_stamp() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{nonce}-{sequence}", std::process::id())
 }
 
 /// Одиночные кавычки POSIX: их разбирает оболочка на той стороне ssh.
@@ -1395,6 +1411,55 @@ mod tests {
         assert_eq!(
             choose_engine(&local, &other, &caps(false, false, false)),
             without_rsync
+        );
+    }
+
+    /// Имя архива не должно повторяться между задачами: все задачи живут в одном
+    /// процессе, и без уникальной метки вторая синхронизация перетирает архив
+    /// первой до её распаковки, а на приёмнике две задачи работают с одним
+    /// временным путём.
+    #[test]
+    fn tar_pipe_archive_names_are_unique_per_task() {
+        let first = apply_commands("/tmp/from dir", "/tmp/to dir", false, Engine::TarPipe, false);
+        let second = apply_commands("/tmp/from dir", "/tmp/to dir", false, Engine::TarPipe, false);
+        let archive = |commands: &[ExternalCommand]| commands[0].args[1].clone();
+        assert_ne!(
+            archive(&first),
+            archive(&second),
+            "две задачи tar-конвейера используют один архив"
+        );
+
+        let remote = apply_commands(
+            "/tmp/from dir",
+            "macmini:/tmp/out dir",
+            false,
+            Engine::TarPipe,
+            false,
+        );
+        let staged = remote
+            .iter()
+            .find(|command| command.program == "scp")
+            .and_then(|command| command.args.last())
+            .unwrap_or_else(|| panic!("нет шага доставки: {remote:?}"))
+            .clone();
+        let staged = staged.split(':').nth(1).expect("scp-адрес приёмника").to_string();
+        assert!(
+            staged.starts_with("/tmp/.filer-sync-") && staged.ends_with(".tar"),
+            "временный архив на приёмнике назван непонятно: {staged}"
+        );
+        assert_eq!(
+            staged.rsplit('/').next().unwrap(),
+            archive(&remote).rsplit(['/', '\\']).next().unwrap(),
+            "локальный архив и его копия на приёмнике должны называться одинаково"
+        );
+        let unpack = remote
+            .iter()
+            .find(|command| command.program == "ssh")
+            .and_then(|command| command.args.last())
+            .expect("нет шага распаковки");
+        assert!(
+            unpack.contains(&staged) && unpack.contains("rm -f"),
+            "распаковка должна использовать тот же путь и убрать его: {unpack}"
         );
     }
 

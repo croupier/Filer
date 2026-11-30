@@ -16,7 +16,18 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 
 На Windows реальные тесты Robocopy/PowerShell используют только `.sandbox/filer-x-check`. На macOS используются `.sandbox/filer-x-check` и `/tmp/filer-x-check`.
 
-Живые SSH-тесты (`sync`, `remote publish`) помечены `#[ignore]` и требуют `FILER_MAC_SSH` и `FILER_SYNC_REMOTE=host:/path`; их запускают по одному потоком (`--test-threads=1`), иначе общий порт и известный хост конфликтуют. На 30.11.2026 — 108 passing-тестов и 11 `#[ignore]`.
+Живые SSH-тесты (`sync`, `remote publish`) помечены `#[ignore]` и требуют `FILER_MAC_SSH` и `FILER_SYNC_REMOTE=host:/path`; их запускают по одному потоком (`--test-threads=1`), иначе общий порт и известный хост конфликтуют. На 30.11.2026 — 112 passing-тестов и 11 `#[ignore]`.
+
+### Контур macOS
+
+Рабочая машина под Windows тесты не запускает, поэтому исходники копируют на тестовую машину и собирают там:
+
+```bash
+rsync -azc -e ssh src-tauri/src macmini-files:.filer-src/src-tauri/
+ssh macmini-files 'cd ~/.filer-src/src-tauri && export CARGO_HOME=$HOME/.filer-cargo RUSTUP_HOME=$HOME/.filer-rustup PATH=$HOME/.filer-cargo/bin:$PATH && cargo test --lib'
+```
+
+`-c` (сверка по контрольной сумме) обязательна: rsync восстанавливает локальные mtime, и без него `cargo` переиспользует старую сборку — тесты дают результат от уже исправленного или уже сломанного кода. Если после отката файла сборка всё равно старая, помогает `touch src/<файл>.rs`. Отформатированный на macOS код возвращают так же осторожно: `rsync -azuc --exclude target -e ssh macmini-files:.filer-src/src-tauri/src/ src-tauri/src/`.
 
 ### 2. Frontend unit/component/hook
 
