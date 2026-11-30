@@ -397,6 +397,18 @@ impl Jobs {
         Ok((event, pid))
     }
 
+    /// Следующая задача без AppHandle: воркер берёт голову очереди, помечает её
+    /// активной и снимает флаг исполнителя, когда очередь опустела.
+    fn take_next(&self) -> Option<(String, Task)> {
+        let mut state = self.lock(&self.state);
+        let Some(next) = state.queue.pop_front() else {
+            state.worker_active = false;
+            return None;
+        };
+        state.active = Some(next.0.clone());
+        Some(next)
+    }
+
     fn finish_active(&self, id: &str) {
         let mut state = self.lock(&self.state);
         if state.active.as_deref() == Some(id) {
@@ -461,17 +473,10 @@ pub fn cancel_job(app: AppHandle, id: String) -> Result<(), String> {
 
 fn worker_loop(app: AppHandle) {
     loop {
-        let (id, task) = {
-            let jobs = app.state::<Jobs>();
-            let mut state = jobs.lock(&jobs.state);
-            let Some(next) = state.queue.pop_front() else {
-                state.worker_active = false;
-                return;
-            };
-            state.active = Some(next.0.clone());
-            next
-        };
         let jobs = app.state::<Jobs>();
+        let Some((id, task)) = jobs.take_next() else {
+            return;
+        };
         let Some(slot) = jobs.slot(&id) else {
             jobs.finish_active(&id);
             continue;
@@ -1594,6 +1599,74 @@ mod tests {
             jobs.request_cancel(&id).err().as_deref(),
             Some("Задача не зарегистрирована"),
             "отмена без слота не должна проходить молча"
+        );
+    }
+
+    /// Порядок выдачи задач определяет, какая операция дойдёт до диска первой, поэтому
+    /// он проверяется без потока и без AppHandle.
+    #[test]
+    fn take_next_follows_queue_order_and_marks_the_job_active() {
+        let jobs = Jobs::default();
+        let first = touch_job(&jobs, "/tmp/first.txt");
+        let second = touch_job(&jobs, "/tmp/second.txt");
+
+        assert_eq!(jobs.take_next().map(|(id, _)| id), Some(first.clone()));
+        {
+            let state = jobs.lock(&jobs.state);
+            assert_eq!(state.active.as_deref(), Some(first.as_str()));
+            assert_eq!(state.queue.len(), 1);
+            assert!(
+                state.worker_active,
+                "в очереди ещё есть задачи, исполнитель занят"
+            );
+        }
+        assert_eq!(jobs.take_next().map(|(id, _)| id), Some(second.clone()));
+        assert_eq!(
+            jobs.take_next(),
+            None,
+            "пустая очередь должна остановить воркер"
+        );
+        let state = jobs.lock(&jobs.state);
+        assert!(
+            !state.worker_active,
+            "флаг исполнителя не снят после опустошения очереди"
+        );
+        assert_eq!(state.active.as_deref(), Some(second.as_str()));
+    }
+
+    #[test]
+    fn cancelled_queued_job_is_never_taken_by_the_worker() {
+        let jobs = Jobs::default();
+        let first = touch_job(&jobs, "/tmp/first.txt");
+        let second = touch_job(&jobs, "/tmp/second.txt");
+        jobs.request_cancel(&first).expect("снятие с очереди");
+
+        assert_eq!(jobs.take_next().map(|(id, _)| id), Some(second));
+        assert_eq!(jobs.take_next(), None);
+        assert_eq!(jobs.snapshots()[0].status, JobStatus::Cancelled);
+    }
+
+    /// Завершение чужой задачи не должно снимать отметку активности: иначе вторая
+    /// параллельная отмена оставит исполняемую задачу без слота, но активной.
+    #[test]
+    fn finish_active_clears_only_the_matching_job() {
+        let jobs = Jobs::default();
+        let first = touch_job(&jobs, "/tmp/first.txt");
+        let second = touch_job(&jobs, "/tmp/second.txt");
+        jobs.take_next();
+
+        jobs.finish_active(&second);
+        assert_eq!(
+            jobs.lock(&jobs.state).active.as_deref(),
+            Some(first.as_str())
+        );
+
+        jobs.finish_active(&first);
+        let state = jobs.lock(&jobs.state);
+        assert_eq!(state.active, None);
+        assert!(
+            !state.slots.contains_key(&first),
+            "слот завершённой задачи остался"
         );
     }
 
