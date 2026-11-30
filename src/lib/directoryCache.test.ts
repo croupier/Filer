@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DIRECTORY_CACHE_LIMITS,
+  directoryCacheStats,
   directoryPagesEqual,
   directoryViewKey,
   readCachedDirectoryPage,
@@ -77,6 +79,43 @@ describe('session-кэш каталогов', () => {
     writeCachedDirectoryPage(cache, key, page(0, 402, 100));
     expect(readCachedDirectoryPage(cache, key, 200)).toBeNull();
     expect(readCachedDirectoryPage(cache, key, 0)?.page.limit).toBe(100);
+  });
+
+  it('вытесняет наименее использованные страницы и виды', () => {
+    const cache: DirectorySessionCache = new Map();
+    const key = directoryViewKey('/tmp/a', settings);
+    for (let index = 0; index < DIRECTORY_CACHE_LIMITS.pagesPerView; index += 1) {
+      writeCachedDirectoryPage(cache, key, page(index * 200));
+    }
+    readCachedDirectoryPage(cache, key, 0);
+    writeCachedDirectoryPage(cache, key, page(DIRECTORY_CACHE_LIMITS.pagesPerView * 200));
+
+    expect(readCachedDirectoryPage(cache, key, 0)).not.toBeNull();
+    expect(readCachedDirectoryPage(cache, key, 200)).toBeNull();
+
+    for (let index = 0; index < DIRECTORY_CACHE_LIMITS.views; index += 1) {
+      writeCachedDirectoryPage(cache, directoryViewKey(`/tmp/view-${index}`, settings), page(0));
+    }
+    expect(readCachedDirectoryPage(cache, key, 0)).toBeNull();
+    expect(directoryCacheStats(cache).views).toBe(DIRECTORY_CACHE_LIMITS.views);
+  });
+
+  it('соблюдает бюджет записей, сохраняя текущую страницу', () => {
+    const cache: DirectorySessionCache = new Map();
+    const key = directoryViewKey('/tmp/a', settings);
+    const largePage = (offset: number): DirectoryPage => ({
+      offset,
+      limit: 1_000,
+      total: 4_000,
+      entries: Array.from({ length: 600 }, (_, index) => entry(`file-${offset + index}`)),
+    });
+    for (let index = 0; index < 4; index += 1) {
+      writeCachedDirectoryPage(cache, key, largePage(index * 1_000));
+    }
+
+    expect(directoryCacheStats(cache).entries).toBeLessThanOrEqual(DIRECTORY_CACHE_LIMITS.entries);
+    expect(readCachedDirectoryPage(cache, key, 3_000)).not.toBeNull();
+    expect(readCachedDirectoryPage(cache, key, 0)).toBeNull();
   });
 
   it('сравнивает total, границы страницы и все записи', () => {

@@ -1066,6 +1066,37 @@ mod tests {
     }
 
     #[test]
+    fn history_is_bounded_without_dropping_active_jobs() {
+        let record = |index: usize, status: JobStatus| JobEvent {
+            id: format!("job-{index}"),
+            revision: index as u64,
+            status,
+            label: "test".into(),
+            step: 0,
+            total: 0,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            output: Vec::new(),
+            succeeded: 0,
+            failed: 0,
+            active_ms: 0,
+            paused_ms: 0,
+            bytes_done: None,
+            bytes_total: None,
+            created_at: 0,
+            started_at: None,
+            finished_at: None,
+        };
+        let mut records = VecDeque::from([record(0, JobStatus::Queued)]);
+        records.extend((1..=MAX_JOB_HISTORY + 5).map(|index| record(index, JobStatus::Done)));
+        trim_history(&mut records);
+
+        assert_eq!(records.len(), MAX_JOB_HISTORY);
+        assert_eq!(records.front().map(|event| event.id.as_str()), Some("job-0"));
+        assert!(records.iter().all(|event| event.status != JobStatus::Queued || event.id == "job-0"));
+    }
+
+    #[test]
     fn paused_worker_wakes_on_resume_or_cancel() {
         use std::sync::mpsc;
 

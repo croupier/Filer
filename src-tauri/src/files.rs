@@ -137,6 +137,7 @@ pub struct DirectoryPage {
 
 pub(crate) const DEFAULT_DIRECTORY_LIMIT: usize = 200;
 pub(crate) const MAX_DIRECTORY_LIMIT: usize = 1000;
+pub(crate) const MAX_DIRECTORY_ENTRIES: usize = 100_000;
 pub(crate) const MAX_SELECTION_ENTRIES: usize = 50_000;
 
 #[tauri::command]
@@ -172,8 +173,7 @@ fn resolve_selection(
     query: &str,
     show_hidden: bool,
 ) -> Result<Vec<LocalEntry>, String> {
-    let mut entries = read_directory(path)?;
-    filter_entries(&mut entries, query, show_hidden);
+    let mut entries = read_directory_filtered(path, query, show_hidden)?;
     ensure_selection_limit(entries.len())?;
     entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(entries)
@@ -188,15 +188,21 @@ pub(crate) fn ensure_selection_limit(count: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn filter_entries(entries: &mut Vec<LocalEntry>, query: &str, show_hidden: bool) {
-    let query = query.trim().to_lowercase();
-    entries.retain(|entry| {
-        (show_hidden || !entry.hidden)
-            && (query.is_empty() || entry.name.to_lowercase().contains(&query))
-    });
+pub(crate) fn ensure_directory_limit(count: usize) -> Result<(), String> {
+    if count > MAX_DIRECTORY_ENTRIES {
+        return Err(format!(
+            "В каталоге более {MAX_DIRECTORY_ENTRIES} подходящих объектов. Используйте поиск, чтобы ограничить listing."
+        ));
+    }
+    Ok(())
 }
 
 fn read_directory(path: &str) -> Result<Vec<LocalEntry>, String> {
+    read_directory_filtered(path, "", true)
+}
+
+fn read_directory_filtered(path: &str, query: &str, show_hidden: bool) -> Result<Vec<LocalEntry>, String> {
+    let query = query.trim().to_lowercase();
     let directory = PathBuf::from(path);
     let entries =
         fs::read_dir(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
@@ -218,6 +224,12 @@ fn read_directory(path: &str) -> Result<Vec<LocalEntry>, String> {
             .ok_or_else(|| format!("{}: путь файла не является UTF-8", directory.display()))?
             .to_string();
         let hidden = name.starts_with('.');
+        if !show_hidden && hidden {
+            continue;
+        }
+        if !query.is_empty() && !name.to_lowercase().contains(&query) {
+            continue;
+        }
         let extension = entry_path
             .extension()
             .and_then(|value| value.to_str())
@@ -256,6 +268,10 @@ fn read_directory(path: &str) -> Result<Vec<LocalEntry>, String> {
             }
         }
 
+        if !show_hidden && item.hidden {
+            continue;
+        }
+        ensure_directory_limit(result.len() + 1)?;
         result.push(item);
     }
 
@@ -271,8 +287,7 @@ fn read_directory_page(
     query: &str,
     show_hidden: bool,
 ) -> Result<DirectoryPage, String> {
-    let mut entries = read_directory(path)?;
-    filter_entries(&mut entries, query, show_hidden);
+    let mut entries = read_directory_filtered(path, query, show_hidden)?;
     entries.sort_by(|a, b| {
         b.is_dir.cmp(&a.is_dir).then_with(|| {
             let comparison = match sort {
@@ -774,6 +789,12 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "file-001.txt");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn directory_limit_fails_instead_of_exhausting_memory() {
+        let error = super::ensure_directory_limit(super::MAX_DIRECTORY_ENTRIES + 1).unwrap_err();
+        assert!(error.contains("Используйте поиск"));
     }
 
     #[test]
