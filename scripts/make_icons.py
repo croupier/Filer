@@ -3,8 +3,8 @@
 
 Векторная отрисовка вместо растрового оригинала: один мастер-арта 1024 px,
 два вида — с аббревиатурой BMF и без неё. Кадры 16/24/32/48 берут версию без
-букв: на 48 px плашка занимает ~11 px по высоте и читается как мазок, поэтому
-буквы остаются только для 64 px и крупнее.
+букв: на 48 px плашка высотой ~8 px читается как мазок, поэтому буквы остаются
+только для 64 px и крупнее.
 
 Отступ глифа от края фона одинаков со всех четырёх сторон и равен меньшему из
 исторических отступов (прежняя иконка: 102 px по горизонтали, ~180 px по
@@ -47,14 +47,14 @@ ROW_HEIGHT = 46
 ROW_COUNT = 6
 SHORT_ROW = 0.72
 
-# плашка BMF (только крупные кадры)
+# плашка BMF (только крупные кадры): нижняя грань — по нижней грани панелей,
+# поэтому отступ снизу от плашки равен отступу сверху от панелей (GLYPH_INSET)
 PLATE_TEXT = (147, 197, 253, 255)
 PLATE_BG = (9, 13, 21, 235)
-PLATE_FONT_SIZE = 190
-PLATE_PAD_X = 36
-PLATE_PAD_Y = 20
-PLATE_CENTER_Y = 0.84
-GOLD = (216, 183, 122, 255)
+PLATE_FONT_SIZE = 150
+PLATE_PAD_X = 60
+PLATE_PAD_Y = 34
+PLATE_RADIUS = 46
 
 FONT_PATHS = (
     r"C:\Windows\Fonts\arialbd.ttf",
@@ -129,17 +129,21 @@ def master(letters: bool) -> Image.Image:
         tb = d.textbbox((0, 0), "BMF", font=fnt)
         tw, th = tb[2] - tb[0], tb[3] - tb[1]
         cx = S * SS // 2
-        cy = int(S * PLATE_CENTER_Y) * SS
-        x0, y0 = cx - tw // 2 - PLATE_PAD_X * SS, cy - th // 2 - PLATE_PAD_Y * SS
-        x1, y1 = cx + tw // 2 + PLATE_PAD_X * SS, cy + th // 2 + PLATE_PAD_Y * SS
+        y1 = bottom * SS
+        y0 = y1 - th - 2 * PLATE_PAD_Y * SS
         d.rounded_rectangle(
-            [x0, y0, x1, y1],
-            radius=46 * SS,
+            [cx - tw // 2 - PLATE_PAD_X * SS, y0, cx + tw // 2 + PLATE_PAD_X * SS, y1],
+            radius=PLATE_RADIUS * SS,
             fill=PLATE_BG,
             outline=RIM,
             width=RIM_WIDTH * SS,
         )
-        d.text((cx - tw // 2 - tb[0], cy - th // 2 - tb[1]), "BMF", font=fnt, fill=PLATE_TEXT)
+        d.text(
+            (cx - tw // 2 - tb[0], (y0 + y1) // 2 - th // 2 - tb[1]),
+            "BMF",
+            font=fnt,
+            fill=PLATE_TEXT,
+        )
 
     return im.resize((S, S), Image.LANCZOS)
 
