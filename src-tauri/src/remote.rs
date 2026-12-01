@@ -117,7 +117,42 @@ pub fn plan_task(task: &Task) -> Option<Vec<ExternalCommand>> {
     }
 }
 
+/// Локальные каталоги, которых нет в PATH неинтерактивного shell, поднимаемого
+/// sshd. Терминальная сессия получает их через `~/.bashrc`, `/etc/paths.d` или
+/// профиль пользователя, а `ssh host 'команда'` — нет. Замер на тестовой macOS:
+/// `ssh … 'echo $PATH'` даёт `/usr/bin:/bin:/usr/sbin:/sbin`, `command -v rclone`
+/// в нём пуст, хотя `zsh -lc` того же пользователя отвечает
+/// `/opt/homebrew/bin/rclone`. На FreeBSD пакетные `rsync` и `tar` живут в
+/// `/usr/local/bin` и вне префикса недоступны вовсе — шаг задачи упал бы с
+/// `command not found` на программе, которая в терминале работает.
+pub(crate) const REMOTE_EXTRA_PATH: &str = "/usr/local/bin:/usr/local/sbin:/opt/homebrew/bin";
+
+/// Строки shell, дополняющие PATH до `REMOTE_EXTRA_PATH` и оставляющие его
+/// действие для всех команд скрипта. Порядок намеренный: сначала PATH сервера,
+/// наши каталоги — в конце. Так предпроверка и передача выбирают один и тот же
+/// бинарник, и при этом системные `tar` и `rsync` не затемняются пакетными: на
+/// тестовой macOS с префиксом `rsync` и `tar` остаются `/usr/bin`, а видимой
+/// добавкой становится только то, чего в PATH sshd не было (`rclone`).
+///
+/// Пустой PATH сервера разворачивается в системный набор, а не в ведущее
+/// двоеточие: пустой элемент пути означает поиск в текущем каталоге, куда
+/// передавец мог положить программу с известным именем.
+pub(crate) fn remote_path_prelude() -> String {
+    format!("PATH=\"${{PATH:-/usr/bin:/bin}}:{REMOTE_EXTRA_PATH}\"\nexport PATH\n")
+}
+
+/// Тот же путь в форме однократной команды: `env PATH=… <программа>`. Нужна для
+/// `--rsync-path`, где оболочка на той стороне получает одну строку без `export`,
+/// и для проверки наличия `rsync`. Обе точки вывода обязаны совпадать с
+/// `remote_path_prelude`, иначе план выберет движок, который передача не найдет.
+pub(crate) fn remote_env_prefix() -> String {
+    format!("env PATH=\"${{PATH:-/usr/bin:/bin}}:{REMOTE_EXTRA_PATH}\"")
+}
+
 pub(crate) fn ssh_command(label: &str, host: &str, script: &str) -> ExternalCommand {
+    // Префикс идёт до текста скрипта: `set -e`, trap и маркер ответа остаются в
+    // своей последовательности, а назначения PATH на stdout не печатают.
+    let script = format!("{}{}", remote_path_prelude(), script);
     ExternalCommand::new(
         label,
         "ssh",
@@ -131,7 +166,7 @@ pub(crate) fn ssh_command(label: &str, host: &str, script: &str) -> ExternalComm
             "-o",
             "ServerAliveCountMax=3",
             host,
-            script,
+            script.as_str(),
         ],
     )
 }
@@ -1549,6 +1584,43 @@ mod tests {
             !script.contains("Выделение превышает безопасный лимит"),
             "страничный режим не обязан лимитировать выделение: {script}"
         );
+    }
+
+    #[test]
+    fn ssh_scripts_run_with_the_server_path_then_our_directories() {
+        let command = ssh_command("Создать каталог", "host", "mkdir -- '/tmp/a b'");
+        let script = command.args.last().map(String::as_str).expect("скрипт в последнем аргументе");
+        // Префикс обязателен любой удалённой команде, а не только листингу: sshd
+        // поднимает неинтерактивный shell с узким PATH, и в нём пакетный rsync или
+        // tar из /usr/local/bin не существуют вовсе.
+        assert!(
+            script.starts_with(&format!(
+                "PATH=\"${{PATH:-/usr/bin:/bin}}:{REMOTE_EXTRA_PATH}\"\nexport PATH\n"
+            )),
+            "{script}"
+        );
+        assert!(script.ends_with("mkdir -- '/tmp/a b'"), "{script}");
+        // PATH сервера идёт первым: если наши каталоги поставить в начало,
+        // предпроверка найдёт одну программу, а передача по умолчанию вызовет
+        // другую, и замеренное поведение разойдётся с реальным.
+        assert!(script.contains("${PATH:-/usr/bin:/bin}:/usr/local/bin"), "{script}");
+        // Пустой элемент в PATH означал бы поиск в текущем каталоге приёмника.
+        assert!(!script.contains("PATH=\":\""), "{script}");
+        // Назначения молчат: полезный ответ листинга и маркер границы не сдвигаются.
+        assert!(!script.contains("echo"), "{script}");
+    }
+
+    #[test]
+    fn remote_env_prefix_matches_the_script_prelude() {
+        // Одна и та же цепочка каталогов в обеих формах: предпроверка `rsync`
+        // отвечает через `env PATH=…`, передача получает тот же префикс в
+        // `--rsync-path`, а скрипты — через export.
+        let prefix = remote_env_prefix();
+        assert_eq!(
+            prefix,
+            format!("env PATH=\"${{PATH:-/usr/bin:/bin}}:{REMOTE_EXTRA_PATH}\"")
+        );
+        assert!(remote_path_prelude().contains(REMOTE_EXTRA_PATH));
     }
 
     #[test]

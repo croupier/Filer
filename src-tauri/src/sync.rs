@@ -1198,7 +1198,7 @@ fn remote_rsync_cached(host: &str, cache: &mut HashMap<String, bool>) -> bool {
             "-o",
             "ConnectTimeout=8",
             host,
-            "command -v rsync >/dev/null 2>&1 && echo yes",
+            rsync_probe_script().as_str(),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1213,12 +1213,42 @@ fn remote_rsync_cached(host: &str, cache: &mut HashMap<String, bool>) -> bool {
 fn rsync_copy_command(from: &Endpoint, to: &Endpoint, overwrite: bool) -> ExternalCommand {
     let source = rsync_endpoint(from);
     let destination = rsync_endpoint(to);
+    let remote_rsync = remote_rsync_path();
     let mut args = vec!["-a", "--stats", "-e", "ssh"];
     if !overwrite {
         args.push("--ignore-existing");
     }
-    args.extend([source.as_str(), destination.as_str()]);
+    // Флаг и значение держим рядом: между ними не должно попасть ни `--ignore-existing`,
+    // ни адреса — оболочка на той стороне прочитает следующий аргумент как программу.
+    args.extend([
+        "--rsync-path",
+        remote_rsync.as_str(),
+        source.as_str(),
+        destination.as_str(),
+    ]);
     ExternalCommand::new("Скопировать", "rsync", &args)
+}
+
+/// Какую команду запускать на другой стороне для серверной половины rsync.
+///
+/// `rsync -e ssh` поднимает серверную половину через shell sshd, а не через наши
+/// скрипты, поэтому без префикса `env PATH=…` та сторона видит только
+/// `/usr/bin:/bin:/usr/sbin:/sbin`. На macOS этого хватает (замер: `rsync` →
+/// `/usr/bin/rsync`), а вот на хостах, где rsync поставлен пакетом в
+/// `/usr/local/bin` или `/opt/homebrew/bin`, серверная половина не нашлась бы.
+/// Тот же префикс использует проверка наличия (`rsync_probe_script`), поэтому
+/// выбор движка и сама передача видят одну и ту же программу.
+fn remote_rsync_path() -> String {
+    format!("{} rsync", crate::remote::remote_env_prefix())
+}
+
+/// Скрипт проверки «есть ли на хосте rsync» вынесен из запуска ssh: форма строки
+/// закрепляется тестом, а не наблюдением за живой сетью.
+fn rsync_probe_script() -> String {
+    format!(
+        "{} command -v rsync >/dev/null 2>&1 && echo yes",
+        crate::remote::remote_env_prefix()
+    )
 }
 
 fn rsync_endpoint(endpoint: &Endpoint) -> String {
@@ -1265,6 +1295,9 @@ pub fn apply_commands(
             }
             if from.is_remote() || to.is_remote() {
                 args.extend(["-e".to_string(), "ssh".to_string()]);
+                // Тот же расширенный PATH, что у предпроверки: план уже выбрал
+                // rsync, и серверная половина обязана найти ту же программу.
+                args.extend(["--rsync-path".to_string(), remote_rsync_path()]);
             }
             if delete {
                 args.push("--delete".to_string());
@@ -1466,6 +1499,9 @@ pub(crate) fn ssh_wrap(host: &str, command: &ExternalCommand) -> ExternalCommand
         .map(sh_quote)
         .collect::<Vec<_>>()
         .join(" ");
+    // Та же дополненная PATH, что и в `ssh_command`: завернутая команда ищет
+    // программу на другой стороне через shell sshd, а не через терминальный PATH.
+    let script = format!("{}{}", crate::remote::remote_path_prelude(), script);
     ExternalCommand {
         label: command.label.clone(),
         program: "ssh".to_string(),
@@ -1841,6 +1877,89 @@ mod tests {
         assert!(
             !script.contains("mkdir -p -- '/tmp/.filer-stage-"),
             "сама метка создаётся неэксклюзивно: {script}"
+        );
+    }
+
+    #[test]
+    fn remote_rsync_probe_and_transfer_ask_for_the_same_program() {
+        let probe = rsync_probe_script();
+        assert!(
+            probe.starts_with(&format!(
+                "env PATH=\"${{PATH:-/usr/bin:/bin}}:{}\"",
+                crate::remote::REMOTE_EXTRA_PATH
+            )),
+            "{probe}"
+        );
+        assert!(
+            probe.ends_with(" command -v rsync >/dev/null 2>&1 && echo yes"),
+            "{probe}"
+        );
+
+        let copy = rsync_copy_command(
+            &Endpoint::Local(PathBuf::from("/tmp/a")),
+            &Endpoint::Remote {
+                host: "macmini".into(),
+                path: "/tmp/out".into(),
+            },
+            true,
+        );
+        let at = copy
+            .args
+            .iter()
+            .position(|arg| arg == "--rsync-path")
+            .expect("план по ssh обязан назвать удалённую программу rsync");
+        assert_eq!(copy.args[at + 1], remote_rsync_path());
+        // Флаг и значение стоят рядом: иначе следующий аргумент оболочка той
+        // стороны примет за программу, а адрес источника уедет в режимы rsync.
+        assert_eq!(copy.args[at - 1], "ssh");
+        assert_eq!(copy.args[at + 2], "/tmp/a");
+        assert_eq!(copy.args.last().unwrap(), "macmini:/tmp/out");
+
+        let no_clobber = rsync_copy_command(
+            &Endpoint::Local(PathBuf::from("/tmp/a")),
+            &Endpoint::Remote {
+                host: "macmini".into(),
+                path: "/tmp/out".into(),
+            },
+            false,
+        );
+        let at = no_clobber
+            .args
+            .iter()
+            .position(|arg| arg == "--rsync-path")
+            .expect("--ignore-existing не сдвигает флаг пути");
+        assert_eq!(no_clobber.args[at + 1], remote_rsync_path());
+        assert!(no_clobber.args.contains(&"--ignore-existing".to_string()));
+
+        let applied = apply_commands("host:/srv/src", "/srv/dst", true, Engine::Rsync, false);
+        let at = applied[0]
+            .args
+            .iter()
+            .position(|arg| arg == "--rsync-path")
+            .expect("применение rsync по ssh тоже задаёт удалённую программу");
+        assert_eq!(applied[0].args[at + 1], remote_rsync_path());
+        // Пара на одном хосте идёт без флага: другой стороны у передачи нет.
+        let local = apply_commands("/srv/src", "/srv/dst", true, Engine::Rsync, false);
+        assert!(
+            !local[0].args.contains(&"--rsync-path".to_string()),
+            "{:?}",
+            local[0].args
+        );
+    }
+
+    #[test]
+    fn ssh_wrap_carries_the_same_path_prelude_as_scripts() {
+        let wrapped = ssh_wrap("host", &ExternalCommand::new("Проверить", "du", &["-h", "/srv"]));
+        assert_eq!(wrapped.args[0], "host");
+        assert!(
+            wrapped.args[1].starts_with("PATH=\"${PATH:-/usr/bin:/bin}:"),
+            "{}",
+            wrapped.args[1]
+        );
+        assert!(
+            wrapped.args[1].ends_with("'du' '-h' '/srv'"),
+            "{}",
+            wrapped.args[1]
         );
     }
 
