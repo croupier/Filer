@@ -259,7 +259,7 @@ fn read_directory_filtered(
     query: &str,
     show_hidden: bool,
 ) -> Result<Vec<LocalEntry>, String> {
-    let query = query.trim().to_lowercase();
+    let patterns = crate::matcher::parse_query(query);
     let directory = PathBuf::from(path);
     let entries =
         fs::read_dir(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
@@ -284,7 +284,7 @@ fn read_directory_filtered(
         if !show_hidden && hidden {
             continue;
         }
-        if !query.is_empty() && !name.to_lowercase().contains(&query) {
+        if !crate::matcher::matches_name(&name, &patterns) {
             continue;
         }
         let extension = entry_path
@@ -851,6 +851,40 @@ mod tests {
                 .unwrap();
         assert_eq!(past_end.offset, 4);
         assert!(past_end.entries.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Регрессия на «поиск не находит ничего по `*`»: до масок запрос
+    /// сравнивался как подстрока, и звёздочка отсекала все имена.
+    #[test]
+    fn directory_filter_accepts_masks_and_star() {
+        let root = crate::test_sandbox("directory-mask");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("notes.txt")).unwrap();
+        fs::write(root.join("alpha.txt"), b"a").unwrap();
+        fs::write(root.join("beta.log"), b"b").unwrap();
+        fs::write(root.join("archive.txt.bak"), b"c").unwrap();
+        let path = root.to_string_lossy().into_owned();
+
+        let names = |query: &str| {
+            super::read_directory_page(&path, 0, 10, "name", "asc", query, false)
+                .unwrap()
+                .entries
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("*").len(), 4);
+        // Маска покрывает имя целиком, поэтому `.bak` в хвосте не проходит;
+        // каталог с подходящим именем остаётся и стоит перед файлами — так же,
+        // как в обычном списке панели.
+        assert_eq!(names("*.txt"), vec!["notes.txt", "alpha.txt"]);
+        assert_eq!(
+            names("*.txt;*.log"),
+            vec!["notes.txt", "alpha.txt", "beta.log"]
+        );
+        assert_eq!(names("beta?"), Vec::<String>::new());
+        assert_eq!(names(" ALPHA "), vec!["alpha.txt"]);
         fs::remove_dir_all(&root).unwrap();
     }
 

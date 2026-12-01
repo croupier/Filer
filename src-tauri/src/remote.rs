@@ -907,6 +907,10 @@ fn listing_script(
     show_hidden: bool,
 ) -> String {
     let query = query.trim();
+    // Сервер не знает наших правил маски: запрос переводится в POSIX ERE здесь,
+    // а awk получает уже готовое выражение. Иначе локальная и SSH-панель
+    // понимали бы одну строку поиска по-разному.
+    let filter_ere = crate::matcher::to_ere(&crate::matcher::parse_query(query));
     let sort = match sort {
         "size" => "size",
         "modified" => "modified",
@@ -973,7 +977,7 @@ for item do
 done
 ' _ > "$names"
 printf 'FILER-PROGRESS\tnames\t%s\n' "$(awk 'END {{ print NR }}' "$names")" >&2
-FILER_QUERY={query} awk 'BEGIN {{ q=tolower(ENVIRON["FILER_QUERY"]) }} q == "" || index(tolower($0), q) > 0' "$names" > "$matches"
+FILER_ERE={ere} awk 'BEGIN {{ e=ENVIRON["FILER_ERE"] }} e == "" || tolower($0) ~ e' "$names" > "$matches"
 total=$(awk 'END {{ print NR }}' "$matches")
 printf 'FILER-PROGRESS\ttotal\t%s\n' "$total" >&2
 {selection_guard}
@@ -1005,7 +1009,7 @@ awk -v offset={offset} '{page_filter}' "$grouped"
         cd = cd,
         step = PROGRESS_STEP,
         show_hidden = if show_hidden { 1 } else { 0 },
-        query = crate::sync::sh_quote(query),
+        ere = crate::sync::sh_quote(&filter_ere),
         sort = sort,
         direction = direction,
         offset = offset,
@@ -1571,7 +1575,13 @@ mod tests {
         assert!(script.contains("cd '/srv/a b' || exit 1;"), "{script}");
         assert!(script.contains("NR > 20 && NR <= 30"), "{script}");
         assert!(script.contains("sort -n -r -t \"$tab\" -k3,3"), "{script}");
-        assert!(script.contains("FILER_QUERY='Отчёт'"), "{script}");
+        // Подстрока уезжает на сервер как ERE с обрамляющими `.*`: маска и
+        // обычный запрос должны сходиться с локальным фильтром.
+        assert!(script.contains("FILER_ERE='.*отчёт.*'"), "{script}");
+        assert!(
+            script.contains("e == \"\" || tolower($0) ~ e"),
+            "пустой запрос обязан пропускать все имена: {script}"
+        );
         // Локаль обязана быть выбранной явно и с обеих веток: дефолт сервера
         // даёт плавающий порядок, поэтому в скрипте живут и UTF-8 вариант, и
         // запасной C.
@@ -1583,6 +1593,18 @@ mod tests {
         assert!(
             !script.contains("Выделение превышает безопасный лимит"),
             "страничный режим не обязан лимитировать выделение: {script}"
+        );
+    }
+
+    #[test]
+    fn listing_script_sends_masks_as_anchored_expressions() {
+        let script = listing_script("/srv", 0, Some(10), "name", "asc", "*.log;part[0-9]*", true);
+        // Маска обязана совпадать со всем именем, а не с его частью: без якорей
+        // `*.log` нашёл бы и `archive.log.bak`, и локальный фильтр так же не
+        // пускает — скрипт обязан нести ту же семантику.
+        assert!(
+            script.contains("FILER_ERE='^.*\\.log$|^part[0-9].*$'"),
+            "{script}"
         );
     }
 

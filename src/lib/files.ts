@@ -11,6 +11,7 @@ import type {
   TransferCapacity,
   TransferPreflight,
 } from '../types';
+import { matchesName, parseQuery } from './matcher';
 
 const isWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
 const demoHome = isWindows ? 'C:\\Users\\Demo' : '/home/demo';
@@ -131,10 +132,9 @@ export async function listDirectory(
       : invoke<DirectoryPage>('list_directory', args);
   }
   await new Promise((resolve) => window.setTimeout(resolve, 120));
-  const normalizedQuery = query.query.trim().toLocaleLowerCase('ru');
+  const patterns = parseQuery(query.query);
   const filtered = demoEntries(path).filter((entry) =>
-    (query.showHidden || !entry.hidden)
-    && (!normalizedQuery || entry.name.toLocaleLowerCase('ru').includes(normalizedQuery)),
+    (query.showHidden || !entry.hidden) && matchesName(entry.name, patterns),
   );
   filtered.sort((a, b) => {
     if (a.isDir !== b.isDir) return Number(b.isDir) - Number(a.isDir);
@@ -206,11 +206,10 @@ export async function expandSelection(path: string, scope: SelectionScope): Prom
       : invoke<FileEntry[]>('resolve_local_selection', args);
   }
   await new Promise((resolve) => window.setTimeout(resolve, 40));
-  const normalizedQuery = scope.query.trim().toLocaleLowerCase('ru');
+  const patterns = parseQuery(scope.query);
   return demoEntries(path)
     .filter((entry) =>
-      (scope.showHidden || !entry.hidden)
-      && (!normalizedQuery || entry.name.toLocaleLowerCase('ru').includes(normalizedQuery)),
+      (scope.showHidden || !entry.hidden) && matchesName(entry.name, patterns),
     )
     .sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name, 'ru'));
 }
