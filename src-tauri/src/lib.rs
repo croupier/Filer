@@ -64,6 +64,9 @@ pub fn run() {
                 // Оба Windows drop-target перехватывают HTML5 DnD; отключаем их ради внутреннего переноса.
                 builder = builder.drag_and_drop(false).disable_drag_drop_handler();
             }
+            // Тёмный фон нативного окна и вебвью: без него Windows рисует белое
+            // окно, пока не загружен CSS, и старт выглядит как вспышка.
+            let builder = builder.background_color(tauri::window::Color(12, 15, 21, 255));
             builder.build()?;
             Ok(())
         })

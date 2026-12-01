@@ -3,11 +3,129 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#10131a" />
+    <meta name="theme-color" content="#0c0f15" />
     <title>Filer</title>
+    <style>
+      /* Приветственный экран живёт в HTML, а не в React: только так он закрывает
+         собой время между созданием окна и первой отрисовкой приложения. Убирает
+         его src/lib/boot-splash.ts, поэтому здесь важны и id, и класс `is-hidden`. */
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #0c0f15;
+        color-scheme: dark;
+      }
+
+      #boot-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483647;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        background: #0c0f15;
+        font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+        transition: opacity 240ms ease;
+      }
+
+      #boot-splash.is-hidden {
+        opacity: 0;
+        pointer-events: none;
+      }
+
+      .boot-mark {
+        position: relative;
+        width: 46px;
+        height: 46px;
+        border-radius: 12px;
+        background: rgba(59, 130, 246, 0.16);
+        animation: boot-pulse 1.4s ease-in-out infinite;
+      }
+
+      .boot-mark::before,
+      .boot-mark::after {
+        content: "";
+        position: absolute;
+        top: 12px;
+        width: 9px;
+        height: 22px;
+        border-radius: 3px;
+        background: #60a5fa;
+      }
+
+      .boot-mark::before {
+        left: 12px;
+      }
+
+      .boot-mark::after {
+        left: 25px;
+        opacity: 0.55;
+      }
+
+      .boot-name {
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: 0.06em;
+        color: #e2e8f0;
+      }
+
+      .boot-bar {
+        position: relative;
+        width: 132px;
+        height: 2px;
+        overflow: hidden;
+        border-radius: 999px;
+        background: rgba(148, 163, 184, 0.18);
+      }
+
+      .boot-bar span {
+        position: absolute;
+        inset: 0 auto 0 0;
+        width: 40%;
+        border-radius: 999px;
+        background: #3b82f6;
+        animation: boot-sweep 1.1s ease-in-out infinite;
+      }
+
+      @keyframes boot-sweep {
+        from {
+          transform: translateX(-100%);
+        }
+        to {
+          transform: translateX(250%);
+        }
+      }
+
+      @keyframes boot-pulse {
+        0%,
+        100% {
+          opacity: 1;
+        }
+        50% {
+          opacity: 0.6;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        #boot-splash,
+        .boot-mark,
+        .boot-bar span {
+          animation: none;
+          transition: none;
+        }
+      }
+    </style>
   </head>
   <body>
     <div id="root"></div>
+    <div id="boot-splash" role="status" aria-live="polite" aria-label="Загрузка приложения">
+      <div class="boot-mark" aria-hidden="true"></div>
+      <div class="boot-name">Filer</div>
+      <div class="boot-bar" aria-hidden="true"><span></span></div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
