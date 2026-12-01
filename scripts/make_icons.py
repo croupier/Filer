@@ -6,9 +6,10 @@
 букв: на 48 px плашка высотой ~8 px читается как мазок, поэтому буквы остаются
 только для 64 px и крупнее.
 
-Отступ глифа от края фона одинаков со всех четырёх сторон и равен меньшему из
+Отступ глифа от края фона одинаков сверху, слева и справа и равен меньшему из
 исторических отступов (прежняя иконка: 102 px по горизонтали, ~180 px по
-вертикали).
+вертикали). В версии с буквами нижняя грань панелей поднимается на верхний край
+плашки: аббревиатура висит на этой грани и уходит в нижнее поле.
 
 Запуск с Windows:
     python scripts/make_icons.py            # пишет src-tauri/icons/{icon.png,icon.ico}
@@ -47,14 +48,15 @@ ROW_HEIGHT = 46
 ROW_COUNT = 6
 SHORT_ROW = 0.72
 
-# плашка BMF (только крупные кадры): нижняя грань — по нижней грани панелей,
-# поэтому отступ снизу от плашки равен отступу сверху от панелей (GLYPH_INSET)
+# плашка BMF (только крупные кадры): висит на нижней грани панелей и уходит в
+# нижнее поле, поэтому панели заканчиваются там, где начинается плашка
 PLATE_TEXT = (147, 197, 253, 255)
 PLATE_BG = (9, 13, 21, 235)
-PLATE_FONT_SIZE = 150
-PLATE_PAD_X = 60
-PLATE_PAD_Y = 34
+PLATE_FONT_SIZE = 132
+PLATE_PAD_X = 55
+PLATE_PAD_Y = 16
 PLATE_RADIUS = 46
+PLATE_BOTTOM_INSET = 22
 
 FONT_PATHS = (
     r"C:\Windows\Fonts\arialbd.ttf",
@@ -86,6 +88,17 @@ def font_path() -> str:
     raise SystemExit("не найден Arial Bold: нужен C:\\Windows\\Fonts\\arialbd.ttf")
 
 
+def plate_geometry():
+    """Коробка плашки в канвас-единицах: (низ, высота, ширина, метрики текста)."""
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    fnt = ImageFont.truetype(font_path(), PLATE_FONT_SIZE)
+    tb = probe.textbbox((0, 0), "BMF", font=fnt)
+    bottom = S - MARGIN - PLATE_BOTTOM_INSET
+    height = tb[3] - tb[1] + 2 * PLATE_PAD_Y
+    width = tb[2] - tb[0] + 2 * PLATE_PAD_X
+    return bottom, height, width, tb
+
+
 def master(letters: bool) -> Image.Image:
     im = Image.new("RGBA", (S * SS, S * SS), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
@@ -106,6 +119,14 @@ def master(letters: bool) -> Image.Image:
 
     inset = MARGIN + GLYPH_INSET
     left, top, right, bottom = inset, inset, S - inset, S - inset
+
+    plate = None
+    if letters:
+        plate_bottom, plate_height, plate_width, tb = plate_geometry()
+        plate_top = plate_bottom - plate_height
+        bottom = plate_top
+        plate = (plate_top, plate_bottom, plate_width, tb)
+
     panel_w = (right - left - PANEL_GAP) // 2
     step = (bottom - top - 2 * ROW_PAD - ROW_HEIGHT) / (ROW_COUNT - 1)
 
@@ -124,22 +145,20 @@ def master(letters: bool) -> Image.Image:
             x_right = inner_left + (inner_right - inner_left) * frac
             rr([inner_left, y0, x_right, y0 + ROW_HEIGHT], ROW_HEIGHT / 2, fill=row_color)
 
-    if letters:
+    if plate:
+        plate_top, plate_bottom, plate_width, tb = plate
         fnt = ImageFont.truetype(font_path(), PLATE_FONT_SIZE * SS)
-        tb = d.textbbox((0, 0), "BMF", font=fnt)
-        tw, th = tb[2] - tb[0], tb[3] - tb[1]
         cx = S * SS // 2
-        y1 = bottom * SS
-        y0 = y1 - th - 2 * PLATE_PAD_Y * SS
-        d.rounded_rectangle(
-            [cx - tw // 2 - PLATE_PAD_X * SS, y0, cx + tw // 2 + PLATE_PAD_X * SS, y1],
-            radius=PLATE_RADIUS * SS,
-            fill=PLATE_BG,
-            outline=RIM,
-            width=RIM_WIDTH * SS,
-        )
+        half = plate_width // 2
+        rr([cx // SS - half, plate_top, cx // SS + half, plate_bottom],
+           PLATE_RADIUS, fill=PLATE_BG, outline=RIM, width=RIM_WIDTH)
+        # textbbox сдвинут на левый/верхний side-bearing глифов, текст ставим по
+        # внутренней рамке коробки, а не по её геометрическому центру
+        text_w = tb[2] - tb[0]
+        text_h = tb[3] - tb[1]
         d.text(
-            (cx - tw // 2 - tb[0], (y0 + y1) // 2 - th // 2 - tb[1]),
+            (cx - text_w * SS // 2 - tb[0] * SS,
+             (plate_top + plate_bottom) * SS // 2 - text_h * SS // 2 - tb[1] * SS),
             "BMF",
             font=fnt,
             fill=PLATE_TEXT,
