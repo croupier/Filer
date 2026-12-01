@@ -6,7 +6,6 @@ import {
   CircleHelp,
   Copy,
   Move,
-  PanelsTopLeft,
   RefreshCw,
   Settings,
   Trash2,
@@ -1329,8 +1328,11 @@ export default function App() {
     <div className="flex h-full min-h-[640px] flex-col overflow-hidden bg-[#0c0f15] text-slate-200">
       <header className="flex h-9 shrink-0 items-center border-b border-white/8 bg-[#0e1219] pl-2 pr-3">
         <div className="mr-3 flex items-center gap-2 border-r border-white/8 pr-3">
-          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-blue-500/16 text-blue-400">
-            <PanelsTopLeft size={15} />
+          <span
+            aria-hidden="true"
+            className="flex h-[26px] items-center justify-center rounded-md bg-blue-500/16 px-1.5 text-[10px] font-bold tracking-tight text-blue-300"
+          >
+            BMF
           </span>
           <span className="text-[12px] font-semibold tracking-wide text-slate-200">Filer</span>
         </div>
