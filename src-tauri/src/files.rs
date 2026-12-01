@@ -645,7 +645,7 @@ fn find_transfer(
     Ok(TransferPreflight { conflicts, blocked })
 }
 
-fn is_hidden(name: &str, metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_hidden(name: &str, metadata: &fs::Metadata) -> bool {
     if name.starts_with('.') {
         return true;
     }

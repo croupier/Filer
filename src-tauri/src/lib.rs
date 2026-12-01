@@ -5,6 +5,7 @@ mod matcher;
 mod platform;
 mod publish;
 mod remote;
+mod search;
 mod sync;
 
 #[cfg(test)]
@@ -88,6 +89,8 @@ pub fn run() {
             remote::prepare_remote_rename,
             remote::prepare_remote_create,
             sync::sync_plan,
+            search::search_local_directory,
+            search::cancel_local_search,
             jobs::run_task,
             jobs::list_jobs,
             jobs::pause_job,

@@ -96,6 +96,12 @@ export async function knownDirectory(kind: string) {
 
 export const DIRECTORY_PAGE_SIZE = 200;
 
+/// Потолки демо-обхода: синтетическое дерево маленькое, но числа держим теми же
+/// смысловыми границами, что и в Rust, чтобы превью не расходилось с приложением.
+const DEMO_SEARCH_DEPTH = 6;
+const DEMO_SEARCH_MAX_HITS = 5_000;
+const DEMO_SEARCH_MAX_VISITED = 20_000;
+
 /// Прогресс удалённого обхода (событие `remote://listing-progress`). Этапы идут
 /// `connect → names → filter → metadata`; `total` — число видимых имён каталога,
 /// его нет на `connect` и `names`, поэтому счётчик показываем как `scanned` либо
@@ -177,6 +183,132 @@ export async function subscribeToListingProgress(
     disposed = true;
     unlisten();
   };
+}
+
+/// Одна строка рекурсивного поиска. В отличие от `FileEntry`, здесь есть `depth`
+/// и `parent` относительно точки обхода: панель группирует строки по каталогу,
+/// а имя остаётся главным.
+export interface SearchHit {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number | null;
+  modified: number | null;
+  hidden: boolean;
+  depth: number;
+  parent: string;
+}
+
+/// Пакет обхода: `hits` — только новые совпадения, `found` — счётчик всего
+/// найденного. `done` приходит последним и содержит пустой `hits`.
+export interface SearchBatch {
+  requestId: string;
+  root: string;
+  hits: SearchHit[];
+  scanned: number;
+  found: number;
+  done: boolean;
+}
+
+export interface SearchResult {
+  hits: SearchHit[];
+  scanned: number;
+  truncated: boolean;
+  cancelled: boolean;
+  skipped: number;
+}
+
+/// Рекурсивный поиск по локальному дереву. Пакеты приходят событием во время
+/// обхода, поэтому `onBatch` обязана быть идемпотентной к переключению панели:
+/// компоненты отписываются размонтированием. `requestId` делает обход
+/// отменяемым — тот же механизм, что у удалённого листинга.
+export async function searchDirectory(
+  path: string,
+  query: string,
+  showHidden: boolean,
+  requestId: string,
+  onBatch: (batch: SearchBatch) => void,
+  isCancelled: () => boolean = () => false,
+): Promise<SearchResult> {
+  if (isTauri()) {
+    const unlisten = await listen<SearchBatch>('search://results', ({ payload }) => {
+      if (payload.requestId === requestId) onBatch(payload);
+    });
+    try {
+      const outcome = await invoke<SearchResult>('search_local_directory', {
+        path,
+        query,
+        showHidden,
+        requestId,
+      });
+      return outcome;
+    } finally {
+      unlisten();
+    }
+  }
+  // Демо-режим обходит тот же синтетический набор, что и листинг: порядок —
+  // уровнями, отмена проверяется между уровнями, поэтому превью показывает
+  // группировку и счётчик без отдельной мок-иерархии.
+  await new Promise((resolve) => window.setTimeout(resolve, 90));
+  const patterns = parseQuery(query);
+  const separator = path.includes('\\') ? '\\' : '/';
+  const hits: SearchHit[] = [];
+  let scanned = 0;
+  let truncated = false;
+  let cancelled = false;
+  let queue: { path: string; parent: string; depth: number }[] = [{ path, parent: '', depth: 0 }];
+  while (queue.length > 0) {
+    if (isCancelled()) {
+      cancelled = true;
+      break;
+    }
+    const next: typeof queue = [];
+    const fresh: SearchHit[] = [];
+    for (const branch of queue) {
+      for (const entry of demoEntries(branch.path)) {
+        if (!showHidden && entry.hidden) continue;
+        scanned += 1;
+        if (matchesName(entry.name, patterns)) {
+          const hit: SearchHit = {
+            name: entry.name,
+            path: entry.path,
+            isDir: entry.isDir,
+            size: entry.size,
+            modified: entry.modified,
+            hidden: entry.hidden,
+            depth: branch.depth,
+            parent: branch.parent,
+          };
+          hits.push(hit);
+          fresh.push(hit);
+        }
+        if (entry.isDir && branch.depth + 1 < DEMO_SEARCH_DEPTH) {
+          next.push({
+            path: entry.path,
+            parent: branch.parent ? `${branch.parent}${separator}${entry.name}` : entry.name,
+            depth: branch.depth + 1,
+          });
+        }
+      }
+      if (hits.length >= DEMO_SEARCH_MAX_HITS || scanned >= DEMO_SEARCH_MAX_VISITED) {
+        truncated = true;
+        break;
+      }
+    }
+    if (fresh.length > 0) {
+      onBatch({ requestId, root: path, hits: fresh, scanned, found: hits.length, done: false });
+    }
+    queue = next;
+  }
+  onBatch({ requestId, root: path, hits: [], scanned, found: hits.length, done: true });
+  return { hits, scanned, truncated, cancelled, skipped: 0 };
+}
+
+/// Останавливает обход по id запроса. `false` — поиск уже завершился, и это не
+/// ошибка отмены.
+export async function cancelLocalSearch(requestId: string): Promise<boolean> {
+  if (!isTauri() || !requestId) return false;
+  return invoke<boolean>('cancel_local_search', { requestId });
 }
 
 /// Осиротевшие временные объекты прежних запусков (`.filer-stage-*`,
