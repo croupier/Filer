@@ -22,7 +22,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// `Instant` нужен только тестам ожидания: бездействие внешних команд считает
+// сам внешний слой, поэтому в непроверяемом сборке импорт не используется.
+#[cfg(test)]
+use std::time::Instant;
 use tauri::async_runtime::spawn_blocking;
 use tauri::{AppHandle, Emitter};
 

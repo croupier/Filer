@@ -270,6 +270,8 @@ fn move_file_ex(from: &std::path::Path, to: &std::path::Path, replace: bool) -> 
     };
 
     let from = HSTRING::from(from.as_os_str());
+    // Исходный путь нужен и в тексте ошибки: у HSTRING нет display().
+    let target = to.to_path_buf();
     let to = HSTRING::from(to.as_os_str());
     let flags = if replace {
         MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING
@@ -279,7 +281,12 @@ fn move_file_ex(from: &std::path::Path, to: &std::path::Path, replace: bool) -> 
     // SAFETY: оба пути остаются живыми до завершения вызова, флаги не выводят
     // строку за пределы файловой системы.
     unsafe { MoveFileExW(&from, &to, flags) }
-        .map_err(|error| format!("{}: атомарный перенос не выполнен: {error}", to.display()))
+        .map_err(|error| {
+            format!(
+                "{}: атомарный перенос не выполнен: {error}",
+                target.display()
+            )
+        })
 }
 
 #[cfg(test)]
