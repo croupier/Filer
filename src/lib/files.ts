@@ -72,6 +72,20 @@ export async function openTerminal(path: string) {
   await invoke('open_system_terminal', { path });
 }
 
+// Нативное контекстное меню оболочки: ответ — метка выполненного глагола и число
+// объектов вне каталога первого пути либо null, если меню закрыли без выбора.
+export type ShellMenuOutcome = { verb: string; skipped: number };
+
+export async function openShellContextMenu(paths: string[]): Promise<ShellMenuOutcome | null> {
+  if (!isTauri()) throw new Error('В демо-режиме меню оболочки недоступно');
+  return invoke<ShellMenuOutcome | null>('shell_context_menu', { paths });
+}
+
+export async function openShellOpenWith(path: string) {
+  if (!isTauri()) throw new Error('В демо-режиме диалог «Открыть с помощью…» недоступен');
+  await invoke('shell_open_with', { path });
+}
+
 export async function exportBookmarks(path: string, bookmarks: Bookmark[]) {
   if (!isTauri()) throw new Error('В демо-режиме экспорт закладок отключён');
   await invoke('export_bookmarks', { path, bookmarks });

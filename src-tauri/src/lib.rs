@@ -6,6 +6,7 @@ mod platform;
 mod publish;
 mod remote;
 mod search;
+mod shell_menu;
 mod sync;
 
 #[cfg(test)]
@@ -91,6 +92,8 @@ pub fn run() {
             sync::sync_plan,
             search::search_local_directory,
             search::cancel_local_search,
+            shell_menu::shell_context_menu,
+            shell_menu::shell_open_with,
             jobs::run_task,
             jobs::list_jobs,
             jobs::pause_job,
