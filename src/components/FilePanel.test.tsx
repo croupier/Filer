@@ -1,6 +1,6 @@
 import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ListingProgress } from '../lib/files';
+import type { ListingProgress, SearchBatch, SearchHit } from '../lib/files';
 import { formatNumber } from '../lib/format';
 import type { DirectoryPage, FileEntry } from '../types';
 import { FilePanel } from './FilePanel';
@@ -13,6 +13,8 @@ const mocks = vi.hoisted(() => ({
   cancelRemoteListing: vi.fn(),
   remoteHomePath: vi.fn(),
   subscribeToListingProgress: vi.fn(),
+  searchDirectory: vi.fn(),
+  cancelLocalSearch: vi.fn(),
 }));
 
 vi.mock('../lib/files', async (importOriginal) => {
@@ -26,6 +28,8 @@ vi.mock('../lib/files', async (importOriginal) => {
     cancelRemoteListing: mocks.cancelRemoteListing,
     remoteHomePath: mocks.remoteHomePath,
     subscribeToListingProgress: mocks.subscribeToListingProgress,
+    searchDirectory: mocks.searchDirectory,
+    cancelLocalSearch: mocks.cancelLocalSearch,
   };
 });
 
@@ -49,6 +53,21 @@ function page(offset = 0, total = 401): DirectoryPage {
     total,
     offset,
     limit: 200,
+  };
+}
+
+/// Строка рекурсивного поиска: `parent` — префикс относительно точки обхода,
+/// пустая строка означает саму эту точку.
+function hit(name: string, parent: string): SearchHit {
+  return {
+    name,
+    path: `/tmp/home${parent ? `/${parent}` : ''}/${name}`,
+    isDir: false,
+    size: 12,
+    modified: 1,
+    hidden: false,
+    depth: parent ? 1 : 0,
+    parent,
   };
 }
 
@@ -82,6 +101,17 @@ beforeEach(() => {
   // Обычных вызовов быть не должно: адрес с каталогом не отправляется за home.
   mocks.remoteHomePath.mockReset().mockImplementation(async (host: string) => `${host}:/Users/a`);
   mocks.subscribeToListingProgress.mockReset().mockResolvedValue(() => {});
+  // Обход по умолчанию сразу отдаёт пакет и завершается: панель в режиме
+  // результатов обязана показывать группы без ожидания живого бэкенда.
+  mocks.searchDirectory.mockReset().mockImplementation(
+    async (_path: string, _query: string, _hidden: boolean, requestId: string, onBatch: (batch: SearchBatch) => void) => {
+      const hits = [hit('readme.txt', ''), hit('main.rs', 'src')];
+      onBatch({ requestId, root: '/tmp/home', hits, scanned: 12, found: 2, done: false });
+      onBatch({ requestId, root: '/tmp/home', hits: [], scanned: 12, found: 2, done: true });
+      return { hits, scanned: 12, truncated: false, cancelled: false, skipped: 0 };
+    },
+  );
+  mocks.cancelLocalSearch.mockReset().mockResolvedValue(true);
 });
 
 describe('FilePanel', () => {
@@ -166,6 +196,79 @@ describe('FilePanel', () => {
     ));
     expect(props.onLog).not.toHaveBeenCalledWith(expect.stringContaining('отменён'), 'error');
     expect(screen.queryByText('Удалённый листинг отменён')).toBeNull();
+  });
+
+  // Enter поднимает строку поиска от фильтра текущей папки до обхода всего
+  // дерева: находки идут группами по подкаталогу, и имя остаётся главным.
+  it('Enter в строке поиска запускает обход дерева и группирует находки по префиксам', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+    fireEvent.change(input, { target: { value: 'main' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(mocks.searchDirectory).toHaveBeenCalledWith(
+      '/tmp/home',
+      'main',
+      true,
+      expect.any(String),
+      expect.any(Function),
+      expect.any(Function),
+    );
+    expect(await screen.findByText('main.rs')).toBeTruthy();
+    // Точка «.» — сама папка обхода, `/src` — вложенная ветка: путь стал
+    // заголовком группы вместо префикса в каждой строке.
+    expect(screen.getByText('.')).toBeTruthy();
+    expect(screen.getByText('/src')).toBeTruthy();
+    expect(screen.getByText('уровень 1')).toBeTruthy();
+    // Страница каталога скрыта: смешивать её строки с результатом нельзя.
+    expect(screen.queryByText('file-0')).toBeNull();
+  });
+
+  it('отмена обхода сохраняет показанные находки, а Escape возвращает каталог', async () => {
+    let emit: ((batch: SearchBatch) => void) | null = null;
+    mocks.searchDirectory.mockImplementation(
+      async (_path: string, _query: string, _hidden: boolean, _requestId: string, onBatch: (batch: SearchBatch) => void) => {
+        emit = onBatch;
+        // Обход «висит»: результат приходит пакетами, команда ещё не вернулась.
+        return new Promise<never>(() => {});
+      },
+    );
+    renderPanel();
+    await screen.findByText('file-0');
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+    fireEvent.change(input, { target: { value: 'main' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    const cancel = await screen.findByRole('button', { name: 'Отмена' });
+    const requestId = mocks.searchDirectory.mock.calls[0][3] as string;
+    act(() => emit?.({ requestId, root: '/tmp/home', hits: [hit('readme.txt', '')], scanned: 4, found: 1, done: false }));
+    expect(screen.getByText('readme.txt')).toBeTruthy();
+
+    fireEvent.click(cancel);
+    expect(mocks.cancelLocalSearch).toHaveBeenCalledWith(requestId);
+    // Частичный список остаётся видимым: отмена — не «ничего не найдено».
+    expect(screen.getByText('readme.txt')).toBeTruthy();
+
+    fireEvent.keyDown(screen.getByRole('listbox', { name: /Результаты поиска/ }), { key: 'Escape' });
+    expect(await screen.findByText('file-0')).toBeTruthy();
+    expect(screen.queryByText('readme.txt')).toBeNull();
+  });
+
+  it('на SSH-панели Enter не запускает обход, а называет границу', async () => {
+    const { props } = renderPanel({ initialPaths: ['macmini:/tmp/filer-x-check'] });
+    await screen.findByText('file-0');
+
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+    fireEvent.change(input, { target: { value: 'main' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(mocks.searchDirectory).not.toHaveBeenCalled();
+    expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('рекурсивный поиск по SSH ещё не подключён'),
+      'info',
+    );
   });
 
   // `macmini:` — вход по одному хосту. Панель обязана перейти на настоящий

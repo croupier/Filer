@@ -38,6 +38,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  cancelLocalSearch,
   cancelRemoteListing,
   DIRECTORY_PAGE_SIZE,
   homeDirectory,
@@ -47,9 +48,13 @@ import {
   listDirectory,
   parentDirectory,
   remoteHomePath,
+  searchDirectory,
   subscribeToListingProgress,
   type ListingProgress,
+  type SearchHit,
+  type SearchResult,
 } from '../lib/files';
+import { SearchResults, type SearchState } from './SearchResults';
 import {
   DIRECTORY_REVALIDATE_DELAY,
   directoryPagesEqual,
@@ -124,6 +129,17 @@ const LISTING_STAGE_LABELS: Record<ListingProgress['stage'], string> = {
 interface FileDragPayload {
   sourceSide: PanelSide;
   entries: FileEntry[];
+}
+
+/// Почему список не полный: обрыв по отмене, по потолку совпадений/обхода и
+/// пропущенные имена вне UTF-8 — три разные причины, и пользователь должен
+/// видеть конкретную, а не «ничего не найдено».
+function searchOutcomeNote(outcome: SearchResult) {
+  const reasons: string[] = [];
+  if (outcome.cancelled) reasons.push('обход остановлен вручную');
+  if (outcome.truncated) reasons.push('достигнут предел обхода — часть совпадений не показана');
+  if (outcome.skipped > 0) reasons.push(`имён вне UTF-8 пропущено: ${formatNumber(outcome.skipped)}`);
+  return reasons.length > 0 ? `Результат неполный: ${reasons.join('; ')}.` : null;
 }
 
 /// Высота строки списка — нужна, чтобы считать размер страницы для PageUp/PageDown.
@@ -213,6 +229,7 @@ export function FilePanel({
   const [navigationAvailability, setNavigationAvailability] = useState({ back: false, forward: false });
   const [dragOver, setDragOver] = useState(false);
   const [listingProgress, setListingProgress] = useState<ListingProgress | null>(null);
+  const [search, setSearch] = useState<SearchState | null>(null);
   const anchorRef = useRef(0);
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
   const activeTabIdRef = useRef('');
@@ -220,6 +237,11 @@ export function FilePanel({
   // Id отменяемого удалённого обхода этой панели: null означает, что просить
   // об отмене нечего — запрос уже снят, путь локальный или включён демо-режим.
   const listingIdRef = useRef<string | null>(null);
+  // Флаг отмены обхода: в Tauri отмена живёт в реестре бэкенда и уходит командой,
+  // но демо-цикл читает именно эту переменную — иначе в превью кнопка «Отмена»
+  // выглядела бы неработающей.
+  const searchAbortRef = useRef(false);
+  const searchRef = useRef<SearchState | null>(null);
   const currentPathRef = useRef('');
   const pathEditingRef = useRef(false);
   const pageOffsetRef = useRef(0);
@@ -248,6 +270,7 @@ export function FilePanel({
   const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
   const remoteHost = isRemotePath(currentPath) ? currentPath.slice(0, currentPath.indexOf(':')) : null;
   queryRef.current = query;
+  searchRef.current = search;
   sortRef.current = sort;
   showHiddenRef.current = showHidden;
   selectedPathsRef.current = selectedPaths;
@@ -530,6 +553,105 @@ export function FilePanel({
         onLog(`${panelName}: не удалось остановить листинг: ${message}`, 'warning');
       });
   }, [onLog, panelName]);
+
+  const startRecursiveSearch = useCallback(() => {
+    const root = currentPathRef.current;
+    const needle = queryRef.current.trim();
+    if (!root) return;
+    if (!needle) {
+      setSearch(null);
+      return;
+    }
+    // Рекурсия по SSH — отдельный этап: там обход идёт на сервере, и показывать
+    // пустой список вместо честного «не подключено» нельзя.
+    if (isRemotePath(root)) {
+      onLog(`${panelName}: рекурсивный поиск по SSH ещё не подключён — строка фильтрует текущий каталог`, 'info');
+      return;
+    }
+    const requestId = createId();
+    searchAbortRef.current = false;
+    // Новый запуск всегда с чистого списка: два обхода разными id дали бы одну
+    // смесь пакетов, и счётчик «найдено» перестал бы описывать показанное.
+    setSearch({ requestId, root, query: needle, hits: [], scanned: 0, found: 0, running: true, note: null });
+    void searchDirectory(
+      root,
+      needle,
+      showHiddenRef.current,
+      requestId,
+      (batch) => setSearch((current) => current?.requestId !== requestId
+        ? current
+        : {
+            ...current,
+            // `done` приходит с пустым `hits` и итоговыми счётчиками: дописывать
+            // его некуда, а вот скан и находки берём именно из него.
+            hits: batch.done ? current.hits : [...current.hits, ...batch.hits],
+            scanned: batch.scanned,
+            found: batch.found,
+            running: !batch.done,
+          }),
+      () => searchAbortRef.current,
+    )
+      .then((outcome) => setSearch((current) => current?.requestId !== requestId
+        ? current
+        : { ...current, running: false, note: searchOutcomeNote(outcome) }))
+      .catch((reason: unknown) => setSearch((current) => current?.requestId !== requestId
+        ? current
+        : {
+            ...current,
+            running: false,
+            note: reason instanceof Error ? reason.message : String(reason),
+          }));
+  }, [onLog, panelName]);
+
+  const cancelSearch = useCallback(() => {
+    const state = searchRef.current;
+    if (!state?.running) return;
+    searchAbortRef.current = true;
+    void cancelLocalSearch(state.requestId)
+      .then((stopped) => {
+        if (!stopped && isTauri()) {
+          onLog(`${panelName}: поиск завершился раньше отмены`, 'info');
+        }
+      })
+      .catch((reason: unknown) => {
+        const message = reason instanceof Error ? reason.message : String(reason);
+        onLog(`${panelName}: не удалось остановить поиск: ${message}`, 'warning');
+      });
+  }, [onLog, panelName]);
+
+  const closeSearch = useCallback(() => {
+    searchAbortRef.current = true;
+    const state = searchRef.current;
+    if (state?.running) void cancelLocalSearch(state.requestId).catch(() => {});
+    setSearch(null);
+  }, []);
+
+  /// Каталог из результата — переход в него, файл — открытие связанной
+  /// программой: путь из вложенной ветки для этих команд ничем не отличается от
+  /// пути со страницы списка.
+  const openSearchHit = useCallback((hit: SearchHit) => {
+    if (hit.isDir) {
+      void loadDirectory(hit.path);
+      return;
+    }
+    onOpenEntry({
+      name: hit.name,
+      path: hit.path,
+      isDir: false,
+      size: hit.size,
+      modified: hit.modified,
+      readOnly: false,
+      hidden: hit.hidden,
+      extension: hit.name.includes('.') ? hit.name.split('.').pop()?.toLowerCase() ?? null : null,
+      unavailable: false,
+    });
+  }, [loadDirectory, onOpenEntry]);
+
+  useEffect(() => {
+    // Смена каталога — другой контекст: результат прежнего поиска поверх нового
+    // пути читался бы как содержимое папки.
+    setSearch(null);
+  }, [currentPath]);
 
   const listingLabel = useMemo(() => {
     if (!listingProgress) return 'Загрузка';
@@ -1112,7 +1234,18 @@ export function FilePanel({
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Поиск"
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                startRecursiveSearch();
+              } else if (event.key === 'Escape') {
+                event.preventDefault();
+                if (searchRef.current) closeSearch();
+                else setQuery('');
+              }
+            }}
+            placeholder="Фильтр · Enter — рекурсивно"
+            title="Строка фильтрует текущий каталог (маски `*`, `?`, `;`); Enter ищет во всей папке и показывает результаты группами по подкаталогам."
             aria-label="Поиск в панели"
             data-search-input={side}
             className="min-w-0 flex-1 bg-transparent text-[12px] text-slate-300 outline-none placeholder:text-slate-600"
@@ -1125,6 +1258,15 @@ export function FilePanel({
         </div>
       </div>
 
+      {search ? (
+        <SearchResults
+          state={search}
+          onCancel={cancelSearch}
+          onClose={closeSearch}
+          onOpen={openSearchHit}
+        />
+      ) : (
+        <>
       <div className="grid h-8 shrink-0 grid-cols-[minmax(0,1fr)_92px_138px] items-center border-b border-white/7 bg-[#151a23] px-3 text-[10px] font-medium uppercase tracking-[0.08em] text-slate-500">
         <SortButton label="Имя" sortKey="name" sort={sort} onSort={changeSort} />
         <SortButton label="Размер" sortKey="size" sort={sort} onSort={changeSort} align="right" />
@@ -1269,6 +1411,8 @@ export function FilePanel({
           <ChevronRight size={12} />
         </button>
       </div>
+        </>
+      )}
 
       <div className="flex h-7 shrink-0 items-center justify-between border-t border-white/7 bg-[#151a23] px-3 text-[10px] text-slate-500">
         <span className="truncate">

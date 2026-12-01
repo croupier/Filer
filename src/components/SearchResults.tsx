@@ -1,0 +1,316 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
+import {
+  AlertCircle,
+  File,
+  FileArchive,
+  FileCode2,
+  FileText,
+  Film,
+  Folder,
+  Image as ImageIcon,
+  LoaderCircle,
+  Music2,
+  Search,
+  X,
+} from 'lucide-react';
+import type { SearchHit } from '../lib/files';
+import { formatBytes, formatDateTime, formatNumber } from '../lib/format';
+
+/// Строка результата: имя остаётся главным, путь уходит в заголовок группы.
+/// Порядок групп — по мере обхода (сначала текущий каталог, затем уровни
+/// вложенности), поэтому префиксы читаются как оглавление найденного.
+interface SearchGroup {
+  parent: string;
+  depth: number;
+  hits: SearchHit[];
+}
+
+export interface SearchState {
+  requestId: string;
+  root: string;
+  query: string;
+  hits: SearchHit[];
+  scanned: number;
+  found: number;
+  running: boolean;
+  note: string | null;
+}
+
+interface SearchResultsProps {
+  state: SearchState;
+  onCancel: () => void;
+  onClose: () => void;
+  onOpen: (hit: SearchHit) => void;
+}
+
+type ResultRow =
+  | { kind: 'group'; key: string; group: SearchGroup }
+  | { kind: 'hit'; key: string; hit: SearchHit };
+
+const HIT_ROW_HEIGHT = 28;
+const GROUP_ROW_HEIGHT = 26;
+const OVERSCAN = 8;
+
+const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'heic']);
+const CODE_EXTENSIONS = new Set(['ts', 'tsx', 'js', 'jsx', 'rs', 'py', 'go', 'php', 'sh', 'json', 'yaml', 'yml', 'toml', 'css']);
+const ARCHIVE_EXTENSIONS = new Set(['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz']);
+const DOCUMENT_EXTENSIONS = new Set(['doc', 'docx', 'pdf', 'txt', 'md', 'odt', 'rtf', 'xlsx', 'xls']);
+const MEDIA_EXTENSIONS = new Set(['mp3', 'wav', 'flac', 'ogg', 'm4a']);
+const VIDEO_EXTENSIONS = new Set(['mp4', 'mov', 'mkv', 'avi', 'webm']);
+
+function HitGlyph({ hit }: { hit: SearchHit }) {
+  const extension = hit.name.includes('.') ? hit.name.split('.').pop()?.toLowerCase() ?? '' : '';
+  if (hit.isDir) return <Folder size={16} className="shrink-0 text-sky-300/80" />;
+  if (IMAGE_EXTENSIONS.has(extension)) return <ImageIcon size={16} className="shrink-0 text-violet-300/80" />;
+  if (CODE_EXTENSIONS.has(extension)) return <FileCode2 size={16} className="shrink-0 text-emerald-300/80" />;
+  if (ARCHIVE_EXTENSIONS.has(extension)) return <FileArchive size={16} className="shrink-0 text-amber-300/80" />;
+  if (DOCUMENT_EXTENSIONS.has(extension)) return <FileText size={16} className="shrink-0 text-blue-300/80" />;
+  if (MEDIA_EXTENSIONS.has(extension)) return <Music2 size={16} className="shrink-0 text-pink-300/80" />;
+  if (VIDEO_EXTENSIONS.has(extension)) return <Film size={16} className="shrink-0 text-orange-300/80" />;
+  return <File size={16} className="shrink-0 text-slate-400" />;
+}
+
+/// Группировка по родительскому префиксу. `hits` уже идут в порядке обхода,
+/// поэтому группа — это непрерывный отрезок списка, а не пересортировка:
+/// перемешивать уровни нельзя, иначе «сначала текущая папка» теряется.
+function groupHits(hits: SearchHit[], separator: string): SearchGroup[] {
+  const groups: SearchGroup[] = [];
+  let current: SearchGroup | null = null;
+  for (const hit of hits) {
+    if (!current || current.parent !== hit.parent) {
+      current = {
+        parent: hit.parent,
+        depth: hit.parent === '' ? 0 : hit.parent.split(separator).length,
+        hits: [],
+      };
+      groups.push(current);
+    }
+    current.hits.push(hit);
+  }
+  return groups;
+}
+
+export function SearchResults({ state, onCancel, onClose, onOpen }: SearchResultsProps) {
+  const [cursor, setCursor] = useState(0);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(300);
+  const listRef = useRef<HTMLDivElement>(null);
+  const rowRefs = useRef(new Map<string, HTMLDivElement>());
+  const separator = state.root.includes('\\') ? '\\' : '/';
+  const groups = useMemo(() => groupHits(state.hits, separator), [separator, state.hits]);
+  const rows = useMemo<ResultRow[]>(() => {
+    const list: ResultRow[] = [];
+    for (const group of groups) {
+      list.push({ kind: 'group', key: `g:${group.parent}`, group });
+      for (const hit of group.hits) list.push({ kind: 'hit', key: hit.path, hit });
+    }
+    return list;
+  }, [groups]);
+  const { offsets, totalHeight } = useMemo(() => {
+    const values: number[] = [];
+    let top = 0;
+    for (const row of rows) {
+      values.push(top);
+      top += row.kind === 'group' ? GROUP_ROW_HEIGHT : HIT_ROW_HEIGHT;
+    }
+    return { offsets: values, totalHeight: top };
+  }, [rows]);
+  const firstVisible = Math.max(0, binaryRow(scrollTop, offsets) - OVERSCAN);
+  let lastVisible = firstVisible;
+  const windowBottom = scrollTop + viewportHeight;
+  while (lastVisible < rows.length && (offsets[lastVisible] ?? 0) < windowBottom) lastVisible += 1;
+  const visibleRows = rows.slice(firstVisible, Math.min(rows.length, lastVisible + OVERSCAN));
+  const hitCursor = Math.min(cursor, Math.max(rows.length - 1, 0));
+
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    list.focus();
+    const update = () => setViewportHeight(list.clientHeight);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    setCursor((current) => Math.min(current, Math.max(rows.length - 1, 0)));
+  }, [rows.length]);
+
+  useEffect(() => {
+    const row = rows[hitCursor];
+    if (!row) return;
+    const top = offsets[hitCursor] ?? 0;
+    const height = row.kind === 'group' ? GROUP_ROW_HEIGHT : HIT_ROW_HEIGHT;
+    const list = listRef.current;
+    if (!list) return;
+    if (top < list.scrollTop) list.scrollTop = Math.max(0, top - 4);
+    else if (top + height > list.scrollTop + list.clientHeight) {
+      list.scrollTop = top + height - list.clientHeight + 4;
+    }
+  }, [hitCursor, offsets, rows]);
+
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      onClose();
+      return;
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      let next = hitCursor + step;
+      // Курсор не ставим на заголовок группы: стрелка перепрыгивает его.
+      while (next >= 0 && next < rows.length && rows[next]?.kind === 'group') next += step;
+      if (next >= 0 && next < rows.length) setCursor(next);
+      return;
+    }
+    if (event.key === 'Enter') {
+      const row = rows[hitCursor];
+      if (row?.kind !== 'hit') return;
+      event.preventDefault();
+      onOpen(row.hit);
+    }
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col bg-[#11161e]">
+      <div className="flex h-8 shrink-0 items-center gap-2 border-b border-white/7 bg-[#151a23] px-3 text-[11px] text-slate-400">
+        <Search size={12} className="shrink-0 text-blue-300/80" />
+        <span className="truncate" title={state.root}>
+          Рекурсивно в {state.root} · «{state.query}»
+        </span>
+        <span className="shrink-0 tabular-nums text-slate-500">
+          найдено {formatNumber(state.found)} · просмотрено {formatNumber(state.scanned)}
+        </span>
+        {state.running && (
+          <span className="flex shrink-0 items-center gap-1 text-blue-300">
+            <LoaderCircle size={12} className="animate-spin" />
+            поиск
+          </span>
+        )}
+        {state.running && (
+          <button
+            type="button"
+            title="Остановить обход: показанное останется в списке"
+            onClick={onCancel}
+            className="shrink-0 rounded px-1.5 py-0.5 text-slate-300 hover:bg-white/10 hover:text-white"
+          >
+            Отмена
+          </button>
+        )}
+        <button
+          type="button"
+          title="Закрыть результаты и вернуться к каталогу"
+          onClick={onClose}
+          className="ml-auto flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-500 hover:bg-white/10 hover:text-white"
+        >
+          <X size={12} />
+        </button>
+      </div>
+
+      {state.note && (
+        <div className="flex shrink-0 items-start gap-2 border-b border-amber-400/15 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+          <AlertCircle size={13} className="mt-0.5 shrink-0" />
+          <span className="break-words">{state.note}</span>
+        </div>
+      )}
+
+      <div
+        ref={listRef}
+        tabIndex={0}
+        role="listbox"
+        aria-label={`Результаты поиска «${state.query}» в ${state.root}`}
+        onKeyDown={onKeyDown}
+        onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+        className="relative min-h-0 flex-1 overflow-auto outline-none"
+      >
+        {rows.length === 0 && !state.running ? (
+          <div className="flex h-full min-h-32 flex-col items-center justify-center gap-2 text-slate-600">
+            <Search size={28} strokeWidth={1.3} />
+            <span className="text-[13px]">Ничего не найдено во всей папке</span>
+          </div>
+        ) : (
+          <div className="relative py-1" style={{ height: totalHeight }}>
+            {visibleRows.map((row, index) => {
+              const absolute = firstVisible + index;
+              const top = offsets[absolute] ?? 0;
+              if (row.kind === 'group') {
+                return (
+                  <div
+                    key={row.key}
+                    style={{ position: 'absolute', top, height: GROUP_ROW_HEIGHT }}
+                    className="flex w-full items-center gap-2 px-3 text-[11px] text-slate-500"
+                  >
+                    <Folder size={12} className="shrink-0 text-slate-600" />
+                    <span className="truncate font-medium" title={row.group.parent ? undefined : state.root}>
+                      {row.group.parent === '' ? '.' : `${separator}${row.group.parent}`}
+                    </span>
+                    <span className="shrink-0 tabular-nums text-slate-600">
+                      {formatNumber(row.group.hits.length)}
+                    </span>
+                    {row.group.depth > 0 && (
+                      <span className="shrink-0 rounded bg-white/6 px-1 tabular-nums text-slate-500">
+                        уровень {row.group.depth}
+                      </span>
+                    )}
+                  </div>
+                );
+              }
+              const selected = absolute === hitCursor;
+              return (
+                <div
+                  key={row.key}
+                  ref={(node) => {
+                    if (node) rowRefs.current.set(row.hit.path, node);
+                    else rowRefs.current.delete(row.hit.path);
+                  }}
+                  role="option"
+                  aria-selected={selected}
+                  title={row.hit.path}
+                  onClick={() => setCursor(absolute)}
+                  onDoubleClick={() => onOpen(row.hit)}
+                  style={{ position: 'absolute', top, height: HIT_ROW_HEIGHT }}
+                  className={`grid w-full cursor-default grid-cols-[minmax(0,1fr)_92px_138px] items-center px-3 text-[12px] transition-colors ${
+                    selected ? 'bg-blue-500/22 text-blue-50' : 'text-slate-300 hover:bg-white/4'
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <HitGlyph hit={row.hit} />
+                    <span className={`truncate ${row.hit.hidden ? 'text-slate-500' : ''}`}>{row.hit.name}</span>
+                  </div>
+                  <span className="text-right tabular-nums text-slate-500">
+                    {row.hit.isDir ? '—' : formatBytes(row.hit.size)}
+                  </span>
+                  <span className="text-right tabular-nums text-slate-500">
+                    {formatDateTime(row.hit.modified)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/// Первая строка, нижний край которой ещё не покинул верх окна просмотра.
+/// Смещения монотонны, поэтому бинарный поиск вместо полного перебора списка:
+/// на пяти тысячах находок линейный скан работал бы на каждый кадр прокрутки.
+function binaryRow(scrollTop: number, offsets: number[]) {
+  let low = 0;
+  let high = offsets.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if ((offsets[middle] ?? 0) <= scrollTop) low = middle + 1;
+    else high = middle;
+  }
+  return Math.max(0, low - 1);
+}
