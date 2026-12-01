@@ -132,16 +132,11 @@ input {
   border-radius: 12px;
   background: linear-gradient(135deg, var(--accent), var(--gold));
   box-shadow: 0 12px 28px rgba(79, 116, 214, 0.28);
-}
-
-.brand-mark svg {
-  width: 20px;
-  height: 20px;
-  fill: white;
-  stroke: white;
-  stroke-width: 2.4;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
 }
 
 .site-nav {
