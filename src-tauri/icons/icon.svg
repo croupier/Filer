@@ -2,8 +2,8 @@
 <!-- Мастер иконки BMF. Координаты сняты с референса пользователя;
      правится вручную: фон, панели, строки, плашка, текст. -->
   <g id="background">
-  <rect x="18" y="12" width="988" height="949" rx="131" ry="143" fill="#1b2436" />
-  <rect x="27" y="21" width="970" height="931" rx="122" ry="134" stroke="#3d4f6b" stroke-width="9" fill="none" />
+  <rect x="18" y="12" width="988" height="949" rx="136" fill="#1b2436" />
+  <rect x="27" y="21" width="970" height="931" rx="127" stroke="#3d4f6b" stroke-width="9" fill="none" />
   </g>
   <g id="panels">
   <rect x="81" y="72" width="406" height="836" rx="48" fill="#2563eb" />

@@ -30,6 +30,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 S = 1024
 SS = 4  # суперсэмплинг: скругления и штрихи остаются чистыми на 16 px
+# 4096→1024 — ровно area-усреднение; LANCZOS даёт кольцевые выбросы, из-за них
+# силуэт расползается на 2–3 px за границы и не совпадает с экспортом редактора
+MASTER_FILTER = Image.BOX
 
 BG = (27, 36, 54, 255)
 RIM = (61, 79, 107, 255)
@@ -42,7 +45,7 @@ PLATE_TEXT = (150, 202, 254, 255)
 
 # --- мастер с буквами: геометрия с референса, канвас-единицы ---------------
 FRAME = (18, 12, 1006, 961)      # фон: 988×949 px, плоский, как в референсе
-FRAME_RADIUS = (131, 143)        # rx, ry скругления фона
+FRAME_RADIUS = 136                 # радиус фона: подобран по расхождению с экспортом пользователя
 RIM_INSET = 9                    # светлая линия внутри фона
 RIM_WIDTH = 9
 PANELS = [(81, 72, 487, 908), (544, 72, 946, 908)]
@@ -111,13 +114,22 @@ def master_letters() -> Image.Image:
     d = ImageDraw.Draw(im)
 
     def rr(box, radius, fill=None, outline=None, width=0):
-        d.rounded_rectangle([int(v * SS) for v in box], radius=radius * SS,
-                            fill=fill, outline=outline, width=width * SS)
+        # Pillow рисует outline внутрь бокса, а векторные редакторы — по центру
+        # пути; раздуваем бокс на половину штриха, чтобы растр совпадал с SVG.
+        b = [v * SS for v in box]
+        if fill is not None:
+            d.rounded_rectangle(b, radius=radius * SS, fill=fill)
+        if outline is not None and width:
+            h = width / 2
+            d.rounded_rectangle([b[0] - h * SS, b[1] - h * SS,
+                                 b[2] + h * SS, b[3] + h * SS],
+                                radius=(radius + h) * SS, outline=outline,
+                                width=width * SS)
 
-    rr(FRAME, FRAME_RADIUS[0], fill=BG)
+    rr(FRAME, FRAME_RADIUS, fill=BG)
     inset = [FRAME[0] + RIM_INSET, FRAME[1] + RIM_INSET,
              FRAME[2] - RIM_INSET, FRAME[3] - RIM_INSET]
-    rr(inset, FRAME_RADIUS[0] - RIM_INSET, outline=RIM, width=RIM_WIDTH)
+    rr(inset, FRAME_RADIUS - RIM_INSET, outline=RIM, width=RIM_WIDTH)
 
     for index, panel in enumerate(PANELS):
         rr(panel, PANEL_RADIUS, fill=LEFT_PANEL if index == 0 else RIGHT_PANEL)
@@ -131,14 +143,18 @@ def master_letters() -> Image.Image:
 
     p0, p1, p2, p3 = PLATE
     rr(PLATE, PLATE_RADIUS, fill=PLATE_BG, outline=RIM, width=PLATE_RIM_WIDTH)
-    tw, th, tx0, ty0 = text_metrics()
     fnt = ImageFont.truetype(font_path(), PLATE_FONT_SIZE * SS)
     cx = (p0 + p2) / 2
     cy = (p1 + p3) / 2
-    d.text(((cx - tw / 2 - tx0) * SS, (cy - th / 2 - ty0) * SS),
-           "BMF", font=fnt, fill=PLATE_TEXT)
+    # текст центрируем по чернильному боксу, а не по textbbox: у Pillow
+    # side-bearing асимметричен, из-за чего буквы уезжали на 1.5 px вправо
+    txt = Image.new("RGBA", (S * SS, S * SS), (0, 0, 0, 0))
+    ImageDraw.Draw(txt).text((0, 0), "BMF", font=fnt, fill=PLATE_TEXT)
+    bb = txt.getchannel("A").getbbox()
+    im.alpha_composite(txt, (int(cx * SS - (bb[0] + bb[2]) / 2),
+                             int(cy * SS - (bb[1] + bb[3]) / 2)))
 
-    return im.resize((S, S), Image.LANCZOS)
+    return im.resize((S, S), MASTER_FILTER)
 
 
 def master_plain() -> Image.Image:
@@ -146,13 +162,23 @@ def master_plain() -> Image.Image:
     d = ImageDraw.Draw(im)
 
     def rr(box, radius, fill=None, outline=None, width=0):
-        d.rounded_rectangle([int(v * SS) for v in box], radius=radius * SS,
-                            fill=fill, outline=outline, width=width * SS)
+        b = [v * SS for v in box]
+        if fill is not None:
+            d.rounded_rectangle(b, radius=radius * SS, fill=fill)
+        if outline is not None and width:
+            h = width / 2
+            d.rounded_rectangle([b[0] - h * SS, b[1] - h * SS,
+                                 b[2] + h * SS, b[3] + h * SS],
+                                radius=(radius + h) * SS, outline=outline,
+                                width=width * SS)
 
     rr([SMALL_MARGIN, SMALL_MARGIN, S - SMALL_MARGIN, S - SMALL_MARGIN],
        SMALL_RADIUS, fill=BG)
-    rr([SMALL_MARGIN + 3, SMALL_MARGIN + 3, S - SMALL_MARGIN - 3, S - SMALL_MARGIN - 3],
-       SMALL_RADIUS - 3, outline=RIM, width=6)
+    # штрих теперь по центру пути: бокс поднимаем на половину ширины, чтобы
+    # светлая линия не легла вплотную к краю фона, как рисовалось раньше
+    rr([SMALL_MARGIN + 6, SMALL_MARGIN + 6,
+        S - SMALL_MARGIN - 6, S - SMALL_MARGIN - 6],
+       SMALL_RADIUS - 6, outline=RIM, width=6)
 
     left, top, right, bottom = ([SMALL_MARGIN + SMALL_INSET] * 2 +
                                 [S - SMALL_MARGIN - SMALL_INSET] * 2)
@@ -173,7 +199,7 @@ def master_plain() -> Image.Image:
             rr([inner_left, y0, inner_left + (inner_right - inner_left) * frac,
                 y0 + SMALL_ROW_HEIGHT], SMALL_ROW_HEIGHT / 2, fill=color)
 
-    return im.resize((S, S), Image.LANCZOS)
+    return im.resize((S, S), MASTER_FILTER)
 
 
 # ----------------------------------------------------------------------------- svg
@@ -205,10 +231,10 @@ def svg_master() -> str:
         "<!-- Мастер иконки BMF. Координаты сняты с референса пользователя;",
         "     правится вручную: фон, панели, строки, плашка, текст. -->",
         f"  <g id=\"background\">",
-        rect(*FRAME, *FRAME_RADIUS, fill=colors["bg"]),
+        rect(*FRAME, FRAME_RADIUS, fill=colors["bg"]),
         rect(FRAME[0] + RIM_INSET, FRAME[1] + RIM_INSET,
              FRAME[2] - RIM_INSET, FRAME[3] - RIM_INSET,
-             FRAME_RADIUS[0] - RIM_INSET, FRAME_RADIUS[1] - RIM_INSET,
+             FRAME_RADIUS - RIM_INSET,
              stroke=colors["rim"], sw=RIM_WIDTH, extra='fill="none"'),
         "  </g>",
         "  <g id=\"panels\">",
