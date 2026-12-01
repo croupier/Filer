@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Генератор иконок Filer/BMF.
+"""Генератор иконок Filer/BMF: SVG-мастер + растровые кадры из него.
 
-Векторная отрисовка вместо растрового оригинала: один мастер-арта 1024 px,
-два вида — с аббревиатурой BMF и без неё. Кадры 16/24/32/48 берут версию без
-букв: на 48 px плашка высотой ~8 px читается как мазок, поэтому буквы остаются
-только для 64 px и крупнее.
+Версия с буквами повторяет присланный референс (кадр 384×393 px) один-в-один:
+композиция «сквайр + висящая снизу плашка» занимает в нём 331×335 px, отсюда
+единый масштаб 2.985 в канву 1024 px и поля 18 px слева/справа, 12 px сверху.
+Плашка перекрывает нижние углы панелей и выступает за нижний край фона на
+58 px — как в референсе. Из-за этого фон не квадратный, а 988×949 px: это
+свойство самого референса (331×318 px), а не округление замеров.
 
-Отступ глифа от края фона одинаков сверху, слева и справа и равен меньшему из
-исторических отступов (прежняя иконка: 102 px по горизонтали, ~180 px по
-вертикали). В версии с буквами нижняя грань панелей поднимается на верхний край
-плашки: аббревиатура висит на этой грани и уходит в нижнее поле.
+Версия без букв (кадры 16/24/32/48) — прежний квадратный глиф 72…952 px: на 48
+px плашка высотой ~8 px читается как мазок, поэтому буквы там не появляются.
+
+Координаты версии с буквами заданы списком, а не формулой: в референсе строки
+расставлены неравномерно, и «практически точная копия» требует именно их.
 
 Запуск с Windows:
-    python scripts/make_icons.py            # пишет src-tauri/icons/{icon.png,icon.ico}
-    python scripts/make_icons.py --iconset  # дополнительно готовит .iconset для iconutil
+    python scripts/make_icons.py            # icon.svg + icon.png + icon.ico
+    python scripts/make_icons.py --iconset  # дополнительно .iconset для iconutil
 
 .icns собирается на macOS: iconutil -c icns src-tauri/icons/icon.iconset
 """
@@ -28,35 +31,41 @@ from PIL import Image, ImageDraw, ImageFont
 S = 1024
 SS = 4  # суперсэмплинг: скругления и штрихи остаются чистыми на 16 px
 
-# фон
-MARGIN = 12  # 1.2 % канвы: почти full-bleed, как у соседних иконок Windows
-RADIUS = 154  # 15 %: радиус Windows, а не macOS-squircle 20 %
 BG = (27, 36, 54, 255)
 RIM = (61, 79, 107, 255)
-RIM_WIDTH = 6
-
-# глиф: квадратное поле, отступ от края фона одинаковый со всех сторон
-GLYPH_INSET = 60
-PANEL_GAP = 48
-PANEL_RADIUS = 64
 LEFT_PANEL = (37, 99, 235, 255)
 RIGHT_PANEL = (34, 48, 70, 255)
 LEFT_ROW = (191, 219, 254, 255)
 RIGHT_ROW = (148, 163, 184, 255)
-ROW_PAD = 64
-ROW_HEIGHT = 46
-ROW_COUNT = 6
-SHORT_ROW = 0.72
+PLATE_BG = (6, 10, 16, 255)
+PLATE_TEXT = (150, 202, 254, 255)
 
-# плашка BMF (только крупные кадры): висит на нижней грани панелей и уходит в
-# нижнее поле, поэтому панели заканчиваются там, где начинается плашка
-PLATE_TEXT = (147, 197, 253, 255)
-PLATE_BG = (9, 13, 21, 235)
-PLATE_FONT_SIZE = 132
-PLATE_PAD_X = 55
-PLATE_PAD_Y = 16
-PLATE_RADIUS = 46
-PLATE_BOTTOM_INSET = 22
+# --- мастер с буквами: геометрия с референса, канвас-единицы ---------------
+FRAME = (18, 12, 1006, 961)      # фон: 988×949 px, плоский, как в референсе
+FRAME_RADIUS = (131, 143)        # rx, ry скругления фона
+RIM_INSET = 9                    # светлая линия внутри фона
+RIM_WIDTH = 9
+PANELS = [(81, 72, 487, 908), (544, 72, 946, 908)]
+PANEL_RADIUS = 48
+PANEL_RIM = 6                    # обводка правой панели
+ROWS_TOP = [137, 278, 415, 514, 654, 765]  # верхние грани строк, обе панели
+ROW_HEIGHT = 45
+ROW_X = {0: (144, 423, 343), 1: (612, 896, 815)}  # x0, x1 полной, x1 первой
+PLATE = (302, 852, 722, 1019)    # коробка BMF, выступает за нижний край фона
+PLATE_RADIUS = 36
+PLATE_RIM_WIDTH = 9
+PLATE_FONT_SIZE = 142
+
+# --- мастер без букв: прежний квадратный глиф -------------------------------
+SMALL_MARGIN = 12
+SMALL_RADIUS = 154
+SMALL_INSET = 72
+SMALL_PANEL_GAP = 50
+SMALL_PANEL_RADIUS = 64
+SMALL_ROW_PAD = 64
+SMALL_ROW_HEIGHT = 46
+SMALL_ROW_COUNT = 6
+SMALL_SHORT_ROW = 0.72
 
 FONT_PATHS = (
     r"C:\Windows\Fonts\arialbd.ttf",
@@ -88,85 +97,148 @@ def font_path() -> str:
     raise SystemExit("не найден Arial Bold: нужен C:\\Windows\\Fonts\\arialbd.ttf")
 
 
-def plate_geometry():
-    """Коробка плашки в канвас-единицах: (низ, высота, ширина, метрики текста)."""
+def text_metrics():
+    """Ширина/высота «BMF» и сдвиг базовой линии в канвас-единицах."""
     probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     fnt = ImageFont.truetype(font_path(), PLATE_FONT_SIZE)
     tb = probe.textbbox((0, 0), "BMF", font=fnt)
-    bottom = S - MARGIN - PLATE_BOTTOM_INSET
-    height = tb[3] - tb[1] + 2 * PLATE_PAD_Y
-    width = tb[2] - tb[0] + 2 * PLATE_PAD_X
-    return bottom, height, width, tb
+    return tb[2] - tb[0], tb[3] - tb[1], tb[0], tb[1]
 
 
-def master(letters: bool) -> Image.Image:
+# ----------------------------------------------------------------------------- растр
+def master_letters() -> Image.Image:
     im = Image.new("RGBA", (S * SS, S * SS), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
 
     def rr(box, radius, fill=None, outline=None, width=0):
-        scaled = [int(v * SS) for v in box]
-        d.rounded_rectangle(
-            scaled,
-            radius=radius * SS,
-            fill=fill,
-            outline=outline,
-            width=width * SS,
-        )
+        d.rounded_rectangle([int(v * SS) for v in box], radius=radius * SS,
+                            fill=fill, outline=outline, width=width * SS)
 
-    rr([MARGIN, MARGIN, S - MARGIN, S - MARGIN], RADIUS, fill=BG)
-    rr([MARGIN + 3, MARGIN + 3, S - MARGIN - 3, S - MARGIN - 3],
-       RADIUS - 3, outline=RIM, width=RIM_WIDTH)
+    rr(FRAME, FRAME_RADIUS[0], fill=BG)
+    inset = [FRAME[0] + RIM_INSET, FRAME[1] + RIM_INSET,
+             FRAME[2] - RIM_INSET, FRAME[3] - RIM_INSET]
+    rr(inset, FRAME_RADIUS[0] - RIM_INSET, outline=RIM, width=RIM_WIDTH)
 
-    inset = MARGIN + GLYPH_INSET
-    left, top, right, bottom = inset, inset, S - inset, S - inset
-
-    plate = None
-    if letters:
-        plate_bottom, plate_height, plate_width, tb = plate_geometry()
-        plate_top = plate_bottom - plate_height
-        bottom = plate_top
-        plate = (plate_top, plate_bottom, plate_width, tb)
-
-    panel_w = (right - left - PANEL_GAP) // 2
-    step = (bottom - top - 2 * ROW_PAD - ROW_HEIGHT) / (ROW_COUNT - 1)
-
-    for index in range(2):
-        x0 = left + index * (panel_w + PANEL_GAP)
-        x1 = x0 + panel_w
-        panel = [x0, top, x1, bottom]
+    for index, panel in enumerate(PANELS):
         rr(panel, PANEL_RADIUS, fill=LEFT_PANEL if index == 0 else RIGHT_PANEL)
         if index == 1:
-            rr(panel, PANEL_RADIUS, outline=RIM, width=3)
-        row_color = LEFT_ROW if index == 0 else RIGHT_ROW
-        inner_left, inner_right = x0 + ROW_PAD, x1 - ROW_PAD
-        for row in range(ROW_COUNT):
-            y0 = top + ROW_PAD + row * step
-            frac = SHORT_ROW if row in (0, ROW_COUNT - 1) else 1.0
-            x_right = inner_left + (inner_right - inner_left) * frac
-            rr([inner_left, y0, x_right, y0 + ROW_HEIGHT], ROW_HEIGHT / 2, fill=row_color)
+            rr(panel, PANEL_RADIUS, outline=RIM, width=PANEL_RIM)
+        x0, x1, x_first = ROW_X[index]
+        color = LEFT_ROW if index == 0 else RIGHT_ROW
+        for row, top in enumerate(ROWS_TOP):
+            right = x_first if row == 0 else x1
+            rr([x0, top, right, top + ROW_HEIGHT], ROW_HEIGHT / 2, fill=color)
 
-    if plate:
-        plate_top, plate_bottom, plate_width, tb = plate
-        fnt = ImageFont.truetype(font_path(), PLATE_FONT_SIZE * SS)
-        cx = S * SS // 2
-        half = plate_width // 2
-        rr([cx // SS - half, plate_top, cx // SS + half, plate_bottom],
-           PLATE_RADIUS, fill=PLATE_BG, outline=RIM, width=RIM_WIDTH)
-        # textbbox сдвинут на левый/верхний side-bearing глифов, текст ставим по
-        # внутренней рамке коробки, а не по её геометрическому центру
-        text_w = tb[2] - tb[0]
-        text_h = tb[3] - tb[1]
-        d.text(
-            (cx - text_w * SS // 2 - tb[0] * SS,
-             (plate_top + plate_bottom) * SS // 2 - text_h * SS // 2 - tb[1] * SS),
-            "BMF",
-            font=fnt,
-            fill=PLATE_TEXT,
-        )
+    p0, p1, p2, p3 = PLATE
+    rr(PLATE, PLATE_RADIUS, fill=PLATE_BG, outline=RIM, width=PLATE_RIM_WIDTH)
+    tw, th, tx0, ty0 = text_metrics()
+    fnt = ImageFont.truetype(font_path(), PLATE_FONT_SIZE * SS)
+    cx = (p0 + p2) / 2
+    cy = (p1 + p3) / 2
+    d.text(((cx - tw / 2 - tx0) * SS, (cy - th / 2 - ty0) * SS),
+           "BMF", font=fnt, fill=PLATE_TEXT)
 
     return im.resize((S, S), Image.LANCZOS)
 
 
+def master_plain() -> Image.Image:
+    im = Image.new("RGBA", (S * SS, S * SS), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+
+    def rr(box, radius, fill=None, outline=None, width=0):
+        d.rounded_rectangle([int(v * SS) for v in box], radius=radius * SS,
+                            fill=fill, outline=outline, width=width * SS)
+
+    rr([SMALL_MARGIN, SMALL_MARGIN, S - SMALL_MARGIN, S - SMALL_MARGIN],
+       SMALL_RADIUS, fill=BG)
+    rr([SMALL_MARGIN + 3, SMALL_MARGIN + 3, S - SMALL_MARGIN - 3, S - SMALL_MARGIN - 3],
+       SMALL_RADIUS - 3, outline=RIM, width=6)
+
+    left, top, right, bottom = ([SMALL_MARGIN + SMALL_INSET] * 2 +
+                                [S - SMALL_MARGIN - SMALL_INSET] * 2)
+    panel_w = (right - left - SMALL_PANEL_GAP) // 2
+    step = (bottom - top - 2 * SMALL_ROW_PAD - SMALL_ROW_HEIGHT) / (SMALL_ROW_COUNT - 1)
+    for index in range(2):
+        x0 = left + index * (panel_w + SMALL_PANEL_GAP)
+        x1 = x0 + panel_w
+        panel = [x0, top, x1, bottom]
+        rr(panel, SMALL_PANEL_RADIUS, fill=LEFT_PANEL if index == 0 else RIGHT_PANEL)
+        if index == 1:
+            rr(panel, SMALL_PANEL_RADIUS, outline=RIM, width=3)
+        color = LEFT_ROW if index == 0 else RIGHT_ROW
+        inner_left, inner_right = x0 + SMALL_ROW_PAD, x1 - SMALL_ROW_PAD
+        for row in range(SMALL_ROW_COUNT):
+            y0 = top + SMALL_ROW_PAD + row * step
+            frac = SMALL_SHORT_ROW if row in (0, SMALL_ROW_COUNT - 1) else 1.0
+            rr([inner_left, y0, inner_left + (inner_right - inner_left) * frac,
+                y0 + SMALL_ROW_HEIGHT], SMALL_ROW_HEIGHT / 2, fill=color)
+
+    return im.resize((S, S), Image.LANCZOS)
+
+
+# ----------------------------------------------------------------------------- svg
+def rect(x0, y0, x1, y1, rx, ry=None, fill=None, stroke=None, sw=None, extra=""):
+    ry = rx if ry is None else ry
+    parts = [f'<rect x="{x0:g}" y="{y0:g}" width="{x1 - x0:g}" height="{y1 - y0:g}"',
+             f'rx="{rx:g}"' if rx == ry else f'rx="{rx:g}" ry="{ry:g}"']
+    if fill:
+        parts.append(f'fill="{fill}"')
+    if stroke:
+        parts.append(f'stroke="{stroke}" stroke-width="{sw:g}"')
+    if extra:
+        parts.append(extra)
+    return "  " + " ".join(parts) + " />"
+
+
+def svg_master() -> str:
+    tw, th, tx0, ty0 = text_metrics()
+    p0, p1, p2, p3 = PLATE
+    cx = (p0 + p2) / 2
+    cy = (p1 + p3) / 2
+    # baseline = центр коробки минус половина высоты капители минус верхний
+    # side-bearing, иначе Arial прижимает текст на пару пикселей вниз
+    baseline = cy + th / 2 - ty0
+    colors = dict(bg="#1b2436", rim="#3d4f6b", left="#2563eb", right="#223046",
+                  lrow="#bfdbfe", rrow="#94a3b8", plate="#060a10", text="#96c8fe")
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {S} {S}" width="{S}" height="{S}">',
+        "<!-- Мастер иконки BMF. Координаты сняты с референса пользователя;",
+        "     правится вручную: фон, панели, строки, плашка, текст. -->",
+        f"  <g id=\"background\">",
+        rect(*FRAME, *FRAME_RADIUS, fill=colors["bg"]),
+        rect(FRAME[0] + RIM_INSET, FRAME[1] + RIM_INSET,
+             FRAME[2] - RIM_INSET, FRAME[3] - RIM_INSET,
+             FRAME_RADIUS[0] - RIM_INSET, FRAME_RADIUS[1] - RIM_INSET,
+             stroke=colors["rim"], sw=RIM_WIDTH, extra='fill="none"'),
+        "  </g>",
+        "  <g id=\"panels\">",
+    ]
+    for index, panel in enumerate(PANELS):
+        color = colors["left"] if index == 0 else colors["right"]
+        extra = "" if index == 0 else f'stroke="{colors["rim"]}" stroke-width="{PANEL_RIM}"'
+        lines.append(rect(*panel, PANEL_RADIUS, fill=color, extra=extra))
+    lines.append("  </g>")
+    for index, (x0, x1, x_first) in ROW_X.items():
+        color = colors["lrow"] if index == 0 else colors["rrow"]
+        lines.append(f'  <g id="rows-{"left" if index == 0 else "right"}" fill="{color}">')
+        for row, top in enumerate(ROWS_TOP):
+            right = x_first if row == 0 else x1
+            lines.append(rect(x0, top, right, top + ROW_HEIGHT, ROW_HEIGHT / 2))
+        lines.append("  </g>")
+    lines += [
+        "  <g id=\"plate\">",
+        rect(*PLATE, PLATE_RADIUS, fill=colors["plate"],
+             stroke=colors["rim"], sw=PLATE_RIM_WIDTH),
+        f'  <text x="{cx:g}" y="{baseline:g}" text-anchor="middle"'
+        f' font-family="Arial, Helvetica, sans-serif" font-weight="bold"'
+        f' font-size="{PLATE_FONT_SIZE}" fill="{colors["text"]}">BMF</text>',
+        "  </g>",
+        "</svg>",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+# ----------------------------------------------------------------------------- main
 def frame(im: Image.Image, size: int) -> Image.Image:
     return im.resize((size, size), Image.LANCZOS)
 
@@ -178,9 +250,11 @@ def main() -> None:
     args = parser.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
-    large = master(True)
-    small = master(False)
+    with open(os.path.join(args.out, "icon.svg"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(svg_master())
 
+    large = master_letters()
+    small = master_plain()
     large.save(os.path.join(args.out, "icon.png"))
 
     frames = {s: frame(large if s not in SMALL_SIZES else small, s) for s in ICO_SIZES}
@@ -194,7 +268,7 @@ def main() -> None:
         append_images=[frames[s] for s in ICO_SIZES if s != max(ICO_SIZES)],
     )
 
-    print(f"{args.out}/icon.png 1024 (BMF), {args.out}/icon.ico {ICO_SIZES}")
+    print(f"{args.out}/icon.svg, icon.png 1024 (BMF), icon.ico {ICO_SIZES}")
 
     if args.iconset:
         set_dir = os.path.join(args.out, "icon.iconset")
