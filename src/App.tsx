@@ -1380,6 +1380,8 @@ export default function App() {
           reloadToken={reloadToken}
           selectionCommand={selectionCommand}
           panelCommand={panelCommand}
+          onMenuAction={handleMenuAction}
+          clipboardFilled={fileClipboard !== null}
         />
 
         <div className={`${singlePanel ? 'hidden' : 'flex'} flex-col items-center gap-1.5 pt-12`}>
@@ -1411,6 +1413,8 @@ export default function App() {
           reloadToken={reloadToken}
           selectionCommand={selectionCommand}
           panelCommand={panelCommand}
+          onMenuAction={handleMenuAction}
+          clipboardFilled={fileClipboard !== null}
         />
       </main>
 

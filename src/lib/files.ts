@@ -13,7 +13,7 @@ import type {
 } from '../types';
 import { matchesName, parseQuery } from './matcher';
 
-const isWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
+const isWindows = currentPlatform() === 'windows';
 const demoHome = isWindows ? 'C:\\Users\\Demo' : '/home/demo';
 
 export function isTauri() {
@@ -72,8 +72,21 @@ export async function openTerminal(path: string) {
   await invoke('open_system_terminal', { path });
 }
 
-// Нативное контекстное меню оболочки: ответ — метка выполненного глагола и число
-// объектов вне каталога первого пути либо null, если меню закрыли без выбора.
+/// Платформа для состава меню: в браузере (демо-режим) признак неизвестен, и
+/// построитель прячет платформенные пункты. Читается один раз при старте.
+export type ShellPlatform = 'windows' | 'macos' | 'linux' | 'unknown';
+
+export function currentPlatform(): ShellPlatform {
+  if (typeof navigator === 'undefined') return 'unknown';
+  const ua = navigator.userAgent;
+  if (/Windows/i.test(ua)) return 'windows';
+  if (/Macintosh|Mac OS X/i.test(ua)) return 'macos';
+  if (/Linux|X11/i.test(ua)) return 'linux';
+  return 'unknown';
+}
+
+/// Нативное контекстное меню оболочки: ответ — метка выполненного глагола и число
+/// объектов вне каталога первого пути либо null, если меню закрыли без выбора.
 export type ShellMenuOutcome = { verb: string; skipped: number };
 
 export async function openShellContextMenu(paths: string[]): Promise<ShellMenuOutcome | null> {

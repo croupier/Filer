@@ -40,12 +40,15 @@ import {
 import {
   cancelLocalSearch,
   cancelRemoteListing,
+  currentPlatform,
   DIRECTORY_PAGE_SIZE,
   homeDirectory,
   hostOnlyEntry,
   isRemotePath,
   isTauri,
   listDirectory,
+  openShellContextMenu,
+  openShellOpenWith,
   parentDirectory,
   remoteHomePath,
   searchDirectory,
@@ -54,6 +57,17 @@ import {
   type SearchHit,
   type SearchResult,
 } from '../lib/files';
+import {
+  buildContextMenu,
+  menuEntries,
+  menuPaths,
+  pathsToClipboard,
+  resolveContext,
+  type MenuContext,
+  type MenuEntry,
+} from '../lib/contextMenu';
+import { ContextMenu } from './ContextMenu';
+import type { MenuNode } from './MenuSurface';
 import { SearchResults, type SearchState } from './SearchResults';
 import {
   DIRECTORY_REVALIDATE_DELAY,
@@ -105,6 +119,24 @@ interface FilePanelProps {
   onTabsChange?: (side: PanelSide, tabs: WorkspaceTab[]) => void;
   onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean) => void;
   dropActive?: boolean;
+  /** Действие пункта меню, которое панель не обрабатывает сама: совпадает по
+   *  сигнатуре с обработчиком строки меню в `App`, поэтому одна и та же команда
+   *  из строки и из контекста приходит в один и тот же код. */
+  onMenuAction?: (action: string, path: string[]) => void;
+  /** Внутренний буфер заполнен: без него «Вставить» гасится, а не скрывается. */
+  clipboardFilled?: boolean;
+}
+
+/// Открытое контекстное меню панели. `targets` — цели на момент раскрытия: их
+/// читают нативные команды оболочки и копирование путей, а остальные действия
+/// уходят в `App` через существующее зеркало выделения.
+interface PanelMenu {
+  items: MenuNode[];
+  x: number;
+  y: number;
+  context: MenuContext;
+  targets: MenuEntry[];
+  tabId?: string;
 }
 
 interface PanelTab {
@@ -140,6 +172,22 @@ function searchOutcomeNote(outcome: SearchResult) {
   if (outcome.truncated) reasons.push('достигнут предел обхода — часть совпадений не показана');
   if (outcome.skipped > 0) reasons.push(`имён вне UTF-8 пропущено: ${formatNumber(outcome.skipped)}`);
   return reasons.length > 0 ? `Результат неполный: ${reasons.join('; ')}.` : null;
+}
+
+/// Находка рекурсивного поиска превращается в запись списка: у открытия файла и
+/// у команд выделения один формат объекта, поля `depth` и `parent` им не нужны.
+function hitAsEntry(hit: SearchHit): FileEntry {
+  return {
+    name: hit.name,
+    path: hit.path,
+    isDir: hit.isDir,
+    size: hit.size,
+    modified: hit.modified,
+    readOnly: false,
+    hidden: hit.hidden,
+    extension: hit.name.includes('.') ? hit.name.split('.').pop()?.toLowerCase() ?? null : null,
+    unavailable: false,
+  };
 }
 
 /// Высота строки списка — нужна, чтобы считать размер страницы для PageUp/PageDown.
@@ -207,6 +255,8 @@ export function FilePanel({
   onTabsChange,
   onTransferEntries,
   dropActive = false,
+  onMenuAction,
+  clipboardFilled = false,
 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
   const [activeTabId, setActiveTabId] = useState('');
@@ -634,17 +684,7 @@ export function FilePanel({
       void loadDirectory(hit.path);
       return;
     }
-    onOpenEntry({
-      name: hit.name,
-      path: hit.path,
-      isDir: false,
-      size: hit.size,
-      modified: hit.modified,
-      readOnly: false,
-      hidden: hit.hidden,
-      extension: hit.name.includes('.') ? hit.name.split('.').pop()?.toLowerCase() ?? null : null,
-      unavailable: false,
-    });
+    onOpenEntry(hitAsEntry(hit));
   }, [loadDirectory, onOpenEntry]);
 
   useEffect(() => {
@@ -754,13 +794,25 @@ export function FilePanel({
     return selected;
   }, [entries, selectedPaths]);
 
+  /// Зеркало выделения для `App` — единый источник целей операций (правило 2 из
+  /// docs/CONTEXT_MENU.md): меню и горячие клавиши передают только команду, а
+  /// объекты берутся отсюда. Контекстное меню результата поиска подменяет зеркало
+  /// найденным объектом, потому что тот лежит вне текущей страницы списка.
+  const publishSelection = useCallback(
+    (override?: FileEntry) => {
+      onSelectionChange(
+        side,
+        override
+          ? { path: currentPathRef.current, entries: [override], scope: undefined }
+          : { path: currentPath, entries: selectedEntries, scope: selectionScope ?? undefined },
+      );
+    },
+    [currentPath, onSelectionChange, selectedEntries, selectionScope, side],
+  );
+
   useEffect(() => {
-    onSelectionChange(side, {
-      path: currentPath,
-      entries: selectedEntries,
-      scope: selectionScope ?? undefined,
-    });
-  }, [currentPath, onSelectionChange, selectedEntries, selectionScope, side]);
+    publishSelection();
+  }, [currentPath, publishSelection]);
 
   const visibleEntries = entries;
 
@@ -910,13 +962,15 @@ export function FilePanel({
     void loadDirectory(tab.path, tab.id, { navigation: 'none' });
   };
 
-  const addTab = () => {
-    if (!currentPath) return;
+  /// Вкладка по любому пути: `addTab` открывает текущий каталог, контекстное
+  /// меню вкладки — каталог той вкладки, по которой пришёл правый клик.
+  const addTabAt = (path: string) => {
+    if (!path) return;
     const id = createId();
     const tab: PanelTab = {
       id,
-      path: currentPath,
-      label: uniqueTabLabel(currentPath, tabs, id, homeRef.current),
+      path,
+      label: uniqueTabLabel(path, tabs, id, homeRef.current),
     };
     setTabs((current) => [...current, tab]);
     activeTabIdRef.current = tab.id;
@@ -925,6 +979,8 @@ export function FilePanel({
     void loadDirectory(tab.path, tab.id, { navigation: 'none' });
     onLog(`${panelName}: открыта новая вкладка`);
   };
+
+  const addTab = () => addTabAt(currentPath);
 
   const closeTab = (tabId: string) => {
     if (tabs.length === 1) return;
@@ -946,6 +1002,27 @@ export function FilePanel({
       refreshNavigationAvailability(nextTab.id);
       void loadDirectory(nextTab.path, nextTab.id, { navigation: 'none' });
     }
+  };
+
+  /// «Закрыть другие» из контекстного меню вкладки: одна замена списка, иначе на
+  /// каждую закрытую вкладку пришлась бы перечитка каталога.
+  const closeOtherTabs = (tabId: string) => {
+    const keep = tabs.find((tab) => tab.id === tabId);
+    if (!keep || tabs.length === 1) return;
+    tabs.forEach((tab) => {
+      if (tab.id === tabId) return;
+      tabCachesRef.current.delete(tab.id);
+      tabSessionsRef.current.delete(tab.id);
+      navigationHistoryRef.current.delete(tab.id);
+    });
+    if (revalidateTabIdRef.current !== tabId && revalidateTimerRef.current !== null) {
+      window.clearTimeout(revalidateTimerRef.current);
+      revalidateTimerRef.current = null;
+      revalidateTabIdRef.current = null;
+    }
+    setTabs([keep]);
+    activateTab(keep);
+    onLog(`${panelName}: закрыты остальные вкладки`);
   };
 
   const goUp = useCallback(async () => {
@@ -1140,10 +1217,197 @@ export function FilePanel({
   );
   const renderedEntries = visibleEntries.slice(virtualStart, virtualEnd);
 
+  // ── Контекстное меню панели (Этап 106, docs/CONTEXT_MENU.md) ───────────────
+  const [menu, setMenu] = useState<PanelMenu | null>(null);
+  // Нужен обработчику действия: пункт выбирается другим событием, и к этому
+  // моменту state ещё мог не обновиться, а цели меню обязаны быть теми же, для
+  // каких список пунктов строился.
+  const menuRef = useRef<PanelMenu | null>(null);
+  const applyMenu = useCallback((next: PanelMenu | null) => {
+    menuRef.current = next;
+    setMenu(next);
+  }, []);
+
+  const closeMenu = useCallback(() => {
+    // Правила 1 и 2: зеркало выделения, подменённое ради результата поиска,
+    // возвращается и при закрытии без действия (Escape, клик мимо).
+    if (menuRef.current?.context === 'search-hit') publishSelection();
+    applyMenu(null);
+  }, [applyMenu, publishSelection]);
+
+  useEffect(() => {
+    // Правило 4: навигация закрывает меню — его цели остались в другом каталоге,
+    // и команда по устаревшему пути опаснее лишнего движения мыши.
+    applyMenu(null);
+  }, [applyMenu, currentPath]);
+
+  /// Сужение выделения правым кликом (правило 1): если строка под курсором не
+  /// входила в выделение, операцией становится она одна.
+  const narrowSelection = (entry: FileEntry) => {
+    const index = visibleEntries.findIndex((item) => item.path === entry.path);
+    if (index >= 0) {
+      setCursor(index);
+      anchorRef.current = index;
+    }
+    setSelectionScope(null);
+    setSelectedPaths(new Set([entry.path]));
+  };
+
+  const copyPathsToOs = async (targets: MenuEntry[]) => {
+    const paths = menuPaths(targets);
+    try {
+      await navigator.clipboard.writeText(paths.join('\n'));
+      onLog(`${panelName}: в буфер обмена ОС скопировано ${formatNumber(paths.length)} пут${paths.length === 1 ? 'ь' : 'е'}`);
+    } catch {
+      onLog(`${panelName}: буфер обмена ОС недоступен`, 'error');
+    }
+  };
+
+  /// Стандартное меню Windows: список глаголов строит shell32, мы получаем лишь
+  /// выполненный глагол. Частичный успех здесь норма — меню могло закрыть и без
+  /// выбора, поэтому перечитываем каталог только после действия.
+  const runShellMenu = async (targets: MenuEntry[]) => {
+    const paths = menuPaths(targets);
+    try {
+      const outcome = await openShellContextMenu(paths);
+      if (!outcome) return;
+      const skipped = outcome.skipped > 0 ? `, пропущено вне каталога первого пути: ${formatNumber(outcome.skipped)}` : '';
+      onLog(`${panelName}: оболочка выполнила «${outcome.verb}»${skipped}`);
+      void loadDirectory(currentPathRef.current, undefined, { keepSelection: true, force: true });
+    } catch (error) {
+      onLog(`${panelName}: меню оболочки недоступно — ${String(error)}`, 'error');
+    }
+  };
+
+  const runOpenWith = async (path: string) => {
+    try {
+      await openShellOpenWith(path);
+    } catch (error) {
+      onLog(`${panelName}: диалог выбора программы недоступен — ${String(error)}`, 'error');
+    }
+  };
+
+  const openPanelMenu = (event: MouseEvent<HTMLElement>) => {
+    const source = event.target instanceof HTMLElement ? event.target : null;
+    if (!source) return;
+    const tabNode = source.closest('[data-tab-id]');
+    const hitNode = source.closest('[data-search-hit-path]');
+    const rowNode = source.closest('[data-entry-path]');
+    // Поля ввода и кнопки тулбара остаются без нашего меню: там правый клик
+    // относится к тексту, а не к файлу. Меню показываем и для пустого списка.
+    if (!tabNode && !hitNode && !rowNode && !source.closest('[data-panel-menu="list"]')) return;
+    event.preventDefault();
+    onActivate(side);
+    const remote = isRemotePath(currentPathRef.current);
+    let context: MenuContext;
+    let targets: MenuEntry[] = [];
+    let hitFile: FileEntry | undefined;
+    let tabId: string | undefined;
+    let isActiveTab = false;
+    let localPanel = !remote;
+
+    if (tabNode) {
+      tabId = tabNode.getAttribute('data-tab-id') ?? '';
+      const tab = tabs.find((item) => item.id === tabId);
+      if (!tab) return;
+      context = 'tab';
+      targets = [{ path: tab.path, isDir: true }];
+      isActiveTab = tab.id === activeTabId;
+      localPanel = !isRemotePath(tab.path);
+    } else if (hitNode) {
+      const path = hitNode.getAttribute('data-search-hit-path') ?? '';
+      const hit = search?.hits.find((item) => item.path === path);
+      if (!hit) return;
+      context = 'search-hit';
+      hitFile = hitAsEntry(hit);
+      targets = menuEntries([hitFile]);
+    } else if (rowNode) {
+      const path = rowNode.getAttribute('data-entry-path') ?? '';
+      const entry = entries.find((item) => item.path === path);
+      if (!entry) return;
+      if (selectedPaths.has(path) && selectedEntries.length > 0) {
+        targets = menuEntries(selectedEntries);
+      } else {
+        targets = menuEntries([entry]);
+        narrowSelection(entry);
+      }
+      context = resolveContext({
+        onTab: false,
+        onSearchHit: false,
+        entries: targets,
+        directory: currentPathRef.current,
+        remote,
+      });
+    } else {
+      context = 'list-empty';
+      targets = currentPath ? [{ path: currentPath, isDir: true }] : [];
+    }
+
+    applyMenu({
+      items: buildContextMenu({
+        context,
+        entries: targets,
+        platform: currentPlatform(),
+        localPanel,
+        clipboardFilled,
+        activeTab: isActiveTab,
+      }),
+      x: event.clientX,
+      y: event.clientY,
+      context,
+      targets,
+      tabId,
+    });
+    // Цель поиска живёт вне страницы списка: пока меню открыто, операции App
+    // должны видеть именно её.
+    if (hitFile) publishSelection(hitFile);
+  };
+
+  const pickMenuItem = (action: string, trail: string[]) => {
+    const current = menuRef.current;
+    const targets = current?.targets ?? [];
+    const tab = current?.tabId ? tabs.find((item) => item.id === current.tabId) : undefined;
+    switch (action) {
+      case 'entry.copy-path':
+        void copyPathsToOs(targets);
+        break;
+      case 'shell.os-menu':
+        void runShellMenu(targets);
+        break;
+      case 'shell.open-with':
+        if (targets[0]) void runOpenWith(targets[0].path);
+        break;
+      case 'panel.refresh':
+        void loadDirectory(currentPathRef.current, undefined, { keepSelection: true, force: true });
+        break;
+      case 'tab.refresh':
+        if (tab) {
+          if (tab.id === activeTabId) void loadDirectory(tab.path, tab.id, { keepSelection: true, force: true });
+          else activateTab(tab);
+        }
+        break;
+      case 'tab.new-here':
+        if (tab) addTabAt(tab.path);
+        break;
+      case 'tab.close':
+        if (tab) closeTab(tab.id);
+        break;
+      case 'tab.close-others':
+        if (tab) closeOtherTabs(tab.id);
+        break;
+      default:
+        // Остальные действия совпадают с командами строки меню: цели берутся из
+        // зеркала выделения, пути через меню не передаются.
+        onMenuAction?.(action, trail);
+    }
+    if (current?.context === 'search-hit') publishSelection();
+  };
+
   return (
     <section
       data-file-panel={side}
       data-drop-active={dropActive || undefined}
+      onContextMenu={openPanelMenu}
       onMouseDown={() => onActivate(side)}
       onFocusCapture={() => onActivate(side)}
       onDragOver={(event) => {
@@ -1163,6 +1427,7 @@ export function FilePanel({
           {tabs.map((tab) => (
             <div
               key={tab.id}
+              data-tab-id={tab.id}
               data-active={tab.id === activeTabId}
               className={`group flex h-8 w-40 shrink-0 items-center rounded-t-md border-x border-t px-2.5 text-[12px] transition-colors ${
                 tab.id === activeTabId
@@ -1276,6 +1541,7 @@ export function FilePanel({
       <div
         ref={listRef}
         data-panel-focus
+        data-panel-menu="list"
         tabIndex={0}
         role="listbox"
         aria-multiselectable="true"
@@ -1329,6 +1595,7 @@ export function FilePanel({
                     aria-posinset={pageOffset + index + 1}
                     aria-setsize={totalEntries}
                     data-cursor={isCursor || undefined}
+                    data-entry-path={entry.path}
                     title={entry.unavailable ? `${entry.path} — метаданные недоступны` : entry.path}
                     draggable={!entry.unavailable}
                     onDragStart={(event) => startEntryDrag(event, entry)}
@@ -1433,6 +1700,10 @@ export function FilePanel({
         </span>
         <span className="shrink-0">{remoteHost ? `SSH · ${remoteHost}` : 'Локально · UTF-8'}</span>
       </div>
+
+      {menu && (
+        <ContextMenu items={menu.items} x={menu.x} y={menu.y} onAction={pickMenuItem} onClose={closeMenu} />
+      )}
     </section>
   );
 }

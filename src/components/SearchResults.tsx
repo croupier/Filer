@@ -272,6 +272,7 @@ export function SearchResults({ state, onCancel, onClose, onOpen }: SearchResult
                     else rowRefs.current.delete(row.hit.path);
                   }}
                   role="option"
+                  data-search-hit-path={row.hit.path}
                   aria-selected={selected}
                   title={row.hit.path}
                   onClick={() => setCursor(absolute)}

@@ -15,6 +15,9 @@ const mocks = vi.hoisted(() => ({
   subscribeToListingProgress: vi.fn(),
   searchDirectory: vi.fn(),
   cancelLocalSearch: vi.fn(),
+  openShellContextMenu: vi.fn(),
+  openShellOpenWith: vi.fn(),
+  currentPlatform: vi.fn(),
 }));
 
 vi.mock('../lib/files', async (importOriginal) => {
@@ -30,6 +33,9 @@ vi.mock('../lib/files', async (importOriginal) => {
     subscribeToListingProgress: mocks.subscribeToListingProgress,
     searchDirectory: mocks.searchDirectory,
     cancelLocalSearch: mocks.cancelLocalSearch,
+    openShellContextMenu: mocks.openShellContextMenu,
+    openShellOpenWith: mocks.openShellOpenWith,
+    currentPlatform: mocks.currentPlatform,
   };
 });
 
@@ -76,6 +82,8 @@ function renderPanel(options: {
   initialActiveIndex?: number;
   onTabsChange?: (side: 'left' | 'right', tabs: { path: string; active: boolean }[]) => void;
   onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean) => void;
+  onMenuAction?: (action: string, path: string[]) => void;
+  clipboardFilled?: boolean;
 } = {}) {
   const props = {
     side: 'left' as const,
@@ -85,6 +93,7 @@ function renderPanel(options: {
     onLog: vi.fn(),
     onOpenEntry: vi.fn(),
     onSelectionChange: vi.fn(),
+    onMenuAction: vi.fn(),
     ...options,
   };
   return { ...render(<FilePanel {...props} />), props };
@@ -112,6 +121,13 @@ beforeEach(() => {
     },
   );
   mocks.cancelLocalSearch.mockReset().mockResolvedValue(true);
+  // Нативное меню оболочки: по умолчанию «закрыто без выбора» — тест на глагол
+  // подставляет свой ответ явно.
+  mocks.openShellContextMenu.mockReset().mockResolvedValue(null);
+  mocks.openShellOpenWith.mockReset().mockResolvedValue(undefined);
+  // Тесты идут на зеркале macOS, а состав меню зависит от платформы: признак
+  // подменяется явно, иначе проверка «Стандартного меню ОС» зависела бы от хоста.
+  mocks.currentPlatform.mockReset().mockReturnValue('windows');
 });
 
 describe('FilePanel', () => {
@@ -516,5 +532,229 @@ describe('FilePanel', () => {
     // подтверждения уедет разорванное «выделено 401» при другом списке.
     fireEvent.change(screen.getByRole('textbox', { name: 'Поиск в панели' }), { target: { value: 'file-' } });
     await waitFor(() => expect(lastScope()).toBeUndefined());
+  });
+});
+
+/// Правый клик по узлу: координаты важны, потому что попадание в подменю и
+/// зажим по краям окна считаются от курсора, а не от индекса строки.
+function rightClick(node: Element | null) {
+  if (!node) throw new Error('узел для правого клика не найден');
+  fireEvent.contextMenu(node, { clientX: 40, clientY: 60 });
+}
+
+const lastSelection = (onSelectionChange: ReturnType<typeof vi.fn>) =>
+  (onSelectionChange.mock.calls.at(-1)?.[1] as { entries: FileEntry[] }).entries;
+
+describe('контекстное меню панели', () => {
+  // Две строки нужны, чтобы проверить и сохранение выделения, и его сужение.
+  const twoFiles = async (_path: string, query: { offset?: number }) => ({
+    entries: [entry('one.txt'), entry('two.txt')],
+    total: 2,
+    offset: query.offset ?? 0,
+    limit: 200,
+  });
+
+  it('правый клик по невыделенной строке сужает выделение до неё', async () => {
+    mocks.listDirectory.mockImplementation(twoFiles);
+    const { props } = renderPanel();
+    await screen.findByText('two.txt');
+    fireEvent.click(screen.getByRole('option', { name: /two\.txt/ }));
+    expect(lastSelection(props.onSelectionChange).map((item) => item.name)).toEqual(['two.txt']);
+
+    rightClick(document.querySelector('[data-entry-path="/tmp/home/one.txt"]'));
+
+    expect(await screen.findByRole('menu')).toBeTruthy();
+    // Один объект: путь во единственном числе, переименование на месте.
+    expect(screen.getByRole('menuitem', { name: /^Переименовать/ })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: /Скопировать путь$/ })).toBeTruthy();
+    await waitFor(() => expect(lastSelection(props.onSelectionChange).map((item) => item.name)).toEqual(['one.txt']));
+  });
+
+  it('правый клик по выделенной строке сохраняет множественное выделение', async () => {
+    mocks.listDirectory.mockImplementation(twoFiles);
+    const { props } = renderPanel();
+    await screen.findByText('two.txt');
+    fireEvent.click(screen.getByRole('option', { name: /one\.txt/ }));
+    fireEvent.click(screen.getByRole('option', { name: /two\.txt/ }), { ctrlKey: true });
+
+    rightClick(document.querySelector('[data-entry-path="/tmp/home/one.txt"]'));
+
+    await screen.findByRole('menu');
+    // Несколько целей: переименование и открытие скрыты, путь — во множественном числе.
+    expect(screen.queryByRole('menuitem', { name: /^Переименовать/ })).toBeNull();
+    expect(screen.getByRole('menuitem', { name: /Скопировать пути/ })).toBeTruthy();
+    expect(lastSelection(props.onSelectionChange)).toHaveLength(2);
+  });
+
+  it('пункт «Скопировать путь» пишет путь в буфер обмена ОС', async () => {
+    mocks.listDirectory.mockImplementation(twoFiles);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const { props } = renderPanel();
+    await screen.findByText('one.txt');
+
+    rightClick(document.querySelector('[data-entry-path="/tmp/home/two.txt"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /Скопировать путь$/ }));
+
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('/tmp/home/two.txt'));
+    expect(props.onMenuAction).not.toHaveBeenCalled();
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('подменю «Система» вызывает меню оболочки и пишет выполненный глагол', async () => {
+    mocks.openShellContextMenu.mockResolvedValue({ verb: 'Копировать', skipped: 1 });
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    rightClick(document.querySelector('[data-entry-path="/tmp/home/file-0"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Система$/ }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /Стандартное меню ОС/ }));
+
+    await waitFor(() => expect(mocks.openShellContextMenu).toHaveBeenCalledWith(['/tmp/home/file-0']));
+    await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('«Копировать»')));
+    expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('пропущено вне каталога первого пути: 1'));
+  });
+
+  it('закрытие меню оболочки без выбора ничего не перечитывает', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    mocks.listDirectory.mockClear();
+
+    rightClick(document.querySelector('[data-entry-path="/tmp/home/file-0"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Система$/ }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /Стандартное меню ОС/ }));
+
+    await waitFor(() => expect(mocks.openShellContextMenu).toHaveBeenCalled());
+    expect(mocks.listDirectory).not.toHaveBeenCalled();
+    expect(props.onLog).not.toHaveBeenCalledWith(expect.stringContaining('оболочка выполнила'));
+  });
+
+  it('Escape внутри меню закрывает его, не передавая команду в App', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    rightClick(document.querySelector('[data-entry-path="/tmp/home/file-0"]'));
+    // Первый активный пункт берём из DOM, а не по имени: доступное имя кнопки
+    // включает подсказку значка «Функция подключена», и точное сравнение с ним
+    // ломалось бы на каждой правке разметки меню.
+    const menu = await screen.findByRole('menu');
+    const first = menu.querySelector<HTMLButtonElement>('button[role="menuitem"]:not([disabled])');
+    // Фокус уходит в меню сама: иначе стрелки и Escape не работали бы до клика.
+    expect(first).toHaveFocus();
+
+    fireEvent.keyDown(first as HTMLButtonElement, { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(props.onMenuAction).not.toHaveBeenCalled();
+  });
+
+  it('правый клик по полю пути не открывает файловое меню', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    rightClick(screen.getByRole('textbox', { name: 'Путь' }));
+
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(props.onMenuAction).not.toHaveBeenCalled();
+  });
+
+  it('пустой список даёт меню каталога, а вставка гасится без буфера', async () => {
+    mocks.listDirectory.mockImplementation(async () => ({ entries: [], total: 0, offset: 0, limit: 200 }));
+    // Пустой каталог: плашку «Папка пуста» панель показывает только без строки
+    // «на уровень вверх», поэтому родитель подменяется на пустой.
+    mocks.parentDirectory.mockResolvedValue('');
+    renderPanel();
+    await screen.findByText('Папка пуста');
+
+    rightClick(document.querySelector('[data-panel-menu="list"]'));
+
+    const items = await screen.findAllByRole('menuitem');
+    expect(items.some((item) => item.textContent?.includes('Создать каталог'))).toBe(true);
+    const paste = items.find((item) => item.textContent?.includes('Вставить'));
+    expect((paste as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole('menuitem', { name: /Скопировать путь$/ })).toBeNull();
+  });
+
+  it('заполненный буфер включает «Вставить»', async () => {
+    mocks.listDirectory.mockImplementation(async () => ({ entries: [], total: 0, offset: 0, limit: 200 }));
+    mocks.parentDirectory.mockResolvedValue('');
+    const onMenuAction = vi.fn();
+    renderPanel({ clipboardFilled: true, onMenuAction });
+    await screen.findByText('Папка пуста');
+
+    rightClick(document.querySelector('[data-panel-menu="list"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Вставить/ }));
+
+    // Хлебные крошки пункта: панель их не переопределяет.
+    expect(onMenuAction).toHaveBeenCalledWith('clipboard.paste', ['Контекстное меню', 'Вставить']);
+  });
+
+  it('меню результата поиска наводит операцию на найденный путь и возвращает выделение', async () => {
+    const onMenuAction = vi.fn();
+    const { props } = renderPanel({ onMenuAction });
+    await screen.findByText('file-0');
+    fireEvent.change(screen.getByRole('textbox', { name: 'Поиск в панели' }), { target: { value: 'main' } });
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Поиск в панели' }), { key: 'Enter' });
+    await screen.findByText('main.rs');
+
+    rightClick(document.querySelector('[data-search-hit-path="/tmp/home/src/main.rs"]'));
+    await screen.findByRole('menu');
+    // Цель живёт вне страницы списка: зеркало выделения подменяется на время меню.
+    await waitFor(() => expect(lastSelection(props.onSelectionChange).map((item) => item.path)).toEqual(['/tmp/home/src/main.rs']));
+    expect(screen.queryByRole('menuitem', { name: /^Переименовать/ })).toBeNull();
+
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Свойства/ }));
+    expect(onMenuAction).toHaveBeenCalledWith('file.properties', expect.arrayContaining(['Контекстное меню']));
+    await waitFor(() => expect(lastSelection(props.onSelectionChange)).toHaveLength(0));
+    // Меню отдаёт в App ровно один пункт: служебные действия остаются в панели.
+    expect(onMenuAction).toHaveBeenCalledTimes(1);
+  });
+
+  it('SSH-панель не предлагает пунктов локальной оболочки', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    mocks.listDirectory.mockImplementation(async () => ({
+      entries: [{ ...entry('app.log'), path: 'macmini:/var/log/app.log' }],
+      total: 1,
+      offset: 0,
+      limit: 200,
+    }));
+    await act(async () => {
+      fireEvent.change(screen.getByRole('textbox', { name: 'Путь' }), { target: { value: 'macmini:/var/log' } });
+      fireEvent.keyDown(screen.getByRole('textbox', { name: 'Путь' }), { key: 'Enter' });
+    });
+    await screen.findByText('app.log');
+
+    rightClick(document.querySelector('[data-entry-path="macmini:/var/log/app.log"]'));
+    const items = await screen.findAllByRole('menuitem');
+
+    expect(items.some((item) => item.textContent?.includes('Система'))).toBe(false);
+    expect(items.some((item) => item.textContent?.includes('Хеш'))).toBe(false);
+    expect(items.some((item) => item.textContent?.includes('Удалить навсегда'))).toBe(true);
+  });
+
+  it('меню вкладки закрывает другие вкладки, активную — запрещает', async () => {
+    const onTabsChange = vi.fn();
+    renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 1, onTabsChange });
+    await screen.findByRole('button', { name: 'b' });
+
+    rightClick(document.querySelectorAll('[data-tab-id]')[1]);
+    await screen.findByRole('menu');
+    expect((screen.getByRole('menuitem', { name: /Закрыть вкладку/ }) as HTMLButtonElement).disabled).toBe(true);
+
+    rightClick(document.querySelectorAll('[data-tab-id]')[0]);
+    fireEvent.click(await screen.findByRole('menuitem', { name: /Закрыть другие/ }));
+    await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [{ path: '/tmp/a', active: true }]));
+  });
+
+  it('смена каталога закрывает открытое меню', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    rightClick(document.querySelector('[data-entry-path="/tmp/home/file-0"]'));
+    await screen.findByRole('menu');
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Путь' }), { target: { value: '/tmp' } });
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Путь' }), { key: 'Enter' });
+
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
   });
 });

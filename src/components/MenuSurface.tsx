@@ -1,11 +1,11 @@
-import { useState } from 'react';
-import type { CSSProperties } from 'react';
+import { useEffect, useState } from 'react';
+import type { CSSProperties, RefObject } from 'react';
 import { Check, ChevronRight, type LucideIcon } from 'lucide-react';
 
-// Общая поверхность меню: строка меню (MenuBar) и контекстное меню (ContextMenu)
-// рисуют пункты одними и теми же компонентами, чтобы вид и поведение пунктов
-// не разъезжались. Извлечение из MenuBar сделано без смены поведения: классы
-// и вложенность (глубина до 2) остались прежними.
+/// Общая поверхность меню: строка меню (MenuBar) и контекстное меню (ContextMenu)
+/// рисуют пункты одними и теми же компонентами, иначе вид и поведение пунктов
+/// разъезжаются. Извлечение из MenuBar сделано без смены поведения: классы и
+/// вложенность (глубина до двух уровней) остались прежними.
 
 export interface MenuNode {
   label?: string;
@@ -23,39 +23,43 @@ export interface MenuHandlers {
   onClose: () => void;
 }
 
-interface ShellProps extends MenuHandlers {
-  items: MenuNode[];
-  path: string[];
-  depth?: number;
-  /**
-   * Координаты всплывающего меню: оболочка верхнего уровня позиционируется по
-   * ним, вложенные — от своего пункта. Для строки меню не передаётся.
-   */
-  popup?: PopupPlacement;
-}
-
+/// Всплывающее позиционирование: координаты верхнего уровня и сторона, в которую
+/// раскрывать подменю, когда справа не хватает места.
 export interface PopupPlacement {
   style: CSSProperties;
-  /** Сторона раскрытия подменю, когда справа не хватает места. */
   submenuSide: 'left' | 'right';
 }
 
-export function MenuList({ items, path, depth = 0, onAction, onClose, popup }: ShellProps) {
-  // Классы оболочки совпадают с прежними из MenuBar. Разница только в способе
+interface MenuListProps extends MenuHandlers {
+  items: MenuNode[];
+  path: string[];
+  depth?: number;
+  /// Только для контекстного меню: строка меню его не передаёт.
+  popup?: PopupPlacement;
+  /// Растёт по Escape и стрелке влево: MenuItem закрывает своё подменю, и
+  /// состояние раскрытия не нужно поднимать в родителя.
+  closeSignal?: number;
+  /// Нужен родителю, чтобы измерить оболочку верхнего уровня и зажать её в
+  /// границах окна. Вложенные оболочки его не получают.
+  shellRef?: RefObject<HTMLDivElement | null>;
+}
+
+export function MenuList({ items, path, depth = 0, onAction, onClose, popup, closeSignal, shellRef }: MenuListProps) {
+  // Классы оболочки совпадают с прежними из MenuBar. Разница в способе
   // позиционирования: строка меню прилипает к своему пункту (absolute), а
-  // контекстное меню верхнего уровня ставится по координатам курсора (fixed) и
-  // раскрывает подменю в освободившуюся сторону.
-  const base = 'menu-popover absolute z-50 rounded-lg border border-white/10 bg-[#171c25]/98 p-1 shadow-2xl shadow-black/45 backdrop-blur-xl';
+  // контекстное меню верхнего уровня ставится по координатам курсора (fixed).
+  const skin = 'z-50 rounded-lg border border-white/10 bg-[#171c25]/98 p-1 shadow-2xl shadow-black/45 backdrop-blur-xl';
   const shellClass = popup
-    ? `menu-popover fixed z-50 w-64 rounded-lg border border-white/10 bg-[#171c25]/98 p-1 shadow-2xl shadow-black/45 backdrop-blur-xl ${
+    ? `menu-popover fixed ${skin} w-64 ${
         depth === 0
           ? 'max-h-[70vh] overflow-y-auto'
-          : `absolute w-64 top-0 ${popup.submenuSide === 'left' ? 'right-full mr-1' : 'left-full ml-1'}`
+          : `absolute top-0 w-64 ${popup.submenuSide === 'left' ? 'right-full mr-1' : 'left-full ml-1'}`
       }`
-    : `${base} w-60 ${depth === 0 ? 'left-0 top-full mt-1' : 'left-full top-0 ml-1'}`;
+    : `menu-popover absolute ${skin} w-60 ${depth === 0 ? 'left-0 top-full mt-1' : 'left-full top-0 ml-1'}`;
 
   return (
     <div
+      ref={shellRef}
       role="menu"
       data-menu-depth={depth}
       className={shellClass}
@@ -70,18 +74,26 @@ export function MenuList({ items, path, depth = 0, onAction, onClose, popup }: S
           onAction={onAction}
           onClose={onClose}
           popup={popup}
+          closeSignal={closeSignal}
         />
       ))}
     </div>
   );
 }
 
-interface ItemProps extends Omit<ShellProps, 'items'> {
+interface MenuItemProps extends Omit<MenuListProps, 'items'> {
   item: MenuNode;
 }
 
-function MenuItem({ item, path, depth = 0, onAction, onClose, popup }: ItemProps) {
+function MenuItem({ item, path, depth = 0, onAction, onClose, popup, closeSignal }: MenuItemProps) {
   const [open, setOpen] = useState(false);
+
+  // Сигнал закрытия спускается вниз: Escape в подменю обязан закрыть подменю,
+  // а не всё контекстное меню сразу.
+  useEffect(() => {
+    if (closeSignal !== undefined) setOpen(false);
+  }, [closeSignal]);
+
   if (item.separator) return <div className="my-1 h-px bg-white/8" role="separator" />;
 
   const Icon = item.icon;
@@ -105,8 +117,6 @@ function MenuItem({ item, path, depth = 0, onAction, onClose, popup }: ItemProps
     </>
   );
 
-  const subSide = popup?.submenuSide === 'left' ? 'right-full mr-1' : 'left-full top-0 ml-1';
-
   return (
     <div className="relative" onMouseLeave={() => setOpen(false)}>
       <button
@@ -115,6 +125,7 @@ function MenuItem({ item, path, depth = 0, onAction, onClose, popup }: ItemProps
         aria-haspopup={item.children ? 'menu' : undefined}
         aria-expanded={item.children ? open : undefined}
         disabled={item.disabled}
+        data-menu-parent={item.children ? 'true' : undefined}
         onClick={() => {
           if (item.children) setOpen(true);
           else if (item.action) {
@@ -137,6 +148,7 @@ function MenuItem({ item, path, depth = 0, onAction, onClose, popup }: ItemProps
           onAction={onAction}
           onClose={onClose}
           popup={popup}
+          closeSignal={closeSignal}
         />
       )}
     </div>

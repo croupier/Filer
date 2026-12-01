@@ -1,0 +1,221 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildContextMenu,
+  menuEntries,
+  menuPaths,
+  pathsToClipboard,
+  resolveContext,
+  type ContextMenuInput,
+} from './contextMenu';
+import type { MenuNode } from '../components/MenuSurface';
+
+/// Состав меню проверяется без браузера: `buildContextMenu` не читает navigator и
+/// размеры окна, поэтому таблица пунктов из docs/CONTEXT_MENU.md закрепляется
+/// здесь, а не в скриншотах.
+
+const BASE: ContextMenuInput = {
+  context: 'entry-local-one',
+  entries: [{ path: 'C:\\tmp\\note.txt', isDir: false }],
+  platform: 'windows',
+  localPanel: true,
+  clipboardFilled: false,
+  activeTab: false,
+};
+
+const build = (over: Partial<ContextMenuInput> = {}) => buildContextMenu({ ...BASE, ...over });
+
+/// В сравнении участвуют только листья с действием: разделители держат группы
+/// readable, а родитель подменю «Система» сам ничего не вызывает.
+const actions = (items: MenuNode[]) => items.filter((item) => !item.separator && item.action).map((item) => item.action as string);
+const labels = (items: MenuNode[]) => items.filter((item) => !item.separator).map((item) => item.label ?? '');
+const group = (items: MenuNode[], label: string) => items.find((item) => item.label === label)?.children ?? [];
+
+describe('контекстное меню локального файла', () => {
+  it('на Windows содержит все глаголы панели и подменю «Система»', () => {
+    expect(actions(build())).toEqual([
+      'file.open',
+      'shell.open-with',
+      'file.rename',
+      'file.copy',
+      'file.move',
+      'file.delete',
+      'clipboard.cut',
+      'clipboard.copy',
+      'entry.copy-path',
+      'file.properties',
+      'file.hash',
+    ]);
+    expect(group(build(), 'Система').map((item) => item.action)).toEqual([
+      'shell.os-menu',
+      'file.reveal',
+      'panel.terminal',
+    ]);
+  });
+
+  it('на macOS нет меню оболочки и диалога выбора программы', () => {
+    const items = build({ platform: 'macos' });
+    expect(actions(items)).not.toContain('shell.open-with');
+    expect(group(items, 'Система').map((item) => item.action)).toEqual(['file.reveal', 'panel.terminal']);
+  });
+
+  it('метка «Показать в…» следует платформе', () => {
+    expect(group(build({ platform: 'windows' }), 'Система')[1].label).toBe('Показать в проводнике');
+    expect(group(build({ platform: 'macos' }), 'Система')[0].label).toBe('Показать в Finder');
+    expect(group(build({ platform: 'linux' }), 'Система')[0].label).toBe('Открыть в файловом менеджере');
+  });
+
+  it('каталог предлагается «Войти», файл — «Открыть»', () => {
+    expect(labels(build())[0]).toBe('Открыть');
+    expect(labels(build({ entries: [{ path: 'C:\\tmp\\in', isDir: true }] }))[0]).toBe('Войти');
+  });
+});
+
+describe('контекстное меню нескольких объектов', () => {
+  const multi = { entries: [{ path: 'C:\\a.txt', isDir: false }, { path: 'C:\\b.txt', isDir: true }] };
+
+  it('без открытия, переименования и выбора программы', () => {
+    const found = actions(build({ ...multi, context: 'entry-local-multi' }));
+    expect(found).not.toContain('file.open');
+    expect(found).not.toContain('file.rename');
+    expect(found).not.toContain('shell.open-with');
+    expect(found).toContain('file.copy');
+  });
+
+  it('пункт буфера во множественном числе', () => {
+    expect(labels(build({ ...multi, context: 'entry-local-multi' }))).toContain('Скопировать пути');
+  });
+});
+
+describe('контекстное меню SSH-панели', () => {
+  const remote = { context: 'entry-remote' as const, localPanel: false };
+
+  it('нет ни одного пункта локальной оболочки', () => {
+    const items = build({ ...remote, entries: [{ path: 'deploy@artsmolensk.ru:/var/log/app.log', isDir: false }] });
+    const found = actions(items).concat(group(items, 'Система').map((item) => item.action ?? ''));
+    expect(found).not.toContain('shell.os-menu');
+    expect(found).not.toContain('shell.open-with');
+    expect(found).not.toContain('file.reveal');
+    expect(found).not.toContain('file.hash');
+    expect(found).not.toContain('panel.terminal');
+    expect(items.some((item) => item.label === 'Система')).toBe(false);
+  });
+
+  it('переименование есть у одного объекта, вход — только у каталога', () => {
+    expect(actions(build({ ...remote, entries: [{ path: 'host:/var/x', isDir: false }] }))).toContain('file.rename');
+    expect(actions(build({ ...remote, entries: [{ path: 'host:/var/x', isDir: true }] }))).toContain('file.open');
+    const many = actions(build({ ...remote, context: 'entry-remote', entries: [{ path: 'host:/a', isDir: true }, { path: 'host:/b', isDir: false }] }));
+    expect(many).not.toContain('file.rename');
+    expect(many).not.toContain('file.open');
+  });
+
+  it('удаление названо безвозвратным, вход есть только у каталога', () => {
+    expect(labels(build({ ...remote, entries: [{ path: 'host:/var/x', isDir: true }] }))[0]).toBe('Войти');
+    expect(labels(build({ ...remote })).some((label) => label.startsWith('Удалить'))).toBe(true);
+    expect(labels(build({ ...remote })).find((label) => label.startsWith('Удалить'))).toBe('Удалить навсегда');
+    expect(labels(build({ ...remote })).some((label) => label.startsWith('Удалить в корзину'))).toBe(false);
+    expect(actions(build({ ...remote, platform: 'windows' }))).not.toContain('shell.open-with');
+    expect(actions(build({ ...remote, entries: [{ path: 'host:/var/x', isDir: false }] }))).not.toContain('file.open');
+  });
+});
+
+describe('контекстное меню пустого списка', () => {
+  const empty = { context: 'list-empty' as const, entries: [] };
+
+  it('вставка гасится при пустом буфере, а не скрывается', () => {
+    const idle = build(empty).find((item) => item.action === 'clipboard.paste');
+    const filled = build({ ...empty, clipboardFilled: true }).find((item) => item.action === 'clipboard.paste');
+    expect(idle?.disabled).toBe(true);
+    expect(filled?.disabled).toBe(false);
+  });
+
+  it('создание, выделение и обновление доступны всегда', () => {
+    const found = actions(build(empty));
+    expect(found).toEqual(expect.arrayContaining(['new.folder', 'new.file', 'selection.all', 'selection.none', 'panel.refresh', 'panel.search']));
+  });
+
+  it('на SSH-панели подменю «Система» отсутствует', () => {
+    expect(build({ ...empty, localPanel: false }).some((item) => item.label === 'Система')).toBe(false);
+    expect(build(empty).some((item) => item.label === 'Система')).toBe(true);
+  });
+});
+
+describe('контекстное меню результата поиска', () => {
+  const hit = { context: 'search-hit' as const, entries: [{ path: 'C:\\tmp\\deep\\found.md', isDir: false }] };
+
+  it('файловые команды есть, команд буфера и оболочки нет', () => {
+    const found = actions(build(hit));
+    expect(found).toEqual(['file.open', 'file.reveal', 'file.copy', 'file.move', 'file.delete', 'file.properties', 'file.hash']);
+    expect(found).not.toContain('file.rename');
+    expect(found).not.toContain('clipboard.copy');
+    expect(found).not.toContain('entry.copy-path');
+  });
+
+  it('показ в проводнике остаётся одиночным пунктом, а не подменю', () => {
+    const items = build(hit);
+    expect(labels(items)).toContain('Показать в проводнике');
+    expect(items.some((item) => item.label === 'Система')).toBe(false);
+  });
+});
+
+describe('контекстное меню вкладки', () => {
+  const tab = { context: 'tab' as const, entries: [{ path: 'C:\\tmp\\in', isDir: true }] };
+
+  it('закрывающие команды не зависят от заполненности буфера', () => {
+    expect(actions(build(tab))).toEqual(['tab.refresh', 'tab.new-here', 'tab.close', 'tab.close-others', 'entry.copy-path']);
+  });
+
+  it('активную вкладку закрыть нельзя: пункт отключён', () => {
+    expect(build({ ...tab, activeTab: true }).find((item) => item.action === 'tab.close')?.disabled).toBe(true);
+    expect(build({ ...tab, activeTab: false }).find((item) => item.action === 'tab.close')?.disabled).toBe(false);
+  });
+
+  it('для SSH-вкладки нет подменю «Система»', () => {
+    expect(build({ ...tab, localPanel: false, entries: [{ path: 'host:/var/log', isDir: true }] }).some((item) => item.label === 'Система')).toBe(false);
+  });
+});
+
+describe('выбор контекста', () => {
+  const options = {
+    onTab: false,
+    onSearchHit: false,
+    entries: [{ path: 'C:\\a.txt', isDir: false }],
+    directory: 'C:\\tmp',
+    remote: false,
+  };
+
+  it('вкладка важнее строки списка', () => {
+    expect(resolveContext({ ...options, onTab: true })).toBe('tab');
+  });
+
+  it('результат поиска важнее строки списка', () => {
+    expect(resolveContext({ ...options, onSearchHit: true })).toBe('search-hit');
+  });
+
+  it('пустой список целей означает пустой каталог', () => {
+    expect(resolveContext({ ...options, entries: [] })).toBe('list-empty');
+  });
+
+  it('SSH-панель даёт удалённый контекст, локальная — один или несколько объектов', () => {
+    expect(resolveContext({ ...options, remote: true })).toBe('entry-remote');
+    expect(resolveContext(options)).toBe('entry-local-one');
+    expect(resolveContext({ ...options, entries: [...options.entries, { path: 'C:\\b.txt', isDir: false }] })).toBe('entry-local-multi');
+  });
+});
+
+describe('цели меню', () => {
+  it('menuEntries берёт из записи только путь и признак каталога', () => {
+    expect(
+      menuEntries([
+        { name: 'a', path: 'C:\\a', isDir: true, size: 0, modified: 1, readOnly: false, hidden: false, extension: null, unavailable: false },
+      ]),
+    ).toEqual([{ path: 'C:\\a', isDir: true }]);
+  });
+
+  it('порядок сохраняется, повторы убираются', () => {
+    expect(menuPaths([{ path: 'C:\\b', isDir: false }, { path: 'C:\\a', isDir: false }, { path: 'C:\\b', isDir: false }])).toEqual(['C:\\b', 'C:\\a']);
+  });
+
+  it('в буфер пути уходят построчно', () => {
+    expect(pathsToClipboard([{ path: 'C:\\b', isDir: false }, { path: 'C:\\a', isDir: true }])).toBe('C:\\b\nC:\\a');
+  });
+});
