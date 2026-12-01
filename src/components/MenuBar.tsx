@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Bookmark as BookmarkEntry } from '../types';
+import type { MenuNode } from './MenuSurface';
+import { MenuList } from './MenuSurface';
 import {
   Bookmark,
   Check,
-  ChevronRight,
   CircleHelp,
   ClipboardPaste,
   Copy,
@@ -22,17 +23,6 @@ import {
   Upload,
   type LucideIcon,
 } from 'lucide-react';
-
-interface MenuNode {
-  label?: string;
-  icon?: LucideIcon;
-  shortcut?: string;
-  action?: string;
-  separator?: boolean;
-  disabled?: boolean;
-  checked?: boolean;
-  children?: MenuNode[];
-}
 
 interface MenuDefinition {
   label: string;
@@ -265,100 +255,6 @@ export function MenuBar({ onAction, showHidden, bookmarks }: MenuBarProps) {
           </div>
         );
       })}
-    </div>
-  );
-}
-
-interface MenuListProps {
-  items: MenuNode[];
-  path: string[];
-  depth?: number;
-  onAction: (action: string, path: string[]) => void;
-  onClose: () => void;
-}
-
-function MenuList({ items, path, depth = 0, onAction, onClose }: MenuListProps) {
-  return (
-    <div
-      role="menu"
-      className={`menu-popover absolute z-50 w-60 rounded-lg border border-white/10 bg-[#171c25]/98 p-1 shadow-2xl shadow-black/45 backdrop-blur-xl ${
-        depth === 0 ? 'left-0 top-full mt-1' : 'left-full top-0 ml-1'
-      }`}
-    >
-      {items.map((item, index) => (
-        <MenuItem
-          key={`${item.label ?? 'separator'}-${index}`}
-          item={item}
-          path={path}
-          depth={depth}
-          onAction={onAction}
-          onClose={onClose}
-        />
-      ))}
-    </div>
-  );
-}
-
-interface MenuItemProps extends Omit<MenuListProps, 'items'> {
-  item: MenuNode;
-}
-
-function MenuItem({ item, path, depth = 0, onAction, onClose }: MenuItemProps) {
-  const [open, setOpen] = useState(false);
-  if (item.separator) return <div className="my-1 h-px bg-white/8" role="separator" />;
-
-  const Icon = item.icon;
-  const nextPath = item.label ? [...path, item.label] : path;
-  const content = (
-    <>
-      <span className="flex w-4 shrink-0 items-center justify-center">
-        {item.checked ? <Check size={15} className="text-blue-400" /> : Icon ? <Icon size={15} /> : null}
-      </span>
-      <span className="min-w-0 flex-1 truncate text-left">{item.label}</span>
-      {!item.disabled && (item.action || item.children) && (
-        <span
-          title="Функция подключена"
-          className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-300"
-        >
-          <Check size={9} strokeWidth={2.5} />
-        </span>
-      )}
-      {item.shortcut && <span className="ml-4 text-[11px] tabular-nums text-slate-500">{item.shortcut}</span>}
-      {item.children && <ChevronRight size={14} className="ml-2 text-slate-500" />}
-    </>
-  );
-
-  return (
-    <div className="relative" onMouseLeave={() => setOpen(false)}>
-      <button
-        type="button"
-        role="menuitem"
-        aria-haspopup={item.children ? 'menu' : undefined}
-        aria-expanded={item.children ? open : undefined}
-        disabled={item.disabled}
-        onClick={() => {
-          if (item.children) setOpen(true);
-          else if (item.action) {
-            onAction(item.action, nextPath);
-            onClose();
-          }
-        }}
-        onMouseEnter={() => !item.disabled && item.children && setOpen(true)}
-        className={`flex w-full items-center gap-3 rounded-md px-2 py-1.5 text-[13px] transition-colors ${
-          item.children && open ? 'bg-blue-500/15 text-blue-100' : 'text-slate-200 hover:bg-blue-500/15 hover:text-white'
-        } disabled:cursor-default disabled:opacity-40`}
-      >
-        {content}
-      </button>
-      {item.children && !item.disabled && open && depth < 2 && (
-        <MenuList
-          items={item.children}
-          path={nextPath}
-          depth={depth + 1}
-          onAction={onAction}
-          onClose={onClose}
-        />
-      )}
     </div>
   );
 }
