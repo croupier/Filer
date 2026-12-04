@@ -52,7 +52,10 @@ export function MenuList({ items, path, depth = 0, onAction, onClose, popup, clo
   const shellClass = popup
     ? `menu-popover fixed ${skin} w-64 ${
         depth === 0
-          ? 'max-h-[70vh] overflow-y-auto'
+          // Потолок на 16 px меньше вьюпорта — ровно по двойному отступу
+          // `EDGE_GAP` из ContextMenu: тогда зажим по краям окна оставляет
+          // длинные меню целиком видимыми (#211).
+          ? 'max-h-[calc(100vh-16px)] overflow-y-auto'
           : `absolute top-0 w-64 ${popup.submenuSide === 'left' ? 'right-full mr-1' : 'left-full ml-1'}`
       }`
     : `menu-popover absolute ${skin} w-60 ${depth === 0 ? 'left-0 top-full mt-1' : 'left-full top-0 ml-1'}`;

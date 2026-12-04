@@ -62,7 +62,13 @@ export function ContextMenu({ items, x, y, onAction, onClose }: ContextMenuProps
       handleKeyDown(event, shell, active, onClose, setCloseSignal);
     };
     // Прокрутка уносит якорь меню: закрываем, как это делает проводник Windows.
-    const onScroll = () => onClose();
+    // Свою прокрутку оболочки не считаем — именно ею пользуется клавиатура
+    // (`focus()` на невидимом пункте) и колесо мыши над меню (#211).
+    const onScroll = (event: Event) => {
+      const shell = shellRef.current;
+      if (shell && event.target instanceof Node && shell.contains(event.target)) return;
+      onClose();
+    };
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('keydown', onKeyDown);
     document.addEventListener('scroll', onScroll, true);
