@@ -59,6 +59,7 @@ import {
 } from '../lib/files';
 import {
   buildContextMenu,
+  columnsToClipboard,
   menuEntries,
   menuPaths,
   namesToClipboard,
@@ -1375,6 +1376,27 @@ export function FilePanel({
     }
   };
 
+  /// Копирование содержимого колонок (TC 1.7): полные записи берём из кэша/видимого
+  /// списка по пути цели, иначе колонки размера и даты были бы недоступны (`MenuEntry`
+  /// несёт только путь). Порядок — как в меню (за целями), повторы убраны.
+  const copyColumnsToOs = async (targets: MenuEntry[]) => {
+    const rows: FileEntry[] = [];
+    menuPaths(targets).forEach((path) => {
+      const full = selectedEntryCacheRef.current.get(path) ?? visibleEntries.find((item) => item.path === path);
+      if (full) rows.push(full);
+    });
+    if (rows.length === 0) {
+      onLog(`${panelName}: нечего копировать — объект вне загруженной страницы`, 'warning');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(columnsToClipboard(rows));
+      onLog(`${panelName}: в буфер обмена ОС скопировано содержимое колонок — ${formatNumber(rows.length)} строк`);
+    } catch {
+      onLog(`${panelName}: буфер обмена ОС недоступен`, 'error');
+    }
+  };
+
   /// Стандартное меню Windows: список глаголов строит shell32, мы получаем лишь
   /// выполненный глагол. Частичный успех здесь норма — меню могло закрыть и без
   /// выбора, поэтому перечитываем каталог только после действия.
@@ -1485,6 +1507,9 @@ export function FilePanel({
         break;
       case 'entry.copy-name':
         void copyNamesToOs(targets);
+        break;
+      case 'entry.copy-columns':
+        void copyColumnsToOs(targets);
         break;
       case 'selection.invert':
         invertSelection();

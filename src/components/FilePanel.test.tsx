@@ -658,6 +658,21 @@ describe('контекстное меню панели', () => {
     expect(props.onMenuAction).not.toHaveBeenCalled();
   });
 
+  it('пункт «Скопировать колонки» пишет TSV имя/размер в буфер', async () => {
+    mocks.listDirectory.mockImplementation(twoFiles);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    renderPanel();
+    await screen.findByText('one.txt');
+
+    rightClick(document.querySelector('[data-entry-path="/tmp/home/two.txt"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Скопировать колонки/ }));
+
+    // Дата зависит от часовой зоны зеркала, поэтому сверяем префикс «имя TAB размер».
+    await waitFor(() => expect(writeText).toHaveBeenCalled());
+    expect(writeText.mock.calls[0][0] as string).toMatch(/^two\.txt\t1 Б\t/);
+  });
+
   it('«Инвертировать выделение» меняет выделение на остальные строки', async () => {
     mocks.listDirectory.mockImplementation(twoFiles);
     const { props } = renderPanel();

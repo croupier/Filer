@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import type { MenuNode } from '../components/MenuSurface';
+import { formatBytes, formatDateTime } from './format';
 import { hashSubmenu } from './hash';
 import type { ShellPlatform } from './files';
 import type { FileEntry } from '../types';
@@ -131,6 +132,18 @@ export function namesToClipboard(entries: MenuEntry[]): string {
   return menuPaths(entries).map(basename).join('\n');
 }
 
+/// Содержимое видимых колонок панели (Имя · Размер · Изменён) одной TSV-таблицей:
+/// TC вставляет список в табличный редактор, и здесь те же три колонки, что и на
+/// экране. Каталоги остаются без размера (в панели у них прочерк), пустая дата —
+/// прочерк как в UI. Полные записи приходят из панели: `MenuEntry` несёт только путь.
+export function columnsToClipboard(
+  entries: Array<Pick<FileEntry, 'name' | 'isDir' | 'size' | 'modified'>>,
+): string {
+  return entries
+    .map((entry) => [entry.name, entry.isDir ? '' : formatBytes(entry.size), formatDateTime(entry.modified)].join('\t'))
+    .join('\n');
+}
+
 interface Flags {
   windows: boolean;
   revealLabel: string;
@@ -196,6 +209,7 @@ function localMenu(input: ContextMenuInput, flags: Flags, multi: boolean): MenuN
       icon: ClipboardCopy,
     },
     { label: 'Скопировать имена', action: 'entry.copy-name', icon: ClipboardCopy },
+    { label: 'Скопировать колонки', action: 'entry.copy-columns', icon: ClipboardCopy },
     DIVIDER,
     { label: 'Инвертировать выделение', action: 'selection.invert', icon: ListChecks },
     { label: 'Выделить по расширению', action: 'selection.by-ext', icon: Filter },
@@ -231,6 +245,7 @@ function remoteMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     { label: 'Копировать в буфер', shortcut: 'Ctrl+C', action: 'clipboard.copy', icon: ClipboardCopy },
     { label: multi ? 'Скопировать пути' : 'Скопировать путь', action: 'entry.copy-path', icon: ClipboardCopy },
     { label: 'Скопировать имена', action: 'entry.copy-name', icon: ClipboardCopy },
+    { label: 'Скопировать колонки', action: 'entry.copy-columns', icon: ClipboardCopy },
     DIVIDER,
     { label: 'Инвертировать выделение', action: 'selection.invert', icon: ListChecks },
     { label: 'Выделить по расширению', action: 'selection.by-ext', icon: Filter },

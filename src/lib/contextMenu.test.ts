@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildContextMenu,
+  columnsToClipboard,
   menuEntries,
   menuPaths,
   namesToClipboard,
@@ -44,6 +45,7 @@ describe('контекстное меню локального файла', () =
       'clipboard.copy',
       'entry.copy-path',
       'entry.copy-name',
+      'entry.copy-columns',
       'selection.invert',
       'selection.by-ext',
       'file.properties',
@@ -243,5 +245,16 @@ describe('цели меню', () => {
         { path: 'plain', isDir: true },
       ]),
     ).toBe('a.txt\napp.log\nplain');
+  });
+
+  it('в буфер содержимое колонок — TSV имя/размер/изменён (каталог без размера)', () => {
+    // Даты `null` → «—»: не зависим от часовой зоны зеркала.
+    expect(
+      columnsToClipboard([
+        { name: 'a.txt', isDir: false, size: 2048, modified: null },
+        { name: 'docs', isDir: true, size: 4096, modified: null },
+      ]),
+    ).toBe('a.txt\t2.00 КиБ\t—\ndocs\t\t—');
+    expect(columnsToClipboard([])).toBe('');
   });
 });
