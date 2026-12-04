@@ -16,14 +16,10 @@ export interface ContextMenuProps {
 }
 
 const EDGE_GAP = 8;
-/// Ширина оболочки подменю в пикселях (w-64): по ней решается, влезает ли
-/// подменю справа от курсора, до его раскрытия.
-const SUBMENU_WIDTH = 256;
 
 export function ContextMenu({ items, x, y, onAction, onClose }: ContextMenuProps) {
   const shellRef = useRef<HTMLDivElement | null>(null);
   const [closeSignal, setCloseSignal] = useState(0);
-  const [submenuSide, setSubmenuSide] = useState<'left' | 'right'>('right');
   const [origin, setOrigin] = useState({ left: x, top: y });
 
   // Измерение постфактум: высота меню известна только после первой отрисовки, а
@@ -35,7 +31,6 @@ export function ContextMenu({ items, x, y, onAction, onClose }: ContextMenuProps
     const left = clamp(x, rect.width, window.innerWidth);
     const top = clamp(y, rect.height, window.innerHeight);
     setOrigin({ left, top });
-    setSubmenuSide(left + rect.width + SUBMENU_WIDTH > window.innerWidth - EDGE_GAP ? 'left' : 'right');
   }, [x, y, items]);
 
   useEffect(() => {
@@ -87,7 +82,7 @@ export function ContextMenu({ items, x, y, onAction, onClose }: ContextMenuProps
       onClose={onClose}
       shellRef={shellRef}
       closeSignal={closeSignal}
-      popup={{ style: { left: origin.left, top: origin.top }, submenuSide }}
+      popup={{ style: { left: origin.left, top: origin.top } }}
     />
   );
 }

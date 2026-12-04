@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, RefObject } from 'react';
 import { Check, ChevronRight, type LucideIcon } from 'lucide-react';
 
@@ -23,11 +23,10 @@ export interface MenuHandlers {
   onClose: () => void;
 }
 
-/// Всплывающее позиционирование: координаты верхнего уровня и сторона, в которую
-/// раскрывать подменю, когда справа не хватает места.
+/// Всплывающее позиционирование: координаты оболочки верхнего уровня. Вложенные
+/// оболочки считают своё место сами по пункту-владельцу.
 export interface PopupPlacement {
   style: CSSProperties;
-  submenuSide: 'left' | 'right';
 }
 
 interface MenuListProps extends MenuHandlers {
@@ -39,8 +38,8 @@ interface MenuListProps extends MenuHandlers {
   /// Растёт по Escape и стрелке влево: MenuItem закрывает своё подменю, и
   /// состояние раскрытия не нужно поднимать в родителя.
   closeSignal?: number;
-  /// Нужен родителю, чтобы измерить оболочку верхнего уровня и зажать её в
-  /// границах окна. Вложенные оболочки его не получают.
+  /// Нужен родителю, чтобы измерить оболочку: верхнему меню — для зажима по
+  /// координатам курсора, вложенному — по пункту-владельцу (#206).
   shellRef?: RefObject<HTMLDivElement | null>;
 }
 
@@ -48,16 +47,17 @@ export function MenuList({ items, path, depth = 0, onAction, onClose, popup, clo
   // Классы оболочки совпадают с прежними из MenuBar. Разница в способе
   // позиционирования: строка меню прилипает к своему пункту (absolute), а
   // контекстное меню верхнего уровня ставится по координатам курсора (fixed).
-  const skin = 'z-50 rounded-lg border border-white/10 bg-[#171c25]/98 p-1 shadow-2xl shadow-black/45 backdrop-blur-xl';
+  // Размытия фона (`backdrop-filter`) здесь не ставится сознательно: она
+  // превращает оболочку в контейнер позиционирования, и вложенное `fixed`-подменю
+  // снова обрезается её `overflow` (#206). Фон и так почти непрозрачен.
+  const skin = 'z-50 rounded-lg border border-white/10 bg-[#171c25]/98 p-1 shadow-2xl shadow-black/45';
   const shellClass = popup
-    ? `menu-popover fixed ${skin} w-64 ${
-        depth === 0
-          // Потолок на 16 px меньше вьюпорта — ровно по двойному отступу
-          // `EDGE_GAP` из ContextMenu: тогда зажим по краям окна оставляет
-          // длинные меню целиком видимыми (#211).
-          ? 'max-h-[calc(100vh-16px)] overflow-y-auto'
-          : `absolute top-0 w-64 ${popup.submenuSide === 'left' ? 'right-full mr-1' : 'left-full ml-1'}`
-      }`
+    ? // Потолок на 16 px меньше вьюпорта — ровно по двойному отступу `EDGE_GAP`
+      // из ContextMenu: тогда зажим по краям окна оставляет длинные меню целиком
+      // видимыми (#211). Вложенная оболочка тоже `fixed`: абсолютная внутри
+      // прокрутки родителя, она обрезалась его `overflow`, и подменю не было
+      // видно, а клик по его координатам уходил в панель под ним (#206).
+      `menu-popover fixed ${skin} w-64 max-h-[calc(100vh-16px)] overflow-y-auto`
     : `menu-popover absolute ${skin} w-60 ${depth === 0 ? 'left-0 top-full mt-1' : 'left-full top-0 ml-1'}`;
 
   return (
@@ -90,6 +90,29 @@ interface MenuItemProps extends Omit<MenuListProps, 'items'> {
 
 function MenuItem({ item, path, depth = 0, onAction, onClose, popup, closeSignal }: MenuItemProps) {
   const [open, setOpen] = useState(false);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const nestedRef = useRef<HTMLDivElement>(null);
+
+  // Координаты подменю считаем по пункту-владельцу: вложенная оболочка стоит в
+  // `fixed`, иначе её обрезает прокрутка родительского меню, и подменю не видно,
+  // а клик по его месту уходит в панель под ним (#206). Тот же расчёт нужен и для
+  // третьего уровня: его владелец тоже лежит в прокрутке, поэтому глубина владельца
+  // не ограничение.
+  useLayoutEffect(() => {
+    if (!open || !popup) return;
+    const anchor = hostRef.current?.getBoundingClientRect();
+    const nested = nestedRef.current;
+    if (!anchor || !nested) return;
+    const box = nested.getBoundingClientRect();
+    // Тот же отступ от края окна, что и у оболочки верхнего меню в ContextMenu.
+    const edge = 8;
+    let left = anchor.right + 4;
+    if (left + box.width > window.innerWidth - edge) left = anchor.left - box.width - 4;
+    let top = anchor.top;
+    if (top + box.height > window.innerHeight - edge) top = window.innerHeight - edge - box.height;
+    nested.style.left = `${Math.round(Math.max(edge, left))}px`;
+    nested.style.top = `${Math.round(Math.max(edge, top))}px`;
+  }, [open, popup]);
 
   // Сигнал закрытия спускается вниз: Escape в подменю обязан закрыть подменю,
   // а не всё контекстное меню сразу.
@@ -121,7 +144,7 @@ function MenuItem({ item, path, depth = 0, onAction, onClose, popup, closeSignal
   );
 
   return (
-    <div className="relative" onMouseLeave={() => setOpen(false)}>
+    <div ref={hostRef} className="relative" onMouseLeave={() => setOpen(false)}>
       <button
         type="button"
         role="menuitem"
@@ -152,6 +175,7 @@ function MenuItem({ item, path, depth = 0, onAction, onClose, popup, closeSignal
           onClose={onClose}
           popup={popup}
           closeSignal={closeSignal}
+          shellRef={nestedRef}
         />
       )}
     </div>
