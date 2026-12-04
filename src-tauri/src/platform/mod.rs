@@ -480,16 +480,40 @@ pub fn duplicated_basenames(sources: &[String]) -> Vec<String> {
 /// поэтому остаётся использовать саму цель как контейнер для соседнего пути.
 fn staging_parent(destination: &str) -> String {
     if let Some(parent) = Path::new(destination).parent() {
-        if !parent.as_os_str().is_empty() {
-            return parent.to_string_lossy().into_owned();
+        let candidate = parent.to_string_lossy().into_owned();
+        // У UNC-адреса родитель `\\server` существует в дереве, но записи в него
+        // нет: граница доступа — это каталог шары. Стэйдж остаётся внутри шары.
+        if !candidate.is_empty() && !unc_above_share(destination) {
+            return candidate;
         }
     }
     let trimmed = destination.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
-        "/".to_string()
-    } else {
-        trimmed.to_string()
+        return "/".to_string();
     }
+    // Голый диск `C:` — не корень тома, а «текущий каталог на C:»: без слэша
+    // временный объект уехал бы в CWD процесса, то есть на другой том.
+    if cfg!(windows) && is_drive_letter(trimmed) {
+        return format!("{trimmed}\\");
+    }
+    trimmed.to_string()
+}
+
+/// Корень шары (`\\server\share`) и всё, что выше него: у таких путей нет
+/// родителя-контейнера, в который можно писать, — граница доступа и есть шара.
+fn unc_above_share(destination: &str) -> bool {
+    if !cfg!(windows) || !destination.starts_with("\\\\") {
+        return false;
+    }
+    destination
+        .trim_end_matches(['/', '\\'])
+        .get(2..)
+        .is_some_and(|tail| tail.matches('\\').count() <= 1)
+}
+
+fn is_drive_letter(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 pub fn staging_path(destination: &str) -> String {
@@ -796,6 +820,10 @@ mod tests {
     fn windows_roots_keep_staging_on_the_target_volume() {
         assert!(staging_path(r"C:\").starts_with(r"C:\.filer-stage-"));
         assert!(staging_path(r"\\server\share").starts_with(r"\\server\share\.filer-stage-"));
+        // Обычный вложенный путь стейджится рядом с целью, а не в корне тома.
+        assert!(staging_path(r"C:\Users\a\notes.txt").starts_with(r"C:\Users\a\.filer-stage-"));
+        assert!(staging_path(r"\\server\share\dir\x.txt")
+            .starts_with(r"\\server\share\dir\.filer-stage-"));
     }
 
     #[test]
