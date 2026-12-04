@@ -458,6 +458,31 @@ describe('FilePanel', () => {
     expect(screen.getByRole('option', { name: /cherry/ })).toHaveAttribute('data-cursor', 'true');
   });
 
+  /// Клик оставляет в выделении ровно курсорную строку. Отличить её от отметки,
+  /// поставленной Insert, можно только по размеру выделения: без этого первый
+  /// Insert после клика снимал отметку, и выделение схлопывалось до нуля (#209).
+  it('Insert после клика сохраняет отметку и начинает набор выделения', async () => {
+    mocks.listDirectory.mockImplementation(async (_path, query) => ({
+      offset: query.offset,
+      limit: 200,
+      total: 3,
+      entries: [entry('apple.txt'), entry('banana.txt'), entry('cherry.txt')],
+    }));
+    const { props } = renderPanel();
+    await screen.findByText('apple.txt');
+
+    const listbox = screen.getByRole('listbox');
+    fireEvent.click(screen.getByRole('option', { name: /apple/ }));
+    fireEvent.keyDown(listbox, { key: 'Insert' });
+
+    expect(screen.getByRole('option', { name: /apple/ })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('option', { name: /banana/ })).toHaveAttribute('data-cursor', 'true');
+
+    fireEvent.keyDown(listbox, { key: 'Insert' });
+    await waitFor(() => expect(lastSelection(props.onSelectionChange).map((item) => item.name))
+      .toEqual(['apple.txt', 'banana.txt']));
+  });
+
   it('строка состояния показывает набранное для быстрого поиска', async () => {
     mocks.listDirectory.mockImplementation(async (_path, query) => ({
       offset: query.offset,

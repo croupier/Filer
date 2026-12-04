@@ -242,15 +242,22 @@ def g3_keyboard(s: Surface, r: Report) -> None:
     r.check("G3 клавиши", "Space возвращает отметку той же строки", remarked == on_row,
             f"после второго нажатия {remarked} ({s.status('Л')})")
 
-    # TC- клавиша Insert: отметить и сойти на строку ниже. Живой прогон показал,
-    # что обработчика нет ни в панели, ни в App (BACKLOG #209).
+    # TC-клавиша Insert: отметить и сойти на строку ниже (#209). Клик сам делает
+    # строку выделенной, поэтому отметка видна по второму нажатию: первое только
+    # переводит курсор, а не сбрасывает выделение.
     s.set_path("Л", str(SRC))
     s.click(s.reveal_row("Л", "charlie.txt"))
     before = s.selected_count("Л")
     s.keys("{INSERT}")
+    after_first = s.selected_count("Л")
+    r.check("G3 клавиши", "Insert после клика не сбрасывает выделение",
+            after_first >= before,
+            f"было {before}, после первого {after_first} ({s.status('Л')})")
+    s.keys("{INSERT}")
+    after_second = s.selected_count("Л")
     r.check("G3 клавиши", "Insert отмечает объект и переводит курсор вниз",
-            s.selected_count("Л") > before,
-            f"было {before}, стало {s.selected_count('Л')} ({s.status('Л')})")
+            after_second == after_first + 1,
+            f"после второго {after_second} ({s.status('Л')})")
 
     # Backspace — переход на уровень вверх (TC), без модификаторов.
     s.keys("{BACKSPACE}")
@@ -357,8 +364,8 @@ def g3_keyboard(s: Surface, r: Report) -> None:
     note = [row["name"] for row in s.find_all(type="Text") if "корзины" in row["name"]]
     r.check("G3 клавиши", "Del спрашивает подтверждение и объясняет корзину", bool(note), str(note[:1]))
 
-    # Esc должен снимать подтверждение без действия. Живой прогон: диалог остаётся
-    # открытым, обработчик Escape есть только у поля ввода (BACKLOG #210).
+    # Esc снимает подтверждение без действия: раньше диалог оставался открытым,
+    # потому что обработчик Escape был только у поля ввода (#210, закрыт `b0a87dc`).
     s.keys("{ESC}")
     time.sleep(0.6)
     closed = not s.dialog_open()
@@ -368,8 +375,11 @@ def g3_keyboard(s: Surface, r: Report) -> None:
     if not closed:
         s.press_button("Отмена", title="Переместить в корзину?")
         s.wait(lambda: not s.dialog_open(), "диалог снят через «Отмена»", 12)
-        s.keys("{DELETE}")
-        s.wait(lambda: s.dialog("Переместить в корзину?") is not None, "повторное подтверждение", 12)
+    # И Escape, и «Отмена» удаления не делают, а дальше нужен открытый диалог:
+    # подтверждение поднимается заново тем же Del.
+    s.click(s.reveal_row("Л", "gui-file.txt"))
+    s.keys("{DELETE}")
+    s.wait(lambda: s.dialog("Переместить в корзину?") is not None, "повторное подтверждение", 12)
 
     s.press_button("В корзину", title="Переместить в корзину?")
     s.wait(lambda: not (SRC / "gui-file.txt").exists(), "файл исчез с диска", 30)
@@ -431,8 +441,9 @@ def g4_transfer(s: Surface, r: Report) -> None:
     # Крупный файл: задача попадает на вкладку «Задачи», размер на диске
     # совпадает. Вкладка подписана без счётчика, пока задач нет: значок числа
     # активных задач рендерится только при activeCount > 0
-    # (`src/components/BottomDock.tsx:44-47`), а ярлык строки — имя первого шага
-    # (`src-tauri/src/jobs.rs:496-499`), поэтому имён файлов в таблице нет.
+    # (`src/components/BottomDock.tsx:44-47`), а первой строкой таблицы идёт
+    # заголовок задачи из фронтенда (`src-tauri/src/jobs.rs` `JobEvent.title`,
+    # #213) — метка шага уехала во вторую строку.
     s.wait(lambda: s.reveal_row("Л", "big.bin") is not None, "big.bin в списке", 20)
     s.click(s.reveal_row("Л", "big.bin"))
     s.keys("{F5}")
@@ -462,9 +473,9 @@ def g4_transfer(s: Surface, r: Report) -> None:
             f"вкладки: {[row['name'] for row in s.find_all(type='Button') if 'адач' in row['name']][:2]}")
     r.check("G4 передача", "строка задачи несёт счётчик шагов и состояние",
             bool(steps) and bool(done), f"шаги: {steps[:2]} · состояния: {done[:3]}")
-    # Ярлык строки — метка шага: при старте первый (`src-tauri/src/jobs.rs:496-499`),
-    # далее `execute` обновляет её на каждом шаге. Заголовок из фронтенда до
-    # таблицы не доезжает: BACKLOG #213.
+    # Строка DataItem объединяет обе строки первой колонки: заголовок задачи из
+    # фронтенда (`JobEvent.title`, #213) и метку текущего шага. Имя объекта должно
+    # быть видно именно в заголовке — метка шага его не содержит.
     named = [name for name in steps if "big.bin" in name]
     r.check("G4 передача", "строка задачи называет передаваемый объект", bool(named),
             f"строк с «big.bin»: {named[:1] or 'нет'} · первая строка: {steps[:1]}")

@@ -1320,14 +1320,19 @@ export function FilePanel({
       if (!cursorEntry) return;
       event.preventDefault();
       setSelectionScope(null);
-      const alreadyMarked = selectedPaths.has(cursorEntry.path);
+      // Клик и стрелка оставляют в выделении ровно курсорную строку, поэтому по
+      // одному `selectedPaths` «отмечено Insert» неотличимо от «курсор здесь».
+      // Toggle по этому признаку на живом прогоне снимал отметку с кликнутого
+      // файла вместо набора выделения — выделение схлопывалось до нуля (#209).
+      const navigatedOnly = selectedPaths.size === 1 && selectedPaths.has(cursorEntry.path);
+      const unmark = !navigatedOnly && selectedPaths.has(cursorEntry.path);
       setSelectedPaths((current) => {
         const next = new Set(current);
-        if (next.has(cursorEntry.path)) next.delete(cursorEntry.path);
+        if (unmark) next.delete(cursorEntry.path);
         else next.add(cursorEntry.path);
         return next;
       });
-      if (!alreadyMarked) moveCursorKeepingSelection(cursorIndex + 1);
+      if (!unmark) moveCursorKeepingSelection(cursorIndex + 1);
       return;
     }
     const page = Math.max(1, Math.floor((listRef.current?.clientHeight ?? 300) / ROW_HEIGHT) - 1);
