@@ -3002,9 +3002,15 @@ UI-бандлы `assets/index-DahbbjP2.js` и `assets/index-BY0PMVQK.css` сов
   (`FilerShellMenuOwner`) не виден в Alt+Tab и на панели задач. Прогон собран на билде 02:26:44.
 - Контрольный прогон 02:43 (`report-20261205-024324.md`) на финальном билде с инсталлерами:
   **90 / 90 / 0 за 211.4 с** — тот же состав групп, «G5 меню ОС» зелёная целиком.
-- Зеркало macOS (`bash scripts/check.sh all` с Windows): `cargo test --lib` — 229 passed /
-  0 failed / 17 ignored за 0.37 с, `tsc --noEmit` чисто, `vitest run` — 23 файла / 192 теста.
+- Зеркало macOS (`bash scripts/check.sh all` с Windows) на финальном HEAD `b1fa4a6`
+  (`.sandbox/gui/check-112-final.log`): `cargo test --lib` — 229 passed /
+  0 failed / 17 ignored за 0.36 с, `tsc --noEmit` чисто, `vitest run` — 23 файла / 192 теста.
   Число `#[test]` не изменилось: весь эффект этапа виден только на живом интерфейсе.
+- Покрытие по платформам (снято по `src-tauri/src` тем же ходом): 39 мест `#[cfg(windows)]` /
+  `#[cfg(not(windows))]`; 10 тестов живут только под Windows (`files.rs:1037`,
+  `platform/mod.rs:890`, `platform/win.rs:433/534/734/776/790/838/911`, `sync.rs:2417`) и весь
+  `mod win` (`shell_menu.rs:190`), а `shell_menu.rs:688/702` — только вне Windows. На зеркале
+  первые десять не компилируются; Windows-прогона `cargo test --lib` нет (#214).
 - Диагностические прогоны (`.sandbox/diag_sequence.py`, `.sandbox/diag_delay.py`,
   `.sandbox/diag_taskbar.py`) собирались со временным `FILER_SHELL_TRACE` и удалены из кода после
   выводов; сборка с фиксами их не содержит.
