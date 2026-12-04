@@ -545,7 +545,9 @@ mod tests {
         std::fs::create_dir_all(&source).unwrap();
         std::fs::create_dir_all(&destination).unwrap();
 
-        let run = |kind: &str, name: &str, overwrite: bool| {
+        // Возвращает «был ли провал в плане»: решение о статусе задачи принимает
+        // цикл `jobs::execute`, здесь та же маршрутизация шагов.
+        let run = |kind: &str, name: &str, overwrite: bool| -> bool {
             let task = if kind == "copy" {
                 Task::Copy {
                     sources: vec![source.join(name).to_string_lossy().into_owned()],
@@ -567,12 +569,18 @@ mod tests {
                 let ok = if command.args.first().map(String::as_str)
                     == Some(crate::publish::PUBLISH_FLAG)
                 {
-                    crate::publish::run(&crate::publish::PublishRequest {
+                    let request = crate::publish::PublishRequest {
                         from: command.args[1].clone().into(),
                         to: command.args[2].clone().into(),
                         overwrite: command.args[3] == "true",
-                    })
-                    .is_ok()
+                    };
+                    match crate::publish::run(&request) {
+                        Ok(_) => true,
+                        Err(error) => {
+                            eprintln!("{kind} {name}: публикация не прошла: {error}");
+                            false
+                        }
+                    }
                 } else {
                     let output = Command::new(&command.program)
                         .args(&command.args)
@@ -591,12 +599,18 @@ mod tests {
                 };
                 failed |= !ok;
             }
-            assert!(!failed, "{kind} {name}");
+            failed
         };
 
         std::fs::write(source.join("copy-skip.txt"), b"source").unwrap();
         std::fs::write(destination.join("copy-skip.txt"), b"target").unwrap();
-        run("copy", "copy-skip.txt", false);
+        // No-clobber без подтверждения перезаписи — провал шага на всех платформах
+        // (на macOS то же ожидание в `local_policies_run_against_real_macos_tools`):
+        // молчаливый успех показал бы панель, где «скопировано», а файл старый.
+        assert!(
+            run("copy", "copy-skip.txt", false),
+            "копирование на занятую цель не стало провалом шага"
+        );
         assert_eq!(
             std::fs::read(destination.join("copy-skip.txt")).unwrap(),
             b"target"
@@ -605,10 +619,25 @@ mod tests {
             std::fs::read(source.join("copy-skip.txt")).unwrap(),
             b"source"
         );
+        // Провал не оставляет мусора: очистка временного каталога помечена
+        // `.always()` и выполняется после неудачного шага.
+        assert!(
+            std::fs::read_dir(&destination)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .all(|entry| !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".filer-stage-")),
+            "временный каталог остался в приёмнике"
+        );
 
         std::fs::write(source.join("copy-overwrite.txt"), b"source-long").unwrap();
         std::fs::write(destination.join("copy-overwrite.txt"), b"old").unwrap();
-        run("copy", "copy-overwrite.txt", true);
+        assert!(
+            !run("copy", "copy-overwrite.txt", true),
+            "копирование с перезаписью провалилось"
+        );
         assert_eq!(
             std::fs::read(destination.join("copy-overwrite.txt")).unwrap(),
             b"source-long"
@@ -616,8 +645,14 @@ mod tests {
 
         std::fs::write(source.join("move-skip.txt"), b"source").unwrap();
         std::fs::write(destination.join("move-skip.txt"), b"target").unwrap();
-        run("move", "move-skip.txt", false);
-        assert!(source.join("move-skip.txt").exists());
+        assert!(
+            run("move", "move-skip.txt", false),
+            "перенос на занятую цель не стал провалом шага"
+        );
+        assert!(
+            source.join("move-skip.txt").exists(),
+            "источник удалён после конфликта переноса"
+        );
         assert_eq!(
             std::fs::read(destination.join("move-skip.txt")).unwrap(),
             b"target"
@@ -625,7 +660,10 @@ mod tests {
 
         std::fs::write(source.join("move-overwrite.txt"), b"source-long").unwrap();
         std::fs::write(destination.join("move-overwrite.txt"), b"old").unwrap();
-        run("move", "move-overwrite.txt", true);
+        assert!(
+            !run("move", "move-overwrite.txt", true),
+            "перенос с перезаписью провалился"
+        );
         assert!(!source.join("move-overwrite.txt").exists());
         assert_eq!(
             std::fs::read(destination.join("move-overwrite.txt")).unwrap(),
@@ -646,7 +684,10 @@ mod tests {
                 .set_times(FileTimes::new().set_modified(modified))
                 .unwrap();
         }
-        run("copy", "same-metadata.txt", true);
+        assert!(
+            !run("copy", "same-metadata.txt", true),
+            "копирование пары с одинаковой датой провалилось"
+        );
         assert_eq!(
             std::fs::read(destination.join("same-metadata.txt")).unwrap(),
             b"old"
@@ -871,13 +912,39 @@ mod tests {
             destination: destination.to_string_lossy().into_owned(),
             overwrite: false,
         });
-        assert_eq!(commands.len(), 2);
-        for command in commands {
-            let output = Command::new(&command.program)
-                .args(&command.args)
-                .output()
-                .unwrap();
-            assert!(command.succeeded(output.status.code()));
+        // План виндовского копирования — не «одна команда на всё»: 1 подготовка
+        // временного каталога + 2 пакета Robocopy (`TRANSFER_BATCH_SIZE` = 64) +
+        // по публикации на объект (атомарный no-clobber) + уборка = 74. Ожидание
+        // `2` пришло из POSIX-теста, где пакет действительно один и публикация
+        // каталога тоже одна.
+        assert_eq!(commands.len(), 74);
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command.program == "Robocopy.exe")
+                .count(),
+            2
+        );
+        for command in &commands {
+            // Публикация планируется как шаг внутреннего CLI этого же бинарника,
+            // а тестовый harness флаг не разбирает — вызываем тот же код напрямую.
+            let ok = if command.args.first().map(String::as_str)
+                == Some(crate::publish::PUBLISH_FLAG)
+            {
+                crate::publish::run(&crate::publish::PublishRequest {
+                    from: command.args[1].clone().into(),
+                    to: command.args[2].clone().into(),
+                    overwrite: command.args[3] == "true",
+                })
+                .is_ok()
+            } else {
+                let output = Command::new(&command.program)
+                    .args(&command.args)
+                    .output()
+                    .unwrap();
+                command.succeeded(output.status.code())
+            };
+            assert!(ok, "{}: шаг не завершился успехом", command.label);
         }
         for index in 0..70 {
             assert_eq!(
