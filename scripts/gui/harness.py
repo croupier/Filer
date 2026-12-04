@@ -49,6 +49,131 @@ def row_name(text: str) -> str:
     return head.rstrip(" —-").strip()
 
 
+def menu_handles(pid: int | None = None) -> list[int]:
+    """Хендлы окон нативного меню (`#32768`) без обхода дерева UIA.
+
+    `Desktop(backend="win32").windows()` перебирает ~450 окон и стоит сотни
+    миллисекунд; перебор двенадцати пунктов наведением требует счётчика на каждый
+    шаг, поэтому окно ищется прямым `EnumWindows` (замер 05.12.2026: ~5 мс).
+    `pid` ограничивает счёт окнами проверяемого приложения: чужое всплывающее меню
+    (облако, трей) иначе исказило бы результат.
+    """
+    user32 = ctypes.windll.user32
+    buffer = ctypes.create_unicode_buffer(64)
+    owner = ctypes.c_ulong()
+    found: list[int] = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_ssize_t)
+    def _callback(hwnd, _lparam):
+        if not (user32.GetClassNameW(hwnd, buffer, len(buffer)) and buffer.value == "#32768"):
+            return True
+        if pid is not None:
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value != pid:
+                return True
+        found.append(int(hwnd))
+        return True
+
+    user32.EnumWindows(_callback, 0)
+    return found
+
+
+def alt_tab_titles() -> list[str]:
+    """Верхние окна, которые Windows показывает в Alt+Tab и на панели задач.
+
+    Отбор такой же, как у оболочки: окно видимое, с непустым заголовком, без
+    владельца и без `WS_EX_TOOLWINDOW` (если только он не перебит
+    `WS_EX_APPWINDOW`). Нужен, чтобы поймать служебное окно меню-владельца: без
+    стиля инструмента панель задач показывала «запущенных окон: 2» (#206).
+    """
+    user32 = ctypes.windll.user32
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.GetWindow.restype = ctypes.c_void_p
+    found: list[str] = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_ssize_t)
+    def _callback(hwnd, _lparam):
+        if not (hwnd and user32.IsWindowVisible(hwnd)):
+            return True
+        style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+        tool = bool(style & 0x00000080)  # WS_EX_TOOLWINDOW
+        app = bool(style & 0x00040000)  # WS_EX_APPWINDOW
+        if tool and not app:
+            return True
+        if user32.GetWindow(hwnd, 4):  # GW_OWNER
+            return True
+        title = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, title, 256)
+        if title.value:
+            found.append(title.value)
+        return True
+
+    user32.EnumWindows(_callback, 0)
+    return found
+
+
+def menu_windows(pid: int | None = None) -> list:
+    """Окна нативного меню оболочки (`#32768`) как UIA-обёртки.
+
+    Само окно перебираем win32-перечислением: у всплывающего меню нет заголовка, и
+    UIA-верхний уровень его пропускает. Тексты и координаты пунктов читаем из UIA
+    по найденному хендлу (#206).
+    """
+    from pywinauto import Desktop
+
+    handles = menu_handles(pid)
+    uia = Desktop(backend="uia")
+    found = []
+    for handle in handles:
+        try:
+            # `wrapper_object()` обязателен: ленивая обёртка падает уже у вызывающего
+            # кода, а `ElementFromHandle` здесь — и окно молча пропускается.
+            found.append(uia.window(handle=handle).wrapper_object())
+        except Exception:  # noqa: BLE001 - окно могло закрыться между снимками
+            continue
+    return found
+
+
+def menu_items(win) -> list:
+    """Пункты окна меню с непустым текстом: пустые узлы — разделители."""
+    try:
+        return [
+            item
+            for item in win.descendants(control_type="MenuItem")
+            if (item.window_text() or "").strip()
+        ]
+    except Exception:  # noqa: BLE001 - дерево меню нестабильно при закрытии
+        return []
+
+
+def expandable(item) -> bool | None:
+    """Есть ли у пункта подменю по состоянию раскрытия UIA.
+
+    `None` — состояние не читается (паттерн `ExpandCollapse` не поддержан), тогда
+    признак подменю определяют только наведением.
+    """
+    try:
+        return item.get_expand_state() in ("collapsed", "partiallyexpanded")
+    except Exception:  # noqa: BLE001 - паттерн есть не у всех расширений меню
+        return None
+
+
+def hover(target) -> None:
+    """Навести курсор на узел или на прямоугольник `[левый, верхний, правый, нижний]`.
+
+    Раскрытие подменю в нативном меню зависит от позиции мыши, а фокус-переход
+    (`Tab`, `{END}`) к нему не приводит.
+    """
+    from pywinauto import mouse
+
+    if isinstance(target, (list, tuple)):
+        left, top, right, bottom = target[:4]
+    else:
+        box = target.rectangle()
+        left, top, right, bottom = box.left, box.top, box.right, box.bottom
+    mouse.move(coords=((left + right) // 2, (top + bottom) // 2))
+
+
 class Surface:
     def __init__(self, exe: Path = DEFAULT_EXE, out: Path = OUT, keep: bool = False):
         self.exe = Path(exe)
@@ -59,6 +184,8 @@ class Surface:
         self.proc: subprocess.Popen | None = None
         self.app = None
         self.win = None
+        self.app_log: Path | None = None
+        self._app_log_handle = None
 
     # ---------------------------------------------------------------- запуск
 
@@ -90,7 +217,18 @@ class Surface:
 
         env = dict(os.environ)
         env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--force-renderer-accessibility"
-        self.proc = subprocess.Popen([str(self.exe)], env=env, cwd=str(REPO))
+        # Выпуск сборки идёт с `panic = "abort"`: приложение уходит с кодом
+        # 0xC0000409, и без stderr остаётся только догадываться, где именно.
+        # Лог потока ошибок — на каждый прогон, в `.sandbox/gui/`.
+        self.app_log = self.out / f"app-{self.stamp}.log"
+        self._app_log_handle = open(self.app_log, "wb")
+        self.proc = subprocess.Popen(
+            [str(self.exe)],
+            env=env,
+            cwd=str(REPO),
+            stdout=self._app_log_handle,
+            stderr=self._app_log_handle,
+        )
         deadline = time.monotonic() + timeout
         last: Exception | None = None
         while time.monotonic() < deadline:
@@ -117,6 +255,7 @@ class Surface:
         )
 
     def close(self) -> None:
+        died = self.proc is not None and self.proc.poll() is not None
         if not self.keep:
             if self.app is not None:
                 try:
@@ -125,6 +264,17 @@ class Surface:
                     pass
             if self.proc is not None and self.proc.poll() is None:
                 self.proc.kill()
+        if self._app_log_handle is not None:
+            self._app_log_handle.close()
+            self._app_log_handle = None
+        # Молчаливое исчезновение процесса — дефект сборки, а не проверки: без этой
+        # строки падение выглядит как «узел не найден в дереве» в следующем шаге.
+        if died and self.proc.returncode:
+            tail = ""
+            if self.app_log is not None:
+                lines = self.app_log.read_bytes().decode("utf-8", "replace").splitlines()
+                tail = " | ".join(lines[-3:])
+            print(f"приложение завершилось само: код {self.proc.returncode:#x} {tail[:400]}")
 
     # ------------------------------------------------------------- наблюдение
 

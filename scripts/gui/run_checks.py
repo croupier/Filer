@@ -31,7 +31,17 @@ if hasattr(sys.stdout, "reconfigure"):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from harness import DEFAULT_EXE, REPO, Report, Surface  # noqa: E402
+from harness import (  # noqa: E402
+    DEFAULT_EXE,
+    REPO,
+    Report,
+    Surface,
+    alt_tab_titles,
+    hover,
+    menu_handles,
+    menu_items as os_menu_items,
+    menu_windows,
+)
 
 FIX = REPO / ".sandbox" / "filer-x-check" / "gui"
 SRC = FIX / "src"
@@ -69,6 +79,17 @@ def close_fixture_windows() -> list[str]:
     if closed:
         time.sleep(1.2)
     return closed
+
+
+def shown_windows(windows: dict) -> dict:
+    """Окна внешних обработчиков, в заголовке которых путь песочницы.
+
+    Единственный признак того, что файл реально отдан обработчику ОС: редактор с
+    одним процессом на все документы не создаёт нового окна, он добавляет вкладку
+    в уже открытое, и по числу хэндлов успех был бы неотличим от молчания.
+    """
+    return {handle: info for handle, info in windows.items()
+            if "filer-x-check" in info[1].lower()}
 
 
 def show_journal(s: Surface) -> None:
@@ -518,6 +539,32 @@ def g4_transfer(s: Surface, r: Report) -> None:
 
 # --------------------------------------------------------- G.5 системное контекстное меню
 
+def open_os_menu(s: Surface) -> tuple[bool, str]:
+    """Правый клик по файлу → «Система» → «Стандартное меню ОС…» → окно `#32768`.
+
+    Второй элемент — где путь оборвался: без раскрытия группы «Система» пункт
+    «Стандартное меню ОС…» в дереве не виден (`src/lib/contextMenu.ts:176`), а без
+    маршрутизации сообщений меню окно оболочки не появляется вовсе (#206).
+    """
+    s.click(s.row("Л", "alpha.txt"), right=True)
+    time.sleep(1.0)
+    group = [row for row in s.find_all(type="MenuItem", name="Система") if row["rect"][0] > 400]
+    if not group:
+        return False, "группа «Система» не найдена в дереве"
+    hover(group[0]["rect"])
+    time.sleep(1.2)
+    item = s.find(type="MenuItem", name="Стандартное меню ОС…")
+    if item is None:
+        return False, "подменю «Система» не раскрылось"
+    s.click(item)
+    pid = s.proc.pid
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline and not menu_handles(pid):
+        time.sleep(0.2)
+    shown = bool(menu_handles(pid))
+    return shown, "окно меню появилось" if shown else "команда отправлена, окно меню не появилось"
+
+
 def g5_shell_menu(s: Surface, r: Report) -> None:
     """Правый клик: сначала собственное меню приложения, внутри него — меню ОС.
 
@@ -607,6 +654,63 @@ def g5_shell_menu(s: Surface, r: Report) -> None:
     time.sleep(1.0)
     r.check("G5 меню", "после диалога «Открыть с помощью…» приложение живо",
             s.win.is_visible() and s.win.is_enabled(), s.status("Л"))
+    # #206: нативное `IContextMenu` раскрывает вложенные глаголы, только если
+    # `WM_INITMENUPOPUP`/`WM_MEASUREITEM`/`WM_DRAWITEM` доходят до
+    # `IContextMenu2`/`IContextMenu3`, а `Esc` и клик мимо требуют окна-владельца в
+    # переднем плане. Признак подменю из UIA не читается (замер 05.12.2026:
+    # `get_expand_state()` отдаёт `None`/`False` у пунктов, которые раскрываются),
+    # поэтому надёжный способ один: наведение и счёт окон `#32768`.
+    os_shown, os_reason = open_os_menu(s)
+    # Клавиши и клики шлём напрямую (`send_keys`/`mouse.click`), а не через
+    # `Surface.keys`/`Surface.click`: они активируют окно Filer, а это само по себе
+    # закрывает меню — проверка закрытия по `Esc` перестала бы что-либо проверять.
+    from pywinauto import keyboard as kb
+    from pywinauto import mouse as pointer
+
+    pid = s.proc.pid
+    r.check("G5 меню ОС", "путь «Система» → «Стандартное меню ОС…» открывает меню оболочки",
+            os_shown and len(menu_handles(pid)) == 1,
+            f"{os_reason}, окон меню: {len(menu_handles(pid))}")
+    # Служебное окно-владелец нужно только для приёма сообщений меню. С заголовком и
+    # без `WS_EX_TOOLWINDOW` оно попадало в Alt+Tab, а панель задач показывала
+    # «запущенных окон: 2» на всё время открытого меню (#206, замер 05.12.2026).
+    owner_rows = [row for row in alt_tab_titles() if "FilerShellMenuOwner" in row]
+    r.check("G5 меню ОС", "окно-владельца меню не видно в Alt+Tab и на панели задач",
+            not owner_rows, f"лишние записи: {owner_rows[:2]}")
+    verbs = os_menu_items(menu_windows(pid)[0]) if menu_windows(pid) else []
+    r.check("G5 меню ОС", "глаголы оболочки читаются из UIA", len(verbs) > 3,
+            f"глаголов: {len(verbs)}")
+    nested = 0
+    for item in verbs[:12]:
+        if not menu_handles(pid):
+            break
+        hover(item)
+        time.sleep(0.6)
+        if len(menu_handles(pid)) > 1:
+            nested += 1
+    r.check("G5 меню ОС", "наведение раскрывает вложенный глагол (#206)", nested > 0,
+            f"наведено {min(len(verbs), 12)} пунктов, раскрыто подменю: {nested}")
+    # Закрываем кликом вне меню: цель — координата строки списка, окно не
+    # активируем, иначе закрытие припишем активации, а не клику.
+    away = s.row("Л", "alpha.txt") or s.find(type="List", contains="Содержимое каталога")
+    if menu_handles(pid) and away is not None:
+        pointer.click(coords=tuple(away["center"]))
+        time.sleep(0.8)
+    r.check("G5 меню ОС", "клик вне меню его закрывает", not menu_handles(pid),
+            f"окон после клика: {len(menu_handles(pid))}, цель клика: "
+            f"{away['name'][:28] if away else 'не найдена'}")
+
+    again, again_reason = open_os_menu(s)
+    still_open = len(menu_handles(pid))
+    kb.send_keys("{ESC}")
+    time.sleep(0.8)
+    r.check("G5 меню ОС", "Esc закрывает меню оболочки", still_open and not menu_handles(pid),
+            f"окон до: {still_open}, после: {len(menu_handles(pid))}, повтор: {again_reason}")
+    # Падение сборки после закрытия меню — отдельный дефект (0xC0000374): без этой
+    # проверки оно выглядело бы как «панель не найдена в дереве» следующим шагом.
+    alive = s.proc is not None and s.proc.poll() is None
+    r.check("G5 меню ОС", "после меню оболочки приложение живо", alive,
+            f"код выхода: {None if s.proc is None else s.proc.returncode}")
     s.evidence("g5")
 
 
@@ -640,28 +744,18 @@ def g6_shell_open(s: Surface, r: Report) -> None:
                 continue
         return found
 
-    def closer(handle: int):
-        for win in Desktop(backend="uia").windows():
-            try:
-                if win.handle == handle:
-                    return win
-            except Exception:  # noqa: BLE001
-                continue
-        return None
-
     before = app_windows()
     s.keys("{ENTER}")
     try:
-        s.wait(lambda: len(app_windows()) > len(before), "новое окно приложения ОС", 30)
+        s.wait(lambda: bool(shown_windows(app_windows())),
+               "обработчик ОС показал файл фикстуры", 30)
     except TimeoutError:
         pass
     after = app_windows()
-    fresh = {handle: info for handle, info in after.items() if handle not in before}
-    named = {handle: info for handle, info in fresh.items()
-             if "filer-x-check" in info[1].lower() or "alpha.txt" in info[1].lower()}
+    named = shown_windows(after)
     r.check("G6 открытие", "Enter открыл файл оболочкой ОС", bool(named),
-            f"новые окна с путём фикстуры: {list(named.items())[:2]} | "
-            f"прочие новые: {len(fresh) - len(named)}")
+            f"окна с путём фикстуры: {list(named.items())[:2]} | "
+            f"новых хэндлов: {len([h for h in after if h not in before])}")
     # Журнал читается только на своей вкладке: на «Задачах» док отдаёт
     # DataItem-таблицу, и текстовые строки шага там отсутствуют в принципе.
     show_journal(s)
@@ -675,13 +769,9 @@ def g6_shell_open(s: Surface, r: Report) -> None:
             s.status("Л"))
     s.evidence("g6-open")
 
-    for handle in fresh:
-        window = closer(handle)
-        if window is not None:
-            try:
-                window.close()
-            except Exception:  # noqa: BLE001 - приложение могло закрыться само
-                pass
+    # Закрываем по заголовку, а не по списку новых хэндлов: окно переиспользованного
+    # редактора не попало бы в новые, и вкладка с фикстурой осталась бы открытой.
+    close_fixture_windows()
     time.sleep(1.5)
     r.check("G6 открытие", "закрытое окно приложения не мешает Filer",
             s.win.is_visible() and s.win.is_enabled(), s.win.window_text())
