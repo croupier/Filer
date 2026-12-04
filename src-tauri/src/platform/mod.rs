@@ -658,6 +658,47 @@ mod tests {
         assert!(!commands.is_empty(), "локальное переименование без команд");
     }
 
+    /// Тот же класс ошибок, чем выше, но для всех веток `remote::plan_task`:
+    /// любая локальная задача обязана доходить до планировщика платформы. Тест
+    /// идёт через `plan`, а не через `win::plan`/`mac::plan` — иначе короткое
+    /// замыкание в диспетчере остаётся невидимым, как это случилось с F2.
+    #[test]
+    fn local_tasks_always_reach_a_platform_plan() {
+        let cases: Vec<(&str, Task)> = vec![
+            (
+                "Переименование",
+                Task::Rename {
+                    from: "/tmp/источник.txt".into(),
+                    to: "/tmp/новое-имя.txt".into(),
+                    overwrite: true,
+                },
+            ),
+            ("Каталог", Task::Mkdir {
+                path: "/tmp/новый-каталог".into(),
+            }),
+            ("Файл", Task::Touch {
+                path: "/tmp/новый-файл.txt".into(),
+                update_existing: false,
+            }),
+            ("Удаление в корзину", Task::Delete {
+                paths: vec!["/tmp/новый-файл.txt".into()],
+                permanent: false,
+            }),
+            ("Перенос в корзину", Task::Delete {
+                paths: vec!["/tmp/новый-файл.txt".into()],
+                permanent: true,
+            }),
+        ];
+        for (name, task) in cases {
+            let commands = plan(&task);
+            assert!(!commands.is_empty(), "{name}: локальная задача без команд");
+            assert!(
+                commands.iter().all(|command| command.program != "ssh"),
+                "{name}: локальная задача ушла в ssh"
+            );
+        }
+    }
+
     #[test]
     fn robocopy_codes_explain_but_other_programs_stay_silent() {
         let hint = explain_exit_code("Robocopy.exe", Some(8)).unwrap_or_default();
