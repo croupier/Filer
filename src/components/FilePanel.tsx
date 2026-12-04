@@ -79,6 +79,7 @@ import {
   type DirectorySessionCache,
 } from '../lib/directoryCache';
 import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from '../lib/format';
+import { pathCrumbs } from '../lib/breadcrumb';
 import { WORKSPACE_TAB_LIMIT, type WorkspaceTab } from '../lib/workspace';
 import {
   canGoBack,
@@ -821,6 +822,9 @@ export function FilePanel({
   }, [currentPath, publishSelection]);
 
   const visibleEntries = entries;
+
+  // Крошки пути для breadcrumb-бара: пересчитываются только при смене каталога.
+  const crumbs = useMemo(() => pathCrumbs(currentPath), [currentPath]);
 
   useEffect(() => {
     if (showHidden) return;
@@ -1639,6 +1643,36 @@ export function FilePanel({
           )}
         </div>
       </div>
+
+      {crumbs.length > 0 && (
+        <div
+          data-breadcrumb={side}
+          aria-label="Путь по сегментам"
+          className="flex h-7 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-white/7 bg-[#0f131b] px-2 text-[11px]"
+        >
+          {crumbs.map((crumb, index) => {
+            const isLast = index === crumbs.length - 1;
+            return (
+              <span key={`${crumb.path}#${index}`} className="flex shrink-0 items-center gap-0.5">
+                {index > 0 && <ChevronRight size={11} className="text-slate-600" />}
+                {/* Текущий каталог и загрузка: кнопка погашена, ширина не прыгает. */}
+                <button
+                  type="button"
+                  data-crumb-path={crumb.path}
+                  aria-label={`Перейти: ${crumb.path}`}
+                  disabled={isLast || loading}
+                  onClick={() => void loadDirectory(crumb.path)}
+                  className={`max-w-[14rem] truncate rounded px-1 py-0.5 transition-colors ${
+                    isLast ? 'text-slate-300' : 'text-slate-400 hover:bg-white/8 hover:text-slate-100'
+                  }`}
+                >
+                  {crumb.label}
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      )}
 
       {search ? (
         <SearchResults

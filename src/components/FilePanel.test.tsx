@@ -441,7 +441,9 @@ describe('FilePanel', () => {
     mocks.listDirectory.mockImplementation(async (path) => ({ ...page(0, 1), entries: [entry(path.split('/').at(-1) || 'home')] }));
     renderPanel();
     const pathInput = screen.getByRole('textbox', { name: 'Путь' });
-    await screen.findByText('home');
+    // Ждём загрузки домашнего каталога по строке списка: имя `home` теперь
+    // встречается и в крошках пути, точечный запрос по тексту стал бы неоднозначным.
+    await screen.findByRole('option');
     expect(screen.getByRole('button', { name: 'Назад' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Вперёд' })).toBeDisabled();
 
@@ -558,6 +560,21 @@ describe('FilePanel', () => {
     // подтверждения уедет разорванное «выделено 401» при другом списке.
     fireEvent.change(screen.getByRole('textbox', { name: 'Поиск в панели' }), { target: { value: 'file-' } });
     await waitFor(() => expect(lastScope()).toBeUndefined());
+  });
+
+  it('breadcrumb-бар ведёт по сегментам пути', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    // Дом `/tmp/home` даёт крошки `/ · tmp · home`; текущий каталог погашен.
+    expect(document.querySelector('[data-crumb-path="/tmp/home"]')).toHaveAttribute('disabled');
+    const crumb = await screen.findByRole('button', { name: 'Перейти: /tmp' });
+
+    mocks.listDirectory.mockClear();
+    fireEvent.click(crumb);
+
+    // `listDirectory(path, query, session)` — проверяем именно переход по пути.
+    await waitFor(() => expect(mocks.listDirectory.mock.calls.some((call) => call[0] === '/tmp')).toBe(true));
+    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Путь' })).toHaveValue('/tmp'));
   });
 });
 
