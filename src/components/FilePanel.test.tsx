@@ -627,6 +627,20 @@ describe('контекстное меню панели', () => {
     expect(screen.queryByRole('menu')).toBeNull();
   });
 
+  it('пункт «Скопировать имена» пишет в буфер только имя, без каталога', async () => {
+    mocks.listDirectory.mockImplementation(twoFiles);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const { props } = renderPanel();
+    await screen.findByText('one.txt');
+
+    rightClick(document.querySelector('[data-entry-path="/tmp/home/two.txt"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /Скопировать имена/ }));
+
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('two.txt'));
+    expect(props.onMenuAction).not.toHaveBeenCalled();
+  });
+
   it('подменю «Система» вызывает меню оболочки и пишет выполненный глагол', async () => {
     mocks.openShellContextMenu.mockResolvedValue({ verb: 'Копировать', skipped: 1 });
     const { props } = renderPanel();

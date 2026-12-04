@@ -114,6 +114,20 @@ export function pathsToClipboard(entries: MenuEntry[]): string {
   return menuPaths(entries).join('\n');
 }
 
+/// Имя — последний сегмент пути. Разделители разные: `/` для POSIX и удалённых
+/// адресов (`host:/a/b`), `\` для Windows. Двоеточие хоста не сегмент, поэтому
+/// берётся только хвост после разделителя.
+function basename(path: string): string {
+  const index = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  return index >= 0 ? path.slice(index + 1) : path;
+}
+
+/// Имена объектов в буфер: только имя (с расширением), по одному на строку,
+/// порядок и дедупликация — как у `pathsToClipboard` (TC «Copy filenames»).
+export function namesToClipboard(entries: MenuEntry[]): string {
+  return menuPaths(entries).map(basename).join('\n');
+}
+
 interface Flags {
   windows: boolean;
   revealLabel: string;
@@ -178,6 +192,7 @@ function localMenu(input: ContextMenuInput, flags: Flags, multi: boolean): MenuN
       action: 'entry.copy-path',
       icon: ClipboardCopy,
     },
+    { label: 'Скопировать имена', action: 'entry.copy-name', icon: ClipboardCopy },
     DIVIDER,
     { label: 'Свойства', shortcut: 'Alt+Enter', action: 'file.properties', icon: Info },
     { label: 'Хеш SHA-256', action: 'file.hash', icon: Hash },
@@ -208,6 +223,7 @@ function remoteMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     { label: 'Вырезать', shortcut: 'Ctrl+X', action: 'clipboard.cut', icon: Scissors },
     { label: 'Копировать в буфер', shortcut: 'Ctrl+C', action: 'clipboard.copy', icon: ClipboardCopy },
     { label: multi ? 'Скопировать пути' : 'Скопировать путь', action: 'entry.copy-path', icon: ClipboardCopy },
+    { label: 'Скопировать имена', action: 'entry.copy-name', icon: ClipboardCopy },
     DIVIDER,
     { label: 'Свойства', shortcut: 'Alt+Enter', action: 'file.properties', icon: Info },
   );

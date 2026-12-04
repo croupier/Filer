@@ -3,6 +3,7 @@ import {
   buildContextMenu,
   menuEntries,
   menuPaths,
+  namesToClipboard,
   pathsToClipboard,
   resolveContext,
   type ContextMenuInput,
@@ -42,6 +43,7 @@ describe('контекстное меню локального файла', () =
       'clipboard.cut',
       'clipboard.copy',
       'entry.copy-path',
+      'entry.copy-name',
       'file.properties',
       'file.hash',
     ]);
@@ -217,5 +219,15 @@ describe('цели меню', () => {
 
   it('в буфер пути уходят построчно', () => {
     expect(pathsToClipboard([{ path: 'C:\\b', isDir: false }, { path: 'C:\\a', isDir: true }])).toBe('C:\\b\nC:\\a');
+  });
+
+  it('в буфер имена — только последний сегмент, для `/` и `\\`', () => {
+    expect(
+      namesToClipboard([
+        { path: 'C:\\tmp\\dir\\a.txt', isDir: false },
+        { path: 'host:/var/log/app.log', isDir: false },
+        { path: 'plain', isDir: true },
+      ]),
+    ).toBe('a.txt\napp.log\nplain');
   });
 });

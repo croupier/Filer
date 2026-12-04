@@ -61,6 +61,7 @@ import {
   buildContextMenu,
   menuEntries,
   menuPaths,
+  namesToClipboard,
   pathsToClipboard,
   resolveContext,
   type MenuContext,
@@ -1316,6 +1317,19 @@ export function FilePanel({
     }
   };
 
+  /// Копирование имён (без каталога) — TC «Copy filenames»: в буфер уходят
+  /// последние сегменты путей, по одному на строку.
+  const copyNamesToOs = async (targets: MenuEntry[]) => {
+    const text = namesToClipboard(targets);
+    const count = text ? text.split('\n').length : 0;
+    try {
+      await navigator.clipboard.writeText(text);
+      onLog(`${panelName}: в буфер обмена ОС скопировано ${formatNumber(count)} имён`);
+    } catch {
+      onLog(`${panelName}: буфер обмена ОС недоступен`, 'error');
+    }
+  };
+
   /// Стандартное меню Windows: список глаголов строит shell32, мы получаем лишь
   /// выполненный глагол. Частичный успех здесь норма — меню могло закрыть и без
   /// выбора, поэтому перечитываем каталог только после действия.
@@ -1423,6 +1437,9 @@ export function FilePanel({
     switch (action) {
       case 'entry.copy-path':
         void copyPathsToOs(targets);
+        break;
+      case 'entry.copy-name':
+        void copyNamesToOs(targets);
         break;
       case 'shell.os-menu':
         void runShellMenu(targets);
