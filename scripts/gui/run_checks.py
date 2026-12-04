@@ -283,10 +283,10 @@ def g3_keyboard(s: Surface, r: Report) -> None:
     # лишнее окно, которое позже исказит сравнение окон в G6.
     s.click(s.row("Л", "alpha.txt"))
     s.keys("char", pause=0.1)
-    shown = [row["name"] for row in s.find_all(type="Text") if row["name"].startswith("char")]
-    # Набранное в панели не показано: состояние `quickSearch` (`FilePanel.tsx:298,
-    # 1255-1272`) участвует только в поиске совпадения и нигде не рендерится —
-    # BACKLOG #212.
+    names = [row["name"] for row in s.find_all(type="Text")]
+    # Набранное показывается отдельной строкой состояния панели (#212 закрыта):
+    # узел либо с самим префиксом, либо со строкой «→ charlie.txt · совпадений N».
+    shown = [name for name in names if name == "char" or ("совпадений" in name and "charlie" in name)]
     r.check("G3 клавиши", "быстрый поиск показывает набранное в панели", bool(shown),
             f"текстовых узлов с префиксом «char»: {shown[:2] or 'нет'}")
     s.keys("{F2}")

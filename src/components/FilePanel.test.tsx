@@ -458,6 +458,34 @@ describe('FilePanel', () => {
     expect(screen.getByRole('option', { name: /cherry/ })).toHaveAttribute('data-cursor', 'true');
   });
 
+  it('строка состояния показывает набранное для быстрого поиска', async () => {
+    mocks.listDirectory.mockImplementation(async (_path, query) => ({
+      offset: query.offset,
+      limit: 200,
+      total: 3,
+      entries: [entry('apple.txt'), entry('banana.txt'), entry('bandana.txt')],
+    }));
+    renderPanel();
+    await screen.findByText('apple.txt');
+
+    const listbox = screen.getByRole('listbox');
+    fireEvent.keyDown(listbox, { key: 'b' });
+    fireEvent.keyDown(listbox, { key: 'a' });
+
+    // Буфер показан дословно, вместе с целью и числом совпадений.
+    const strip = document.querySelector('[data-quick-search]');
+    expect(strip).not.toBeNull();
+    expect(strip!.getAttribute('data-quick-search')).toBe('ba');
+    expect(strip).toHaveTextContent('banana.txt');
+    expect(strip).toHaveTextContent('совпадений 2');
+    // Индикатор — отдельная строка: счётчик выделения под ним не пропадает.
+    expect(screen.getByText(/Выделено/)).toBeInTheDocument();
+
+    // Escape буфер сбрасывает — строка уходит.
+    fireEvent.keyDown(listbox, { key: 'Escape' });
+    expect(document.querySelector('[data-quick-search]')).toBeNull();
+  });
+
   it('обновляет счётчик backend-скоупа при фоновой сверке', async () => {
     const { props } = renderPanel();
     await screen.findByText('file-0');

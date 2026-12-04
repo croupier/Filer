@@ -965,6 +965,10 @@ export function FilePanel({
 
   const cursorIndex = Math.min(cursor, Math.max(visibleEntries.length - 1, 0));
   const cursorEntry = visibleEntries[cursorIndex];
+  // Сколько имён начинаются с набранного префикса — для строки состояния поиска.
+  const quickMatches = quickSearch
+    ? visibleEntries.filter((item) => item.name.toLowerCase().startsWith(quickSearch.toLowerCase())).length
+    : 0;
   const pageCount = Math.max(1, Math.ceil(totalEntries / pageLimit));
   const currentPage = Math.floor(pageOffset / pageLimit) + 1;
   const hasPreviousPage = pageOffset > 0;
@@ -1980,6 +1984,20 @@ export function FilePanel({
         </button>
       </div>
         </>
+      )}
+
+      {quickSearch && cursorEntry && (
+        // Набранное видно пользователю: без этой строки клавиши принимаются молча,
+        // и курсор переставляется «сам по себе» (#212).
+        <div
+          data-quick-search={quickSearch}
+          className="flex h-6 shrink-0 items-center gap-1.5 border-t border-white/7 bg-[#121720] px-3 text-[10px] text-sky-300"
+        >
+          <Search size={10} className="shrink-0" />
+          <span className="shrink-0">поиск</span>
+          <span className="shrink-0 text-slate-100">{quickSearch}</span>
+          <span className="truncate">→ {cursorEntry.name} · совпадений {quickMatches}</span>
+        </div>
       )}
 
       <div className="flex h-7 shrink-0 items-center justify-between border-t border-white/7 bg-[#151a23] px-3 text-[10px] text-slate-500">
