@@ -232,7 +232,7 @@ fn resolve_selection(
 ) -> Result<Vec<LocalEntry>, String> {
     let mut entries = read_directory_filtered(path, query, show_hidden)?;
     ensure_selection_limit(entries.len())?;
-    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries.sort_by(|a, b| natural_cmp(&a.name, &b.name));
     Ok(entries)
 }
 
@@ -335,6 +335,53 @@ fn read_directory_filtered(
     Ok(result)
 }
 
+/// Естественное сравнение имён: подряд идущие цифры читаются как число
+/// («2» раньше «10»), остальные символы — без учёта регистра. Обычный
+/// `to_lowercase().cmp()` ставит «img10» перед «img2», чего TC и WinSCP не
+/// делают. Разряд не ограничиваем `u128`: числа сравниваем сначала по длине
+/// значащих цифр, затем посимвольно, поэтому длинное имя не переполнит.
+pub(crate) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let left: Vec<char> = a.chars().collect();
+    let right: Vec<char> = b.chars().collect();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < left.len() && j < right.len() {
+        let (ca, cb) = (left[i], right[j]);
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let a_start = i;
+            while i < left.len() && left[i].is_ascii_digit() {
+                i += 1;
+            }
+            let b_start = j;
+            while j < right.len() && right[j].is_ascii_digit() {
+                j += 1;
+            }
+            let a_num = trim_leading_zeros(&left[a_start..i]);
+            let b_num = trim_leading_zeros(&right[b_start..j]);
+            match a_num.len().cmp(&b_num.len()).then_with(|| a_num.iter().cmp(b_num.iter())) {
+                std::cmp::Ordering::Equal => continue,
+                other => return other,
+            }
+        }
+        let la = ca.to_lowercase().next().unwrap_or(ca);
+        let lb = cb.to_lowercase().next().unwrap_or(cb);
+        match la.cmp(&lb) {
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            other => return other,
+        }
+    }
+    (left.len() - i).cmp(&(right.len() - j))
+}
+
+/// Отрезает ведущие нули числового-run: «007» и «7» равны по значению, а
+/// «000» становится пустым срезом (ноль).
+fn trim_leading_zeros(run: &[char]) -> &[char] {
+    let first = run.iter().position(|c| *c != '0').unwrap_or(run.len());
+    &run[first..]
+}
+
 fn read_directory_page(
     path: &str,
     offset: usize,
@@ -350,7 +397,7 @@ fn read_directory_page(
             let comparison = match sort {
                 "size" => a.size.unwrap_or(0).cmp(&b.size.unwrap_or(0)),
                 "modified" => a.modified.unwrap_or(0).cmp(&b.modified.unwrap_or(0)),
-                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                _ => natural_cmp(&a.name, &b.name),
             };
             let directed = if direction == "desc" {
                 comparison.reverse()
@@ -856,6 +903,46 @@ mod tests {
 
     /// Регрессия на «поиск не находит ничего по `*`»: до масок запрос
     /// сравнивался как подстрока, и звёздочка отсекала все имена.
+    /// Естественный порядок: числовые группы сравниваются по разрядам, а не
+    /// лексикографически, поэтому «2» идёт раньше «10», а ведущие нули не
+    /// ломают сравнение значений.
+    #[test]
+    fn natural_cmp_orders_numeric_runs_by_value() {
+        use std::cmp::Ordering;
+        assert_eq!(super::natural_cmp("img2", "img10"), Ordering::Less);
+        assert_eq!(super::natural_cmp("img10", "img2"), Ordering::Greater);
+        assert_eq!(super::natural_cmp("a01", "a1"), Ordering::Equal);
+        assert_eq!(super::natural_cmp("файл9.txt", "файл10.txt"), Ordering::Less);
+        assert_eq!(super::natural_cmp("Chapter 2", "chapter 10"), Ordering::Less);
+        // Без цифр — прежнее регистронезависимое сравнение.
+        assert_eq!(super::natural_cmp("Beta", "alpha"), Ordering::Greater);
+        // Более короткое имя-префикс идёт раньше.
+        assert_eq!(super::natural_cmp("file", "file-2"), Ordering::Less);
+    }
+
+    /// Регрессия на «listing сортирует как ls, а не как человек»: панель по
+    /// имени должна показывать 2 раньше 10 внутри группы файлов.
+    #[test]
+    fn directory_page_sorts_names_naturally() {
+        let root = crate::test_sandbox("natural-sort");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for name in ["img10.png", "img2.png", "img1.png", "notes.txt"] {
+            fs::write(root.join(name), b"x").unwrap();
+        }
+        let page =
+            super::read_directory_page(&root.to_string_lossy(), 0, 10, "name", "asc", "", false)
+                .unwrap();
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["img1.png", "img2.png", "img10.png", "notes.txt"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn directory_filter_accepts_masks_and_star() {
         let root = crate::test_sandbox("directory-mask");

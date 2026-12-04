@@ -12,6 +12,7 @@ import type {
   TransferPreflight,
 } from '../types';
 import { matchesName, parseQuery } from './matcher';
+import { naturalCompare } from './natural';
 
 const isWindows = currentPlatform() === 'windows';
 const demoHome = isWindows ? 'C:\\Users\\Demo' : '/home/demo';
@@ -171,12 +172,10 @@ export async function listDirectory(
   );
   filtered.sort((a, b) => {
     if (a.isDir !== b.isDir) return Number(b.isDir) - Number(a.isDir);
-    const left = query.sort === 'name' ? a.name.toLocaleLowerCase('ru') : a[query.sort] ?? 0;
-    const right = query.sort === 'name' ? b.name.toLocaleLowerCase('ru') : b[query.sort] ?? 0;
-    const comparison = typeof left === 'string' && typeof right === 'string'
-      ? left.localeCompare(right, 'ru')
-      : Number(left) - Number(right);
-    return (query.direction === 'desc' ? -comparison : comparison) || a.name.localeCompare(b.name, 'ru');
+    const comparison = query.sort === 'name'
+      ? naturalCompare(a.name, b.name)
+      : Number(a[query.sort] ?? 0) - Number(b[query.sort] ?? 0);
+    return (query.direction === 'desc' ? -comparison : comparison) || naturalCompare(a.name, b.name);
   });
   const total = filtered.length;
   const offset = Math.min(query.offset, total);
@@ -370,7 +369,7 @@ export async function expandSelection(path: string, scope: SelectionScope): Prom
     .filter((entry) =>
       (scope.showHidden || !entry.hidden) && matchesName(entry.name, patterns),
     )
-    .sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name, 'ru'));
+    .sort((a, b) => Number(b.isDir) - Number(a.isDir) || naturalCompare(a.name, b.name));
 }
 
 export async function parentDirectory(path: string) {
@@ -531,5 +530,5 @@ function demoEntries(path: string): FileEntry[] {
     ];
   }
 
-  return entries.sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name, 'ru'));
+  return entries.sort((a, b) => Number(b.isDir) - Number(a.isDir) || naturalCompare(a.name, b.name));
 }
