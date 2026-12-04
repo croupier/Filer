@@ -1,0 +1,723 @@
+"""Прогон живых интерфейсных проверок Filer на Windows (сценарии G.1–G.6).
+
+Действия — только пользовательские: клик по координатам узла дерева доступности и
+настоящие нажатия клавиш. Никаких вызовов внутренних функций приложения и никакой
+подмены состояния: так проверка ловит регресс, которого нет в юнит-тестах.
+
+Фикстуры синтетические и лежат в `.sandbox/filer-x-check/gui/`; результаты —
+`.sandbox/gui/report-*.md` со скриншотами и снимками дерева.
+
+Запуск: `python scripts/gui/run_checks.py [--only G2,G4] [--keep] [--exe путь]`
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import psutil
+
+# Консоль Windows по умолчанию cp1251: при перенаправлении в файл лог падает на
+# стрелке «→» в тексте журнала. Логи прогонов — это доказательства, поэтому
+# вывод принудительно в UTF-8 независимо от кодовой страницы лога.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from harness import DEFAULT_EXE, REPO, Report, Surface  # noqa: E402
+
+FIX = REPO / ".sandbox" / "filer-x-check" / "gui"
+SRC = FIX / "src"
+DST = FIX / "dst"
+
+BIG_BYTES = 32 * 1024 * 1024
+RENAMED = "гусеница.txt"
+# Активные состояния задачи в панели (`src/components/TasksPanel.tsx:14-23`).
+ACTIVE_STATES = ("В очереди", "Запуск", "Выполняется", "Пауза после шага", "Пауза")
+
+
+def close_fixture_windows() -> list[str]:
+    """Закрыть окна внешних редакторов, открытые предыдущими прогонами на этих же
+    фикстурах.
+
+    Notepad++ держит один процесс на все документы: если окно с `alpha.txt`
+    осталось с прошлого прогона, второе открытие нового окна не создаёт, и
+    сравнение списка окон в G6 темнеет. Закрываем только те окна, в заголовке
+    которых путь нашей песочницы.
+    """
+    from pywinauto import Desktop
+
+    closed: list[str] = []
+    for win in Desktop(backend="uia").windows():
+        try:
+            title = (win.element_info.name or "").strip()
+        except Exception:  # noqa: BLE001 - окно исчезло во время обхода
+            continue
+        if "filer-x-check" in title.lower():
+            try:
+                win.close()
+                closed.append(title[:70])
+            except Exception:  # noqa: BLE001 - приложение могло закрыться само
+                pass
+    if closed:
+        time.sleep(1.2)
+    return closed
+
+
+def show_journal(s: Surface) -> None:
+    """Возвращает доку на вкладку журнала.
+
+    Живые проверки читают строки шагов через `log_lines`, а на вкладке «Задачи»
+    док отдаёт таблицу `DataItem`: текстовых строк там нет вовсе, и ожидание
+    записи в журнале закончилось бы таймаутом вместо результата.
+    """
+    tab = s.find(type="Button", contains="Журнал")
+    if tab is not None:
+        s.click(tab)
+        time.sleep(0.5)
+
+
+def prepare_fixtures() -> None:
+    """Синтетическое дерево: порядок имён, конфликт в приёмнике, крупный файл."""
+    assert FIX.parent.name == "filer-x-check", f"фикстуры не в песочнице: {FIX}"
+    shutil.rmtree(FIX, ignore_errors=True)
+    (SRC / "sub").mkdir(parents=True)
+    DST.mkdir(parents=True)
+
+    def put(path: Path, text: str) -> None:
+        # newline="\n": иначе Windows переводит строку в CRLF, и сравнение
+        # содержимого приёмника с источником теряет смысл.
+        path.write_text(text, encoding="utf-8", newline="\n")
+
+    put(SRC / "alpha.txt", "новое содержимое альфы\n")
+    put(SRC / "bravo.txt", "bravo-2\n")
+    put(SRC / "charlie.txt", "3\n")
+    put(SRC / "img1.png", "1\n")
+    put(SRC / "img2.png", "2\n")
+    put(SRC / "img10.png", "10\n")
+    put(SRC / "sub" / "one.txt", "один\n")
+    put(DST / "alpha.txt", "СТАРЫЙ ФАЙЛ\n")
+    (SRC / "big.bin").write_bytes(os.urandom(1024) * (BIG_BYTES // 1024))
+
+
+def read(path: Path) -> str:
+    """Содержимое для сравнения: перевод строки нормализован, чтобы CRLF/LF на
+    стороне транспорта не маскировали настоящую разницу в байтах."""
+    return path.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")
+
+
+def scenario(s: Surface, r: Report, name: str, body) -> None:
+    """Падение сценария не обрывает прогон: фиксируем деталь и идём дальше."""
+    try:
+        body(s, r)
+    except Exception as error:  # noqa: BLE001
+        r.add(name, "сценарий выполнен без исключений", False, f"{type(error).__name__}: {error}")
+        try:
+            s.evidence(f"{name.split()[0]}-abort")
+        except Exception:  # noqa: BLE001 - снимок вторичен
+            pass
+
+
+# ------------------------------------------------------------------- G.1 отрисовка
+
+def g1_surface(s: Surface, r: Report) -> None:
+    rows = s.snapshot()
+    names = {row["name"] for row in rows}
+    r.check("G1 отрисовка", "заголовок окна — Filer", "Filer" in s.win.window_text(), s.win.window_text())
+    for title in ("Левая панель", "Правая панель"):
+        r.check("G1 отрисовка", f"панель «{title}» есть в дереве доступности", title in names)
+    lists = [row for row in rows if row["type"] == "List" and "Содержимое каталога" in row["name"]]
+    r.check("G1 отрисовка", "оба списка подписаны содержимым каталога", len(lists) == 2, f"найдено {len(lists)}")
+    for column in ("Имя", "Размер", "Изменён"):
+        r.check("G1 отрисовка", f"заголовок колонки «{column}» доступен как кнопка",
+                any(row["type"] == "Button" and row["name"] == column for row in rows))
+    r.check("G1 отрисовка", "хлебные крошки в обеих панелях",
+            len([row for row in rows if row["type"] == "Group" and row["name"] == "Путь по сегментам"]) == 2)
+    r.check("G1 отрисовка", "строки файлов видны", any(row["type"] == "ListItem" for row in rows))
+    for label in ("Файл", "Команды", "Вид", "Закладки", "Справка"):
+        r.check("G1 отрисовка", f"пункт меню «{label}»", label in names)
+    r.check("G1 отрисовка", "поля пути и поиска в панелях",
+            {"Путь", "Поиск в панели"} <= {row["name"] for row in rows if row["type"] == "Edit"})
+    r.check("G1 отрисовка", "статус-строка показывает готовность", "Готово" in names)
+    r.check("G1 отрисовка", "версия приложения показана",
+            any(row["name"].startswith("0.2") for row in rows if row["type"] == "Text"))
+    r.check("G1 отрисовка", "вкладка задач внизу окна", "Задачи" in names)
+    s.evidence("g1")
+
+
+# ---------------------------------------------------------------------- G.2 мышь
+
+def g2_mouse(s: Surface, r: Report) -> None:
+    src_count = len([p for p in SRC.iterdir()])
+    s.set_path("Л", str(SRC))
+    r.check("G2 мышь", "панель перешла по полю пути",
+            s.path_of("Л").lower().endswith(r"\gui\src"), s.path_of("Л"))
+    shown = s.list_names("Л")
+    r.check("G2 мышь", "фикстуры видны в списке",
+            {"alpha.txt", "bravo.txt", "charlie.txt", "sub"} <= set(shown), str(shown[:12]))
+    r.check("G2 мышь", "счётчик объектов панели совпадает",
+            f"{src_count} объект" in s.counter("Л"), f"{s.counter('Л')} против {src_count} на диске")
+
+    s.click(s.row("Л", "sub"), double=True)
+    s.wait(lambda: s.path_of("Л").lower().endswith(r"\src\sub"), "внутри sub", 15)
+    r.check("G2 мышь", "двойной клик открыл каталог",
+            s.path_of("Л").lower().endswith(r"\src\sub"), s.path_of("Л"))
+    r.check("G2 мышь", "вложенный файл виден", "one.txt" in s.list_names("Л"), str(s.list_names("Л")))
+
+    crumb = next((row for row in s.find_all(type="Button") if row["name"] == f"Перейти: {SRC}"), None)
+    r.check("G2 мышь", "крошка источника есть в панели", crumb is not None)
+    if crumb:
+        s.click(crumb)
+        s.wait(lambda: s.path_of("Л").lower().endswith(r"\gui\src"), "назад в src", 15)
+        r.check("G2 мышь", "клик по хлебной крошке вернул в каталог",
+                s.path_of("Л").lower().endswith(r"\gui\src"), s.path_of("Л"))
+
+    # Кнопка «На уровень вверх» стоит в шапке панели, вне группы `Левая панель`,
+    # поэтому панели различаем по половине окна.
+    middle = s.win.rectangle().right // 2
+    ups = [row for row in s.find_all(type="Button", name="На уровень вверх") if row["center"][0] < middle]
+    r.check("G2 мышь", "у левой панели есть кнопка «На уровень вверх»", bool(ups),
+            f"всего таких кнопок: {len(s.find_all(type='Button', name='На уровень вверх'))}")
+    if ups:
+        s.click(ups[0])
+        s.wait(lambda: s.path_of("Л").lower().endswith(r"\gui"), "на уровень вверх", 15)
+        r.check("G2 мышь", "клик по «На уровень вверх» поднимает на каталог выше",
+                s.path_of("Л").lower().endswith(r"\gui"), s.path_of("Л"))
+        s.set_path("Л", str(SRC))
+
+    before = s.list_names("Л")
+    header = s.find(type="Button", name="Размер", inside=s.panel_rect("Л"))
+    s.click(header)
+    s.wait(lambda: s.list_names("Л") != before, "порядок изменился", 10)
+    r.check("G2 мышь", "клик по колонке «Размер» меняет порядок",
+            s.list_names("Л") != before, f"было {before[:4]} / стало {s.list_names('Л')[:4]}")
+    s.click(header)
+    names = s.list_names("Л")
+    r.check("G2 мышь", "обратная сортировка не теряет объекты",
+            s.total_count("Л") == src_count,
+            f"видимых строк {len(names)} из {src_count}, строка пагинации: {s.counter('Л')}")
+    r.check("G2 мышь", "каталог остаётся отдельно от файлов", "sub" in names, str(names))
+    s.evidence("g2")
+
+
+# ------------------------------------------------------------------ G.3 клавиатура
+
+def g3_keyboard(s: Surface, r: Report) -> None:
+    s.set_path("Л", str(SRC))
+
+    s.click(s.row("Л", "alpha.txt"))
+    r.check("G3 клавиши", "клик по строке делает объект выделенным",
+            s.selected_count("Л") == 1, s.status("Л"))
+    s.click(s.row("Л", "bravo.txt"), shift=True)
+    ranged = s.selected_count("Л")
+    r.check("G3 клавиши", "Shift+клик выделяет диапазон строк", ranged >= 2, f"{ranged}: {s.status('Л')}")
+
+    # Множественное выделение набираем клавишами: синтезированный Ctrl на этой
+    # машине до WebView2 не доходит (проверено отдельно на Notepad), поэтому
+    # Ctrl+клик слоем не воспроизводится.
+    s.click(s.row("Л", "alpha.txt"))
+    on_row = s.selected_count("Л")
+    status_here = s.status("Л")
+    # Стрелка ведёт курсор вместе с выделением (`FilePanel.tsx:1036`), поэтому
+    # количество не меняется — меняется состав. Различаем строки по байтам в
+    # статус-строке: имена в статус не попадают.
+    s.keys("{DOWN}")
+    s.wait(lambda: s.status("Л") != status_here, "выделение ушло на соседнюю строку", 10)
+    r.check("G3 клавиши", "стрелка переводит выделение на соседнюю строку",
+            s.selected_count("Л") == on_row and s.status("Л") != status_here,
+            f"было {status_here!r}, стало {s.status('Л')!r}")
+    # Space переключает отметку строки под курсором (`FilePanel.tsx:1285-1295`).
+    s.keys("{SPACE}")
+    unmarked = s.selected_count("Л")
+    r.check("G3 клавиши", "Space снимает отметку с выделенной строки", unmarked == on_row - 1,
+            f"до {on_row}, после {unmarked} ({s.status('Л')})")
+    s.keys("{SPACE}")
+    remarked = s.selected_count("Л")
+    r.check("G3 клавиши", "Space возвращает отметку той же строки", remarked == on_row,
+            f"после второго нажатия {remarked} ({s.status('Л')})")
+
+    # TC- клавиша Insert: отметить и сойти на строку ниже. Живой прогон показал,
+    # что обработчика нет ни в панели, ни в App (BACKLOG #209).
+    s.set_path("Л", str(SRC))
+    s.click(s.reveal_row("Л", "charlie.txt"))
+    before = s.selected_count("Л")
+    s.keys("{INSERT}")
+    r.check("G3 клавиши", "Insert отмечает объект и переводит курсор вниз",
+            s.selected_count("Л") > before,
+            f"было {before}, стало {s.selected_count('Л')} ({s.status('Л')})")
+
+    # Backspace — переход на уровень вверх (TC), без модификаторов.
+    s.keys("{BACKSPACE}")
+    s.wait(lambda: s.path_of("Л").lower().endswith(r"\gui"), "Backspace поднял на уровень", 15)
+    r.check("G3 клавиши", "Backspace поднимает на уровень вверх",
+            s.path_of("Л").lower().endswith(r"\gui"), s.path_of("Л"))
+    s.set_path("Л", str(SRC))
+
+    # Маска в поле поиска панели: фильтр живой (onChange), Enter в этом поле
+    # запускает рекурсивный поиск по всему каталогу, поэтому его не нажимаем.
+    # Набранное печатаем клавишами: у поля поиска UIA не отдаёт обратно значение,
+    # поэтому проверяем видимый эффект — состав списка.
+    s.click(s.row("Л", "alpha.txt"))
+    box = s.find(type="Edit", name="Поиск в панели", inside=s.panel_rect("Л"))
+    s.click(box)
+    s.keys("img*", pause=0.12)
+    s.wait(lambda: set(s.list_names("Л")) == {"img1.png", "img2.png", "img10.png"}, "список сузился", 15)
+    r.check("G3 клавиши", "маска `img*` сужает список панели без Enter",
+            set(s.list_names("Л")) == {"img1.png", "img2.png", "img10.png"}, str(s.list_names("Л")))
+    clear = s.find(type="Button", name="Очистить поиск", inside=s.panel_rect("Л"))
+    r.check("G3 клавиши", "у непустого фильтра есть кнопка очистки", clear is not None,
+            str([row["name"] for row in s.find_all(type="Button") if "чист" in row["name"].lower()][:3]))
+    s.keys("{ESC}")
+    s.wait(lambda: s.total_count("Л") >= 7, "фильтр снят по Escape", 15)
+    r.check("G3 клавиши", "Escape в поле фильтра снимает фильтр",
+            s.total_count("Л") >= 7, f"{s.counter('Л')} · видимые: {s.list_names('Л')}")
+
+    # Быстрый поиск по буквам: курсор встаёт на совпадение, его видно по диалогу
+    # F2. Enter здесь не нажимаем — он открыл бы файл обработчиком ОС и оставил
+    # лишнее окно, которое позже исказит сравнение окон в G6.
+    s.click(s.row("Л", "alpha.txt"))
+    s.keys("char", pause=0.1)
+    shown = [row["name"] for row in s.find_all(type="Text") if row["name"].startswith("char")]
+    # Набранное в панели не показано: состояние `quickSearch` (`FilePanel.tsx:298,
+    # 1255-1272`) участвует только в поиске совпадения и нигде не рендерится —
+    # BACKLOG #212.
+    r.check("G3 клавиши", "быстрый поиск показывает набранное в панели", bool(shown),
+            f"текстовых узлов с префиксом «char»: {shown[:2] or 'нет'}")
+    s.keys("{F2}")
+    s.wait(lambda: s.dialog_open(), "диалог переименования", 12)
+    caption = [row["name"] for row in s.find_all(type="Text") if "Новое имя для" in row["name"]]
+    r.check("G3 клавиши", "быстрый поиск переставил курсор на совпадение",
+            bool(caption) and "charlie.txt" in caption[0], str(caption[:1]))
+
+    s.fill("Переименовать", RENAMED)
+    s.press_button("Переименовать", title="Переименовать")
+    s.wait(lambda: s.dialog("Переименовать?") is not None or not s.dialog_open(), "второе подтверждение", 12)
+    if s.dialog("Переименовать?"):
+        s.press_button("Переименовать", title="Переименовать?")
+    s.wait(lambda: (SRC / RENAMED).exists(), "переименованный файл на диске", 45)
+    tail = [line for line in s.log_lines() if "Переимен" in line][-3:]
+    r.check("G3 клавиши", "F2 переименовал файл с кириллическим именем",
+            (SRC / RENAMED).exists(), str(tail))
+    def go_end() -> None:
+        """Фокус списку и прокрутка к последней строке.
+
+        Клик по строке, ушедшей за вьюпорт `List`, мимо цели: дерево отдаёт такие
+        строки координатами под панелью быстрых действий. Поэтому сначала клик
+        по видимой строке, затем `{END}` — он ставит курсор в конец и прокручивает
+        список (`src/components/FilePanel.tsx:1336-1345`).
+        """
+        rows = s.rows_of("Л")
+        if rows:
+            s.click(rows[0])
+        s.keys("{END}")
+        time.sleep(0.6)
+
+    go_end()
+    r.check("G3 клавиши", "новое имя появилось в списке панели",
+            s.row("Л", RENAMED) is not None, str(s.list_names("Л")[:12]))
+
+    s.keys("{F7}")
+    s.wait(lambda: s.dialog("Новый каталог") is not None, "диалог каталога", 12)
+    s.fill("Новый каталог", "gui-dir")
+    s.press_button("Создать", title="Новый каталог")
+    s.wait(lambda: s.dialog("Создать каталог?") is not None, "подтверждение создания", 12)
+    s.press_button("Создать", title="Создать каталог?")
+    s.wait(lambda: (SRC / "gui-dir").is_dir(), "каталог на диске", 20)
+    # Курсор в начало: при сортировке по размеру каталоги уходят первой строкой,
+    # а список остался прокрученным в конец после `{END}`.
+    s.keys("{HOME}")
+    r.check("G3 клавиши", "F7 создал каталог через два подтверждения",
+            (SRC / "gui-dir").is_dir() and s.reveal_row("Л", "gui-dir") is not None,
+            str(s.list_names("Л")[:12]))
+
+    s.keys("{F4}")
+    s.wait(lambda: s.dialog("Новый файл") is not None, "диалог файла", 12)
+    s.fill("Новый файл", "gui-file.txt")
+    s.press_button("Создать", title="Новый файл")
+    s.wait(lambda: s.dialog("Создать файл?") is not None, "подтверждение файла", 12)
+    s.press_button("Создать", title="Создать файл?")
+    s.wait(lambda: (SRC / "gui-file.txt").exists(), "файл на диске", 20)
+    r.check("G3 клавиши", "F4 создал файл", (SRC / "gui-file.txt").exists())
+
+    # Пустой файл сортируется в середину списка и после F4 остаётся за нижней
+    # границей вьюпорта — прокручиваем курсором и проверяем, что клик по видимой
+    # строке действительно выделяет цель (иначе Del уйдёт в «сначала выделите»).
+    go_end()
+    s.wait(lambda: s.row("Л", "gui-file.txt") is not None, "созданный файл виден в списке", 20)
+    s.click(s.reveal_row("Л", "gui-file.txt"))
+    s.wait(lambda: "1 объект" in s.status("Л"), "клик по строке выделяет созданный файл", 10)
+    s.keys("{DELETE}")
+    s.wait(lambda: s.dialog("Переместить в корзину?") is not None, "подтверждение удаления", 12)
+    note = [row["name"] for row in s.find_all(type="Text") if "корзины" in row["name"]]
+    r.check("G3 клавиши", "Del спрашивает подтверждение и объясняет корзину", bool(note), str(note[:1]))
+
+    # Esc должен снимать подтверждение без действия. Живой прогон: диалог остаётся
+    # открытым, обработчик Escape есть только у поля ввода (BACKLOG #210).
+    s.keys("{ESC}")
+    time.sleep(0.6)
+    closed = not s.dialog_open()
+    r.check("G3 клавиши", "Esc закрывает диалог подтверждения, ничего не сделав",
+            closed and (SRC / "gui-file.txt").exists(),
+            "диалог закрыт" if closed else "диалог остался открыт")
+    if not closed:
+        s.press_button("Отмена", title="Переместить в корзину?")
+        s.wait(lambda: not s.dialog_open(), "диалог снят через «Отмена»", 12)
+        s.keys("{DELETE}")
+        s.wait(lambda: s.dialog("Переместить в корзину?") is not None, "повторное подтверждение", 12)
+
+    s.press_button("В корзину", title="Переместить в корзину?")
+    s.wait(lambda: not (SRC / "gui-file.txt").exists(), "файл исчез с диска", 30)
+    r.check("G3 клавиши", "удаление по Del убрало файл с диска", not (SRC / "gui-file.txt").exists())
+    r.check("G3 клавиши", "журнал заполнен после операций", len(s.log_lines()) >= 3, f"строк: {len(s.log_lines())}")
+    s.evidence("g3")
+
+
+# -------------------------------------------------------------------- G.4 передача
+
+def g4_transfer(s: Surface, r: Report) -> None:
+    s.set_path("Л", str(SRC))
+    s.set_path("П", str(DST))
+    r.check("G4 передача", "правая панель открыла приёмник",
+            s.path_of("П").lower().endswith(r"\gui\dst"), s.path_of("П"))
+
+    # Конфликт: alpha.txt уже есть в приёмнике. «Пропустить» не трогает цель.
+    s.click(s.row("Л", "alpha.txt"))
+    s.keys("{F5}")
+    s.wait(lambda: s.dialog("Имена уже заняты") is not None, "диалог конфликта", 25)
+    hint = s.find(type="Text", contains="уже есть в")
+    r.check("G4 передача", "конфликт описан словами, а не молчанием", hint is not None,
+            hint["name"] if hint else "текст не найден")
+    s.press_button("Пропустить", title="Имена уже заняты")
+    time.sleep(1.5)
+    r.check("G4 передача", "пропуск конфликта не перезаписал цель",
+            read(DST / "alpha.txt") == "СТАРЫЙ ФАЙЛ\n", read(DST / "alpha.txt"))
+    r.check("G4 передача", "пропуск попал в журнал",
+            any("уже в приёмнике" in line for line in s.log_lines()), str(s.log_lines()[-3:]))
+
+    # Тот же конфликт, но «Перезаписать»: цель получает содержимое источника.
+    s.keys("{F5}")
+    s.wait(lambda: s.dialog("Имена уже заняты") is not None, "повторный диалог конфликта", 25)
+    s.press_button("Перезаписать", title="Имена уже заняты")
+    s.wait(lambda: s.dialog("Скопировать?") is not None, "подтверждение передачи", 20)
+    note = [row["name"] for row in s.find_all(type="Text") if "будут заменены" in row["name"]]
+    r.check("G4 передача", "подтверждение честно говорит о замене", bool(note), str(note[:1]))
+    s.press_button("Скопировать", title="Скопировать?")
+    s.wait(lambda: read(DST / "alpha.txt") == read(SRC / "alpha.txt"), "содержимое цели обновилось", 45)
+    r.check("G4 передача", "перезапись донесла содержимое источника",
+            read(DST / "alpha.txt") == read(SRC / "alpha.txt"), read(DST / "alpha.txt")[:40])
+    s.wait(lambda: any("готово, шагов" in line for line in s.log_lines()), "итог задачи в журнале", 30)
+    r.check("G4 передача", "задача завершилась строкой «готово, шагов»",
+            any("готово, шагов" in line for line in s.log_lines()), str(s.log_lines()[-3:]))
+    leftovers = [p.name for p in DST.iterdir() if p.name.startswith(".filer-stage-")]
+    r.check("G4 передача", "временные каталоги не остались в приёмнике", not leftovers, str(leftovers))
+    r.check("G4 передача", "источник при копировании цел", (SRC / "alpha.txt").exists())
+
+    # Передача без конфликта: диалог обещает no-clobber.
+    s.click(s.row("Л", "bravo.txt"))
+    s.keys("{F5}")
+    s.wait(lambda: s.dialog("Скопировать?") is not None, "подтверждение без конфликта", 25)
+    plain = [row["name"] for row in s.find_all(type="Text") if "не будут перезаписаны" in row["name"]]
+    r.check("G4 передача", "no-clobber обещан текстом диалога", bool(plain), str(plain[:1]))
+    s.press_button("Скопировать", title="Скопировать?")
+    s.wait(lambda: (DST / "bravo.txt").exists(), "bravo.txt в приёмнике", 45)
+    r.check("G4 передача", "bravo.txt скопирован в приёмник", (DST / "bravo.txt").exists())
+
+    # Крупный файл: задача попадает на вкладку «Задачи», размер на диске
+    # совпадает. Вкладка подписана без счётчика, пока задач нет: значок числа
+    # активных задач рендерится только при activeCount > 0
+    # (`src/components/BottomDock.tsx:44-47`), а ярлык строки — имя первого шага
+    # (`src-tauri/src/jobs.rs:496-499`), поэтому имён файлов в таблице нет.
+    s.wait(lambda: s.reveal_row("Л", "big.bin") is not None, "big.bin в списке", 20)
+    s.click(s.reveal_row("Л", "big.bin"))
+    s.keys("{F5}")
+    s.wait(lambda: s.dialog("Скопировать?") is not None, "подтверждение крупного файла", 25)
+    s.press_button("Скопировать", title="Скопировать?")
+
+    def visible_in_tasks() -> bool:
+        # Либо счётчик на вкладке («Задачи 1» — BottomDock.tsx:44-47), либо
+        # строка в активном состоянии (TasksPanel.tsx:14-23).
+        tabs = [row["name"] for row in s.find_all(type="Button") if "адач" in row["name"]]
+        if any(name.strip() != "Задачи" for name in tabs):
+            return True
+        return any(row["name"] in ACTIVE_STATES for row in s.find_all(type="Text"))
+
+    try:
+        s.wait(visible_in_tasks, "задача живёт во вкладке задач", 4)
+        seen_live = True
+    except TimeoutError:
+        seen_live = False
+    tab = s.find(type="Button", contains="Задачи")
+    if tab is not None:
+        s.click(tab)
+        time.sleep(0.8)
+    steps = [row["name"] for row in s.find_all(type="DataItem") if "шагов" in row["name"]]
+    done = [row["name"] for row in s.find_all(type="DataItem") if row["name"] in ("Готово", "Ошибка")]
+    r.check("G4 передача", "копирование видно во вкладке задач", seen_live,
+            f"вкладки: {[row['name'] for row in s.find_all(type='Button') if 'адач' in row['name']][:2]}")
+    r.check("G4 передача", "строка задачи несёт счётчик шагов и состояние",
+            bool(steps) and bool(done), f"шаги: {steps[:2]} · состояния: {done[:3]}")
+    # Ярлык строки — метка шага: при старте первый (`src-tauri/src/jobs.rs:496-499`),
+    # далее `execute` обновляет её на каждом шаге. Заголовок из фронтенда до
+    # таблицы не доезжает: BACKLOG #213.
+    named = [name for name in steps if "big.bin" in name]
+    r.check("G4 передача", "строка задачи называет передаваемый объект", bool(named),
+            f"строк с «big.bin»: {named[:1] or 'нет'} · первая строка: {steps[:1]}")
+    s.evidence("g4-tasks")
+    show_journal(s)
+    s.wait(lambda: (DST / "big.bin").exists() and (DST / "big.bin").stat().st_size == BIG_BYTES,
+           "крупный файл целиком в приёмнике", 180)
+    size = (DST / "big.bin").stat().st_size if (DST / "big.bin").exists() else -1
+    r.check("G4 передача", "размер скопированного файла совпадает",
+            size == BIG_BYTES, f"{size} Б против {BIG_BYTES} Б")
+    s.evidence("g4")
+
+    # F6 — перемещение каталога: приёмник получает объект, источник его теряет.
+    s.set_path("Л", str(SRC))
+    s.wait(lambda: s.reveal_row("Л", "sub") is not None, "sub в списке источника", 20)
+    s.click(s.reveal_row("Л", "sub"))
+    s.keys("{F6}")
+    s.wait(lambda: s.dialog("Переместить?") is not None, "подтверждение перемещения", 25)
+    moved_text = [row["name"] for row in s.find_all(type="Text") if "Переместить" in row["name"]]
+    r.check("G4 передача", "F6 спрашивает именно о перемещении", bool(moved_text), str(moved_text[:1]))
+    s.press_button("Переместить", title="Переместить?")
+    s.wait(lambda: (DST / "sub").is_dir() and not (SRC / "sub").exists(), "каталог перемещён", 45)
+    r.check("G4 передача", "F6 переместил каталог, а не скопировал",
+            (DST / "sub").is_dir() and not (SRC / "sub").exists(),
+            f"источник: {sorted(p.name for p in SRC.iterdir())}")
+    r.check("G4 передача", "вложенный файл доехал до приёмника",
+            (DST / "sub" / "one.txt").exists(), str(sorted(p.name for p in (DST / "sub").iterdir())))
+    r.check("G4 передача", "источники не пострадали после копирования",
+            (SRC / "alpha.txt").exists() and (SRC / "bravo.txt").exists(),
+            str(sorted(p.name for p in SRC.iterdir())))
+    s.evidence("g4-move")
+
+
+# --------------------------------------------------------- G.5 системное контекстное меню
+
+def g5_shell_menu(s: Surface, r: Report) -> None:
+    """Правый клик: сначала собственное меню приложения, внутри него — меню ОС.
+
+    Порядок 2026-12-04 сверен с кодом: контекстный рендерит `MenuSurface`
+    (`src/components/MenuSurface.tsx:63`, `role="menu"`), а нативный
+    `IContextMenu` вызывается пунктом «Стандартное меню ОС…»
+    (`src/lib/contextMenu.ts:176`, `src/components/FilePanel.tsx:1567`).
+    """
+    from pywinauto import Desktop
+
+    def menu_items() -> list[str]:
+        return sorted({row["name"] for row in s.find_all(type="MenuItem") if row["name"]})
+
+    # В покое дерево отдаёт 6 MenuItem: пять групп строки меню плюс «Система» —
+    # это системное меню самого окна (узел 33×33 в левом верхнем углу), оно
+    # присутствует всегда и путается с группой контекстного меню. Снимок покоя
+    # делаем до правого клика: иначе за базовую линию принимается уже раскрытое
+    # меню, и сравнение «меню открылось» теряет смысл.
+    s.set_path("Л", str(SRC))
+    s.click(s.row("Л", "alpha.txt"))
+    rest = menu_items()
+    s.click(s.row("Л", "alpha.txt"), right=True)
+    time.sleep(1.2)
+    names = menu_items()
+    r.check("G5 меню", "правый клик открывает меню приложения", len(names) > len(rest) + 10,
+            f"пунктов: {len(names)}, в покое: {len(rest)}")
+    # Имена пунктов несут подсказку клавиши: «Копировать F5», «Свойства Alt+Enter».
+    wanted = ("Открыть Enter", "Открыть с помощью…", "Копировать F5", "Переместить F6")
+    missing = [label for label in wanted if label not in names]
+    r.check("G5 меню", "в меню есть передачные пункты и подменю системы", not missing,
+            f"нет: {missing}")
+    s.evidence("g5-app-menu")
+
+    s.keys("{ESC}")
+    time.sleep(0.6)
+    r.check("G5 меню", "Esc закрывает меню приложения", menu_items() == rest,
+            f"пунктов после Esc: {len(menu_items())}")
+
+    s.click(s.row("Л", "alpha.txt"), right=True)
+    time.sleep(1.0)
+    group = [row for row in s.find_all(type="MenuItem", name="Система") if row["rect"][0] > 400]
+    win_bottom = s.win.rectangle().bottom
+    r.check("G5 меню", "последний пункт меню умещается в окне",
+            bool(group) and group[0]["rect"][3] <= win_bottom,
+            f"низ пункта {group[0]['rect'][3] if group else 'нет узла'} против низа окна {win_bottom}")
+
+    # Прокрутка внутри меню закрывает его: слушатель `scroll` висит на document
+    # с capture (`src/components/ContextMenu.tsx:66-68`), а оболочка зажата в
+    # 70vh (`src/components/MenuSurface.tsx:55`). End переводит фокус на
+    # последний пункт, браузер прокручивает контейнер, меню схлопывается.
+    # Дефект #211: до нижних пунктов не доехать ни клавиатурой, ни колесом.
+    s.keys("{END}")
+    time.sleep(0.8)
+    after_end = menu_items()
+    r.check("G5 меню", "End не закрывает меню, а доводит фокус до последнего пункта",
+            len(after_end) > len(rest), f"пунктов: {len(names)} → {len(after_end)}")
+    s.keys("{ESC}")
+    time.sleep(0.4)
+
+    # Пока #211 открыт, путь к нативному `IContextMenu` (пункт «Стандартное
+    # меню ОС…») недосягаем, и #206 остаётся без живого подтверждения. Ниже —
+    # то, что достижимо без прокрутки: «Открыть с помощью…» вторым пунктом.
+    # Пункт берём мышью: клавиатурный путь упирается в #211 — `focus()` у ушедшего
+    # вниз пункта прокручивает оболочку меню, а слушатель `scroll` её закрывает.
+    closed_before = close_fixture_windows()
+    handles = {win.handle for win in Desktop(backend="uia").windows()}
+    s.click(s.row("Л", "alpha.txt"), right=True)
+    time.sleep(1.0)
+    item = s.find(type="MenuItem", name="Открыть с помощью…")
+    if item is not None:
+        s.click(item)
+    opened = None
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline and opened is None:
+        fresh = [win for win in Desktop(backend="uia").windows() if win.handle not in handles]
+        opened = fresh[0] if fresh else None
+        if opened is None:
+            time.sleep(0.5)
+    r.check("G5 меню", "«Открыть с помощью…» поднимает диалог ОС", opened is not None,
+            f"{opened.element_info.class_name if opened else ''} | "
+            f"{opened.element_info.name if opened else 'новое окно не появилось'}"
+            + (f" | сняты окна прошлых прогонов: {closed_before}" if closed_before else ""))
+    if opened is not None:
+        try:
+            opened.close()
+        except Exception:  # noqa: BLE001 - диалог мог закрыться сам
+            pass
+    time.sleep(1.0)
+    r.check("G5 меню", "после диалога «Открыть с помощью…» приложение живо",
+            s.win.is_visible() and s.win.is_enabled(), s.status("Л"))
+    s.evidence("g5")
+
+
+def g6_shell_open(s: Surface, r: Report) -> None:
+    """Enter у файла должен реально запустить обработчик ОС.
+
+    Единственная проверка, где эффект уходит за пределы окна Filer: шаг строится
+    как `Start-Process`, и в собранном билде падал на имени параметра.
+    """
+    from pywinauto import Desktop
+
+    s.set_path("Л", str(SRC))
+    s.click(s.row("Л", "alpha.txt"))
+    close_fixture_windows()
+
+    def app_windows() -> dict:
+        """{хэндл: (pid, заголовок)} верхних окон без Filer и оболочки рабочего стола.
+
+        Ключ — окно, а не процесс: редакторы вроде Notepad++ держат один процесс
+        на все документы, и по pid новое окно было бы не видно.
+        """
+        own = {p.pid for p in psutil.process_iter(["name"])
+               if (p.info["name"] or "").lower() in ("filer.exe", "explorer.exe")}
+        found: dict = {}
+        for win in Desktop(backend="uia").windows():
+            try:
+                if win.process_id() in own or not win.is_visible():
+                    continue
+                found[win.handle] = (win.process_id(), (win.element_info.name or "").strip())
+            except Exception:  # noqa: BLE001 - окно закрылось во время обхода
+                continue
+        return found
+
+    def closer(handle: int):
+        for win in Desktop(backend="uia").windows():
+            try:
+                if win.handle == handle:
+                    return win
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
+    before = app_windows()
+    s.keys("{ENTER}")
+    try:
+        s.wait(lambda: len(app_windows()) > len(before), "новое окно приложения ОС", 30)
+    except TimeoutError:
+        pass
+    after = app_windows()
+    fresh = {handle: info for handle, info in after.items() if handle not in before}
+    named = {handle: info for handle, info in fresh.items()
+             if "filer-x-check" in info[1].lower() or "alpha.txt" in info[1].lower()}
+    r.check("G6 открытие", "Enter открыл файл оболочкой ОС", bool(named),
+            f"новые окна с путём фикстуры: {list(named.items())[:2]} | "
+            f"прочие новые: {len(fresh) - len(named)}")
+    # Журнал читается только на своей вкладке: на «Задачах» док отдаёт
+    # DataItem-таблицу, и текстовые строки шага там отсутствуют в принципе.
+    show_journal(s)
+    s.wait(lambda: any("Открыть" in line for line in s.log_lines()),
+           "шаг открытия попал в журнал", 20)
+    open_lines = [line for line in s.log_lines() if "Открыть" in line]
+    r.check("G6 открытие", "журнал сообщает об успехе, а не о падении шага",
+            not any("ошибк" in line.lower() or "не содержит" in line for line in open_lines),
+            str(open_lines[-3:]))
+    r.check("G6 открытие", "сбоившиеся шаги не оставляют диалога", not s.dialog_open(),
+            s.status("Л"))
+    s.evidence("g6-open")
+
+    for handle in fresh:
+        window = closer(handle)
+        if window is not None:
+            try:
+                window.close()
+            except Exception:  # noqa: BLE001 - приложение могло закрыться само
+                pass
+    time.sleep(1.5)
+    r.check("G6 открытие", "закрытое окно приложения не мешает Filer",
+            s.win.is_visible() and s.win.is_enabled(), s.win.window_text())
+
+    # Повтор того же файла: второй Enter не должен ронять интерфейс Filer.
+    s.click(s.row("Л", "alpha.txt"))
+    s.keys("{ENTER}")
+    time.sleep(4.0)
+    again = [handle for handle in app_windows() if handle not in before]
+    r.check("G6 открытие", "повторное открытие не ломает интерфейс",
+            s.win.is_visible() and "alpha.txt" in s.list_names("Л"),
+            f"окон приложения открыто: {len(again)}")
+    s.evidence("g6")
+
+
+SCENARIOS = {
+    "G1": ("Отрисовка при запуске", g1_surface),
+    "G2": ("Мышь: навигация", g2_mouse),
+    "G3": ("Клавиатура панели", g3_keyboard),
+    "G4": ("Передача с подтверждением", g4_transfer),
+    "G5": ("Системное контекстное меню", g5_shell_menu),
+    "G6": ("Открытие файла оболочкой ОС", g6_shell_open),
+}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="живые интерфейсные проверки Filer")
+    parser.add_argument("--exe", default=str(DEFAULT_EXE))
+    parser.add_argument("--only", default="", help="сценарии через запятую: G2,G4")
+    parser.add_argument("--keep", action="store_true", help="не закрывать приложение после прогона")
+    parser.add_argument("--no-fixtures", action="store_true", help="не пересоздавать фикстуры")
+    args = parser.parse_args()
+
+    if not args.no_fixtures:
+        prepare_fixtures()
+
+    selected = [key.strip().upper() for key in args.only.split(",") if key.strip()] or list(SCENARIOS)
+    unknown = [key for key in selected if key not in SCENARIOS]
+    if unknown:
+        parser.error(f"неизвестные сценарии: {', '.join(unknown)}")
+
+    report = Report(name="report")
+    started = time.monotonic()
+    with Surface(exe=Path(args.exe), keep=args.keep) as surface:
+        for key in selected:
+            title, body = SCENARIOS[key]
+            scenario(surface, report, f"{key} {title}", body)
+        if not args.keep:
+            surface.evidence("final")
+    report.add("Итог", "прогон завершён", True, f"{time.monotonic() - started:.1f} с")
+    report.write()
+    return 0 if all(row["ok"] for row in report.rows) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
