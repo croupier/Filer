@@ -47,6 +47,7 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             .map(|path| match algorithm.as_str() {
                 "md5" => ExternalCommand::new("Хеш", "md5", [path.as_str()].as_slice()),
                 "sha1" => ExternalCommand::new("Хеш", "shasum", &["-a", "1", path]),
+                "sha512" => ExternalCommand::new("Хеш", "shasum", &["-a", "512", path]),
                 _ => ExternalCommand::new("Хеш", "shasum", &["-a", "256", path]),
             })
             .collect(),
@@ -173,6 +174,18 @@ mod tests {
         });
         assert_eq!(commands[0].program, "shasum");
         assert_eq!(commands[0].args, vec!["-a", "256", "/tmp/a"]);
+    }
+
+    #[test]
+    fn sha512_uses_shasum_with_matching_digest() {
+        // Без отдельной ветки `sha512` попадал в ветку 256 бит: журнал показывал
+        // «SHA-512», а утилита считала SHA-256.
+        let commands = plan(&Task::Hash {
+            paths: vec!["/tmp/a".into()],
+            algorithm: "sha512".into(),
+        });
+        assert_eq!(commands[0].program, "shasum");
+        assert_eq!(commands[0].args, vec!["-a", "512", "/tmp/a"]);
     }
 
     #[test]

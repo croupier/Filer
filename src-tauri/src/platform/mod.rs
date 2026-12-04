@@ -167,7 +167,8 @@ pub enum Task {
     },
     Hash {
         paths: Vec<String>,
-        /// md5 | sha1 | sha256
+        /// md5 | sha1 | sha256 | sha512; всё, что не перечислено, платформы
+        /// считают как sha256
         algorithm: String,
     },
     Reveal {
