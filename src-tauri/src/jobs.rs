@@ -63,6 +63,10 @@ pub struct JobEvent {
     pub revision: u64,
     pub status: JobStatus,
     pub label: String,
+    /// Человеческий заголовок задачи из фронтенда («Скопировать: alpha.txt → …»).
+    /// `label` — метка текущего шага, она меняется на каждом шаге, и без отдельного
+    /// заголовка панель задач не показывает, какой объект передаётся (#213).
+    pub title: String,
     pub step: usize,
     pub total: usize,
     pub errors: Vec<String>,
@@ -232,12 +236,19 @@ impl Jobs {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn enqueue(&self, task: Task) -> (String, bool) {
+    fn enqueue(&self, task: Task, title: String) -> (String, bool) {
         let mut state = self.lock(&self.state);
         state.counter += 1;
         state.revision += 1;
         let id = format!("job-{}", state.counter);
         let label = task_label(&task).to_string();
+        // Пустой заголовок недопустим: панель обязана показывать осмысленную строку
+        // даже у вызова, который заголовок не передаёт.
+        let title = if title.trim().is_empty() {
+            label.clone()
+        } else {
+            title
+        };
         let slot = Arc::new(SlotState::default());
         state.slots.insert(id.clone(), slot);
         let revision = state.revision;
@@ -246,6 +257,7 @@ impl Jobs {
             revision,
             status: JobStatus::Queued,
             label,
+            title,
             step: 0,
             total: 0,
             errors: Vec::new(),
@@ -419,10 +431,10 @@ impl Jobs {
 }
 
 #[tauri::command]
-pub async fn run_task(app: AppHandle, task: Task) -> Result<String, String> {
+pub async fn run_task(app: AppHandle, task: Task, title: String) -> Result<String, String> {
     let (id, start_worker, event) = {
         let jobs = app.state::<Jobs>();
-        let (id, start_worker) = jobs.enqueue(task);
+        let (id, start_worker) = jobs.enqueue(task, title);
         let event = jobs
             .snapshots()
             .into_iter()
@@ -1456,14 +1468,20 @@ mod tests {
     #[test]
     fn queue_keeps_order_and_snapshot_revisions() {
         let jobs = Jobs::default();
-        let (first, start_worker) = jobs.enqueue(Task::Touch {
-            path: "/tmp/first.txt".into(),
-            update_existing: false,
-        });
-        let (second, start_second) = jobs.enqueue(Task::Touch {
-            path: "/tmp/second.txt".into(),
-            update_existing: false,
-        });
+        let (first, start_worker) = jobs.enqueue(
+            Task::Touch {
+                path: "/tmp/first.txt".into(),
+                update_existing: false,
+            },
+            "Создать first.txt".into(),
+        );
+        let (second, start_second) = jobs.enqueue(
+            Task::Touch {
+                path: "/tmp/second.txt".into(),
+                update_existing: false,
+            },
+            "Создать second.txt".into(),
+        );
 
         assert!(start_worker);
         assert!(!start_second);
@@ -1477,16 +1495,56 @@ mod tests {
         assert_eq!(snapshots[0].label, "Создание файла");
     }
 
+    /// Панель задач показывает заголовок первой строкой, а метку шага — второй.
+    /// Значит заголовок обязан пережить смену метки на каждом шаге, иначе задача
+    /// потеряет имя передаваемого объекта ещё до завершения (#213).
+    #[test]
+    fn title_survives_every_step_label_change() {
+        let jobs = Jobs::default();
+        let id = touch_job(&jobs, "/tmp/first.txt");
+        for label in ["Скопировать", "Сверка", "Очистить временный архив"] {
+            let mut journal = RunJournal::default();
+            journal.record_step(true);
+            jobs.apply(&id, |event| journal.write_into(JobStatus::Running, label, 1, event))
+                .expect("задача в очереди есть");
+        }
+
+        let record = &jobs.snapshots()[0];
+        assert_eq!(record.label, "Очистить временный архив");
+        assert_eq!(record.title, "Создать /tmp/first.txt");
+    }
+
+    /// Фронтенд передаёт заголовок не во всех вызовах: пустая строка не должна
+    /// оставлять панель первой колонки без текста.
+    #[test]
+    fn empty_title_falls_back_to_the_task_label() {
+        let jobs = Jobs::default();
+        let (id, _) = jobs.enqueue(
+            Task::Touch {
+                path: "/tmp/first.txt".into(),
+                update_existing: false,
+            },
+            "   ".into(),
+        );
+
+        let record = &jobs.snapshots()[0];
+        assert_eq!(record.id, id);
+        assert_eq!(record.title, record.label);
+    }
+
     /// Снимок `list_jobs` — это то, чем фронтенд восстанавливает панель после
     /// перезагрузки, поэтому в нём обязана быть одна запись на задачу, в финальном
     /// состоянии и с проставленными временами.
     #[test]
     fn snapshot_keeps_one_final_record_per_job() {
         let jobs = Jobs::default();
-        let (id, _) = jobs.enqueue(Task::Touch {
-            path: "/tmp/first.txt".into(),
-            update_existing: false,
-        });
+        let (id, _) = jobs.enqueue(
+            Task::Touch {
+                path: "/tmp/first.txt".into(),
+                update_existing: false,
+            },
+            "Создать first.txt".into(),
+        );
         jobs.apply(&id, |event| event.status = JobStatus::Started);
         jobs.apply(&id, |event| event.step = 3);
         jobs.apply(&id, |event| event.total = 4);
@@ -1507,10 +1565,13 @@ mod tests {
     #[test]
     fn every_update_emits_a_strictly_higher_revision() {
         let jobs = Jobs::default();
-        let (id, _) = jobs.enqueue(Task::Touch {
-            path: "/tmp/first.txt".into(),
-            update_existing: false,
-        });
+        let (id, _) = jobs.enqueue(
+            Task::Touch {
+                path: "/tmp/first.txt".into(),
+                update_existing: false,
+            },
+            "Создать first.txt".into(),
+        );
 
         let mut emitted = Vec::new();
         for step in 1..=5 {
@@ -1531,10 +1592,13 @@ mod tests {
     #[test]
     fn updates_for_an_unknown_job_emit_nothing() {
         let jobs = Jobs::default();
-        let _ = jobs.enqueue(Task::Touch {
-            path: "/tmp/first.txt".into(),
-            update_existing: false,
-        });
+        let _ = jobs.enqueue(
+            Task::Touch {
+                path: "/tmp/first.txt".into(),
+                update_existing: false,
+            },
+            "Создать first.txt".into(),
+        );
         assert!(jobs.apply("job-404", |event| event.step = 9).is_none());
         assert_eq!(jobs.snapshots().len(), 1);
         assert_eq!(jobs.snapshots()[0].step, 0);
@@ -1545,10 +1609,13 @@ mod tests {
     #[test]
     fn errors_keep_arrival_order_and_are_not_merged() {
         let jobs = Jobs::default();
-        let (id, _) = jobs.enqueue(Task::Touch {
-            path: "/tmp/first.txt".into(),
-            update_existing: false,
-        });
+        let (id, _) = jobs.enqueue(
+            Task::Touch {
+                path: "/tmp/first.txt".into(),
+                update_existing: false,
+            },
+            "Создать first.txt".into(),
+        );
         jobs.apply(&id, |event| {
             event.status = JobStatus::Started;
             event.errors.push("нет места на диске".into());
@@ -1574,10 +1641,13 @@ mod tests {
     /// Задача в очереди без живого процесса: переходы состояния проверяются по
     /// состоянию реестра, а не по выполнению внешних команд.
     fn touch_job(jobs: &Jobs, path: &str) -> String {
-        jobs.enqueue(Task::Touch {
-            path: path.into(),
-            update_existing: false,
-        })
+        jobs.enqueue(
+            Task::Touch {
+                path: path.into(),
+                update_existing: false,
+            },
+            format!("Создать {path}"),
+        )
         .0
     }
 
@@ -1933,6 +2003,7 @@ mod tests {
             revision: index as u64,
             status,
             label: "test".into(),
+            title: "Тестовая задача".into(),
             step: 0,
             total: 0,
             errors: Vec::new(),

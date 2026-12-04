@@ -77,9 +77,9 @@ export function TasksPanel({ jobs, onPause, onResume, onCancel }: TasksPanelProp
             return (
               <tr key={job.id} className="border-t border-white/5 align-middle hover:bg-white/[0.025]">
                 <td className="max-w-0 px-3 py-2">
-                  <div className="truncate font-medium text-slate-300" title={job.label}>{job.label}</div>
-                  <div className="mt-0.5 truncate font-mono text-[9px] text-slate-600">
-                    {job.id} · шагов {job.succeeded}/{job.total}
+                  <div className="truncate font-medium text-slate-300" title={job.title}>{job.title}</div>
+                  <div className="mt-0.5 truncate font-mono text-[9px] text-slate-600" title={job.label}>
+                    {job.label} · {job.id} · шагов {job.succeeded}/{job.total}
                     {job.failed > 0 ? ` · ошибок ${job.failed}` : ''}
                   </div>
                 </td>

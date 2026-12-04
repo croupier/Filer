@@ -13,6 +13,7 @@ const jobs: JobEvent[] = [{
   revision: 1,
   status: 'queued',
   label: 'Копирование',
+  title: 'Скопировать: a.txt → /tmp/dst',
   step: 0,
   total: 1,
   errors: [],
@@ -42,7 +43,9 @@ describe('BottomDock', () => {
 
     expect(screen.getByText('Журнал работает')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Задачи/ }));
-    expect(screen.getByText('Копирование')).toBeInTheDocument();
+    // Вкладка задач обязана называть передаваемый объект, а не только текущий шаг (#213).
+    expect(screen.getByText('Скопировать: a.txt → /tmp/dst')).toBeInTheDocument();
+    expect(screen.getByText(/^Копирование · job-1 · шагов 0\/1$/)).toBeInTheDocument();
     expect(screen.getByText('В очереди')).toBeInTheDocument();
   });
 

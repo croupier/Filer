@@ -9,7 +9,11 @@ export interface JobEvent {
   id: string;
   revision: number;
   status: JobStatus;
+  /// Метка текущего шага («Скопировать», «Сверка»): меняется на каждом шаге.
   label: string;
+  /// Заголовок задачи из фронтенда («Скопировать: a.txt → /tmp/dst»): постоянен и
+  /// называет передаваемый объект, поэтому панель показывает его первым (#213).
+  title: string;
   step: number;
   total: number;
   errors: string[];
@@ -32,9 +36,9 @@ export interface JobIdleEvent {
   quietSeconds: number;
 }
 
-export async function runTask(task: Task): Promise<string> {
+export async function runTask(task: Task, title: string): Promise<string> {
   if (!isTauri()) throw new Error('В демо-режиме файловые операции отключены');
-  return invoke<string>('run_task', { task });
+  return invoke<string>('run_task', { task, title });
 }
 
 export async function listJobs(): Promise<JobEvent[]> {

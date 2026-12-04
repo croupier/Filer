@@ -189,7 +189,7 @@ describe('App selection scope', () => {
       sources: ['/tmp/src/a.txt', '/tmp/src/b.txt'],
       destination: '/tmp/dst',
       overwrite: false,
-    }));
+    }, 'Скопировать: a.txt, b.txt → /tmp/dst'));
   });
 
   it('не поднимает второй диалог, пока пред-проверка первой операции не готова', async () => {
@@ -245,7 +245,7 @@ describe('App selection scope', () => {
       sources: ['/tmp/src/tree'],
       destination: '/tmp/dst',
       overwrite: true,
-    }));
+    }, 'Переместить: tree → /tmp/dst'));
   });
 
   it('гасит буфер только после запуска перемещения', async () => {
@@ -329,7 +329,7 @@ describe('App selection scope', () => {
       sources: ['/tmp/src/b.txt'],
       destination: '/tmp/dst',
       overwrite: false,
-    }));
+    }, 'Скопировать: b.txt → /tmp/dst'));
   });
 
   it('завершает операцию без подтверждения, если пропущены все объекты', async () => {
@@ -378,7 +378,7 @@ describe('App selection scope', () => {
       from: '/tmp/src/a.txt',
       to: '/tmp/src/renamed.txt',
       overwrite: true,
-    }));
+    }, 'Переименовать a.txt → renamed.txt'));
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
@@ -429,7 +429,7 @@ describe('App selection scope', () => {
       kind: 'touch',
       path: '/tmp/src/a.txt',
       updateExisting: true,
-    }));
+    }, 'Файл a.txt: обновлено время изменения'));
   });
 
   it('Shift+F7 создаёт каталог в панели-приёмнике, а не в активной', async () => {
@@ -448,7 +448,10 @@ describe('App selection scope', () => {
     expect(confirmation).toHaveTextContent('в панели-приёмнике');
 
     fireEvent.click(within(confirmation).getByRole('button', { name: 'Создать' }));
-    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith({ kind: 'mkdir', path: '/tmp/dst/in' }));
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith(
+      { kind: 'mkdir', path: '/tmp/dst/in' },
+      'Каталог in',
+    ));
   });
 
   it('Shift+F4 подставляет имя текстового файла без запроса', async () => {
@@ -499,7 +502,7 @@ describe('App selection scope', () => {
       delete: true,
       engine: 'rsync',
       checksum: false,
-    }));
+    }, 'Синхронизация (зеркало): /tmp/src → /tmp/dst'));
   });
 
   it('пересчитывает план по содержимому и передаёт checksum в задачу', async () => {
@@ -523,7 +526,7 @@ describe('App selection scope', () => {
       delete: false,
       engine: 'rsync',
       checksum: true,
-    }));
+    }, 'Синхронизация (по содержимому): /tmp/src → /tmp/dst'));
   });
 
   it('снимает кнопки применения с неполного плана синхронизации', async () => {

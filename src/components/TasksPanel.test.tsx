@@ -8,7 +8,8 @@ function job(id: string, status: JobEvent['status'], overrides: Partial<JobEvent
     id,
     revision: 1,
     status,
-    label: `Задача ${id}`,
+    label: `Шаг ${id}`,
+    title: `Скопировать: a.txt, b.txt (${id})`,
     step: 1,
     total: 2,
     errors: [],
@@ -60,6 +61,20 @@ describe('TasksPanel', () => {
     expect(onPause).toHaveBeenCalledWith('job-1');
     expect(onResume).toHaveBeenCalledWith('job-2');
     expect(onCancel).toHaveBeenCalledWith('job-3');
+  });
+
+  /// Название передаваемого объекта не должно уезжать из вида при смене шага (#213):
+  /// первой строкой — заголовок задачи, второй — метка текущего шага.
+  it('первой строкой показывает заголовок задачи, метку шага — второй', () => {
+    render(<TasksPanel
+      jobs={[job('job-1', 'running', { label: 'Сверка', title: 'Скопировать: a.txt → /tmp/dst' })]}
+      onPause={vi.fn()}
+      onResume={vi.fn()}
+      onCancel={vi.fn()}
+    />);
+
+    expect(screen.getByText('Скопировать: a.txt → /tmp/dst')).toBeInTheDocument();
+    expect(screen.getByText(/^Сверка · job-1 · шагов/)).toBeInTheDocument();
   });
 
   it('не выдумывает байты и скорость для неизвестного объёма', () => {

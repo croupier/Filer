@@ -295,7 +295,9 @@ export default function App() {
   const startTask = useCallback(
     async (task: Task, description: string) => {
       try {
-        await runTask(task);
+        // `description` идёт и в журнал, и в задачу: панель задач обязана показывать
+        // то же имя объекта, что пользователь видит в строке лога (#213).
+        await runTask(task, description);
         addLog(activeJob ? `${description} · добавлено в очередь` : `${description} · запущено`);
       } catch (error) {
         addLog(`${description}: ${error instanceof Error ? error.message : String(error)}`, 'error');
