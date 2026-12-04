@@ -17,6 +17,7 @@ import os
 import shutil
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import psutil
@@ -117,7 +118,13 @@ def scenario(s: Surface, r: Report, name: str, body) -> None:
     try:
         body(s, r)
     except Exception as error:  # noqa: BLE001
-        r.add(name, "сценарий выполнен без исключений", False, f"{type(error).__name__}: {error}")
+        # Без стека прогон терял место падения: `KeyError: None` nondeterministic
+        # и по одной строке не опознаётся, а дерево к моменту разбора уже другое.
+        trace = "".join(traceback.format_exception(error))
+        trace_file = s.out / f"abort-{name.split()[0]}-{time.strftime('%H%M%S')}.txt"
+        trace_file.write_text(trace, encoding="utf-8")
+        r.add(name, "сценарий выполнен без исключений", False,
+              f"{type(error).__name__}: {error} | стек: {trace_file}")
         try:
             s.evidence(f"{name.split()[0]}-abort")
         except Exception:  # noqa: BLE001 - снимок вторичен
