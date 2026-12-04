@@ -77,6 +77,20 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
     }
   }, [request]);
 
+  // Escape закрывает любой диалог, а не только поле ввода: «Переместить в корзину?»
+  // и выбор в диалоге конфликта иначе отпускаются только кнопкой («находка» живого
+  // прогона интерфейса #210). Глобальный слушатель App при открытом диалоге выходит
+  // сразу, так что клавиша до панели всё равно не доходит и действие не выполняет.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      onClose();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [onClose]);
+
   const submit = async () => {
     if (request.kind === 'prompt') {
       const trimmed = value.trim();

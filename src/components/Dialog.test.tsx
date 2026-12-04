@@ -34,6 +34,47 @@ describe('Dialog', () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  it('Escape закрывает подтверждение и выбор, не выполнив действие', () => {
+    const onSubmit = vi.fn();
+    const onClose = vi.fn();
+    const first = render(
+      <Dialog
+        request={{
+          kind: 'confirm',
+          title: 'Переместить в корзину?',
+          message: 'Один файл',
+          submitLabel: 'В корзину',
+          danger: true,
+          onSubmit,
+        }}
+        onClose={onClose}
+      />,
+    );
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onSubmit).not.toHaveBeenCalled();
+    first.unmount();
+
+    const action = vi.fn();
+    const choiceClose = vi.fn();
+    render(
+      <Dialog
+        request={{
+          kind: 'choice',
+          title: 'Имена уже заняты',
+          message: 'Перезаписать цель?',
+          actions: [{ label: 'Перезаписать', danger: true, onSubmit: action }],
+        }}
+        onClose={choiceClose}
+      />,
+    );
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(choiceClose).toHaveBeenCalledOnce();
+    expect(action).not.toHaveBeenCalled();
+  });
+
   it('не закрывает choice-диалог, если действие открывает следующий confirm', () => {
     const onSubmit = vi.fn();
     const onClose = vi.fn();
