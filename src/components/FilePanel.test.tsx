@@ -641,6 +641,38 @@ describe('контекстное меню панели', () => {
     expect(props.onMenuAction).not.toHaveBeenCalled();
   });
 
+  it('«Инвертировать выделение» меняет выделение на остальные строки', async () => {
+    mocks.listDirectory.mockImplementation(twoFiles);
+    const { props } = renderPanel();
+    await screen.findByText('two.txt');
+    fireEvent.click(screen.getByRole('option', { name: /one\.txt/ }));
+    expect(lastSelection(props.onSelectionChange).map((item) => item.name)).toEqual(['one.txt']);
+
+    // Клик по уже выделенной строке сужения не даёт: инверсия считается от {one}.
+    rightClick(document.querySelector('[data-entry-path="/tmp/home/one.txt"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Инвертировать выделение/ }));
+
+    await waitFor(() => expect(lastSelection(props.onSelectionChange).map((item) => item.name)).toEqual(['two.txt']));
+  });
+
+  it('«Выделить по расширению» добавляет файлы той же маски', async () => {
+    const withExt = (name: string, extension: string): FileEntry => ({ ...entry(name), extension });
+    mocks.listDirectory.mockImplementation(async (_path: string, query: { offset?: number }) => ({
+      entries: [withExt('a.txt', 'txt'), withExt('b.log', 'log'), withExt('c.txt', 'txt')],
+      total: 3,
+      offset: query.offset ?? 0,
+      limit: 200,
+    }));
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
+
+    rightClick(document.querySelector('[data-entry-path="/tmp/home/a.txt"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Выделить по расширению/ }));
+
+    // Целевая строка остаётся, к ней добавляются только `.txt`: `b.log` вне группы.
+    await waitFor(() => expect(lastSelection(props.onSelectionChange).map((item) => item.name)).toEqual(['a.txt', 'c.txt']));
+  });
+
   it('подменю «Система» вызывает меню оболочки и пишет выполненный глагол', async () => {
     mocks.openShellContextMenu.mockResolvedValue({ verb: 'Копировать', skipped: 1 });
     const { props } = renderPanel();

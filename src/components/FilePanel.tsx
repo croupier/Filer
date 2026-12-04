@@ -874,7 +874,48 @@ export function FilePanel({
     }
   }, [loading, onLog, panelName, totalEntries, visibleEntries]);
 
-  // Команда глобального тулбара: берём весь backend-скоуп с учётом поиска.
+  /// Инверсия выделения по загруженной странице. Объекты вне видимого списка
+  /// (backend-скоуп «весь каталог») сбрасываются: инвертировать их нельзя, пока
+  /// пути не развёрнуты, поэтому скоуп снимается — как при обычном выделении.
+  const invertSelection = useCallback(() => {
+    if (loading) {
+      onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
+      return;
+    }
+    setSelectedPaths((current) => {
+      const next = new Set<string>();
+      visibleEntries.forEach((item) => {
+        if (!current.has(item.path)) next.add(item.path);
+      });
+      return next;
+    });
+    setSelectionScope(null);
+  }, [loading, onLog, panelName, visibleEntries]);
+
+  /// «Выделить по расширению» (TC): к выделению добавляются все файлы страницы с
+  /// тем же расширением, что у целевой строки. Каталог — отдельная группа, файлы
+  /// без точки попадают в группу `extension === null`.
+  const selectByExtension = useCallback(
+    (targetPath?: string) => {
+      if (loading) {
+        onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
+        return;
+      }
+      const source =
+        visibleEntries.find((item) => item.path === targetPath) ??
+        visibleEntries[Math.min(cursor, visibleEntries.length - 1)];
+      const extension = source?.extension ?? null;
+      setSelectedPaths((current) => {
+        const next = new Set(current);
+        visibleEntries.forEach((item) => {
+          if (!item.isDir && (item.extension ?? null) === extension) next.add(item.path);
+        });
+        return next;
+      });
+      setSelectionScope(null);
+    },
+    [cursor, loading, onLog, panelName, visibleEntries],
+  );
   useEffect(() => {
     const command = selectionCommand;
     if (!command || command.side !== side || command.token === appliedCommandRef.current) return;
@@ -1440,6 +1481,12 @@ export function FilePanel({
         break;
       case 'entry.copy-name':
         void copyNamesToOs(targets);
+        break;
+      case 'selection.invert':
+        invertSelection();
+        break;
+      case 'selection.by-ext':
+        selectByExtension(targets[0]?.path);
         break;
       case 'shell.os-menu':
         void runShellMenu(targets);

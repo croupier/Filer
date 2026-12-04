@@ -44,6 +44,8 @@ describe('контекстное меню локального файла', () =
       'clipboard.copy',
       'entry.copy-path',
       'entry.copy-name',
+      'selection.invert',
+      'selection.by-ext',
       'file.properties',
       'file.hash',
     ]);
@@ -132,7 +134,7 @@ describe('контекстное меню пустого списка', () => {
 
   it('создание, выделение и обновление доступны всегда', () => {
     const found = actions(build(empty));
-    expect(found).toEqual(expect.arrayContaining(['new.folder', 'new.file', 'selection.all', 'selection.none', 'panel.refresh', 'panel.search']));
+    expect(found).toEqual(expect.arrayContaining(['new.folder', 'new.file', 'selection.all', 'selection.none', 'selection.invert', 'panel.refresh', 'panel.search']));
   });
 
   it('на SSH-панели подменю «Система» отсутствует', () => {
