@@ -421,6 +421,43 @@ describe('FilePanel', () => {
     expect(screen.getByRole('option', { name: /avocado/ })).toHaveAttribute('aria-selected', 'true');
   });
 
+  it('Insert отмечает объект и спускает курсор, повтор снимает отметку', async () => {
+    mocks.listDirectory.mockImplementation(async (_path, query) => ({
+      offset: query.offset,
+      limit: 200,
+      total: 3,
+      entries: [entry('apple.txt'), entry('banana.txt'), entry('cherry.txt')],
+    }));
+    const { props } = renderPanel();
+    await screen.findByText('apple.txt');
+
+    const listbox = screen.getByRole('listbox');
+    fireEvent.keyDown(listbox, { key: 'Insert' });
+    expect(screen.getByRole('option', { name: /apple/ })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('option', { name: /banana/ })).toHaveAttribute('data-cursor', 'true');
+
+    // Отметки накапливаются: курсор уходит вниз, отмеченное остаётся.
+    fireEvent.keyDown(listbox, { key: 'Insert' });
+    fireEvent.keyDown(listbox, { key: 'Insert' });
+    for (const name of ['apple', 'banana', 'cherry']) {
+      expect(screen.getByRole('option', { name: new RegExp(name) })).toHaveAttribute('aria-selected', 'true');
+    }
+    // Спуск за конец списка курсор не уводит: третья строка остаётся последней.
+    expect(screen.getByRole('option', { name: /cherry/ })).toHaveAttribute('data-cursor', 'true');
+    await waitFor(() => expect(props.onSelectionChange).toHaveBeenLastCalledWith('left', expect.objectContaining({
+      entries: expect.arrayContaining([
+        expect.objectContaining({ name: 'apple.txt' }),
+        expect.objectContaining({ name: 'banana.txt' }),
+        expect.objectContaining({ name: 'cherry.txt' }),
+      ]),
+    })));
+
+    // Повтор на отмеченной строке снимает отметку и курсор оставляет на месте.
+    fireEvent.keyDown(listbox, { key: 'Insert' });
+    expect(screen.getByRole('option', { name: /cherry/ })).toHaveAttribute('aria-selected', 'false');
+    expect(screen.getByRole('option', { name: /cherry/ })).toHaveAttribute('data-cursor', 'true');
+  });
+
   it('обновляет счётчик backend-скоупа при фоновой сверке', async () => {
     const { props } = renderPanel();
     await screen.findByText('file-0');

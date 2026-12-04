@@ -1012,6 +1012,17 @@ export function FilePanel({
     return () => observer.disconnect();
   }, []);
 
+  const scrollRowIntoView = (index: number) => {
+    const list = listRef.current;
+    if (!list) return;
+    const rowTop = 4 + (parentPath ? ROW_HEIGHT : 0) + index * ROW_HEIGHT;
+    const rowBottom = rowTop + ROW_HEIGHT;
+    if (rowTop < list.scrollTop) list.scrollTop = Math.max(0, rowTop - 4);
+    else if (rowBottom > list.scrollTop + list.clientHeight) {
+      list.scrollTop = rowBottom - list.clientHeight + 4;
+    }
+  };
+
   const moveCursor = (nextIndex: number, extend: boolean) => {
     if (visibleEntries.length === 0) return;
     setSelectionScope(null);
@@ -1019,15 +1030,7 @@ export function FilePanel({
     setCursor(index);
     const entry = visibleEntries[index];
     if (!entry) return;
-    const list = listRef.current;
-    if (list) {
-      const rowTop = 4 + (parentPath ? ROW_HEIGHT : 0) + index * ROW_HEIGHT;
-      const rowBottom = rowTop + ROW_HEIGHT;
-      if (rowTop < list.scrollTop) list.scrollTop = Math.max(0, rowTop - 4);
-      else if (rowBottom > list.scrollTop + list.clientHeight) {
-        list.scrollTop = rowBottom - list.clientHeight + 4;
-      }
-    }
+    scrollRowIntoView(index);
     if (extend) {
       const from = Math.min(anchorRef.current, index, visibleEntries.length - 1);
       const to = Math.max(anchorRef.current, index);
@@ -1036,6 +1039,16 @@ export function FilePanel({
       anchorRef.current = index;
       setSelectedPaths(new Set([entry.path]));
     }
+  };
+
+  /// Курсор без смены выделения: `moveCursor` без `extend` сбрасывает отметки на
+  /// один объект, а Insert (TC) обязан набирать выделение, спускаясь по строкам.
+  const moveCursorKeepingSelection = (nextIndex: number) => {
+    if (visibleEntries.length === 0) return;
+    const index = Math.max(0, Math.min(visibleEntries.length - 1, nextIndex));
+    setCursor(index);
+    anchorRef.current = index;
+    scrollRowIntoView(index);
   };
 
   const activateTab = (tab: PanelTab) => {
@@ -1294,6 +1307,23 @@ export function FilePanel({
         else next.add(cursorEntry.path);
         return next;
       });
+      return;
+    }
+    // Insert (TC): отмечает объект под курсором и спускает курсор на строку ниже —
+    // так выделение набирают без мыши. Повторный Insert отметку снимает и остаётся
+    // на строке: спуск после снятия уводил бы курсор от последнего отмеченного.
+    if (event.key === 'Insert') {
+      if (!cursorEntry) return;
+      event.preventDefault();
+      setSelectionScope(null);
+      const alreadyMarked = selectedPaths.has(cursorEntry.path);
+      setSelectedPaths((current) => {
+        const next = new Set(current);
+        if (next.has(cursorEntry.path)) next.delete(cursorEntry.path);
+        else next.add(cursorEntry.path);
+        return next;
+      });
+      if (!alreadyMarked) moveCursorKeepingSelection(cursorIndex + 1);
       return;
     }
     const page = Math.max(1, Math.floor((listRef.current?.clientHeight ?? 300) / ROW_HEIGHT) - 1);
