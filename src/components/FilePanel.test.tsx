@@ -705,6 +705,37 @@ describe('контекстное меню панели', () => {
     await waitFor(() => expect(lastSelection(props.onSelectionChange).map((item) => item.name)).toEqual(['a.txt', 'c.txt']));
   });
 
+  it('Ctrl+F1/Ctrl+F2 переключают набор колонок, строки не меняются', async () => {
+    const withExt = (name: string, extension: string): FileEntry => ({ ...entry(name), extension });
+    mocks.listDirectory.mockImplementation(async (_path: string, query: { offset?: number }) => ({
+      entries: [withExt('a.txt', 'txt'), withExt('b.log', 'log')],
+      total: 2,
+      offset: query.offset ?? 0,
+      limit: 200,
+    }));
+    renderPanel();
+    await screen.findByText('b.log');
+
+    // Подробный набор — прежние три колонки: размер и дата на месте.
+    expect(screen.getByText('Размер')).toBeInTheDocument();
+    expect(screen.getAllByText(/1 Б/)).toHaveLength(2);
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'F1', ctrlKey: true });
+
+    // Краткий: расширению соответствует вторая колонка, размера и даты нет,
+    // количество строк и их порядок — те же.
+    expect(screen.getByText('Расширение')).toBeInTheDocument();
+    expect(screen.queryByText('Размер')).not.toBeInTheDocument();
+    expect(screen.queryByText(/1 Б/)).not.toBeInTheDocument();
+    expect(screen.getByText('txt')).toBeInTheDocument();
+    expect(screen.getAllByRole('option')).toHaveLength(2);
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'F2', ctrlKey: true });
+
+    expect(screen.getByText('Размер')).toBeInTheDocument();
+    expect(screen.getAllByText(/1 Б/)).toHaveLength(2);
+  });
+
   it('подменю «Хеш» делегирует выбранный алгоритм в App', async () => {
     const { props } = renderPanel();
     await screen.findByText('file-0');

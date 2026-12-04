@@ -81,6 +81,14 @@ import {
 } from '../lib/directoryCache';
 import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from '../lib/format';
 import { pathCrumbs } from '../lib/breadcrumb';
+import {
+  cellText,
+  columnSetForKey,
+  columnSpecs,
+  DEFAULT_COLUMN_SET,
+  gridColumnTemplate,
+  type ColumnSetId,
+} from '../lib/columns';
 import { WORKSPACE_TAB_LIMIT, type WorkspaceTab } from '../lib/workspace';
 import {
   canGoBack,
@@ -276,6 +284,9 @@ export function FilePanel({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [sort, setSort] = useState<{ key: DirectorySortKey; direction: SortDirection }>({ key: 'name', direction: 'asc' });
+  // Набор колонок (TC 1.9): «Подробный» — Имя/Размер/Изменён, «Краткий» —
+  // Имя/Расширение. Меняет только наполнение строк, индексы и высота не зависят.
+  const [columnSet, setColumnSet] = useState<ColumnSetId>(DEFAULT_COLUMN_SET);
   const [cursor, setCursor] = useState(0);
   // Быстрый переход по буквам (TC QuickSearchMatchBeginning): буфер набранных
   // символов и таймер сброса. Живёт только пока пользователь печатает подряд.
@@ -1178,6 +1189,15 @@ export function FilePanel({
       selectAll();
       return;
     }
+    // Наборы колонок (TC 1.9): Ctrl+F1 — краткий, Ctrl+F2 — подробный.
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
+      const nextSet = columnSetForKey(event.key);
+      if (nextSet) {
+        event.preventDefault();
+        setColumnSet(nextSet);
+        return;
+      }
+    }
     const armQuickReset = () => {
       if (quickResetRef.current !== null) window.clearTimeout(quickResetRef.current);
       quickResetRef.current = window.setTimeout(() => setQuickSearch(''), 1200);
@@ -1708,10 +1728,27 @@ export function FilePanel({
         />
       ) : (
         <>
-      <div className="grid h-8 shrink-0 grid-cols-[minmax(0,1fr)_92px_138px] items-center border-b border-white/7 bg-[#151a23] px-3 text-[10px] font-medium uppercase tracking-[0.08em] text-slate-500">
-        <SortButton label="Имя" sortKey="name" sort={sort} onSort={changeSort} />
-        <SortButton label="Размер" sortKey="size" sort={sort} onSort={changeSort} align="right" />
-        <SortButton label="Изменён" sortKey="modified" sort={sort} onSort={changeSort} align="right" />
+      <div
+        className="grid h-8 shrink-0 items-center border-b border-white/7 bg-[#151a23] px-3 text-[10px] font-medium uppercase tracking-[0.08em] text-slate-500"
+        style={{ gridTemplateColumns: gridColumnTemplate(columnSet) }}
+        data-column-set={columnSet}
+      >
+        {columnSpecs(columnSet).map((column) =>
+          column.sortable ? (
+            <SortButton
+              key={column.key}
+              label={column.label}
+              sortKey={column.key as DirectorySortKey}
+              sort={sort}
+              onSort={changeSort}
+              align={column.align}
+            />
+          ) : (
+            <span key={column.key} className={column.align === 'right' ? 'text-right' : undefined}>
+              {column.label}
+            </span>
+          ),
+        )}
       </div>
 
       <div
@@ -1744,14 +1781,24 @@ export function FilePanel({
                 type="button"
                 title="На уровень вверх"
                 onClick={() => void loadDirectory(parentPath)}
-                className="grid h-[30px] w-full grid-cols-[minmax(0,1fr)_92px_138px] items-center px-3 text-left text-[12px] text-slate-400 transition-colors hover:bg-white/4 hover:text-white"
+                data-parent-row
+                style={{ gridTemplateColumns: gridColumnTemplate(columnSet) }}
+                className="grid h-[30px] w-full items-center px-3 text-left text-[12px] text-slate-400 transition-colors hover:bg-white/4 hover:text-white"
               >
                 <span className="flex min-w-0 items-center gap-2.5">
                   <FolderUp size={16} className="shrink-0 text-sky-300/80" />
                   <span>...</span>
                 </span>
-                <span className="text-right tabular-nums text-slate-600">—</span>
-                <span className="text-right tabular-nums text-slate-600">—</span>
+                {columnSpecs(columnSet)
+                  .filter((column) => column.key !== 'name')
+                  .map((column) => (
+                    <span
+                      key={column.key}
+                      className={`tabular-nums text-slate-600 ${column.align === 'right' ? 'text-right' : ''}`}
+                    >
+                      —
+                    </span>
+                  ))}
               </button>
             )}
             <div className="relative" style={{ height: visibleEntries.length * ROW_HEIGHT }}>
@@ -1777,8 +1824,13 @@ export function FilePanel({
                     onDragStart={(event) => startEntryDrag(event, entry)}
                     onClick={(event) => selectEntry(event, entry)}
                     onDoubleClick={() => openEntry(entry)}
-                    style={{ position: 'absolute', top: index * ROW_HEIGHT, height: ROW_HEIGHT }}
-                    className={`grid w-full cursor-default grid-cols-[minmax(0,1fr)_92px_138px] items-center px-3 text-[12px] transition-colors ${
+                    style={{
+                      position: 'absolute',
+                      top: index * ROW_HEIGHT,
+                      height: ROW_HEIGHT,
+                      gridTemplateColumns: gridColumnTemplate(columnSet),
+                    }}
+                    className={`grid w-full cursor-default items-center px-3 text-[12px] transition-colors ${
                       selected ? 'bg-blue-500/22 text-blue-50' : 'text-slate-300 hover:bg-white/4'
                     } ${isCursor && !selected ? 'bg-white/6' : ''}`}
                   >
@@ -1789,8 +1841,16 @@ export function FilePanel({
                       </span>
                       {entry.readOnly && <LockKeyhole size={11} className="shrink-0 text-slate-600" />}
                     </div>
-                    <span className="text-right tabular-nums text-slate-500">{entry.isDir ? '—' : formatBytes(entry.size)}</span>
-                    <span className="text-right tabular-nums text-slate-500">{formatDateTime(entry.modified)}</span>
+                    {columnSpecs(columnSet)
+                      .filter((column) => column.key !== 'name')
+                      .map((column) => (
+                        <span
+                          key={column.key}
+                          className={`truncate tabular-nums text-slate-500 ${column.align === 'right' ? 'text-right' : ''}`}
+                        >
+                          {cellText(column.key, entry)}
+                        </span>
+                      ))}
                   </div>
                 );
               })}
