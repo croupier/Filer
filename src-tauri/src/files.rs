@@ -404,7 +404,10 @@ fn read_directory_page(
             } else {
                 comparison
             };
-            directed.then_with(|| a.name.cmp(&b.name))
+            // Связка — тот же компаратор, что и ключ по умолчанию: при равных
+            // размерах или датах панель должна идти по именам «по-человечески»,
+            // как это делает зеркало `naturalCompare` на фронтенде.
+            directed.then_with(|| natural_cmp(&a.name, &b.name))
         })
     });
     let total = entries.len();
@@ -939,6 +942,30 @@ mod tests {
                 .map(|entry| entry.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["img1.png", "img2.png", "img10.png", "notes.txt"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Тот же порядок должен оставаться связкой, когда выбран другой ключ: при
+    /// равных размерах панель не имеет права возвращаться к лексикографическому
+    /// `img10` раньше `img2` (зеркало `naturalCompare` делает именно так).
+    #[test]
+    fn directory_page_ties_equal_sizes_naturally() {
+        let root = crate::test_sandbox("natural-sort-tie");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for name in ["img10.png", "img2.png", "img1.png"] {
+            fs::write(root.join(name), b"x").unwrap();
+        }
+        let page =
+            super::read_directory_page(&root.to_string_lossy(), 0, 10, "size", "asc", "", false)
+                .unwrap();
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["img1.png", "img2.png", "img10.png"]
         );
         fs::remove_dir_all(&root).unwrap();
     }
