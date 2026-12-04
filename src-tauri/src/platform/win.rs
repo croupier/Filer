@@ -322,11 +322,21 @@ pub fn is_error_line(line: &str) -> bool {
     {
         return true;
     }
+    // Утилиты, приехавшие в Windows вместе с OpenSSH, bsdtar и Git, пишут по
+    // своей схеме: `rsync: error: read failure`, `tar: Cannot open`. Без этой
+    // ветки сбой передачи на scp/tar-фолбэке выглядел бы как успешный шаг.
+    if super::unix_error_line(&["rsync", "scp", "ssh", "tar", "git", "openssl"], trimmed) {
+        return true;
+    }
     match trimmed.split_once(" : ") {
         Some((head, tail)) => {
-            !head.is_empty()
-                && !tail.is_empty()
+            // `Verb-Noun : сообщение` — так PowerShell печатает ошибку командлета.
+            // Требование латиницы и дефиса отсекает сводные строки Robocopy на
+            // русской локали («Файлы : 1 0 1 0 0 0»), которые иначе разбирались
+            // как ошибка скопировавшего всё шага.
+            !tail.is_empty()
                 && !head.contains(' ')
+                && head.contains('-')
                 && head.chars().all(valid_cmdlet_char)
         }
         None => trimmed.starts_with("Exception :") || trimmed.contains("Exception: "),
@@ -366,7 +376,9 @@ pub fn robocopy_exit_hint(code: i32) -> Option<String> {
 }
 
 fn valid_cmdlet_char(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '-' | '.' | '_')
+    // Только латиница: у PowerShell имя командлета — `Verb-Noun` из ASCII, а
+    // кириллическое «слово» перед « : » — это сводка Robocopy, не ошибка.
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_')
 }
 
 #[cfg(test)]
@@ -937,5 +949,32 @@ mod tests {
         assert!(is_error_line("ERROR: file not found"));
         assert!(!is_error_line("New File        1234 notes.txt"));
         assert!(!is_error_line("Всего: 1"));
+    }
+
+    /// Русская сводка Robocopy — не ошибка: `Файлы : 1 0 1 0 0 0` совпадала с
+    /// формой командлета PowerShell, и успешно скопировавший шаг получал
+    /// сообщение об ошибке в журнале.
+    #[test]
+    fn robocopy_summary_lines_are_not_errors() {
+        for line in [
+            "Каталоги : 1 1 0 0 0 0",
+            "Файлы : 1 0 1 0 0 0",
+            "Байты : 1536 1024 512 0 0 0",
+            "Скорость : 1 234 567 Байт/сек.",
+            "Ошибки : 0",
+        ] {
+            assert!(!is_error_line(line), "сводка не должна быть ошибкой: {line}");
+        }
+    }
+
+    /// OpenSSH, bsdtar и Git для Windows пишут по-английски и без «ERROR»:
+    /// без этой ветки сбой фолбэчного транспорта оставался невидимым.
+    #[test]
+    fn console_tool_error_lines_are_errors() {
+        assert!(is_error_line("rsync: error: read failure"));
+        assert!(is_error_line("scp: Connection closed"));
+        assert!(is_error_line("tar: cannot open archive: No such file or directory"));
+        assert!(is_error_line("ssh: connect to host 10.0.0.1 port 22: Connection refused"));
+        assert!(is_error_line("Permission denied"));
     }
 }
