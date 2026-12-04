@@ -108,12 +108,26 @@ fn filesystem_id(path: &Path) -> Option<String> {
 
 #[cfg(windows)]
 fn filesystem_id(path: &Path) -> Option<String> {
-    // Каталог-источник может не существовать на момент проверки места.
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canonical
-        .components()
-        .next()
-        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+    // Разрешается только реально существующий путь. Для несуществующего
+    // приёмника возвращается `None`, и `shares_volume` считает том общим:
+    // прежний фолбэк на исходную строку давал `D:\…` против `\\?\D:\…` у
+    // источника, проверка переставала быть консервативной и занижала нужное
+    // место для перемещения с публикацией через staging.
+    let canonical = fs::canonicalize(path).ok()?;
+    let text = canonical.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        // Общий ресурс: том = `\\сервер\шара`, а не `UNC`.
+        let mut parts = rest.splitn(3, '\\');
+        let server = parts.next()?;
+        let share = parts.next()?;
+        return Some(format!(r"\\{server}\{share}"));
+    }
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    Some(
+        text.chars()
+            .take_while(|ch| *ch != '\\' && *ch != '/')
+            .collect(),
+    )
 }
 
 #[cfg(not(any(unix, windows)))]
