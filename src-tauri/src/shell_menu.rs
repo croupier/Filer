@@ -105,6 +105,27 @@ pub(crate) struct ShellMenuOutcome {
     pub(crate) skipped: usize,
 }
 
+/// Сообщения, которые оболочка отправляет окну-владельцу меню и которые обязан принять
+/// `IContextMenu2`/`IContextMenu3` (#206). Без них многоуровневые глаголы не раскрываются,
+/// а расширения с собственной отрисовкой пунктов получают дефолтные размеры.
+///
+/// Числа — константы Win32 ABI, а не имена из crate: проверку держим вне `cfg(windows)`,
+/// чтобы её исполняло зеркало на macOS, а компиляция на Windows сверяет литералы с
+/// `WM_*` (`const`-утверждение в модуле `win`).
+const WM_DRAWITEM: u32 = 43;
+const WM_MEASUREITEM: u32 = 44;
+const WM_INITMENUPOPUP: u32 = 279;
+const WM_MENUSELECT: u32 = 287;
+
+fn routes_to_menu_handler(msg: u32) -> bool {
+    matches!(msg, WM_DRAWITEM | WM_MEASUREITEM | WM_INITMENUPOPUP | WM_MENUSELECT)
+}
+
+/// Класс служебного окна-владельца меню зарегистрирован один на процесс; повторная
+/// регистрация возвращает ошибку `ERROR_CLASS_ALREADY_EXISTS`, и она ожидаема.
+#[cfg(windows)]
+pub(crate) static OWNER_CLASS_REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
 /// Показать меню оболочки для выделения и выполнить выбранный пользователем глагол.
 /// Возвращает метку глагола: действие исполняет ОС, у Filer нет ни очереди, ни отмены,
 /// поэтому остаётся только записать в журнал, что именно пользователь выбрал.
@@ -124,7 +145,18 @@ pub async fn shell_context_menu(
             .map_err(|error| format!("Меню оболочки: окно недоступно: {error}"))?
             .0 as isize;
         let verb = tauri::async_runtime::spawn_blocking(move || {
-            win::show(owner as *mut c_void, &target)
+            // Каждое меню — на отдельном потоке. Трекинг `TrackPopupMenu` живёт в
+            // состоянии потока, а пул `spawn_blocking` потоки переиспользует: сессия,
+            // закрытая кликом мимо, оставляла поток, на котором следующее меню
+            // закрывалось, не показавшись (замер 05.12.2026: четыре открытия подряд
+            // дают ноль, а меню на новом потоке открывается сразу) (#206).
+            let handle = std::thread::Builder::new()
+                .name("filer-shell-menu".to_string())
+                .spawn(move || win::show(owner as *mut c_void, &target))
+                .map_err(|error| format!("Меню оболочки: поток меню не создан: {error}"))?;
+            handle
+                .join()
+                .map_err(|_| "Меню оболочки: поток меню завершился аварийно".to_string())?
         })
         .await
         .map_err(|error| format!("Меню оболочки: рабочий поток завершился аварийно: {error}"))??;
@@ -157,26 +189,164 @@ pub async fn shell_open_with(path: String) -> Result<(), String> {
 
 #[cfg(windows)]
 mod win {
-    use super::MenuTarget;
+    use super::{
+        routes_to_menu_handler, MenuTarget, OWNER_CLASS_REGISTERED, WM_DRAWITEM, WM_INITMENUPOPUP,
+        WM_MEASUREITEM, WM_MENUSELECT,
+    };
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::path::Path;
     use std::process::Command;
     use std::ptr;
-    use windows::core::{HSTRING, PCSTR};
-    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::core::{HSTRING, Interface, PCSTR, PCWSTR};
+    use windows::Win32::Foundation::{
+        GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM, ERROR_CLASS_ALREADY_EXISTS,
+    };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
         COINIT_DISABLE_OLE1DDE,
     };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu, IShellFolder, SHBindToParent,
-        SHParseDisplayName,
+        CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu, IContextMenu2, IContextMenu3,
+        IShellFolder, SHBindToParent, SHParseDisplayName,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreatePopupMenu, DestroyMenu, GetCursorPos, GetMenuStringW, MF_BYCOMMAND, SW_SHOWNORMAL,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+        CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GetCursorPos,
+        GetMenuStringW, MF_BYCOMMAND, RegisterClassW, SetForegroundWindow, SW_SHOWNORMAL,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WNDCLASSW, WNDCLASS_STYLES,
+        WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
     };
+
+    /// Сверка литералов из кроссплатформенной части модуля с константами ABI: если
+    /// значение разойдётся, сборка Windows не пройдёт.
+    const _: () = assert!(
+        windows::Win32::UI::WindowsAndMessaging::WM_DRAWITEM == WM_DRAWITEM
+            && windows::Win32::UI::WindowsAndMessaging::WM_MEASUREITEM == WM_MEASUREITEM
+            && windows::Win32::UI::WindowsAndMessaging::WM_INITMENUPOPUP == WM_INITMENUPOPUP
+            && windows::Win32::UI::WindowsAndMessaging::WM_MENUSELECT == WM_MENUSELECT
+    );
+
+    /// Класс служебного окна-владельца меню: регистрируется один на процесс.
+    const OWNER_CLASS: &str = "FilerShellMenuOwner";
+
+    /// Расширение, которому принадлежат сообщения меню. `IContextMenu3` — надстройка
+    /// над `IContextMenu2` с собственным возвращаемым значением, поэтому держим оба:
+    /// при отсутствии третьего работает второй.
+    struct MenuRouter {
+        second: IContextMenu2,
+        third: Option<IContextMenu3>,
+    }
+
+    thread_local! {
+        /// Слот живёт только на время трекания меню тем же потоком, который создал
+        /// окно-владелец: обработчик окна не имеет другого способа добраться до COM.
+        static MENU_ROUTER: RefCell<Option<MenuRouter>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn owner_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if routes_to_menu_handler(msg) {
+            // Интерфейсы копируем из слота и вызываем уже без заимствования:
+            // `HandleMenuMsg2` сам разносит сообщения, и повторный вход в
+            // обработчик не должен зависеть от того, жив ли ещё `Ref` слота.
+            let router = MENU_ROUTER.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|value| (value.second.clone(), value.third.clone()))
+            });
+            if let Some((second, third)) = router {
+                // SAFETY: слот заполнен этим потоком, интерфейс жив до конца трекания.
+                unsafe {
+                    match third {
+                        Some(third) => {
+                            let mut result = LRESULT(0);
+                            let _ = third.HandleMenuMsg2(msg, wparam, lparam, Some(&mut result));
+                        }
+                        None => {
+                            let _ = second.HandleMenuMsg(msg, wparam, lparam);
+                        }
+                    }
+                }
+            }
+        }
+        // SAFETY: собственного поведения у окна нет, всё отдаём стандартной процедуре.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// Скрытое окно на потоке трекания. `TrackPopupMenu` отправляет сообщения меню
+    /// владельцу, и владелец обязан принадлежать тому же потоку: при окне приложения
+    /// сообщения не доставались вовсе, поэтому меню не показывалось, а подменю не
+    /// раскрывались (#206).
+    struct MenuOwner(HWND);
+
+    impl MenuOwner {
+        fn new() -> Result<Self, String> {
+            let name: Vec<u16> = OWNER_CLASS.encode_utf16().chain(std::iter::once(0)).collect();
+            let class = PCWSTR(name.as_ptr());
+            // SAFETY: строка имени жива до конца функции, класс регистрируется один раз
+            // на процесс, окно создаётся на этом потоке и уничтожается в `Drop`.
+            unsafe {
+                let instance: HINSTANCE = GetModuleHandleW(None)
+                    .map(Into::into)
+                    .map_err(|error| format!("Меню оболочки: модуль не прочитан: {error}"))?;
+                OWNER_CLASS_REGISTERED.get_or_init(|| {
+                    let registered = RegisterClassW(&WNDCLASSW {
+                        style: WNDCLASS_STYLES(0),
+                        lpfnWndProc: Some(owner_proc),
+                        cbClsExtra: 0,
+                        cbWndExtra: 0,
+                        hInstance: instance,
+                        lpszClassName: class,
+                        ..Default::default()
+                    });
+                    debug_assert!(
+                        registered != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS,
+                        "класс окна меню не зарегистрирован: {}",
+                        GetLastError().0
+                    );
+                });
+                let hwnd = CreateWindowExW(
+                    // `WS_EX_TOOLWINDOW`: окно нужно только для приёма сообщений меню,
+                    // а без этого стиля Windows считает его отдельным окном
+                    // приложения — панель задач показывала «запущенных окон: 2», и в
+                    // Alt+Tab появлялся «FilerShellMenuOwner» (замер 05.12.2026, #206).
+                    WS_EX_TOOLWINDOW,
+                    class,
+                    class,
+                    // `WS_VISIBLE` нужен именно для переднего плана: невидимое окно
+                    // `SetForegroundWindow` не активирует, а без активации модальный
+                    // цикл меню не получает ни `Esc`, ни клик вне меню (#206).
+                    // Размер нулевой и позиция за экраном — окно не видно пользователю.
+                    WS_POPUP | WS_VISIBLE,
+                    -32_000,
+                    -32_000,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(instance),
+                    None,
+                )
+                .map_err(|error| format!("Меню оболочки: окно-владелец не создано: {error}"))?;
+                Ok(Self(hwnd))
+            }
+        }
+    }
+
+    impl Drop for MenuOwner {
+        fn drop(&mut self) {
+            // SAFETY: хендл создан `MenuOwner::new` этого же потока.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
 
     /// Диапазон идентификаторов глаголов: ответ вне его означает, что пользователь
     /// просто закрыл меню.
@@ -200,51 +370,78 @@ mod win {
         }
     }
 
+    /// Объект, привязанный к своему каталогу: полный PIDL, родительская папка и
+    /// дочерний PIDL самого объекта.
+    ///
+    /// `SHBindToParent` не выделяет память под дочерний PIDL — это указатель внутрь
+    /// полного. Освобождать можно только полный; отдельное освобождение дочернего
+    /// давало `STATUS_HEAP_CORRUPTION` после закрытия меню (#206).
+    struct Bound {
+        folder: IShellFolder,
+        full: *mut ITEMIDLIST,
+        child: *const ITEMIDLIST,
+    }
+
+    impl Drop for Bound {
+        fn drop(&mut self) {
+            // SAFETY: `full` выделен `SHParseDisplayName` этого же блока и больше никем
+            // не освобождается; `child` — часть того же блока и в `CoTaskMemFree` не попадает.
+            unsafe { CoTaskMemFree(Some(self.full as *const c_void)) };
+        }
+    }
+
+    /// Разбор пути в пару «каталог + дочерний PIDL объекта».
+    ///
+    /// SAFETY: вызывается только внутри блока с инициализированным COM.
+    unsafe fn bind(path: &Path) -> Result<Bound, String> {
+        let display = HSTRING::from(path.as_os_str());
+        let mut full = ptr::null_mut();
+        SHParseDisplayName(&display, None, &mut full, 0, None)
+            .map_err(|error| format!("Меню оболочки: путь не разобран: {error}"))?;
+        let mut child: *mut ITEMIDLIST = ptr::null_mut();
+        let folder: IShellFolder = match SHBindToParent(full, Some(&mut child)) {
+            Ok(folder) => folder,
+            Err(error) => {
+                // На отказе дочернего указателя нет, а полный PIDL уже выделен.
+                CoTaskMemFree(Some(full as *const c_void));
+                return Err(format!("Меню оболочки: каталог не открыт: {error}"));
+            }
+        };
+        Ok(Bound { folder, full, child: child.cast_const() })
+    }
+
     /// SAFETY: вызывается только внутри блока с инициализированным COM.
     unsafe fn track(owner: HWND, target: &MenuTarget) -> Result<Option<String>, String> {
-        let first = target.folder.join(&target.names[0]);
-        let display = HSTRING::from(first.as_os_str());
-
-        let mut absolute = ptr::null_mut();
-        SHParseDisplayName(&display, None, &mut absolute, 0, None)
-            .map_err(|error| format!("Меню оболочки: путь не разобран: {error}"))?;
-
-        // Родительский каталог первому объекту и относительный PIDL самого объекта.
-        let mut child = ptr::null_mut();
-        let folder: IShellFolder = SHBindToParent(absolute, Some(&mut child))
-            .map_err(|error| format!("Меню оболочки: каталог не открыт: {error}"))?;
-        CoTaskMemFree(Some(absolute as *const c_void));
-
-        let mut pidls: Vec<*const ITEMIDLIST> = vec![child.cast_const()];
+        // Каталог берётся у первого объекта: `group_target` гарантирует, что у всей
+        // группы он общий, иначе лишние имена ушли бы в `skipped`.
+        let head = bind(&target.folder.join(&target.names[0]))?;
+        let mut objects = vec![head];
+        let mut skipped = 0usize;
         for name in target.names.iter().skip(1) {
-            let wide = HSTRING::from(name.as_os_str());
-            let mut relative = ptr::null_mut();
-            let mut attributes = 0u32;
-            let outcome = folder.ParseDisplayName(
-                owner,
-                None,
-                &wide,
-                None,
-                &mut relative,
-                &mut attributes,
-            );
-            if outcome.is_err() {
-                for pidl in &pidls {
-                    CoTaskMemFree(Some(*pidl as *const c_void));
+            match bind(&target.folder.join(name)) {
+                Ok(bound) => objects.push(bound),
+                Err(error) => {
+                    // Объект выпал из меню, но меню показываем для остальных. В
+                    // журнале это пока только число `skipped` группы: отдельные
+                    // причины разбора в stderr (#206).
+                    eprintln!("Меню оболочки: объект {name:?} не разобран: {error}");
+                    skipped += 1;
                 }
-                return Err(format!(
-                    "Меню оболочки: элемент не найден в каталоге: {:?}",
-                    name
-                ));
             }
-            pidls.push(relative.cast_const());
         }
-
-        let outcome = build_and_invoke(owner, &folder, &pidls);
-
-        for pidl in &pidls {
-            CoTaskMemFree(Some(*pidl as *const c_void));
+        if objects.len() == 1 && skipped > 0 {
+            return Err(format!(
+                "Меню оболочки: из {} дополнительных объектов не разобран ни один",
+                skipped
+            ));
         }
+        // Только дочерние PIDLы: `GetUIObjectOf` ждёт идентификаторы относительно
+        // переданного каталога, а полные заставили бы оболочку читать память мимо.
+        let pidls: Vec<*const ITEMIDLIST> = objects.iter().map(|object| object.child).collect();
+        let outcome = build_and_invoke(owner, &objects[0].folder, &pidls);
+        // `objects` живы до конца `build_and_invoke`: меню и `IContextMenu` держат
+        // ссылки на дочерние части этих же блоков.
+        drop(objects);
         outcome
     }
 
@@ -265,10 +462,11 @@ mod win {
         };
         // CMF_CAN_RENAME не ставим намеренно: переименование средствами оболочки
         // обошло бы подтверждение перезаписи, которое делает задача Filer.
-        if context
-            .QueryContextMenu(menu, 0, ID_FIRST, ID_LAST, CMF_NORMAL | CMF_EXPLORE)
-            .is_err()
-        {
+        // Ответ расширения — `MAKE_HRESULT(SUCCEEDED, 0, число пунктов)`, поэтому
+        // `Ok` здесь означает и «меню наполнено», и «своих пунктов нет» без ошибки.
+        let queried =
+            context.QueryContextMenu(menu, 0, ID_FIRST, ID_LAST, CMF_NORMAL | CMF_EXPLORE);
+        if queried.is_err() {
             let _ = DestroyMenu(menu);
             return Err("Меню оболочки: расширения не добавили ни одного пункта".to_string());
         }
@@ -276,15 +474,35 @@ mod win {
         let mut point = POINT::default();
         GetCursorPos(&mut point)
             .map_err(|error| format!("Меню оболочки: позиция курсора не читается: {error}"))?;
+
+        // Владелец сообщений меню — служебное окно этого потока: с окном приложения
+        // `TrackPopupMenu` не получал `WM_INITMENUPOPUP`, меню не показывалось, а
+        // вложенные глаголы не раскрывались (#206).
+        let menu_owner = MenuOwner::new()?;
+        let router = context.cast::<IContextMenu2>().ok().map(|second| MenuRouter {
+            second,
+            // Расширения, рисующие пункты собственными красками, отвечают через третий
+            // интерфейс; его отсутствие — норма, тогда работает второй.
+            third: context.cast::<IContextMenu3>().ok(),
+        });
+        MENU_ROUTER.with(|slot| *slot.borrow_mut() = router);
+        // Меню модально для того окна, которое в переднем плане: без активации
+        // владельца `Esc` и клик мимо меню не доходят до его цикла, и меню висит
+        // открытым (#206).
+        let _ = SetForegroundWindow(menu_owner.0);
         let chosen = TrackPopupMenu(
             menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON,
             point.x,
             point.y,
             None,
-            owner,
+            menu_owner.0,
             None,
         );
+        // Никаких «сбросов состояния трекера» (`PostMessage`/`SendMessage` с `WM_NULL`)
+        // после `TrackPopupMenu`: с ними второе подряд меню не показывалось — трекер
+        // выходил за 13 мс с нулевым кодом при `ERROR_SUCCESS` (замер 05.12.2026, #206).
+        MENU_ROUTER.with(|slot| *slot.borrow_mut() = None);
         let picked = chosen.0 >= ID_FIRST as i32;
 
         let label = if picked {
@@ -348,6 +566,19 @@ mod tests {
             fs::write(root.join(name), b"x").unwrap();
         }
         root
+    }
+
+    /// Проверка из кроссплатформенной части (#206): маршрутизатор обязан принимать
+    /// ровно сообщения меню и ничего больше — `WM_COMMAND` приходит уже после
+    /// закрытия трекера, и отправлять его расширению нельзя.
+    #[test]
+    fn only_menu_messages_reach_the_context_handler() {
+        for msg in [WM_DRAWITEM, WM_MEASUREITEM, WM_INITMENUPOPUP, WM_MENUSELECT] {
+            assert!(routes_to_menu_handler(msg), "сообщение {msg} потеряно");
+        }
+        for msg in [2u32, 16, 273, 278, 280, 0x0200] {
+            assert!(!routes_to_menu_handler(msg), "чужое сообщение {msg} ушло в меню");
+        }
     }
 
     #[test]

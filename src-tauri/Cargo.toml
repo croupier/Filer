@@ -26,11 +26,13 @@ tauri = { version = "2", features = ["test"] }
 
 [target.'cfg(windows)'.dependencies]
 # Win32_UI_Shell_Common нужен для PIDL (IContextMenu работает именно с идентификаторами
-# элементов, а не со строками путей).
+# элементов, а не со строками путей). Win32_System_LibraryLoader — GetModuleHandleW для
+# класса служебного окна-владельца меню (#206).
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
+  "Win32_System_LibraryLoader",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",
   "Win32_UI_WindowsAndMessaging",
