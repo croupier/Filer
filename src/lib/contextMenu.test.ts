@@ -47,7 +47,13 @@ describe('контекстное меню локального файла', () =
       'selection.invert',
       'selection.by-ext',
       'file.properties',
-      'file.hash',
+    ]);
+    // «Хеш» стал подменю: на верхнем уровне действия нет, алгоритмы — внутри.
+    expect(group(build(), 'Хеш').map((item) => item.action)).toEqual([
+      'file.hash:md5',
+      'file.hash:sha1',
+      'file.hash:sha256',
+      'file.hash:sha512',
     ]);
     expect(group(build(), 'Система').map((item) => item.action)).toEqual([
       'shell.os-menu',
@@ -148,7 +154,13 @@ describe('контекстное меню результата поиска', ()
 
   it('файловые команды есть, команд буфера и оболочки нет', () => {
     const found = actions(build(hit));
-    expect(found).toEqual(['file.open', 'file.reveal', 'file.copy', 'file.move', 'file.delete', 'file.properties', 'file.hash']);
+    expect(found).toEqual(['file.open', 'file.reveal', 'file.copy', 'file.move', 'file.delete', 'file.properties']);
+    expect(group(build(hit), 'Хеш').map((item) => item.action)).toEqual([
+      'file.hash:md5',
+      'file.hash:sha1',
+      'file.hash:sha256',
+      'file.hash:sha512',
+    ]);
     expect(found).not.toContain('file.rename');
     expect(found).not.toContain('clipboard.copy');
     expect(found).not.toContain('entry.copy-path');

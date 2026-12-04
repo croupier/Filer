@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import type { MenuNode } from '../components/MenuSurface';
+import { hashSubmenu } from './hash';
 import type { ShellPlatform } from './files';
 import type { FileEntry } from '../types';
 
@@ -200,7 +201,8 @@ function localMenu(input: ContextMenuInput, flags: Flags, multi: boolean): MenuN
     { label: 'Выделить по расширению', action: 'selection.by-ext', icon: Filter },
     DIVIDER,
     { label: 'Свойства', shortcut: 'Alt+Enter', action: 'file.properties', icon: Info },
-    { label: 'Хеш SHA-256', action: 'file.hash', icon: Hash },
+    // Подменю вместо одного SHA-256: пользователь выбирает алгоритм (TC 1.12).
+    { ...hashSubmenu(), icon: Hash },
     systemGroup(flags),
   );
   return items;
@@ -272,7 +274,7 @@ function searchHitMenu(flags: Flags): MenuNode[] {
     { label: 'Удалить в корзину', shortcut: 'Del', action: 'file.delete', icon: Trash },
     DIVIDER,
     { label: 'Свойства', action: 'file.properties', icon: Info },
-    { label: 'Хеш SHA-256', action: 'file.hash', icon: Hash },
+    { ...hashSubmenu(), icon: Hash },
   ];
 }
 

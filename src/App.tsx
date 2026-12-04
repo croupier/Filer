@@ -23,6 +23,7 @@ import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
 import { APP_VERSION } from './lib/version';
 import { isUnmodifiedFileHotkey } from './lib/hotkeys';
+import { algorithmFromAction, DEFAULT_HASH_ALGORITHM, hashLabel } from './lib/hash';
 import { entriesFromDroppedPaths, panelSideAtPoint } from './lib/dragDrop';
 import {
   emptyWorkspace,
@@ -416,19 +417,20 @@ export default function App() {
     void startTask({ kind: 'reveal', path: entry.path }, `Показать: ${entry.name}`);
   }, [activePanel, addLog, resolveSelection, selections, startTask]);
 
-  const askHash = useCallback(async () => {
+  const askHash = useCallback(async (algorithm: string = DEFAULT_HASH_ALGORITHM) => {
+    const label = hashLabel(algorithm);
     const entries = await resolveSelection(selections[activePanel]);
     if (!entries) return;
     if (entries.length === 0) {
-      addLog('SHA-256: сначала выделите файлы', 'warning');
+      addLog(`${label}: сначала выделите файлы`, 'warning');
       return;
     }
     if (entries.some((entry) => entry.isDir || isRemotePath(entry.path))) {
-      addLog('SHA-256: выделите только локальные файлы', 'warning');
+      addLog(`${label}: выделите только локальные файлы`, 'warning');
       return;
     }
     const paths = entries.map((entry) => entry.path);
-    void startTask({ kind: 'hash', paths, algorithm: 'sha256' }, `SHA-256: ${shortList(entries)}`);
+    void startTask({ kind: 'hash', paths, algorithm }, `${label}: ${shortList(entries)}`);
   }, [activePanel, addLog, resolveSelection, selections, startTask]);
 
   const runTransfer = useCallback(
@@ -1067,6 +1069,12 @@ export default function App() {
   const handleMenuAction = useCallback(
     (action: string, path: string[]) => {
       addLog(`Меню: ${path.join(' → ')}`);
+      // Подменю «Хеш» (TC 1.12): алгоритм приходит из действия `file.hash:<id>`.
+      const hashAlgorithm = algorithmFromAction(action);
+      if (hashAlgorithm) {
+        void askHash(hashAlgorithm);
+        return;
+      }
       if (action.startsWith('bookmark.open:')) {
         const id = action.slice('bookmark.open:'.length);
         const bookmark = bookmarks.find((item) => item.id === id);

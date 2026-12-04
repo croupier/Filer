@@ -673,6 +673,18 @@ describe('контекстное меню панели', () => {
     await waitFor(() => expect(lastSelection(props.onSelectionChange).map((item) => item.name)).toEqual(['a.txt', 'c.txt']));
   });
 
+  it('подменю «Хеш» делегирует выбранный алгоритм в App', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    rightClick(document.querySelector('[data-entry-path="/tmp/home/file-0"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Хеш$/ }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^SHA-512$/ }));
+
+    // Панель не считает хеш сама: алгоритм уходит командой, цели берёт App из зеркала.
+    expect(props.onMenuAction).toHaveBeenCalledWith('file.hash:sha512', expect.anything());
+  });
+
   it('подменю «Система» вызывает меню оболочки и пишет выполненный глагол', async () => {
     mocks.openShellContextMenu.mockResolvedValue({ verb: 'Копировать', skipped: 1 });
     const { props } = renderPanel();
