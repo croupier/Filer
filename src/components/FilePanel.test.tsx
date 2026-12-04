@@ -394,6 +394,32 @@ describe('FilePanel', () => {
     expect(screen.queryByRole('option', { name: /gone\.txt/ })).toBeNull();
   });
 
+  it('быстрый переход по буквам двигает курсор к следующему совпадению', async () => {
+    mocks.listDirectory.mockImplementation(async (_path, query) => ({
+      offset: query.offset,
+      limit: 200,
+      total: 4,
+      entries: [entry('apple.txt'), entry('banana.txt'), entry('cherry.txt'), entry('avocado.txt')],
+    }));
+    renderPanel();
+    await screen.findByText('apple.txt');
+
+    const listbox = screen.getByRole('listbox');
+    // «b» — к первому имени на b от текущей позиции.
+    fireEvent.keyDown(listbox, { key: 'b' });
+    expect(screen.getByRole('option', { name: /banana/ })).toHaveAttribute('aria-selected', 'true');
+    // «c»+«h» = «ch» — cherry.txt; расширение префикса сужает переход.
+    fireEvent.keyDown(listbox, { key: 'c' });
+    fireEvent.keyDown(listbox, { key: 'h' });
+    expect(screen.getByRole('option', { name: /cherry/ })).toHaveAttribute('aria-selected', 'true');
+    // «a»: «cha» не совпадает → откат на одиночную «a» и поиск по кругу → avocado.txt.
+    fireEvent.keyDown(listbox, { key: 'a' });
+    expect(screen.getByRole('option', { name: /avocado/ })).toHaveAttribute('aria-selected', 'true');
+    // Буква без совпадения буфер сбрасывает и курсор не двигает.
+    fireEvent.keyDown(listbox, { key: 'z' });
+    expect(screen.getByRole('option', { name: /avocado/ })).toHaveAttribute('aria-selected', 'true');
+  });
+
   it('обновляет счётчик backend-скоупа при фоновой сверке', async () => {
     const { props } = renderPanel();
     await screen.findByText('file-0');

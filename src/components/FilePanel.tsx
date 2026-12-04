@@ -274,6 +274,10 @@ export function FilePanel({
   const [error, setError] = useState<string | null>(null);
   const [sort, setSort] = useState<{ key: DirectorySortKey; direction: SortDirection }>({ key: 'name', direction: 'asc' });
   const [cursor, setCursor] = useState(0);
+  // Быстрый переход по буквам (TC QuickSearchMatchBeginning): буфер набранных
+  // символов и таймер сброса. Живёт только пока пользователь печатает подряд.
+  const [quickSearch, setQuickSearch] = useState('');
+  const quickResetRef = useRef<number | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(300);
   const [navigationAvailability, setNavigationAvailability] = useState({ back: false, forward: false });
@@ -761,6 +765,7 @@ export function FilePanel({
 
   useEffect(() => () => {
     if (revalidateTimerRef.current !== null) window.clearTimeout(revalidateTimerRef.current);
+    if (quickResetRef.current !== null) window.clearTimeout(quickResetRef.current);
     tabCachesRef.current.clear();
     tabSessionsRef.current.clear();
     navigationHistoryRef.current.clear();
@@ -1124,6 +1129,54 @@ export function FilePanel({
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
       event.preventDefault();
       selectAll();
+      return;
+    }
+    const armQuickReset = () => {
+      if (quickResetRef.current !== null) window.clearTimeout(quickResetRef.current);
+      quickResetRef.current = window.setTimeout(() => setQuickSearch(''), 1200);
+    };
+    // Esc снимает незавершённый быстрый переход, не трогая остальные обработчики.
+    if (event.key === 'Escape') {
+      if (quickSearch) {
+        setQuickSearch('');
+        if (quickResetRef.current !== null) window.clearTimeout(quickResetRef.current);
+        event.preventDefault();
+      }
+      return;
+    }
+    // Быстрый переход по буквам: печать букв/цифр без модификаторов перемещает
+    // курсор к следующему имени, начинающемуся с набранного префикса. Совпадение
+    // ищем от текущей позиции по кругу — так повторный набор того же символа
+    // перебирает кандидатов, а не возвращается к началу.
+    if (
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      event.key.length === 1 &&
+      /[\p{L}\p{N}]/u.test(event.key) &&
+      visibleEntries.length > 0
+    ) {
+      const findPrefix = (prefix: string) => {
+        for (let step = 0; step < visibleEntries.length; step += 1) {
+          const index = (cursorIndex + step) % visibleEntries.length;
+          if (visibleEntries[index]!.name.toLowerCase().startsWith(prefix)) return index;
+        }
+        return -1;
+      };
+      let term = (quickSearch + event.key).toLowerCase();
+      let target = findPrefix(term);
+      if (target === -1 && term.length > 1) {
+        term = event.key.toLowerCase();
+        target = findPrefix(term);
+      }
+      event.preventDefault();
+      if (target !== -1) {
+        moveCursor(target, false);
+        setQuickSearch(term);
+        armQuickReset();
+      } else {
+        setQuickSearch('');
+      }
       return;
     }
     if (event.key === 'Backspace') {
