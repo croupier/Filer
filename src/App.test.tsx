@@ -432,6 +432,36 @@ describe('App selection scope', () => {
     }));
   });
 
+  it('Shift+F7 создаёт каталог в панели-приёмнике, а не в активной', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+    // Пока правая панель не сообщила свой каталог, создавать негде: приёмник
+    // появляется только после её выбора.
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+    fireEvent.keyDown(window, { key: 'F7', shiftKey: true });
+    await screen.findByRole('dialog', { name: 'Новый каталог в приёмнике' });
+
+    submitPrompt('Новый каталог в приёмнике', 'in');
+    // Основа пути — каталог второй панели (`/tmp/dst`), а не активной (`/tmp/src`).
+    await waitFor(() => expect(mocks.prepareCreate).toHaveBeenCalledWith('/tmp/dst/in', true));
+    const confirmation = await screen.findByRole('dialog', { name: 'Создать каталог?' });
+    expect(confirmation).toHaveTextContent('в панели-приёмнике');
+
+    fireEvent.click(within(confirmation).getByRole('button', { name: 'Создать' }));
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith({ kind: 'mkdir', path: '/tmp/dst/in' }));
+  });
+
+  it('Shift+F4 подставляет имя текстового файла без запроса', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+    fireEvent.keyDown(window, { key: 'F4', shiftKey: true });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Новый файл' });
+    // TC создаёт `untitled.txt`: диалог остаётся (имя можно поправить), но поле
+    // уже заполнено готовым именем, а не вариантом «новый.txt».
+    expect(within(dialog).getByRole('textbox')).toHaveValue('untitled.txt');
+  });
+
   it('пересчитывает план зеркала и запускает удаление только после подтверждения', async () => {
     mocks.syncPlan.mockResolvedValue({
       engine: 'rsync',

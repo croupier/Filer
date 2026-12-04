@@ -801,18 +801,32 @@ export default function App() {
     });
   }, [activePanel, addLog, resolveSelection, selections, startTask]);
 
+  /// Создание объекта. `target` — в панели-приёмнике (`Shift+F7`, как в TC), а не
+  /// в активной; `name` — готовое имя для `Shift+F4`, где TC создаёт текстовый
+  /// файл, не спрашивая имени.
   const askCreate = useCallback(
-    (directory: boolean) => {
-      const base = selections[activePanel].path;
-      if (!base) {
-        addLog('Создание: в активной панели не открыт каталог', 'warning');
+    (directory: boolean, options: { target?: boolean; name?: string } = {}) => {
+      const inTarget = options.target === true;
+      if (inTarget && singlePanel) {
+        addLog('Создание: включите две панели', 'warning');
         return;
       }
+      const base = inTarget ? targetPath : selections[activePanel].path;
+      if (!base) {
+        addLog(
+          inTarget
+            ? 'Создание: во второй панели не открыт каталог'
+            : 'Создание: в активной панели не открыт каталог',
+          'warning',
+        );
+        return;
+      }
+      const title = directory ? (inTarget ? 'Новый каталог в приёмнике' : 'Новый каталог') : 'Новый файл';
       setDialog({
         kind: 'prompt',
-        title: directory ? 'Новый каталог' : 'Новый файл',
+        title,
         label: 'Имя',
-        initial: directory ? 'Новый каталог' : 'новый.txt',
+        initial: options.name ?? (directory ? 'Новый каталог' : 'новый.txt'),
         submitLabel: 'Создать',
         closeOnSubmit: false,
         onSubmit: async (name) => {
@@ -827,7 +841,7 @@ export default function App() {
               setDialog({
                 kind: 'confirm',
                 title: directory ? 'Создать каталог?' : 'Создать файл?',
-                message: `${path} будет создан в активной панели.`,
+                message: `${path} будет создан ${inTarget ? 'в панели-приёмнике' : 'в активной панели'}.`,
                 submitLabel: 'Создать',
                 onSubmit: () =>
                   void startTask(
@@ -865,7 +879,7 @@ export default function App() {
         },
       });
     },
-    [activePanel, addLog, selections, startTask],
+    [activePanel, addLog, selections, singlePanel, startTask, targetPath],
   );
 
   const askProperties = useCallback(async () => {
@@ -941,10 +955,17 @@ export default function App() {
           { label: 'F5', value: 'Копировать' },
           { label: 'F6', value: 'Переместить' },
           { label: 'F7', value: 'Новый каталог' },
+          { label: 'Shift+F7', value: 'Новый каталог в панели-приёмнике' },
           { label: 'F4', value: 'Новый файл' },
+          { label: 'Shift+F4', value: 'Новый текстовый файл untitled.txt' },
           { label: 'Delete', value: 'В корзину' },
           { label: 'Shift+Delete', value: 'Удалить безвозвратно' },
           { label: 'Alt+Enter', value: 'Свойства' },
+          { label: 'Ctrl+F1', value: 'Краткий список колонок (Имя · Расширение)' },
+          { label: 'Ctrl+F2', value: 'Подробный список колонок (Имя · Размер · Изменён)' },
+          { label: 'Ctrl+F10', value: 'Фильтр: снять маску' },
+          { label: 'Ctrl+F11', value: 'Фильтр: программы' },
+          { label: 'Ctrl+F12', value: 'Фильтр: только с расширением (*.*)' },
         ]
       : kind === 'navigation'
         ? [
@@ -1042,7 +1063,8 @@ export default function App() {
           break;
         case 'F4':
           event.preventDefault();
-          askCreate(false);
+          // Shift+F4 (TC): сразу текстовый файл `untitled.txt`, имя не спрашиваем.
+          askCreate(false, event.shiftKey ? { name: 'untitled.txt' } : {});
           break;
         case 'F5':
           event.preventDefault();
@@ -1054,7 +1076,8 @@ export default function App() {
           break;
         case 'F7':
           event.preventDefault();
-          askCreate(!event.shiftKey);
+          // Shift+F7 (TC): каталог появляется в панели-приёмнике, а не в активной.
+          askCreate(true, event.shiftKey ? { target: true } : {});
           break;
         case 'Delete':
           event.preventDefault();
