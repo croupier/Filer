@@ -1624,11 +1624,18 @@ mod tests {
             archive(&second),
             "две задачи tar-конвейера используют один архив"
         );
+        let archive_path = archive(&first);
         assert!(
             first.iter().any(|command| {
                 command.run_on_failure
                     && command.label == "Очистить временный архив"
-                    && command.args.iter().any(|arg| arg.ends_with(".tar"))
+                    // Оболочка площадки прячет путь внутрь аргумента: на Windows
+                    // это `Remove-Item -LiteralPath '….tar' -Recurse -Force`,
+                    // поэтому проверяем вхождение имени архива, а не конец строки.
+                    && command
+                        .args
+                        .iter()
+                        .any(|arg| arg.contains(archive_path.as_str()))
             }),
             "после неудачной распаковки локальный архив остаётся у источника: {first:?}"
         );
