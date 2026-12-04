@@ -39,6 +39,7 @@ pub fn plan_task(task: &Task) -> Option<Vec<ExternalCommand>> {
             to,
             overwrite,
         } => {
+            let (from_ep, to_ep) = (Endpoint::parse(from), Endpoint::parse(to));
             let (
                 Endpoint::Remote {
                     host,
@@ -48,9 +49,16 @@ pub fn plan_task(task: &Task) -> Option<Vec<ExternalCommand>> {
                     host: to_host,
                     path: to_path,
                 },
-            ) = (Endpoint::parse(from), Endpoint::parse(to))
+            ) = (&from_ep, &to_ep)
             else {
-                return Some(Vec::new());
+                // Локальная пара — план у платформы (win/mac/linux). Возврат
+                // Some(пусто) здесь превращал обычное переименование в задачу
+                // «не содержит ни одной команды».
+                return if from_ep.is_remote() || to_ep.is_remote() {
+                    Some(Vec::new())
+                } else {
+                    None
+                };
             };
             if host != to_host {
                 return Some(Vec::new());
@@ -60,9 +68,9 @@ pub fn plan_task(task: &Task) -> Option<Vec<ExternalCommand>> {
             // remote_publish делает то же, что локальная публикация: атомарную
             // установку с merge приоритетом источника и откатом цели.
             Some(vec![crate::sync::remote_publish(
-                &host,
-                &from_path,
-                &to_path,
+                host,
+                from_path,
+                to_path,
                 *overwrite,
                 crate::sync::PublishSource::User,
             )])
@@ -1575,6 +1583,42 @@ mod tests {
                 .reason
                 .contains("несколько источников с именем notes.txt")
         }));
+    }
+
+    #[test]
+    fn local_rename_is_left_to_the_platform_planner() {
+        // Живой прогон интерфейса на Windows (04.12.2026): F2 в собранном билде
+        // давал «Задача не содержит ни одной команды» и «Переименование:
+        // ошибки — 1». Причина — локальная пара попадала в ветку «не удалённая»
+        // здесь же, до win::plan, и возвращала пустой план вместо None.
+        assert!(
+            plan_task(&Task::Rename {
+                from: r"C:\tmp\а.txt".into(),
+                to: r"C:\tmp\б.txt".into(),
+                overwrite: false,
+            })
+            .is_none(),
+            "локальное переименование на Windows должно планироваться ОС"
+        );
+        assert!(
+            plan_task(&Task::Rename {
+                from: "/tmp/а.txt".into(),
+                to: "/tmp/б.txt".into(),
+                overwrite: true,
+            })
+            .is_none(),
+            "локальное переименование на unix должно планироваться ОС"
+        );
+
+        // Пересечение границы остаётся пустым планом: кросс-рендему нет смысла
+        // уезжать в локальный планировщик, он молча переименовал бы не то.
+        let mixed = plan_task(&Task::Rename {
+            from: "macmini:/tmp/a.txt".into(),
+            to: r"C:\tmp\b.txt".into(),
+            overwrite: false,
+        })
+        .expect("смешанная пара обязана остаться запланированной как неподдерживаемая");
+        assert!(mixed.is_empty());
     }
 
     #[test]

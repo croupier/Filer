@@ -646,6 +646,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_rename_reaches_the_platform_planner() {
+        // Регресс из живого прогона на Windows (04.12.2026): удалённый
+        // планировщик возвращал пустой план для локальной пары, и переименование
+        // до платформы не доходило — задача падала с «ни одной команды».
+        let commands = plan(&Task::Rename {
+            from: "/tmp/источник.txt".into(),
+            to: "/tmp/новое-имя.txt".into(),
+            overwrite: false,
+        });
+        assert!(!commands.is_empty(), "локальное переименование без команд");
+    }
+
+    #[test]
     fn robocopy_codes_explain_but_other_programs_stay_silent() {
         let hint = explain_exit_code("Robocopy.exe", Some(8)).unwrap_or_default();
         assert!(hint.contains("часть файлов не скопирована"), "{hint}");
