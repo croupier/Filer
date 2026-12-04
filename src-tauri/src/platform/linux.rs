@@ -96,6 +96,7 @@ pub fn is_error_line(line: &str) -> bool {
             "gio",
             "xdg-open",
             "sha256sum",
+            "sha512sum",
             "md5sum",
             "sha1sum",
             "rsync",
