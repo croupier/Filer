@@ -62,7 +62,7 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
         Task::Open { path } => vec![powershell(
             "Открыть",
             &format!(
-                "$ErrorActionPreference = 'Stop'; Start-Process -LiteralPath {}",
+                "$ErrorActionPreference = 'Stop'; Start-Process -FilePath {}",
                 ps_quote(path)
             ),
         )],
@@ -726,7 +726,30 @@ mod tests {
             .args
             .last()
             .unwrap()
-            .contains("Start-Process -LiteralPath 'C:\\a\\b.txt'"));
+            .contains("Start-Process -FilePath 'C:\\a\\b.txt'"));
+    }
+
+    /// Проверка живучести плана `Open`: `-LiteralPath` у `Start-Process` нет, и
+    /// шаг падал только в живом интерфейсе — строка плана выглядела корректно.
+    #[cfg(windows)]
+    #[test]
+    fn open_plan_uses_a_parameter_the_shell_recognises() {
+        let script = "(Get-Command Start-Process).Parameters.Keys -contains 'FilePath'";
+        let command = powershell("Проверить оболочку", script);
+        let output = std::process::Command::new(&command.program)
+            .args(&command.args)
+            .output()
+            .expect("PowerShell недоступен");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "True",
+            "у Start-Process нет параметра FilePath — план Open надо менять"
+        );
     }
 
     /// Алиас из `WindowsApps` не должен попадать в план даже когда `SystemRoot`
