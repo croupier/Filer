@@ -1,6 +1,7 @@
 import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ListingProgress, SearchBatch, SearchHit } from '../lib/files';
+import { FILTER_PRESETS } from '../lib/filterPresets';
 import { formatNumber } from '../lib/format';
 import type { DirectoryPage, FileEntry } from '../types';
 import { FilePanel } from './FilePanel';
@@ -734,6 +735,45 @@ describe('контекстное меню панели', () => {
 
     expect(screen.getByText('Размер')).toBeInTheDocument();
     expect(screen.getAllByText(/1 Б/)).toHaveLength(2);
+  });
+
+  it('Ctrl+F10/F11/F12 кладут маску пресета в поле фильтра', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+    const programs = FILTER_PRESETS.find((preset) => preset.id === 'programs')?.mask;
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'F11', ctrlKey: true });
+
+    // Клавиша не трогает список сама: она заполняет поле, а перезагрузку делает
+    // тот же эффект `query`, что и ручной ввод.
+    expect(input).toHaveValue(programs);
+    await waitFor(() =>
+      expect(mocks.listDirectory).toHaveBeenLastCalledWith(
+        '/tmp/home',
+        expect.objectContaining({ query: programs }),
+        expect.any(String),
+      ),
+    );
+
+    // «Все файлы» — пустая маска, то есть снятие фильтра.
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'F10', ctrlKey: true });
+    expect(input).toHaveValue('');
+  });
+
+  it('пункт «Фильтр» выполняет панель, а не App', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    rightClick(document.querySelector('[data-entry-path="/tmp/home/file-0"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Фильтр$/ }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Программы/ }));
+
+    expect(screen.getByRole('textbox', { name: 'Поиск в панели' })).toHaveValue(
+      FILTER_PRESETS.find((preset) => preset.id === 'programs')?.mask,
+    );
+    // Маска — состояние списка: действие не уходит в App, как файловые команды.
+    expect(props.onMenuAction).not.toHaveBeenCalledWith('filter.preset:programs', expect.anything());
   });
 
   it('подменю «Хеш» делегирует выбранный алгоритм в App', async () => {

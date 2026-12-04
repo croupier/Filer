@@ -913,8 +913,11 @@ fn listing_script(
     let query = query.trim();
     // Сервер не знает наших правил маски: запрос переводится в POSIX ERE здесь,
     // а awk получает уже готовое выражение. Иначе локальная и SSH-панель
-    // понимали бы одну строку поиска по-разному.
-    let filter_ere = crate::matcher::to_ere(&crate::matcher::parse_query(query));
+    // понимали бы одну строку поиска по-разному. Исключающие маски (`!*.tmp`)
+    // переводятся отдельно: ERE не умеет отрицание, его применяет сам awk.
+    let masks = crate::matcher::parse_query(query);
+    let filter_ere = crate::matcher::to_ere(&masks);
+    let filter_not = crate::matcher::to_ere_excluded(&masks);
     let sort = match sort {
         "size" => "size",
         "modified" => "modified",
@@ -981,7 +984,7 @@ for item do
 done
 ' _ > "$names"
 printf 'FILER-PROGRESS\tnames\t%s\n' "$(awk 'END {{ print NR }}' "$names")" >&2
-FILER_ERE={ere} awk 'BEGIN {{ e=ENVIRON["FILER_ERE"] }} e == "" || tolower($0) ~ e' "$names" > "$matches"
+FILER_ERE={ere} FILER_NOT={not} awk 'BEGIN {{ e=ENVIRON["FILER_ERE"]; n=ENVIRON["FILER_NOT"] }} (e == "" || tolower($0) ~ e) && (n == "" || tolower($0) !~ n)' "$names" > "$matches"
 total=$(awk 'END {{ print NR }}' "$matches")
 printf 'FILER-PROGRESS\ttotal\t%s\n' "$total" >&2
 {selection_guard}
@@ -1014,6 +1017,7 @@ awk -v offset={offset} '{page_filter}' "$grouped"
         step = PROGRESS_STEP,
         show_hidden = if show_hidden { 1 } else { 0 },
         ere = crate::sync::sh_quote(&filter_ere),
+        not = crate::sync::sh_quote(&filter_not),
         sort = sort,
         direction = direction,
         offset = offset,
@@ -1609,6 +1613,24 @@ mod tests {
         assert!(
             script.contains("FILER_ERE='^.*\\.log$|^part[0-9].*$'"),
             "{script}"
+        );
+        // Без исключающих масок вторая переменная пустая, и условие `n == ""`
+        // пропускает все имена: прежнее поведение скрипта не меняется.
+        assert!(script.contains("FILER_NOT=''"), "{script}");
+    }
+
+    #[test]
+    fn listing_script_sends_excluded_masks_separately() {
+        let script = listing_script("/srv", 0, Some(10), "name", "asc", "*.log; !access.log", true);
+        // ERE не умеет отрицания, поэтому исключения уезжают отдельным
+        // выражением, а awk применяет их как `!~`.
+        assert!(script.contains("FILER_ERE='^.*\\.log$'"), "{script}");
+        // `access.log` без мета-символов — подстрока, как и во включении: иначе
+        // локальный и удалённый списки расходились бы по одному и тому же полю.
+        assert!(script.contains("FILER_NOT='.*access\\.log.*'"), "{script}");
+        assert!(
+            script.contains("(n == \"\" || tolower($0) !~ n)"),
+            "исключения не применяются без отрицания в awk: {script}"
         );
     }
 

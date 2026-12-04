@@ -62,6 +62,12 @@ describe('контекстное меню локального файла', () =
       'file.reveal',
       'panel.terminal',
     ]);
+    // Пресеты фильтра (TC 1.4) — подменю: на верхнем уровне действия нет.
+    expect(group(build(), 'Фильтр').map((item) => item.action)).toEqual([
+      'filter.preset:all',
+      'filter.preset:programs',
+      'filter.preset:extended',
+    ]);
   });
 
   it('на macOS нет меню оболочки и диалога выбора программы', () => {
@@ -110,6 +116,8 @@ describe('контекстное меню SSH-панели', () => {
     expect(found).not.toContain('file.hash');
     expect(found).not.toContain('panel.terminal');
     expect(items.some((item) => item.label === 'Система')).toBe(false);
+    // Фильтр живёт в списке, а не в оболочке: на SSH маска работает так же.
+    expect(group(items, 'Фильтр').map((item) => item.action)).toContain('filter.preset:programs');
   });
 
   it('переименование есть у одного объекта, вход — только у каталога', () => {
@@ -148,6 +156,8 @@ describe('контекстное меню пустого списка', () => {
   it('на SSH-панели подменю «Система» отсутствует', () => {
     expect(build({ ...empty, localPanel: false }).some((item) => item.label === 'Система')).toBe(false);
     expect(build(empty).some((item) => item.label === 'Система')).toBe(true);
+    // Маска могла скрыть весь список: «Все файлы» снимается и из пустой области.
+    expect(group(build(empty), 'Фильтр').map((item) => item.action)).toContain('filter.preset:all');
   });
 });
 
@@ -172,6 +182,8 @@ describe('контекстное меню результата поиска', ()
     const items = build(hit);
     expect(labels(items)).toContain('Показать в проводнике');
     expect(items.some((item) => item.label === 'Система')).toBe(false);
+    // У результатов поиска своя строка запроса: пресеты списка там не при чём.
+    expect(group(items, 'Фильтр')).toEqual([]);
   });
 });
 

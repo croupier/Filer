@@ -3,16 +3,22 @@
 /// Держим копию сознательно: без Tauri панель фильтрует свой список сама, и если
 /// правила разойдутся, один и тот же запрос в собранном приложении и в превью
 /// даст разные наборы. Правки вносят в оба файла одновременно.
+///
+/// Тот же диалект, что и в бэкенде: подстрока без мета-символов, маска с `*`,
+/// `?`, `[...]`, разделитель `;` и `!` в начале маски — исключение.
 
 const GLOB_METACHARS = ['*', '?', '['];
 const PATTERN_SEPARATOR = ';';
+/// Префикс исключающей маски (`*.log; !access.log`) — как `!` в `.gitignore`.
+const NEGATION_PREFIX = '!';
 
 export type QueryPattern =
-  | { kind: 'substring'; value: string }
-  | { kind: 'glob'; value: string };
+  | { kind: 'substring'; value: string; negated: boolean }
+  | { kind: 'glob'; value: string; negated: boolean };
 
 /// Пустой массив — фильтра нет: пустая строка, пробелы и строка из одних
-/// разделителей не должны обнулять список.
+/// разделителей не должны обнулять список. Одиночная `!` без маски тоже
+/// игнорируется: иначе она исключала бы всё подряд.
 export function parseQuery(query: string): QueryPattern[] {
   const trimmed = query.trim();
   if (!trimmed) return [];
@@ -20,17 +26,28 @@ export function parseQuery(query: string): QueryPattern[] {
     .split(PATTERN_SEPARATOR)
     .map((part) => part.trim())
     .filter((part) => part.length > 0)
-    .map((part) => (GLOB_METACHARS.some((ch) => part.includes(ch))
-      ? { kind: 'glob' as const, value: part }
-      : { kind: 'substring' as const, value: part }));
+    .map((part) => {
+      const negated = part.startsWith(NEGATION_PREFIX);
+      const value = (negated ? part.slice(NEGATION_PREFIX.length) : part).trim();
+      return { value, negated };
+    })
+    .filter((part) => part.value.length > 0)
+    .map((part) => (GLOB_METACHARS.some((ch) => part.value.includes(ch))
+      ? { kind: 'glob' as const, value: part.value, negated: part.negated }
+      : { kind: 'substring' as const, value: part.value, negated: part.negated }));
 }
 
-/// Любой предикат достаточно для совпадения; регистр не учитывается.
+/// Любой «включающий» предикат достаточно для совпадения; «исключающие»
+/// отбрасывают имя, даже если оно прошло включения. Регистр не учитывается.
 export function matchesName(name: string, patterns: QueryPattern[]): boolean {
   if (patterns.length === 0) return true;
-  return patterns.some((pattern) => pattern.kind === 'substring'
-    ? name.toLowerCase().includes(pattern.value.toLowerCase())
-    : globToRegExp(pattern.value).test(name));
+  const lowered = name.toLowerCase();
+  const hits = (pattern: QueryPattern) => pattern.kind === 'substring'
+    ? lowered.includes(pattern.value.toLowerCase())
+    : globToRegExp(pattern.value).test(name);
+  const positives = patterns.filter((pattern) => !pattern.negated);
+  if (positives.length > 0 && !positives.some(hits)) return false;
+  return !patterns.filter((pattern) => pattern.negated).some(hits);
 }
 
 /// Кэш собранных регулярных выражений: фильтр вызывается на каждое имя

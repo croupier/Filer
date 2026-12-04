@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import type { MenuNode } from '../components/MenuSurface';
 import { formatBytes, formatDateTime } from './format';
+import { filterSubmenu } from './filterPresets';
 import { hashSubmenu } from './hash';
 import type { ShellPlatform } from './files';
 import type { FileEntry } from '../types';
@@ -213,6 +214,8 @@ function localMenu(input: ContextMenuInput, flags: Flags, multi: boolean): MenuN
     DIVIDER,
     { label: 'Инвертировать выделение', action: 'selection.invert', icon: ListChecks },
     { label: 'Выделить по расширению', action: 'selection.by-ext', icon: Filter },
+    // Пресеты фильтра (TC 1.4) — состояние списка, выполняет их сама панель.
+    { ...filterSubmenu(), icon: Filter },
     DIVIDER,
     { label: 'Свойства', shortcut: 'Alt+Enter', action: 'file.properties', icon: Info },
     // Подменю вместо одного SHA-256: пользователь выбирает алгоритм (TC 1.12).
@@ -249,6 +252,7 @@ function remoteMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     DIVIDER,
     { label: 'Инвертировать выделение', action: 'selection.invert', icon: ListChecks },
     { label: 'Выделить по расширению', action: 'selection.by-ext', icon: Filter },
+    { ...filterSubmenu(), icon: Filter },
     DIVIDER,
     { label: 'Свойства', shortcut: 'Alt+Enter', action: 'file.properties', icon: Info },
   );
@@ -274,6 +278,8 @@ function emptyAreaMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     DIVIDER,
     { label: 'Обновить', shortcut: 'Ctrl+R', action: 'panel.refresh', icon: RefreshCw },
     { label: 'Поиск', shortcut: 'Ctrl+F', action: 'panel.search', icon: Search },
+    // Пусто и из-за маски: «Все файлы» снимает фильтр, не трогая каталог.
+    { ...filterSubmenu(), icon: Filter },
     // SSH-путь не существует для локальной оболочки: ни проводника, ни терминала.
     ...(flags.local ? [systemGroup(flags)] : []),
   ];

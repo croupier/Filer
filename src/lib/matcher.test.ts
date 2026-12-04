@@ -60,4 +60,18 @@ describe('маска в строке поиска', () => {
   it('точка с запятой перечисляет маски', () => {
     expect(hits(NAMES, '*.png;*.docx')).toEqual(['img1.png', 'img12.png', 'годовой отчёт 2026.DOCX']);
   });
+
+  it('маска с ! исключает имена, как в бэкенде', () => {
+    // Только исключение: остаётся всё остальное.
+    expect(hits(NAMES, '!*.md')).toEqual(NAMES.filter((name) => name !== 'README.md'));
+    // Исключение сильнее включения: `*.rs; !main.rs.bak` оставляет main.rs.
+    expect(hits(NAMES, 'main.rs*; !main.rs.bak')).toEqual(['main.rs']);
+    expect(hits(NAMES, '*.log; !partA.log')).toEqual(['part2.log']);
+  });
+
+  it('одиночная ! без маски не становится фильтром', () => {
+    expect(parseQuery('!')).toEqual([]);
+    expect(parseQuery(' ! ; ; ')).toEqual([]);
+    expect(hits(NAMES, '!')).toHaveLength(NAMES.length);
+  });
 });

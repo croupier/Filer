@@ -7,7 +7,8 @@
 //!
 //! Правила как в Total Commander: запрос без мета-символов остаётся подстрокой,
 //! запрос с `*`, `?` или `[...]` — маской, которая обязана покрыть имя целиком.
-//! Разделитель нескольких масок — `;`.
+//! Разделитель нескольких масок — `;`, а маска с `!` в начале исключает имена:
+//! `*.log; !access.log` оставляет все логи, кроме `access.log`.
 
 /// Символы, после которых запрос перестаёт быть подстрокой и становится маской.
 pub(crate) const GLOB_METACHARS: [char; 3] = ['*', '?', '['];
@@ -16,8 +17,21 @@ pub(crate) const GLOB_METACHARS: [char; 3] = ['*', '?', '['];
 /// часть имени (`годовой отчёт.docx`), а `;` в именах файлов редок.
 pub(crate) const PATTERN_SEPARATOR: char = ';';
 
+/// Префикс исключающей маски: `*.log; !access.log` оставляет все логи, кроме
+/// одного. Файлы, чьё имя реально начинается с `!`, редки, а спорить с
+/// поведением `.gitignore` и `rsync --exclude` дешевле, чем с молчаливым
+/// «фильтр ничего не нашёл».
+pub(crate) const NEGATION_PREFIX: char = '!';
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Pattern {
+pub(crate) struct Pattern {
+    kind: PatternKind,
+    /// `true` — имя должно НЕ совпасть с маской (исключение).
+    negated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PatternKind {
     /// Подстрока без учёта регистра: старое поведение фильтра.
     Substring(String),
     /// Маска без учёта регистра, совпадает со всем именем целиком.
@@ -25,22 +39,50 @@ pub(crate) enum Pattern {
 }
 
 impl Pattern {
-    /// Имя уже приведено к нижнему регистру — регистр снимается один раз на
-    /// имени, а не на каждом шаге сопоставления.
-    fn matches(&self, name: &str) -> bool {
-        match self {
-            Pattern::Substring(needle) => name.contains(needle.as_str()),
-            Pattern::Glob(glob) => glob_matches(glob, name),
+    pub(crate) fn substring(text: &str) -> Self {
+        Self {
+            kind: PatternKind::Substring(text.to_lowercase()),
+            negated: false,
         }
+    }
+
+    pub(crate) fn glob(glob: &str) -> Self {
+        Self {
+            kind: PatternKind::Glob(glob.to_lowercase()),
+            negated: false,
+        }
+    }
+
+    pub(crate) fn negated(mut self) -> Self {
+        self.negated = true;
+        self
+    }
+
+    /// Сырое совпадение с маской: признак исключения здесь не участвует — его
+    /// учитывает `matches_name` (группы включений и исключений) и серверный скрипт
+    /// (`!~`), поэтому двойного отрицания нигде не возникает. Имя уже приведено к
+    /// нижнему регистру — регистр снимается один раз на имени, а не на каждом шаге.
+    fn matches(&self, name: &str) -> bool {
+        match &self.kind {
+            PatternKind::Substring(needle) => name.contains(needle.as_str()),
+            PatternKind::Glob(glob) => glob_matches(glob, name),
+        }
+    }
+
+    /// Совпадение с маской без учёта исключения: нужно для разбиения набора на
+    /// «включающую» и «исключающую» части перед переводом в ERE.
+    fn positive(&self) -> bool {
+        !self.negated
     }
 
     /// Представление в POSIX ERE — для `awk` на удалённой стороне, где своего
     /// разбора масок нет. Сравнение идёт с `tolower($0)`, поэтому сюда попадает
-    /// уже lowercased-паттерн.
+    /// уже lowercased-паттерн. Исключение здесь не выражается: отрицание делает
+    /// сам скрипт (`!~`), см. `to_ere`/`to_ere_excluded`.
     fn to_ere(&self) -> String {
-        match self {
-            Pattern::Substring(needle) => format!(".*{}.*", escape_ere(needle)),
-            Pattern::Glob(glob) => format!("^{}$", glob_to_ere(glob)),
+        match &self.kind {
+            PatternKind::Substring(needle) => format!(".*{}.*", escape_ere(needle)),
+            PatternKind::Glob(glob) => format!("^{}$", glob_to_ere(glob)),
         }
     }
 }
@@ -57,34 +99,62 @@ pub(crate) fn parse_query(query: &str) -> Vec<Pattern> {
         .split(PATTERN_SEPARATOR)
         .map(str::trim)
         .filter(|part| !part.is_empty())
-        .map(|part| {
-            let lowered = part.to_lowercase();
-            if part.chars().any(|ch| GLOB_METACHARS.contains(&ch)) {
-                Pattern::Glob(lowered)
-            } else {
-                Pattern::Substring(lowered)
+        .filter_map(|part| {
+            let (part, negated) = match part.strip_prefix(NEGATION_PREFIX) {
+                // Одна `!` без маски — опечатка, а не фильтр: игнорируем, иначе
+                // `!` исключала бы всё подряд.
+                Some(rest) => (rest.trim(), true),
+                None => (part, false),
+            };
+            if part.is_empty() {
+                return None;
             }
+            let pattern = if part.chars().any(|ch| GLOB_METACHARS.contains(&ch)) {
+                Pattern::glob(part)
+            } else {
+                Pattern::substring(part)
+            };
+            Some(if negated { pattern.negated() } else { pattern })
         })
         .collect()
 }
 
-/// Любой предикат достаточно для совпадения: `*.rs;*.md` находит оба типа.
+/// Любой «включающий» предикат достаточно для совпадения: `*.rs;*.md` находит
+/// оба типа. «Исключающие» (`!*.tmp`) работают как в `.gitignore`: одно
+/// совпадение с ними убирает имя, даже если оно прошло включения.
 pub(crate) fn matches_name(name: &str, patterns: &[Pattern]) -> bool {
     if patterns.is_empty() {
         return true;
     }
     let lowered = name.to_lowercase();
-    patterns.iter().any(|pattern| pattern.matches(&lowered))
+    let has_positive = patterns.iter().any(|pattern| pattern.positive());
+    let included = patterns
+        .iter()
+        .filter(|pattern| pattern.positive())
+        .any(|pattern| pattern.matches(&lowered));
+    if has_positive && !included {
+        return false;
+    }
+    !patterns
+        .iter()
+        .filter(|pattern| !pattern.positive())
+        .any(|pattern| pattern.matches(&lowered))
 }
 
 /// Тот же предикат в виде ERE для серверного `awk`. Пустая строка — фильтр не
 /// задан, скрипт обязан пропускать все имена.
 pub(crate) fn to_ere(patterns: &[Pattern]) -> String {
-    patterns
-        .iter()
-        .map(Pattern::to_ere)
-        .collect::<Vec<_>>()
-        .join("|")
+    join_ere(patterns.iter().filter(|pattern| pattern.positive()))
+}
+
+/// ERE для исключающих масок: скрипт применяет его как `!~`, то есть имя
+/// отбрасывается, если попало под выражение.
+pub(crate) fn to_ere_excluded(patterns: &[Pattern]) -> String {
+    join_ere(patterns.iter().filter(|pattern| !pattern.positive()))
+}
+
+fn join_ere<'a>(patterns: impl Iterator<Item = &'a Pattern>) -> String {
+    patterns.map(Pattern::to_ere).collect::<Vec<_>>().join("|")
 }
 
 /// Итеративный glob: сопоставляет маску с уже lowercased именем.
@@ -301,7 +371,7 @@ mod tests {
     #[test]
     fn plain_query_stays_a_substring() {
         let list = patterns("отч");
-        assert_eq!(list, vec![Pattern::Substring("отч".to_string())]);
+        assert_eq!(list, vec![Pattern::substring("отч")]);
         assert!(matches_name("годовой ОТЧЁТ.docx", &list));
         assert!(!matches_name("смета.xlsx", &list));
     }
@@ -374,5 +444,37 @@ mod tests {
         assert_eq!(to_ere(&patterns("[!0-9]*")), "^[^0-9].*$");
         assert_eq!(to_ere(&patterns("*.log;*.txt")), "^.*\\.log$|^.*\\.txt$");
         assert_eq!(to_ere(&patterns("a[b")), "^a\\[b$");
+    }
+
+    #[test]
+    fn bang_mask_excludes_names() {
+        // Только исключения: панель показывает всё, кроме временных файлов.
+        let list = patterns("!*.tmp");
+        assert!(matches_name("отчёт.docx", &list));
+        assert!(!matches_name("swap.tmp", &list));
+        // Исключение сильнее включения: `*.log; !access.log` оставляет другие логи.
+        let mixed = patterns("*.log; !access.log");
+        assert!(matches_name("error.log", &mixed));
+        assert!(!matches_name("access.log", &mixed));
+        assert!(!matches_name("error.txt", &mixed));
+    }
+
+    #[test]
+    fn bare_bang_and_spaces_do_not_make_a_filter() {
+        for query in ["!", " ! ", ";;! ;"] {
+            assert!(patterns(query).is_empty(), "{query:?} стал фильтром");
+            assert!(matches_name("любой.txt", &patterns(query)));
+        }
+    }
+
+    #[test]
+    fn ere_splits_positive_and_negative_masks() {
+        let mixed = patterns("*.log; !access.log; !*.bak");
+        assert_eq!(to_ere(&mixed), "^.*\\.log$");
+        // Исключение наследует семантику включения: без мета-символов это
+        // подстрока (`access.log`), с ними — маска, покрытая целиком (`*.bak`).
+        assert_eq!(to_ere_excluded(&mixed), ".*access\\.log.*|^.*\\.bak$");
+        // Без исключений второе выражение пустое: скрипт обязан пропускать всё.
+        assert_eq!(to_ere_excluded(&patterns("*.log")), "");
     }
 }

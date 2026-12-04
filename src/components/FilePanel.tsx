@@ -89,6 +89,11 @@ import {
   gridColumnTemplate,
   type ColumnSetId,
 } from '../lib/columns';
+import {
+  filterPresetForKey,
+  filterPresetForAction,
+  type FilterPreset,
+} from '../lib/filterPresets';
 import { WORKSPACE_TAB_LIMIT, type WorkspaceTab } from '../lib/workspace';
 import {
   canGoBack,
@@ -932,6 +937,21 @@ export function FilePanel({
     },
     [cursor, loading, onLog, panelName, visibleEntries],
   );
+
+  /// Пресет фильтра (TC 1.4): маска ложится в поле фильтра, перезагрузку списка
+  /// делает эффект `query`. «Все файлы» — пустая маска, то есть снятие фильтра.
+  const applyFilterPreset = useCallback(
+    (preset: FilterPreset) => {
+      if (loading) {
+        onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
+        return;
+      }
+      setQuery(preset.mask);
+      onLog(`${panelName}: фильтр — ${preset.mask || 'снят'}`, 'info');
+    },
+    [loading, onLog, panelName],
+  );
+
   useEffect(() => {
     const command = selectionCommand;
     if (!command || command.side !== side || command.token === appliedCommandRef.current) return;
@@ -1195,6 +1215,13 @@ export function FilePanel({
       if (nextSet) {
         event.preventDefault();
         setColumnSet(nextSet);
+        return;
+      }
+      // Пресеты фильтра (TC 1.4): Ctrl+F10/F11/F12 кладут маску в поле фильтра.
+      const preset = filterPresetForKey(event.key);
+      if (preset) {
+        event.preventDefault();
+        applyFilterPreset(preset);
         return;
       }
     }
@@ -1561,10 +1588,18 @@ export function FilePanel({
       case 'tab.close-others':
         if (tab) closeOtherTabs(tab.id);
         break;
-      default:
+      default: {
+        // Пресеты фильтра (TC 1.4) живёт в панели: маска — состояние списка, а не
+        // команда App. Действия меню собраны как `filter.preset:<id>`.
+        const preset = filterPresetForAction(action);
+        if (preset) {
+          applyFilterPreset(preset);
+          break;
+        }
         // Остальные действия совпадают с командами строки меню: цели берутся из
         // зеркала выделения, пути через меню не передаются.
         onMenuAction?.(action, trail);
+      }
     }
     if (current?.context === 'search-hit') publishSelection();
   };
@@ -1676,7 +1711,7 @@ export function FilePanel({
               }
             }}
             placeholder="Фильтр · Enter — рекурсивно"
-            title="Строка фильтрует текущий каталог (маски `*`, `?`, `;`); Enter ищет во всей папке и показывает результаты группами по подкаталогам."
+            title="Строка фильтрует текущий каталог (маски `*`, `?`, `;`, `!` — исключение); Enter ищет во всей папке и показывает результаты группами по подкаталогам. Ctrl+F10/F11/F12 — готовые маски."
             aria-label="Поиск в панели"
             data-search-input={side}
             className="min-w-0 flex-1 bg-transparent text-[12px] text-slate-300 outline-none placeholder:text-slate-600"
