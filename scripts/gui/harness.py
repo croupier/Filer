@@ -17,6 +17,7 @@ Ctrl+V на своих обработчиках (дефект зафиксиро
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import datetime as dt
 import json
 import os
@@ -110,6 +111,29 @@ def alt_tab_titles() -> list[str]:
 
     user32.EnumWindows(_callback, 0)
     return found
+
+
+def input_probe() -> tuple[bool, str]:
+    """Двигается ли синтетическая мышь, и если нет — кто foreground-окно держит.
+
+    `SetCursorPos` отказывает возвратом 0 при нулевом коде ошибки, когда активное
+    окно поднято выше по целостности: из процесса среднего уровня курсор в окно
+    администратора не переместить (UIPI). Замер 05.12.2026 05:31 — foreground
+    держал установщик Veeam, и G7 оборвалась на первом клике с
+    `(2, 'SetCursorPos', ...)`. Проверка до прогона отличает такую среду от
+    продуктового падения: без неё одно чужое окно обесценивает весь отчёт.
+    """
+    user32 = ctypes.windll.user32
+    point = ctypes.wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(point))
+    if user32.SetCursorPos(point.x, point.y):
+        return True, ""
+    handle = user32.GetForegroundWindow()
+    title = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(handle, title, 256)
+    owner = ctypes.c_ulong()
+    user32.GetWindowThreadProcessId(handle, ctypes.byref(owner))
+    return False, f"курсор не двигается · foreground hwnd {handle} «{title.value}» · pid {owner.value}"
 
 
 def menu_windows(pid: int | None = None) -> list:

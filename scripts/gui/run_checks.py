@@ -1,11 +1,12 @@
-"""Прогон живых интерфейсных проверок Filer на Windows (сценарии G.1–G.6).
+"""Прогон живых интерфейсных проверок Filer на Windows (сценарии G.1–G.7).
 
 Действия — только пользовательские: клик по координатам узла дерева доступности и
 настоящие нажатия клавиш. Никаких вызовов внутренних функций приложения и никакой
 подмены состояния: так проверка ловит регресс, которого нет в юнит-тестах.
 
-Фикстуры синтетические и лежат в `.sandbox/filer-x-check/gui/`; результаты —
-`.sandbox/gui/report-*.md` со скриншотами и снимками дерева.
+Фикстуры синтетические и лежат в `.sandbox/filer-x-check/gui/`; для G.7 — ещё и
+в `/tmp/filer-x-check/` на тестовом Mac. Результаты — `.sandbox/gui/report-*.md`
+со скриншотами и снимками дерева.
 
 Запуск (Windows, venv с pywinauto лежит в `.sandbox/gui-venv`):
 `.sandbox/gui-venv/Scripts/python.exe scripts/gui/run_checks.py [--only G2,G4] [--keep] [--exe путь]`
@@ -16,6 +17,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import subprocess
 import sys
 import time
 import traceback
@@ -39,6 +41,7 @@ from harness import (  # noqa: E402
     Surface,
     alt_tab_titles,
     hover,
+    input_probe,
     menu_handles,
     menu_items as os_menu_items,
     menu_windows,
@@ -52,6 +55,88 @@ BIG_BYTES = 32 * 1024 * 1024
 RENAMED = "гусеница.txt"
 # Активные состояния задачи в панели (`src/components/TasksPanel.tsx:14-23`).
 ACTIVE_STATES = ("В очереди", "Запуск", "Выполняется", "Пауза после шага", "Пауза")
+
+# G.7: тестовый Mac из `~/.ssh/config`, песочница сетевых сценариев по `AGENTS.md`.
+REMOTE_HOST = "macmini-files"
+REMOTE_ROOT = "/tmp/filer-x-check"
+REMOTE_SRC = f"{REMOTE_HOST}:{REMOTE_ROOT}/gui-src"
+REMOTE_DST = f"{REMOTE_HOST}:{REMOTE_ROOT}/gui-dst"
+REMOTE_BIG = 192 * 1024 * 1024
+REMOTE_UP = "g7-upload.txt"
+
+
+def ssh_run(command: str, timeout: int = 90) -> str:
+    """Одна команда на Mac: подготовка фикстур и сверка результата передачи.
+
+    Проверяем приёмник вне приложения намеренно: список панели может показать
+    успех по своему кэшу, а задача считается доехавшей только по факту на диске.
+    Кодирование — UTF-8: без него Windows декодирует вывод как cp1251, и
+    нераспознанными становятся не только метки, но и кириллические имена.
+    """
+    proc = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", REMOTE_HOST, command],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ssh {command!r} → {proc.returncode}: {proc.stderr.strip()[:200]}")
+    return proc.stdout.strip()
+
+
+def remote_ready() -> bool:
+    """Есть ли чем гонять G.7: ssh на PATH и алиас до тестовой машины."""
+    if shutil.which("ssh") is None or shutil.which("scp") is None:
+        return False
+    try:
+        return "ok" in ssh_run("echo ok", timeout=30)
+    except Exception:  # noqa: BLE001 - недоступность сети не должна ронять прогон
+        return False
+
+
+def wait_remote(command: str, expected: str, what: str, seconds: int) -> str:
+    """Дождаться от Mac нужного ответа.
+
+    Отделено от `Surface.wait`: тот опрашивает каждые 0.4 с, а это были бы
+    десятки рукопожатий ssh ради одной проверки диска на другой стороне.
+    """
+    deadline = time.monotonic() + seconds
+    last = ""
+    while time.monotonic() < deadline:
+        last = ssh_run(command)
+        if last == expected:
+            return last
+        time.sleep(2.0)
+    raise TimeoutError(f"ожидание не выполнено за {seconds} с: {what} · последний ответ: {last!r}")
+
+
+def prepare_remote_fixtures() -> None:
+    """Дерево на Mac пересоздаётся целиком: прогон обязан быть повторимым.
+
+    Фикстуры грузим с диска, а не печатаем через `printf`: кириллица в аргументах
+    ssh уходит через две оболочки, и кодирование зависит от кодовой страницы
+    вызова. big-файл нужен для отмены — окно в 15 с на замеренном канале
+    (12.9 МБ/с) позволяет успеть нажать «Отменить задачу».
+    """
+    local = FIX / "remote-src"
+    shutil.rmtree(local, ignore_errors=True)
+    (local / "sub-g7").mkdir(parents=True)
+
+    def put(path: Path, text: str) -> None:
+        path.write_text(text, encoding="utf-8", newline="\n")
+
+    put(local / "g7-alpha.txt", "удалённая альфа\n")
+    put(local / "g7-bravo.txt", "bravo-удалённая\n")
+    put(local / "sub-g7" / "nested.txt", "вложенный\n")
+    (local / "big-g7.bin").write_bytes(os.urandom(1024) * (REMOTE_BIG // 1024))
+    ssh_run(f"rm -rf {REMOTE_ROOT}/gui-src {REMOTE_ROOT}/gui-dst && "
+            f"mkdir -p {REMOTE_ROOT}/gui-src {REMOTE_ROOT}/gui-dst")
+    proc = subprocess.run(
+        ["scp", "-q", "-r", f"{local}/.", f"{REMOTE_HOST}:{REMOTE_ROOT}/gui-src/"],
+        capture_output=True, text=True, timeout=600,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"scp фикстур → {proc.returncode}: {proc.stderr.strip()[:200]}")
+    if int(ssh_run(f"wc -c < {REMOTE_ROOT}/gui-src/big-g7.bin")) != REMOTE_BIG:
+        raise RuntimeError("крупная фикстура не долетела до Mac целиком")
 
 
 def close_fixture_windows() -> list[str]:
@@ -788,6 +873,166 @@ def g6_shell_open(s: Surface, r: Report) -> None:
     s.evidence("g6")
 
 
+# ------------------------------------------------------ G.7 удалённая панель по SSH
+
+DIALOG_TITLES = ("Имена уже заняты", "Скопировать?", "Переместить?")
+
+
+def dialog_title(s: Surface) -> str | None:
+    """Заголовок открытого диалога подтверждения из известных.
+
+    Нужно именно как разбор: если сетевая передача спрашивает по-другому,
+    проверка обязана показать список кнопок, а не упасть на первом заголовке.
+    """
+    return next((title for title in DIALOG_TITLES if s.dialog(title) is not None), None)
+
+
+def cancel_button_for(s: Surface, needle: str) -> dict | None:
+    """Кнопка отмены той строки задачи, где упомянут объект.
+
+    Во вкладке уже лежат завершённые задачи G4, поэтому брать первую кнопку
+    нельзя: она относится к другой строке.
+    """
+    rows = [row for row in s.find_all(type="DataItem") if needle in row["name"]]
+    if not rows:
+        return None
+    band = rows[0]["rect"]
+    middle = (band[1] + band[3]) // 2
+    height = max(16, band[3] - band[1])
+    return next((btn for btn in s.find_all(type="Button", contains="Отменить")
+                 if abs((btn["rect"][1] + btn["rect"][3]) // 2 - middle) <= height), None)
+
+
+def g7_remote(s: Surface, r: Report) -> None:
+    if not remote_ready():
+        r.check("G7 удалённая панель", "тестовый Mac доступен по ssh", False,
+                f"алиас {REMOTE_HOST} не отвечает: сценарий не выполнен")
+        return
+    try:
+        prepare_remote_fixtures()
+    except Exception as error:  # noqa: BLE001 - отказ сети виден в отчёте строкой
+        r.check("G7 удалённая панель", "фикстуры созданы на Mac", False,
+                f"{type(error).__name__}: {error}")
+        return
+    r.check("G7 удалённая панель", "фикстуры созданы на Mac", True,
+            f"{REMOTE_ROOT}/gui-src")
+
+    # Вход и листинг. 90 с — запас на медленный канал: первый заход держит
+    # рукопожатие ssh, дальше панель уже прогрета.
+    s.set_path("П", REMOTE_SRC, timeout=90)
+    r.check("G7 удалённая панель", "панель открыла удалённый каталог по SSH",
+            "gui-src" in s.path_of("П"), s.path_of("П"))
+    names = s.list_names("П")
+    r.check("G7 удалённая панель", "удалённые объекты видны в списке",
+            {"g7-alpha.txt", "g7-bravo.txt", "sub-g7", "big-g7.bin"} <= set(names), str(names))
+    labels = {row["name"] for row in s.find_all(type="Text")}
+    r.check("G7 удалённая панель", "панель называет соединение, а не притворяется локальной",
+            any("SSH" in label and REMOTE_HOST in label for label in labels),
+            str([label for label in labels if "SSH" in label][:2]))
+
+    s.click(s.row("П", "g7-alpha.txt"))
+    r.check("G7 удалённая панель", "выделение удалённого файла называет размер",
+            "Выделено: 1 объект" in s.status("П"), s.status("П"))
+
+    # Вложенный каталог: отдельный заход `ssh`, а не локальный кэш.
+    s.click(s.row("П", "sub-g7"), double=True)
+    s.wait(lambda: "nested.txt" in s.list_names("П"), "вложенный удалённый каталог открыт", 60)
+    r.check("G7 удалённая панель", "двойной клик открывает вложенный удалённый каталог",
+            "nested.txt" in s.list_names("П"), str(s.list_names("П")))
+    s.keys("{BACKSPACE}")
+    s.wait(lambda: s.path_of("П").rstrip("/").endswith("gui-src"), "подъём на уровень", 60)
+    r.check("G7 удалённая панель", "Backspace поднимает из удалённого каталога",
+            s.path_of("П").rstrip("/").endswith("gui-src"), s.path_of("П"))
+
+    # Скачивание: приёмник локальный, проверка байтов — на диске Windows.
+    s.set_path("Л", str(DST), timeout=40)
+    s.click(s.row("П", "g7-alpha.txt"))
+    s.keys("{F5}")
+    s.wait(lambda: s.dialog_open(), "подтверждение сетевой передачи", 60)
+    title = dialog_title(s)
+    r.check("G7 удалённая панель", "сетевая передача спрашивает подтверждение",
+            title is not None,
+            f"заголовок: {title}; кнопки: {sorted({row['name'] for row in s.find_all(type='Button') if row['name']})[:8]}")
+    if title is None:
+        s.evidence("g7-no-dialog")
+        return
+    s.press_button("Скопировать", title=title)
+    s.wait(lambda: (DST / "g7-alpha.txt").exists(), "файл скачан в приёмник", 90)
+    r.check("G7 удалённая панель", "скачанный файл совпадает по содержимому",
+            read(DST / "g7-alpha.txt") == "удалённая альфа\n", read(DST / "g7-alpha.txt")[:40])
+    leftovers = [p.name for p in DST.iterdir() if p.name.startswith(".filer-stage-")]
+    r.check("G7 удалённая панель", "временный каталог не остался в приёмнике", not leftovers,
+            str(leftovers))
+
+    # Загрузка: проверяем байты на Mac, а не список панели — список может
+    # показать объект из своего кэша.
+    (DST / REMOTE_UP).write_text("загружено из Filer\n", encoding="utf-8", newline="\n")
+    s.click(s.row("Л", REMOTE_UP))
+    s.keys("{F5}")
+    s.wait(lambda: s.dialog_open(), "подтверждение загрузки", 60)
+    title = dialog_title(s)
+    if title is not None:
+        s.press_button("Скопировать", title=title)
+    try:
+        wait_remote(f"test -f {REMOTE_ROOT}/gui-src/{REMOTE_UP} && echo yes || echo no", "yes",
+                    "файл загружен на Mac", 90)
+        landed = True
+    except TimeoutError:
+        landed = False
+    r.check("G7 удалённая панель", "загрузка выложила файл на Mac", landed,
+            f"ожидание {REMOTE_ROOT}/gui-src/{REMOTE_UP}")
+    remote_bytes = ssh_run(f"cat {REMOTE_ROOT}/gui-src/{REMOTE_UP}") if landed else ""
+    r.check("G7 удалённая панель", "загрузка донесла содержимое без изменений",
+            remote_bytes == "загружено из Filer", repr(remote_bytes[:40]))
+    # Метка staging кладётся рядом с каталогом приёмника (`platform::staging_parent`),
+    # поэтому осадок ищем на уровень выше, а не внутри `gui-src`.
+    stray = ssh_run(f"ls -a {REMOTE_ROOT} | grep '^\\.filer-stage-' || true")
+    r.check("G7 удалённая панель", "после загрузки на Mac нет временных меток", not stray,
+            f"{REMOTE_ROOT}: {stray!r}")
+    journal = s.log_lines()
+    r.check("G7 удалённая панель", "журнал называет удалённый адрес",
+            any(REMOTE_HOST in line for line in journal), str(journal[-3:]))
+
+    # Отмена длинной передачи: на замеренном канале 192 МБ идут ~15 с.
+    s.click(s.row("П", "big-g7.bin"))
+    s.keys("{F5}")
+    s.wait(lambda: s.dialog_open(), "подтверждение крупного файла", 60)
+    title = dialog_title(s)
+    if title is None:
+        r.check("G7 удалённая панель", "крупная сетевая передача подтверждается", False,
+                "диалог не появился")
+        return
+    s.press_button("Скопировать", title=title)
+    tab = s.find(type="Button", contains="Задачи")
+    if tab is not None:
+        s.click(tab)
+    s.wait(lambda: cancel_button_for(s, "big-g7.bin") is not None, "задача отменяема", 30)
+    btn = cancel_button_for(s, "big-g7.bin")
+    r.check("G7 удалённая панель", "сетевую задачу можно отменить из вкладки задач",
+            btn is not None, f"кнопок отмены: {len(s.find_all(type='Button', contains='Отменить'))}")
+    if btn is not None:
+        s.click(btn)
+        s.wait(lambda: any("Отменено" in row["name"] for row in s.find_all(type="DataItem")),
+               "задача перешла в «Отменено»", 60)
+    r.check("G7 удалённая панель", "отмена дошла до удалённой задачи",
+            any("Отменено" in row["name"] for row in s.find_all(type="DataItem")),
+            str([row["name"] for row in s.find_all(type="DataItem") if "big-g7" in row["name"]][:1]))
+    partial = DST / "big-g7.bin"
+    # -1 означает «файла нет вовсе»: обе ветки ниже честны только против полного
+    # размера — доехавший целиком big-g7.bin значит, что отмена не сработала.
+    size = partial.stat().st_size if partial.exists() else -1
+    r.check("G7 удалённая панель", "отменённая передача не оставила итоговый файл целиком",
+            size < REMOTE_BIG,
+            f"{partial.name}: {size} Б против {REMOTE_BIG} Б")
+    leftovers = [p.name for p in DST.iterdir() if p.name.startswith(".filer-stage-")]
+    r.check("G7 удалённая панель", "после отмены в приёмнике нет временных каталогов",
+            not leftovers, str(leftovers))
+
+    s.evidence("g7")
+    r.check("G7 удалённая панель", "после сетевых операций панель жива",
+            s.win.is_visible() and "gui-src" in s.path_of("П"), s.path_of("П"))
+
+
 SCENARIOS = {
     "G1": ("Отрисовка при запуске", g1_surface),
     "G2": ("Мышь: навигация", g2_mouse),
@@ -795,6 +1040,7 @@ SCENARIOS = {
     "G4": ("Передача с подтверждением", g4_transfer),
     "G5": ("Системное контекстное меню", g5_shell_menu),
     "G6": ("Открытие файла оболочкой ОС", g6_shell_open),
+    "G7": ("Удалённая панель по SSH", g7_remote),
 }
 
 
@@ -816,6 +1062,15 @@ def main() -> int:
 
     report = Report(name="report")
     started = time.monotonic()
+    moving, detail = input_probe()
+    report.add("Среда", "синтетическая мышь двигается", moving, detail)
+    if not moving:
+        # Поднятое чужое окно foreground (UIPI) обесценивает все кликовые проверки:
+        # запускать приложение и писать 90 падений вместо одной честной строки —
+        # значит потом разбирать отчёт, где продукт ни при чём (замер 05:31).
+        report.write()
+        print(f"прогон невозможен: {detail}", file=sys.stderr)
+        return 1
     with Surface(exe=Path(args.exe), keep=args.keep) as surface:
         for key in selected:
             title, body = SCENARIOS[key]
