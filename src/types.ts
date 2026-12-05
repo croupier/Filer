@@ -70,6 +70,13 @@ export interface Conflict {
   target: string;
   sourceIsDir: boolean;
   targetIsDir: boolean;
+  /// Метаданные обеих сторон для диалога конфликта (TC 2.2). `null` — значение не
+  /// снималось: размер у каталога и всё у удалённой стороны. Время — миллисекунды
+  /// от эпохи, как в `FileEntry`.
+  sourceSize: number | null;
+  sourceModified: number | null;
+  targetSize: number | null;
+  targetModified: number | null;
 }
 
 export interface TransferBlock {

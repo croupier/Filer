@@ -201,6 +201,19 @@ fn read_file_list(path: &str) -> Result<Vec<LocalEntry>, String> {
     Ok(entries)
 }
 
+/// Размер и время объекта для панелей и диалога конфликта. Каталог остаётся без
+/// размера, как в списке панели; время `None`, если ОС его не отдаёт.
+pub(crate) fn size_and_time(metadata: &fs::Metadata) -> (Option<u64>, Option<u64>) {
+    (
+        (!metadata.is_dir()).then_some(metadata.len()),
+        metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as u64),
+    )
+}
+
 /// Запись для загруженного списка: путь уже известен целиком, поэтому имя и
 /// расширение берутся из него, а тип и размер — из `stat`.
 fn entry_from_path(path: &Path) -> LocalEntry {
@@ -225,12 +238,9 @@ fn entry_from_path(path: &Path) -> LocalEntry {
     match fs::metadata(path) {
         Ok(metadata) => {
             item.is_dir = metadata.is_dir();
-            item.size = (!item.is_dir).then_some(metadata.len());
-            item.modified = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map(|duration| duration.as_millis() as u64);
+            let (size, modified) = size_and_time(&metadata);
+            item.size = size;
+            item.modified = modified;
             item.read_only = metadata.permissions().readonly();
             item.hidden = is_hidden(&item.name, &metadata);
         }
@@ -561,6 +571,15 @@ pub struct Conflict {
     pub target: String,
     pub source_is_dir: bool,
     pub target_is_dir: bool,
+    /// Метаданные обеих сторон для диалога конфликта (TC 2.2): пользователь
+    /// сравнивает объекты, а не угадывает по имени. Каталоги остаются без размера,
+    /// как в списке панели; время — миллисекунды от эпохи, тот же формат, что у
+    /// `LocalEntry`. Для удалённой стороны пред-проверка не снимает метаданные —
+    /// там `None`, и диалог показывает прочерк вместо выдуманного значения.
+    pub source_size: Option<u64>,
+    pub source_modified: Option<u64>,
+    pub target_size: Option<u64>,
+    pub target_modified: Option<u64>,
 }
 
 /// Операция, которую нельзя выполнить безопасно даже с подтверждением.
@@ -795,12 +814,18 @@ fn find_transfer(
                         reason: "в приёмнике объект с тем же именем, но другого типа".into(),
                     });
                 } else {
+                    let (source_size, source_modified) = size_and_time(&source_metadata);
+                    let (target_size, target_modified) = size_and_time(&metadata);
                     conflicts.push(Conflict {
                         name,
                         source: source.clone(),
                         target: target.to_string_lossy().into_owned(),
                         source_is_dir,
                         target_is_dir,
+                        source_size,
+                        source_modified,
+                        target_size,
+                        target_modified,
                     });
                 }
             }
@@ -1296,7 +1321,7 @@ mod tests {
         fs::create_dir_all(&destination).unwrap();
         fs::write(source.join("a.txt"), b"x").unwrap();
         fs::write(source.join("b.txt"), b"x").unwrap();
-        fs::write(destination.join("a.txt"), b"y").unwrap();
+        fs::write(destination.join("a.txt"), b"yyyy").unwrap();
         fs::create_dir_all(destination.join("c")).unwrap();
 
         let sources = paths(&source, &["a.txt", "b.txt", "c"]);
@@ -1312,6 +1337,14 @@ mod tests {
         assert!(!preflight.conflicts[0].target_is_dir);
         assert!(preflight.conflicts[1].source_is_dir);
         assert!(preflight.conflicts[1].target_is_dir);
+        // TC 2.2: диалог показывает обе стороны, поэтому пред-проверка различает
+        // источник и приёмник по размеру, а каталог оставляет без размера.
+        assert_eq!(preflight.conflicts[0].source_size, Some(1));
+        assert_eq!(preflight.conflicts[0].target_size, Some(4));
+        assert!(preflight.conflicts[0].source_modified.is_some());
+        assert!(preflight.conflicts[0].target_modified.is_some());
+        assert_eq!(preflight.conflicts[1].source_size, None);
+        assert_eq!(preflight.conflicts[1].target_size, None);
         assert!(preflight.blocked.is_empty());
         fs::remove_dir_all(&root).unwrap();
     }

@@ -507,12 +507,22 @@ fn find_remote_transfer(
             });
             continue;
         }
-        let source_is_dir = match &from {
-            Endpoint::Local(path) => fs::metadata(path)
-                .map_err(|error| format!("{}: {error}", path.display()))?
-                .is_dir(),
-            Endpoint::Remote { host, path } => remote_kind(host, path, false)?
-                .ok_or_else(|| format!("{source}: источник не найден"))?,
+        let (source_is_dir, source_size, source_modified) = match &from {
+            Endpoint::Local(path) => {
+                let metadata = fs::metadata(path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                let (size, modified) = crate::files::size_and_time(&metadata);
+                (metadata.is_dir(), size, modified)
+            }
+            // Пред-проверка знает об удалённом объекте только тип: снимать по
+            // ssh размер и время для каждого конфликта смысла нет — диалог
+            // показывает прочерк, а не выдуманное значение.
+            Endpoint::Remote { host, path } => (
+                remote_kind(host, path, false)?
+                    .ok_or_else(|| format!("{source}: источник не найден"))?,
+                None,
+                None,
+            ),
         };
 
         if let (
@@ -542,16 +552,19 @@ fn find_remote_transfer(
             }
         }
 
-        let (target, target_is_dir) = match &to {
+        let (target, target_is_dir, target_size, target_modified) = match &to {
             Endpoint::Local(path) => {
                 let target =
                     PathBuf::from(crate::platform::join_components(&path.to_string_lossy(), &components));
-                let is_dir = match fs::symlink_metadata(&target) {
-                    Ok(metadata) => Some(metadata.is_dir()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                let (is_dir, size, modified) = match fs::symlink_metadata(&target) {
+                    Ok(metadata) => {
+                        let (size, modified) = crate::files::size_and_time(&metadata);
+                        (Some(metadata.is_dir()), size, modified)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None, None),
                     Err(error) => return Err(format!("{}: {error}", target.display())),
                 };
-                (target.to_string_lossy().into_owned(), is_dir)
+                (target.to_string_lossy().into_owned(), is_dir, size, modified)
             }
             Endpoint::Remote { host, path } => {
                 let remote_target = components
@@ -560,6 +573,8 @@ fn find_remote_transfer(
                 (
                     format!("{host}:{remote_target}"),
                     remote_kind(host, &remote_target, true)?,
+                    None,
+                    None,
                 )
             }
         };
@@ -577,6 +592,10 @@ fn find_remote_transfer(
                     target,
                     source_is_dir,
                     target_is_dir,
+                    source_size,
+                    source_modified,
+                    target_size,
+                    target_modified,
                 });
             }
         }
