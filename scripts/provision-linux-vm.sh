@@ -14,6 +14,21 @@ NODE_VERSION="${NODE_VERSION:-22.20.0}"
 PNPM_VERSION="${PNPM_VERSION:-10.13.1}"
 GUEST_USER="${GUEST_USER:-admin}"
 
+# Скачивание с повторами: needrestart после установки GTK перезапускает
+# systemd-resolved прямо посреди прогона, и первый ход падал на кратковременном
+# «Could not resolve host: nodejs.org».
+fetch() {
+  local i
+  for i in 1 2 3; do
+    if curl -fsSL --connect-timeout 15 --retry 2 "$1" -o "$2"; then
+      return 0
+    fi
+    echo "попытка $i: не скачан $1" >&2
+    sleep 10
+  done
+  return 1
+}
+
 apt-get update
 
 # Имена проверяем до транзакции: из-за одного неизвестного пакета apt отвергает
@@ -59,7 +74,7 @@ fi
 # Node и pnpm архивами: apt в 24.04 даёт Node 18, а vite 7 требует не ниже 20.19.
 # Версии совпадают с рабочим окружением (node 22.20.0 на macOS-зеркале, pnpm 10.13.1 на Windows).
 ARCH="$(dpkg --print-architecture)"
-curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${ARCH}.tar.xz" -o /tmp/node.tar.xz
+fetch "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${ARCH}.tar.xz" /tmp/node.tar.xz
 tar -xJf /tmp/node.tar.xz -C /opt
 ln -sfn "/opt/node-v${NODE_VERSION}-linux-${ARCH}" /opt/node
 for b in node npm npx; do ln -sf "/opt/node/bin/$b" "/usr/local/bin/$b"; done
@@ -69,9 +84,11 @@ ln -sf /opt/node/bin/pnpx /usr/local/bin/pnpx
 rm -f /tmp/node.tar.xz
 
 # Rust ставим от имени пользователя гостя: rustup пишет в $HOME, и под root
-# он осел бы в /root, чего живые прогоны из-под admin не увидят.
-sudo -u "$GUEST_USER" env HOME="/home/$GUEST_USER" bash -c \
-  "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable"
+# он осел бы в /root, чего прогоны из-под admin не увидят.
+fetch "https://sh.rustup.rs" /tmp/rustup-init
+chmod 0755 /tmp/rustup-init
+sudo -u "$GUEST_USER" env HOME="/home/$GUEST_USER" /tmp/rustup-init -y --profile minimal --default-toolchain stable
+rm -f /tmp/rustup-init
 
 # Графическая сессия с автологином: gio trash и AT-SPI работают только внутри
 # пользовательского сеанса с сессионной D-Bus-шиной.
