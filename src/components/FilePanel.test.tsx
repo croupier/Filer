@@ -1118,6 +1118,9 @@ describe('FilePanel', () => {
     const dirs: Record<string, string[]> = {
       '/tmp/a': ['a-1.log', 'a-2.txt', 'a-3.log', 'a-4.txt'],
       '/tmp/b': ['b-1.txt', 'b-2.txt'],
+      // Две страницы по 200 записей: на них проверяется возврат на свою
+      // страницу, а не на начало каталога.
+      '/tmp/c': Array.from({ length: 260 }, (_, i) => `c-${String(i).padStart(3, '0')}.txt`),
     };
     const rowOf = (path: string, name: string): FileEntry => ({
       name,
@@ -1212,6 +1215,31 @@ describe('FilePanel', () => {
       ), { timeout: 2000 });
       // Курсор — по пути: на отсортированной странице он под другим индексом.
       expect(cursorPath()).toBe('/tmp/a/a-3.log');
+    });
+
+    it('возврат на вкладку остаётся на её странице', async () => {
+      mocks.listDirectory.mockImplementation(listing);
+      props = renderPanel({ initialPaths: ['/tmp/a', '/tmp/c'], initialActiveIndex: 0 }).props;
+      await screen.findByText('a-1.log');
+
+      fireEvent.click(screen.getByRole('button', { name: 'c' }));
+      await screen.findByText('c-000.txt');
+      fireEvent.click(screen.getByRole('button', { name: 'Следующая страница' }));
+      await screen.findByText('c-200.txt');
+      fireEvent.keyDown(screen.getByRole('listbox'), { key: 'ArrowDown' });
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/c/c-201.txt'));
+
+      fireEvent.click(screen.getByRole('button', { name: 'a' }));
+      await screen.findByText('a-1.log');
+      fireEvent.click(screen.getByRole('button', { name: 'c' }));
+      // Смещение страницы — часть состояния вкладки: без него возврат показал бы
+      // начало каталога, хотя пользователь был на второй странице.
+      await screen.findByText('c-201.txt');
+      expect(cursorPath()).toBe('/tmp/c/c-201.txt');
+      await waitFor(() => expect(mocks.listDirectory).toHaveBeenLastCalledWith(
+        '/tmp/c',
+        expect.objectContaining({ offset: 200 }),
+      ), { timeout: 2000 });
     });
 
     it('«выделен весь каталог» переживает уход с вкладки и возврат', async () => {
