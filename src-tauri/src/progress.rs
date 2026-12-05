@@ -381,6 +381,17 @@ mod tests {
     }
 
     #[test]
+    fn robocopy_reads_a_size_with_a_glued_unit() {
+        let mut live = LiveTracker::for_program("robocopy");
+        // В узкой колонке Robocopy печатает степень слитно с числом: `12.3m`.
+        // Без множителя такой файл выглядел бы в миллион раз меньше.
+        assert_eq!(
+            done(live.feed("  100%   NewFile     12.3m   D:\\src\\a.bin")),
+            size_mib(12.3)
+        );
+    }
+
+    #[test]
     fn robocopy_percent_only_token_is_still_eaten() {
         let mut live = LiveTracker::for_program("robocopy");
         // Без размера байты не вычислить, но в журнал строка уйти не должна:

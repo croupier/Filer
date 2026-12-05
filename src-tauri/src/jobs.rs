@@ -3671,6 +3671,42 @@ mod tests {
         );
     }
 
+    /// Байты живого счёта относятся к шагу: на его границе планировщик обнуляет
+    /// счётчик, иначе остаток большой копии переехал бы в следующий шаг и удвоил
+    /// прогресс задачи. Скрипт называется `rsync`, потому что разборщик выбирается
+    /// по имени программы шага, а не по флагу запуска.
+    #[test]
+    #[cfg(unix)]
+    fn live_bytes_stop_at_the_step_boundary() {
+        let dir = crate::test_sandbox("live-step");
+        std::fs::create_dir_all(&dir).expect("песочница шага прогресса");
+        let script = dir.join("rsync");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '     1000000  50%%   1.00MB/s   00:00:01\\n'\n",
+        )
+        .expect("скрипт печатает строку прогресса");
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("скрипт исполняемый");
+
+        let slot = Arc::new(SlotState::default());
+        let progress_step = ExternalCommand::new("прогресс", &script.to_string_lossy(), &[]);
+        let noop: ProgressCallback = Arc::new(|| {});
+        run_one_inner(&progress_step, &slot, None, Some(noop), true)
+            .expect("шаг с прогрессом завершился");
+        assert_eq!(slot.stats(), (Some(1_000_000), None));
+
+        let quiet_step = ExternalCommand::new("тишина", "true", &[]);
+        run_one_inner(&quiet_step, &slot, None, None, true)
+            .expect("шаг без прогресса завершился");
+        assert_eq!(
+            slot.stats(),
+            (None, None),
+            "байты прежнего шага не перешли в новый"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn failure_detail_prefers_a_line_from_output_over_the_exit_hint() {
         let detail = failure_detail("rsync", Some(23), Some("rsync: error: read failure"));
