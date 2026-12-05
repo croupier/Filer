@@ -1221,7 +1221,7 @@ describe('FilePanel', () => {
         '/tmp/a',
         expect.objectContaining({ sort: 'size', direction: 'desc', query: '*.log' }),
         '',
-      ), { timeout: 2000 });
+      ));
       // Курсор — по пути: на a он сохранён под индексом 1, а на b стоял на 0.
       expect(cursorPath()).toBe('/tmp/a/a-1.log');
     });
@@ -1257,7 +1257,7 @@ describe('FilePanel', () => {
         '/tmp/c',
         expect.objectContaining({ offset: 200 }),
         '',
-      ), { timeout: 2000 });
+      ));
     });
 
     it('«выделен весь каталог» переживает уход с вкладки и возврат', async () => {
@@ -1345,7 +1345,7 @@ describe('FilePanel', () => {
 
       fireEvent.click(screen.getByRole('button', { name: 'Закрыть вкладку a' }));
       await screen.findByText('b-1.txt');
-      await waitFor(() => expect(lastPayload().entries).toEqual([]), { timeout: 2000 });
+      await waitFor(() => expect(lastPayload().entries).toEqual([]));
       expect(cursorPath()).toBe('/tmp/b/b-1.txt');
     });
 
@@ -1356,18 +1356,18 @@ describe('FilePanel', () => {
       await screen.findByText('x-2.txt');
 
       fireEvent.click(row('/tmp/ins/x-2.txt')!);
-      await waitFor(() => expect(cursorPath()).toBe('/tmp/ins/x-2.txt'), { timeout: 2000 });
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/ins/x-2.txt'));
       fireEvent.click(screen.getByRole('button', { name: 'b' }));
       await screen.findByText('b-1.txt');
       fireEvent.click(screen.getByRole('button', { name: 'ins' }));
-      await waitFor(() => expect(cursorPath()).toBe('/tmp/ins/x-2.txt'), { timeout: 2000 });
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/ins/x-2.txt'));
       // Строка появляется между возвратом на вкладку (кэш отдаёт прежний
       // список) и фоновой сверкой через `DIRECTORY_REVALIDATE_DELAY`: прежний
       // индекс теперь смотрит на соседа сверху.
       dirs['/tmp/ins'].unshift('x-0.txt');
 
-      await screen.findByText('x-0.txt', {}, { timeout: 2000 });
-      await waitFor(() => expect(cursorPath()).toBe('/tmp/ins/x-2.txt'), { timeout: 2000 });
+      await screen.findByText('x-0.txt');
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/ins/x-2.txt'));
     });
 
     it('исчезнувший объект под курсором не сбрасывает список в начало', async () => {
@@ -1377,15 +1377,15 @@ describe('FilePanel', () => {
       await screen.findByText('g-2.txt');
 
       fireEvent.click(row('/tmp/gone/g-2.txt')!);
-      await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-2.txt'), { timeout: 2000 });
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-2.txt'));
       fireEvent.click(screen.getByRole('button', { name: 'b' }));
       await screen.findByText('b-1.txt');
       fireEvent.click(screen.getByRole('button', { name: 'gone' }));
-      await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-2.txt'), { timeout: 2000 });
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-2.txt'));
       dirs['/tmp/gone'].splice(1, 1);
 
-      await waitFor(() => expect(screen.queryByText('g-2.txt')).toBeNull(), { timeout: 2000 });
-      await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-3.txt'), { timeout: 2000 });
+      await waitFor(() => expect(screen.queryByText('g-2.txt')).toBeNull());
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-3.txt'));
     });
 
     it('фоновая сверка удалённой страницы отменяется при уходе с вкладки', async () => {
@@ -1419,7 +1419,7 @@ describe('FilePanel', () => {
       await goTo('macmini:/nb');
       await screen.findByText('n-1.txt');
       await goTo('macmini:/rv');
-      await waitFor(() => expect(rvIds.length).toBe(1), { timeout: 2000 });
+      await waitFor(() => expect(rvIds.length).toBe(1));
       // Тот же третий аргумент, что и у блокирующего входа: по нему Rust ищет
       // процесс для cancel_remote_listing.
       expect(mocks.listDirectory).toHaveBeenCalledWith(
@@ -1434,7 +1434,7 @@ describe('FilePanel', () => {
       // Размонтирование панели — тот же случай: ssh не должен пережить компонент
       // и остаться висеть в реестре активных листингов.
       await goTo('macmini:/rv');
-      await waitFor(() => expect(rvIds.length).toBe(2), { timeout: 2000 });
+      await waitFor(() => expect(rvIds.length).toBe(2));
       act(() => unmount());
       // Отменены ровно висевшие листинги: завершившаяся сверка соседней вкладки
       // снимает свой id сама, иначе отмена ушла бы в уже мёртвый запрос.
@@ -1456,7 +1456,7 @@ describe('FilePanel', () => {
         '/tmp/lv',
         expect.objectContaining({ offset: 0 }),
         '',
-      ), { timeout: 2000 });
+      ));
       expect(mocks.cancelRemoteListing).not.toHaveBeenCalled();
     });
   });
