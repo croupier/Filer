@@ -143,9 +143,14 @@ pub struct RenamePair {
     pub case_only: bool,
 }
 
-/// Задача, которую умеют все площадки. Фронтенд присылает её тем же JSON.
+/// Задача, которую умеют все площадки. Фронтенд присылает её тем же JSON, поэтому
+/// имена вариантов остаются змеиными (`kind: "rename_many"`), а имена полей —
+/// верблюжими, как у всех структур на проводе (`RenamePair`, `LocalEntry`).
+/// `rename_all_fields` здесь обязателен: аргументы команды Tauri конвертит сам, а
+/// содержимое `Task` разбирает serde, и без атрибута фронтендский `updateExisting`
+/// молча читался бы как `#[serde(default)]` (#219).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
+#[serde(rename_all = "snake_case", rename_all_fields = "camelCase", tag = "kind")]
 pub enum Task {
     Copy {
         sources: Vec<String>,
@@ -1283,5 +1288,55 @@ mod tests {
         .unwrap();
         let commands = plan(&checksum);
         assert!(commands[0].args.contains(&"-c".to_string()));
+    }
+
+    /// #219: подтверждение «Обновить время» уходит как `updateExisting`. До
+    /// `rename_all_fields` serde ждал `update_existing`, молча брал `#[serde(default)]`
+    /// и задача превращалась в no-clobber-касание: POSIX — `error: target exists`,
+    /// Windows — `throw 'target exists'`. Проверка держит обе стороны контракта:
+    /// верблюжье имя читается, змеиное — больше нет, иначе два соглашения жили бы
+    /// в коде одновременно и тест не ловил бы дрейф.
+    #[test]
+    fn task_touch_reads_camel_case_update_existing() {
+        let allowed: Task =
+            serde_json::from_str(r#"{"kind":"touch","path":"/tmp/a","updateExisting":true}"#)
+                .unwrap();
+        assert_eq!(
+            allowed,
+            Task::Touch {
+                path: "/tmp/a".into(),
+                update_existing: true,
+            }
+        );
+        let commands = plan(&allowed);
+        let joined = commands
+            .iter()
+            .flat_map(|command| command.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !joined.contains("target exists"),
+            "разрешённое касание ушло в отказ перезаписи: {joined}"
+        );
+
+        let denied: Task =
+            serde_json::from_str(r#"{"kind":"touch","path":"/tmp/a","update_existing":true}"#)
+                .unwrap();
+        assert_eq!(
+            denied,
+            Task::Touch {
+                path: "/tmp/a".into(),
+                update_existing: false,
+            }
+        );
+        let joined = plan(&denied)
+            .iter()
+            .flat_map(|command| command.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            joined.contains("target exists"),
+            "запрещённое касание обязано отказывать на существующем файле: {joined}"
+        );
     }
 }

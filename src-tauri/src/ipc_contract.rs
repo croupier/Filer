@@ -287,4 +287,143 @@ mod tests {
         }
         names
     }
+
+    /// `src/types.ts` — источник истины для тела задачи. Имя аргумента команды Tauri
+    /// конвертит сам, но содержимое `Task` разбирает serde, и опечатка в имени поля
+    /// пропадает молча: `#[serde(default)]` даёт ложное значение (#219 — `updateExisting`
+    /// читался как `update_existing`, и «Обновить время» становилось отказом).
+    #[test]
+    fn every_frontend_task_field_reaches_the_rust_union() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri лежит в корне проекта")
+            .to_path_buf();
+        let types = fs::read_to_string(root.join("src/types.ts")).unwrap();
+        let variants = parse_task_union(&types);
+
+        // Якоря парсера: без них тихо сломанный разбор выглядел бы как зелёный тест.
+        assert!(variants.len() >= 11, "вариантов разобрано мало: {variants:?}");
+        assert!(
+            variants.iter().any(|variant| {
+                variant.kind == "touch"
+                    && variant.fields.iter().any(|field| field.name == "updateExisting")
+            }),
+            "`touch.updateExisting` не нашёлся в союзе: {variants:?}"
+        );
+
+        for variant in &variants {
+            let mut payload = serde_json::Map::new();
+            payload.insert(
+                "kind".into(),
+                serde_json::Value::String(variant.kind.clone()),
+            );
+            let mut expectations = Vec::new();
+            for field in &variant.fields {
+                let (value, rendered) = match field.ty.as_str() {
+                    "boolean" => (json!(true), "true".to_owned()),
+                    "string" => (json!("SENTINEL"), "\"SENTINEL\"".to_owned()),
+                    "string[]" => (json!(["SENTINEL"]), "[\"SENTINEL\"]".to_owned()),
+                    "RenamePair[]" => (
+                        json!([{ "from": "SENTINEL", "to": "SENTINEL", "caseOnly": true }]),
+                        "[RenamePair { from: \"SENTINEL\"".to_owned(),
+                    ),
+                    "SyncEngine" => (json!("rsync"), "Rsync".to_owned()),
+                    other => panic!(
+                        "поле `{}::{}` с неизвестным типом `{other}` — добавь ветку в тест",
+                        variant.kind, field.name
+                    ),
+                };
+                payload.insert(field.name.clone(), value);
+                expectations.push(format!("{}: {}", to_snake_case(&field.name), rendered));
+            }
+            let task: crate::platform::Task =
+                serde_json::from_value(serde_json::Value::Object(payload))
+                    .unwrap_or_else(|error| {
+                        panic!("вариант `{}` не разобрался: {error}", variant.kind)
+                    });
+            let rendered = format!("{task:?}");
+            for expectation in &expectations {
+                assert!(
+                    rendered.contains(expectation),
+                    "поле не дошло до Rust: `{expectation}` нет в `{rendered}` — serde ждёт другое имя"
+                );
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct TaskField {
+        name: String,
+        ty: String,
+    }
+
+    #[derive(Debug)]
+    struct TaskVariant {
+        kind: String,
+        fields: Vec<TaskField>,
+    }
+
+    /// Разбирает `export type Task = | { kind: 'copy'; sources: string[]; … }` в
+    /// список вариантов с полями и их типами.
+    fn parse_task_union(source: &str) -> Vec<TaskVariant> {
+        let mut variants = Vec::new();
+        let mut inside = false;
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("export type Task =") {
+                inside = true;
+                continue;
+            }
+            if !inside {
+                continue;
+            }
+            if trimmed.is_empty() || !trimmed.starts_with('|') {
+                break;
+            }
+            let body = trimmed
+                .trim_start_matches('|')
+                .trim()
+                .trim_start_matches('{')
+                .trim_end_matches(|c| c == '}' || c == ';' || c == ' ')
+                .trim();
+            let mut parts = body.split(';').map(|part| part.trim()).filter(|part| !part.is_empty());
+            let Some(head) = parts.next() else {
+                continue;
+            };
+            let kind = head
+                .split(':')
+                .nth(1)
+                .unwrap_or_default()
+                .trim()
+                .trim_matches('\'')
+                .to_owned();
+            let mut fields = Vec::new();
+            for part in parts {
+                let Some((name, ty)) = part.split_once(':') else {
+                    continue;
+                };
+                fields.push(TaskField {
+                    name: name.trim().to_owned(),
+                    ty: ty.trim().to_owned(),
+                });
+            }
+            variants.push(TaskVariant { kind, fields });
+        }
+        variants
+    }
+
+    fn to_snake_case(name: &str) -> String {
+        let mut out = String::with_capacity(name.len() + 2);
+        for ch in name.chars() {
+            if ch.is_ascii_uppercase() {
+                if !out.is_empty() {
+                    out.push('_');
+                }
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
 }
