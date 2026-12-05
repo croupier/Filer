@@ -312,8 +312,9 @@ pub async fn prepare_remote_transfer(
     sources: Vec<String>,
     destination: String,
     move_files: bool,
+    base: String,
 ) -> Result<TransferPreflight, String> {
-    spawn_blocking(move || find_remote_transfer(&sources, &destination, move_files))
+    spawn_blocking(move || find_remote_transfer(&sources, &destination, move_files, &base))
         .await
         .map_err(|error| format!("Пред-проверка прервана: {error}"))?
 }
@@ -479,24 +480,26 @@ fn find_remote_transfer(
     sources: &[String],
     destination: &str,
     _move_files: bool,
+    base: &str,
 ) -> Result<TransferPreflight, String> {
     let to = Endpoint::parse(destination);
     let mut conflicts = Vec::new();
     let mut blocked = Vec::new();
     // Дубликаты имён ловим до сетевых запросов: два источника попали бы в один
-    // путь приёмника, и второй молча стёр бы результат первого.
-    let collisions = crate::platform::duplicated_basenames(sources);
+    // путь приёмника, и второй молча стёр бы результат первого. С базой TC 2.3
+    // сравниваются относительные пути целиком.
+    let collisions = crate::platform::duplicated_transfer_names(sources, base);
     for source in sources {
         let from = Endpoint::parse(source);
         let source_path = match &from {
-            Endpoint::Local(path) => path.clone(),
-            Endpoint::Remote { path, .. } => PathBuf::from(path),
+            Endpoint::Local(path) => path.to_string_lossy().into_owned(),
+            Endpoint::Remote { path, .. } => path.clone(),
         };
-        let name = source_path
-            .file_name()
-            .ok_or_else(|| format!("{source}: у источника нет имени"))?
-            .to_string_lossy()
-            .into_owned();
+        let components = crate::platform::transfer_components(&source_path, base);
+        let name = components.join("/");
+        if name.is_empty() {
+            return Err(format!("{source}: у источника нет имени"));
+        }
         if collisions.iter().any(|collision| *collision == name) {
             blocked.push(TransferBlock {
                 source: source.clone(),
@@ -541,7 +544,8 @@ fn find_remote_transfer(
 
         let (target, target_is_dir) = match &to {
             Endpoint::Local(path) => {
-                let target = path.join(&name);
+                let target =
+                    PathBuf::from(crate::platform::join_components(&path.to_string_lossy(), &components));
                 let is_dir = match fs::symlink_metadata(&target) {
                     Ok(metadata) => Some(metadata.is_dir()),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -550,7 +554,9 @@ fn find_remote_transfer(
                 (target.to_string_lossy().into_owned(), is_dir)
             }
             Endpoint::Remote { host, path } => {
-                let remote_target = join_remote(path, &name);
+                let remote_target = components
+                    .iter()
+                    .fold(path.clone(), |acc, component| join_remote(&acc, component));
                 (
                     format!("{host}:{remote_target}"),
                     remote_kind(host, &remote_target, true)?,
@@ -1589,6 +1595,16 @@ fn parse_listing_page(
 mod tests {
     use super::*;
 
+    /// Пред-проверка удалённого переноса без сохранения структуры: прежняя форма
+    /// вызова, чтобы тесты конфликтов имён не зависели от аргумента `base`.
+    fn find_remote_transfer(
+        sources: &[String],
+        destination: &str,
+        move_files: bool,
+    ) -> Result<TransferPreflight, String> {
+        super::find_remote_transfer(sources, destination, move_files, "")
+    }
+
     /// Строка плана группового переименования: пути приходят с площадки, поэтому
     /// хост входит в `from` и `to`, а не в отдельное поле.
     fn pair(from: &str, to: &str, case_only: bool) -> crate::platform::RenamePair {
@@ -1694,6 +1710,36 @@ mod tests {
                 .reason
                 .contains("несколько источников с именем notes.txt")
         }));
+    }
+
+    /// TC 2.3 на SSH-панели: с базой сталкиваются совпадающие относительные пути,
+    /// поэтому в объяснении пользователь видит `left/notes.txt`, а не только имя
+    /// файла. Разные подкаталоги (`left/` и `right/`) таким вызовом не блокируются
+    /// — это проверяет `duplicated_transfer_names`, а здесь важен порядок: счёт
+    /// идёт до обращений к ssh и к файловой системе.
+    #[test]
+    fn remote_transfer_with_base_names_the_whole_subpath() {
+        let same_subpath = super::find_remote_transfer(
+            &[
+                "macmini:/tmp/left/notes.txt".into(),
+                "macmini:/tmp/left/notes.txt/".into(),
+            ],
+            "macmini:/tmp/dst",
+            false,
+            "/tmp",
+        )
+        .unwrap();
+        assert_eq!(
+            same_subpath.blocked.len(),
+            2,
+            "совпадение относительных путей пропущено: {same_subpath:?}"
+        );
+        assert!(same_subpath.blocked.iter().all(|entry| {
+            entry
+                .reason
+                .contains("несколько источников с именем left/notes.txt")
+        }));
+        assert!(same_subpath.conflicts.is_empty());
     }
 
     #[test]
@@ -2829,6 +2875,7 @@ mod tests {
             sources: vec![upload.to_string_lossy().into_owned()],
             destination: target.clone(),
             overwrite: false,
+            base: String::new(),
         };
         let preflight =
             find_remote_transfer(&[upload.to_string_lossy().into_owned()], &target, false).unwrap();
@@ -2854,6 +2901,7 @@ mod tests {
             sources: vec![upload.to_string_lossy().into_owned()],
             destination: target.clone(),
             overwrite: false,
+            base: String::new(),
         })
         .unwrap();
         assert!(!run_commands(conflict_commands));
@@ -2873,6 +2921,7 @@ mod tests {
             sources: vec![upload.to_string_lossy().into_owned()],
             destination: target.clone(),
             overwrite: false,
+            base: String::new(),
         };
         let fallback_commands =
             crate::sync::remote_copy_commands_with(&fallback_conflict, false).unwrap();
@@ -2888,6 +2937,7 @@ mod tests {
             sources: vec![format!("{host}:{remote_file}")],
             destination: download_dir.to_string_lossy().into_owned(),
             overwrite: false,
+            base: String::new(),
         };
         run_copy(true, download_task);
         assert_eq!(
@@ -2904,6 +2954,7 @@ mod tests {
                 sources: vec![tree.to_string_lossy().into_owned()],
                 destination: target.clone(),
                 overwrite: false,
+                base: String::new(),
             },
         );
         assert_eq!(
@@ -2929,6 +2980,7 @@ mod tests {
                 sources: vec![format!("{host}:{remote_tree}")],
                 destination: download_dir.to_string_lossy().into_owned(),
                 overwrite: false,
+                base: String::new(),
             },
         );
         assert_eq!(
@@ -2975,6 +3027,7 @@ mod tests {
             sources: vec![format!("{host}:{path}/from/a.txt")],
             destination: format!("{host}:{path}/to"),
             overwrite: false,
+            base: String::new(),
         };
         let commands = crate::sync::remote_copy_commands_with(&task, false).unwrap();
         assert!(
@@ -3049,6 +3102,7 @@ mod tests {
             sources: vec![upload.to_string_lossy().into_owned()],
             destination: target.clone(),
             overwrite: false,
+            base: String::new(),
         });
         assert!(!upload.exists());
         assert_eq!(
@@ -3077,6 +3131,7 @@ mod tests {
             sources: vec![merge_source.to_string_lossy().into_owned()],
             destination: target.clone(),
             overwrite: true,
+            base: String::new(),
         });
         assert!(!merge_source.exists());
         assert_eq!(
@@ -3107,6 +3162,7 @@ mod tests {
             sources: vec![format!("{host}:{remote_file}")],
             destination: download_dir.to_string_lossy().into_owned(),
             overwrite: false,
+            base: String::new(),
         });
         assert_eq!(
             fs::read(download_dir.join("remote.txt")).unwrap(),

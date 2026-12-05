@@ -12,12 +12,14 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             sources,
             destination,
             overwrite,
-        } => transfer_commands(sources, destination, false, *overwrite),
+            base,
+        } => transfer_commands(sources, destination, false, *overwrite, base),
         Task::Move {
             sources,
             destination,
             overwrite,
-        } => transfer_commands(sources, destination, true, *overwrite),
+            base,
+        } => transfer_commands(sources, destination, true, *overwrite, base),
         Task::Rename {
             from,
             to,
@@ -112,6 +114,7 @@ fn transfer_commands(
     destination: &str,
     move_files: bool,
     overwrite: bool,
+    base: &str,
 ) -> Vec<ExternalCommand> {
     if sources.is_empty() {
         return Vec::new();
@@ -127,6 +130,28 @@ fn transfer_commands(
     let mut index = 0;
     while index < sources.len() {
         let source = &sources[index];
+        if !base.is_empty() {
+            // TC 2.3: объект обязан попасть в свою подпапку стэйджинга, поэтому
+            // пакет «один robocopy на несколько файлов из одного каталога»
+            // раскладывается на пофайловые вызовы.
+            let components = super::transfer_components(source, base);
+            let staged = super::join_components(&staging, &components);
+            if super::is_directory(source) {
+                commands.push(robocopy(source, &staged, false, true));
+            } else {
+                let last = components.last().cloned().unwrap_or_default();
+                commands.push(robocopy_command(
+                    &parent(source),
+                    &parent(&staged),
+                    std::slice::from_ref(&last),
+                    false,
+                    false,
+                    true,
+                ));
+            }
+            index += 1;
+            continue;
+        }
         if super::is_directory(source) {
             let staged = super::join_path(&staging, &super::file_name(source));
             commands.push(robocopy(source, &staged, false, true));
@@ -149,9 +174,12 @@ fn transfer_commands(
         ));
     }
     for source in sources {
-        let name = super::file_name(source);
-        let staged = super::join_path(&staging, &name);
-        let target = super::join_path(destination, &name);
+        let components = super::transfer_components(source, base);
+        let staged = super::join_components(&staging, &components);
+        let target = super::join_components(destination, &components);
+        if components.len() > 1 {
+            commands.push(super::mkdir_parents("Создать подпапки приёмника", &parent(&target)).after_success());
+        }
         commands.push(super::internal_publish(&staged, &target, overwrite).after_success());
         if move_files {
             commands.push(
@@ -391,6 +419,44 @@ fn valid_cmdlet_char(ch: char) -> bool {
 mod tests {
     use super::*;
 
+    /// TC 2.3 с базой: robocopy получает пару «каталог источника → своя подпапка
+    /// стэйджинга» на файл, а подкаталоги приёмника создаёт отдельный шаг —
+    /// внутренняя публикация каталог сама не заводит. Как и разбор источника в
+    /// плоском плане, позиции аргументов зависят от хелперов текущей площадки,
+    /// поэтому проверка имеет смысл только в Windows.
+    #[cfg(windows)]
+    #[test]
+    fn relative_transfer_splits_robocopy_per_subpath() {
+        let commands = plan(&Task::Copy {
+            sources: vec!["C:\\base\\a\\x.txt".into(), "C:\\base\\b\\y.txt".into()],
+            destination: "C:\\dst".into(),
+            overwrite: false,
+            base: "C:\\base".into(),
+        });
+        let copies: Vec<&ExternalCommand> = commands
+            .iter()
+            .filter(|c| c.program.to_lowercase().contains("robocopy"))
+            .collect();
+        assert_eq!(copies.len(), 2, "по одному вызову на файл");
+        assert!(copies[0].args[0].ends_with("a"));
+        assert!(copies[0].args[1].ends_with("a"));
+        assert_eq!(copies[0].args[2], "x.txt");
+        assert!(copies[1].args[1].ends_with("b"));
+        assert_eq!(copies[1].args[2], "y.txt");
+        let published: Vec<&ExternalCommand> = commands
+            .iter()
+            .filter(|c| c.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG))
+            .collect();
+        assert_eq!(published.len(), 2);
+        assert!(published[0].args[2].ends_with("dst\\a\\x.txt"), "{}", published[0].args[2]);
+        assert!(published[1].args[2].ends_with("dst\\b\\y.txt"), "{}", published[1].args[2]);
+        let dirs = commands
+            .iter()
+            .filter(|c| c.label == "Создать подпапки приёмника")
+            .count();
+        assert_eq!(dirs, 2);
+    }
+
     #[test]
     fn robocopy_codes_above_three_explain_what_survived() {
         for code in 0..=3 {
@@ -421,6 +487,7 @@ mod tests {
             sources: vec!["C:\\a\\b.txt".into()],
             destination: "D:\\out".into(),
             overwrite: false,
+            base: String::new(),
         });
         assert_eq!(commands.len(), 4);
         assert_eq!(commands[1].program, "Robocopy.exe");
@@ -443,6 +510,7 @@ mod tests {
             sources: vec!["C:\\a\\b.txt".into()],
             destination: "D:\\out".into(),
             overwrite: false,
+            base: String::new(),
         });
         assert_eq!(commands[1].args[0], "C:\\a");
         assert!(commands[1].args[1].contains(".filer-stage-"));
@@ -479,6 +547,7 @@ mod tests {
             sources: vec![root.join("folder").to_string_lossy().into_owned()],
             destination: out.to_string_lossy().into_owned(),
             overwrite: false,
+            base: String::new(),
         });
         let copy = commands
             .iter()
@@ -514,6 +583,7 @@ mod tests {
             sources,
             destination: root.join("out").to_string_lossy().into_owned(),
             overwrite: false,
+            base: String::new(),
         });
 
         assert_eq!(commands.len(), 1 + 2 + 70 + 1);
@@ -940,6 +1010,7 @@ mod tests {
             sources,
             destination: destination.to_string_lossy().into_owned(),
             overwrite: false,
+            base: String::new(),
         });
         // План виндовского копирования — не «одна команда на всё»: 1 подготовка
         // временного каталога + 2 пакета Robocopy (`TRANSFER_BATCH_SIZE` = 64) +

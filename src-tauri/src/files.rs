@@ -596,8 +596,9 @@ pub async fn prepare_transfer(
     sources: Vec<String>,
     destination: String,
     move_files: bool,
+    base: String,
 ) -> Result<TransferPreflight, String> {
-    spawn_blocking(move || find_transfer(&sources, &destination, move_files))
+    spawn_blocking(move || find_transfer(&sources, &destination, move_files, &base))
         .await
         .map_err(|error| format!("Пред-проверка прервана: {error}"))?
 }
@@ -606,6 +607,7 @@ fn find_transfer(
     sources: &[String],
     destination: &str,
     _move_files: bool,
+    base: &str,
 ) -> Result<TransferPreflight, String> {
     let destination_path = PathBuf::from(destination);
     let destination_metadata = fs::metadata(&destination_path)
@@ -622,20 +624,21 @@ fn find_transfer(
     let mut conflicts = Vec::new();
     let mut blocked = Vec::new();
     // Повтор имени в одном наборе источников означает столкновение уже после
-    // копирования: второй объект придёт на путь первого. Проверяем до остального,
-    // чтобы диалог показывал причину, а не поздний отказ публикации.
-    let collisions = crate::platform::duplicated_basenames(sources);
+    // копирования: второй объект придёт на путь первого. С сохранением
+    // относительных путей (TC 2.3) сталкиваются только совпадающие пути
+    // целиком: `a/x.txt` и `b/x.txt` попадают в разные подкаталоги.
+    let collisions = crate::platform::duplicated_transfer_names(sources, base);
     for source in sources {
         let source_path = PathBuf::from(source);
         let source_metadata = fs::metadata(&source_path)
             .map_err(|error| format!("{}: {error}", source_path.display()))?;
         let source_real = fs::canonicalize(&source_path)
             .map_err(|error| format!("{}: {error}", source_path.display()))?;
-        let name = source_path
-            .file_name()
-            .ok_or_else(|| format!("{}: у источника нет имени", source_path.display()))?
-            .to_string_lossy()
-            .into_owned();
+        let components = crate::platform::transfer_components(source, base);
+        let name = components.join("/");
+        if name.is_empty() {
+            return Err(format!("{}: у источника нет имени", source_path.display()));
+        }
 
         if collisions.iter().any(|collision| *collision == name) {
             blocked.push(TransferBlock {
@@ -653,7 +656,10 @@ fn find_transfer(
             continue;
         }
 
-        let target = destination_path.join(&name);
+        let target = PathBuf::from(crate::platform::join_components(
+            &destination_path.to_string_lossy(),
+            &components,
+        ));
         match fs::symlink_metadata(&target) {
             Ok(metadata) => {
                 let target_real = fs::canonicalize(&target)
@@ -714,9 +720,20 @@ pub(crate) fn is_hidden(name: &str, metadata: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_create, check_rename, find_transfer, read_directory_filtered, TransferPreflight,
+        check_create, check_rename, find_transfer as find_transfer_with_base, read_directory_filtered,
+        TransferPreflight,
     };
     use std::fs;
+
+    /// Пред-проверка плоского переноса (без сохранения структуры): прежняя форма
+    /// вызова, чтобы тесты конфликтов имён не зависели от нового аргумента.
+    fn find_transfer(
+        sources: &[String],
+        destination: &str,
+        move_files: bool,
+    ) -> Result<TransferPreflight, String> {
+        find_transfer_with_base(sources, destination, move_files, "")
+    }
 
     fn paths(root: &std::path::Path, names: &[&str]) -> Vec<String> {
         names
@@ -1241,6 +1258,56 @@ mod tests {
         }));
         // Конфликт не рождается: объекты даже не доходят до публикации.
         assert!(preflight.conflicts.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// TC 2.3: с сохранением относительных путей одно имя в двух подкаталогах — не
+    /// столкновение, а два разных пути приёмника. Проверка обязана сравнивать пути
+    /// целиком, иначе пред-проверка блокировала бы заведомо чистую операцию.
+    #[test]
+    fn relative_transfer_compares_whole_subpaths() {
+        let root = crate::test_sandbox("relative-preflight");
+        let _ = fs::remove_dir_all(&root);
+        let left = root.join("a");
+        let right = root.join("b");
+        let destination = root.join("dst");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(left.join("x.txt"), b"left").unwrap();
+        fs::write(right.join("x.txt"), b"right").unwrap();
+        let sources = vec![
+            left.join("x.txt").to_string_lossy().into_owned(),
+            right.join("x.txt").to_string_lossy().into_owned(),
+        ];
+        let root_path = root.to_string_lossy().into_owned();
+        let dst_path = destination.to_string_lossy().into_owned();
+
+        // Плоский режим по-прежнему видит столкновение имён.
+        let flat = find_transfer(&sources, &dst_path, false).unwrap();
+        assert_eq!(flat.blocked.len(), 2, "плоский режим перестал ловить имена");
+
+        let clean = find_transfer_with_base(&sources, &dst_path, false, &root_path).unwrap();
+        assert!(
+            clean.conflicts.is_empty() && clean.blocked.is_empty(),
+            "относительные пути ложно столкнулись: {clean:?}"
+        );
+
+        // Совпадение уже с путём приёмника — конфликт, и назван он должен быть
+        // относительным путём, а не именем файла: пользователь выбирает действие
+        // для `b/x.txt`, а не для абстрактного `x.txt`.
+        fs::create_dir_all(destination.join("b")).unwrap();
+        fs::write(destination.join("b").join("x.txt"), b"old").unwrap();
+        let nested = find_transfer_with_base(&sources, &dst_path, false, &root_path).unwrap();
+        assert!(nested.blocked.is_empty(), "чистый путь заблокирован: {nested:?}");
+        assert_eq!(nested.conflicts.len(), 1, "пропущен вложенный конфликт");
+        assert_eq!(nested.conflicts[0].name, "b/x.txt");
+        assert!(
+            nested.conflicts[0].target.ends_with("x.txt")
+                && nested.conflicts[0].target.contains('b'),
+            "приёмник конфликта назван не по относительному пути: {}",
+            nested.conflicts[0].target
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 

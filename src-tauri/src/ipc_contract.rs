@@ -150,11 +150,27 @@ mod tests {
                 "sources": [file.to_string_lossy()],
                 "destination": destination.to_string_lossy(),
                 "moveFiles": true,
+                "base": "",
             }),
         )
         .expect("prepare_transfer должен принять moveFiles");
         assert_eq!(preflight["conflicts"], json!([]));
         assert_eq!(preflight["blocked"], json!([]));
+
+        // TC 2.3: `base` — плоский ключ того же вызова. Без него фронтенд получил
+        // бы ошибку отсутствующего аргумента, а не плоский перенос.
+        let relative = invoke(
+            "prepare_transfer",
+            json!({
+                "sources": [file.to_string_lossy()],
+                "destination": destination.to_string_lossy(),
+                "moveFiles": false,
+                "base": source.to_string_lossy(),
+            }),
+        )
+        .expect("prepare_transfer должен принять base");
+        assert_eq!(relative["conflicts"], json!([]));
+        assert_eq!(relative["blocked"], json!([]));
 
         let snake_case = invoke(
             "prepare_transfer",
@@ -162,6 +178,7 @@ mod tests {
                 "sources": [file.to_string_lossy()],
                 "destination": destination.to_string_lossy(),
                 "move_files": true,
+                "base": "",
             }),
         );
         fs::remove_dir_all(&root).unwrap();

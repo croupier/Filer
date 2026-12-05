@@ -2167,6 +2167,7 @@ mod tests {
             "/tmp/dst",
             true,
             false,
+            "",
         );
         let note = state_note(&staged, VisibleChanges::default()).unwrap_or_default();
         assert!(note.contains("приёмник не изменён"), "{note}");
@@ -2725,6 +2726,7 @@ mod tests {
             sources: vec![source.to_string_lossy().into_owned()],
             destination: target,
             overwrite: false,
+            base: String::new(),
         };
         let mut commands = crate::sync::remote_copy_commands_with(&task, true)
             .expect("локальный источник и удалённый приёмник дают сетевой план");
@@ -2822,6 +2824,7 @@ mod tests {
             &mountpoint.to_string_lossy(),
             false,
             true,
+            "",
         );
         let slot = Arc::new(SlotState::default());
         let run = run_fault_plan(&plan, &slot);

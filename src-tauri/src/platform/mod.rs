@@ -153,12 +153,20 @@ pub enum Task {
         /// false — не перезаписывать объект, если он появился после пред-проверки.
         #[serde(default)]
         overwrite: bool,
+        /// Каталог, относительно которого сохраняются подпапки (TC 2.3,
+        /// «Keep relative paths»). Пусто — каждый объект приходит под своим
+        /// именем, как до этой функции.
+        #[serde(default)]
+        base: String,
     },
     Move {
         sources: Vec<String>,
         destination: String,
         #[serde(default)]
         overwrite: bool,
+        /// См. `Copy::base`: перенос тоже умеет сохранять структуру.
+        #[serde(default)]
+        base: String,
     },
     Rename {
         from: String,
@@ -471,18 +479,21 @@ pub fn join_path(base: &str, name: &str) -> String {
     Path::new(base).join(name).to_string_lossy().into_owned()
 }
 
-/// Имена, которые встречаются в наборе источников чаще одного раза.
+/// Имена приёмника, которые встречаются в наборе источников чаще одного раза.
 ///
-/// Приёмник получает каждый объект под его собственным именем, поэтому два
-/// источника с одинаковым именем сталкиваются в одной точке: файл перетирается,
-/// а каталог ещё и прячется внутрь уже размещённого. Конфликт виден только по
-/// факту — задача возвращает код успеха, часть данных потеряна, поэтому набор
-/// с повтором имени блокируется целиком на пред-проверке.
-pub fn duplicated_basenames(sources: &[String]) -> Vec<String> {
+/// Приёмник получает каждый объект под своим именем (с относительными путями —
+/// под своим путём), поэтому два источника с одинаковым именем сталкиваются в
+/// одной точке: файл перетирается, а каталог ещё и прячется внутрь уже
+/// размещённого. Конфликт виден только по факту — задача возвращает код успеха,
+/// часть данных потеряна, поэтому набор с повтором блокируется на пред-проверке.
+///
+/// `base` пустой — сравниваются имена; с базой — пути относительно неё, потому
+/// что `a/x.txt` и `b/x.txt` при сохранении структуры попадают в разные места.
+pub fn duplicated_transfer_names(sources: &[String], base: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut duplicated = Vec::new();
     for source in sources {
-        let name = file_name(source);
+        let name = transfer_components(source, base).join("/");
         if name.is_empty() {
             continue;
         }
@@ -491,6 +502,63 @@ pub fn duplicated_basenames(sources: &[String]) -> Vec<String> {
         }
     }
     duplicated
+}
+
+/// Путь объекта без хоста: `host:/var/log/app.log` → `/var/log/app.log`.
+fn endpoint_path(value: &str) -> String {
+    match crate::sync::Endpoint::parse(value) {
+        crate::sync::Endpoint::Local(path) => path.to_string_lossy().into_owned(),
+        crate::sync::Endpoint::Remote { path, .. } => path,
+    }
+}
+
+/// Сегменты пути: `\` и `/` равноправны, пустые сегменты убираются, корневые
+/// отметки (`/`, `C:`, `//server/share`) остаются первими сегментами.
+fn path_segments(value: &str) -> Vec<String> {
+    value
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .map(|segment| segment.to_string())
+        .collect()
+}
+
+/// Ключ сегмента для сравнения: на Windows путь совпадает без учёта регистра,
+/// поэтому база и источники из одной панели сшиваются и при `C:` против `c:`.
+fn segment_key(segment: &str) -> String {
+    if cfg!(windows) {
+        segment.to_lowercase()
+    } else {
+        segment.to_string()
+    }
+}
+
+/// Компоненты имени приёмника для переноса с сохранением структуры (TC 2.3).
+///
+/// Внутри базы — путь источника относительно неё; вне базы только имя файла:
+/// подстановка всего пути до корня тома превратила бы приёмник в копию дерева
+/// источника вплоть до диска, а плоский вариант хотя бы предсказуем.
+///
+/// Возвращаются компоненты, а не склеенная строка: `join_path` на Windows даёт
+/// `\`, а `remote::join_remote` — `/`. Живой прогон `G7` показал, что склейка
+/// удалённого пути через `join_path` создаёт `/staging\имя`, которого средства
+/// переноса не оставляли, и шаг публикации падает.
+pub fn transfer_components(source: &str, base: &str) -> Vec<String> {
+    if base.is_empty() {
+        return vec![file_name(source)];
+    }
+    let src = path_segments(&endpoint_path(source));
+    let root = path_segments(&endpoint_path(base));
+    if src.len() <= root.len() {
+        return vec![file_name(source)];
+    }
+    if !src
+        .iter()
+        .zip(root.iter())
+        .all(|(segment, prefix)| segment_key(segment) == segment_key(prefix))
+    {
+        return vec![file_name(source)];
+    }
+    src[root.len()..].to_vec()
 }
 
 /// Каталог, в котором безопасно создать staging для объектов приёмника.
@@ -585,11 +653,16 @@ pub const TRANSFER_BATCH_SIZE: usize = 64;
 
 /// POSIX-утилиты принимают несколько источников за один запуск. Пакет снижает
 /// стоимость старта процессов, а `-n` сохраняет безопасную политику конфликтов.
+///
+/// С `base` (TC 2.3) пакет раскладывается на объект: каждый источник обязан
+/// попасть в свою подпапку стэйджинга, а шаг-отмена и прогресс остаются
+/// пофайловыми.
 pub fn posix_transfer_commands(
     sources: &[String],
     destination: &str,
     move_files: bool,
     overwrite: bool,
+    base: &str,
 ) -> Vec<ExternalCommand> {
     if sources.is_empty() {
         return Vec::new();
@@ -605,16 +678,41 @@ pub fn posix_transfer_commands(
         "mkdir",
         &["--", &staging],
     )];
-    for batch in sources.chunks(TRANSFER_BATCH_SIZE) {
-        let mut args = vec!["-a", "--"];
-        args.extend(batch.iter().map(String::as_str));
-        args.push(&staging);
-        commands.push(ExternalCommand::new(label, "cp", &args));
+    if base.is_empty() {
+        for batch in sources.chunks(TRANSFER_BATCH_SIZE) {
+            let mut args = vec!["-a", "--"];
+            args.extend(batch.iter().map(String::as_str));
+            args.push(&staging);
+            commands.push(ExternalCommand::new(label, "cp", &args));
+        }
+    } else {
+        for source in sources {
+            let staged = join_components(&staging, &transfer_components(source, base));
+            let holder = parent(&staged);
+            if holder != staging {
+                commands.push(ExternalCommand::new(
+                    "Создать подпапки временного каталога",
+                    "mkdir",
+                    &["-p", "--", &holder],
+                ));
+            }
+            commands.push(ExternalCommand::new(label, "cp", &["-a", "--", source, &staged]));
+        }
     }
     for source in sources {
-        let name = file_name(source);
-        let staged = join_path(&staging, &name);
-        let target = join_path(destination, &name);
+        let components = transfer_components(source, base);
+        let staged = join_components(&staging, &components);
+        let target = join_components(destination, &components);
+        if components.len() > 1 {
+            commands.push(
+                ExternalCommand::new(
+                    "Создать подпапки приёмника",
+                    "mkdir",
+                    &["-p", "--", &parent(&target)],
+                )
+                .after_success(),
+            );
+        }
         commands.push(internal_publish(&staged, &target, overwrite).after_success());
         if move_files {
             commands.push(
@@ -632,6 +730,31 @@ pub fn posix_transfer_commands(
         ExternalCommand::new("Очистить временный каталог", "rm", &["-rf", "--", &staging]).always(),
     );
     commands
+}
+
+/// Склеивает компоненты относительного пути с базой площадкой-специфичным
+/// способом: на Windows получается `\`, в POSIX — `/`.
+pub fn join_components(base: &str, components: &[String]) -> String {
+    components
+        .iter()
+        .fold(base.to_string(), |acc, component| join_path(&acc, component))
+}
+
+/// Рекурсивное создание каталога средствами площадки. Нужно подпапкам
+/// стэйджинга и приёмника в TC 2.3: `Task::Mkdir` остаётся эксклюзивным
+/// (`mkdir` без `-p`), потому что осадок прерванной прежней задачи не должен
+/// молча принять чужие файлы как часть новой публикации.
+pub fn mkdir_parents(label: &str, path: &str) -> ExternalCommand {
+    match std::env::consts::OS {
+        "windows" => win::powershell(
+            label,
+            &format!(
+                "$ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Force -Path {} | Out-Null",
+                ps_quote(path)
+            ),
+        ),
+        _ => ExternalCommand::new(label, "mkdir", &["-p", "--", path]),
+    }
 }
 
 /// Без перезаписи публикация выполняет атомарный no-replace через внутренний CLI.
@@ -945,12 +1068,58 @@ mod tests {
             "/tmp/e/notes.txt".to_string(),
         ];
         assert_eq!(
-            duplicated_basenames(&sources),
+            duplicated_transfer_names(&sources, ""),
             vec!["notes.txt".to_string()]
         );
-        assert!(duplicated_basenames(&sources[..2]).is_empty());
+        assert!(duplicated_transfer_names(&sources[..2], "").is_empty());
         // Корень и путь без имени не должны рождать пустое «повторяющееся имя».
-        assert!(duplicated_basenames(&["/".to_string(), "/".to_string()]).is_empty());
+        assert!(duplicated_transfer_names(&["/".to_string(), "/".to_string()], "").is_empty());
+    }
+
+    /// TC 2.3: с базой сталкиваются только совпадающие относительные пути, а
+    /// одинаковые имена из разных подпапок остаются законными соседями.
+    #[test]
+    fn relative_paths_move_duplicates_to_full_subpaths() {
+        let sources = [
+            "/tmp/a/notes.txt".to_string(),
+            "/tmp/b/notes.txt".to_string(),
+            "/tmp/a/deep/notes.txt".to_string(),
+        ];
+        assert!(duplicated_transfer_names(&sources, "/tmp").is_empty());
+        let repeated = [
+            "/tmp/a/notes.txt".to_string(),
+            "/tmp/b/notes.txt".to_string(),
+            "/tmp/a/notes.txt".to_string(),
+        ];
+        assert_eq!(
+            duplicated_transfer_names(&repeated, "/tmp"),
+            vec!["a/notes.txt".to_string()]
+        );
+        // Без базы те же источники дают обычный конфликт имён.
+        assert_eq!(
+            duplicated_transfer_names(&repeated, ""),
+            vec!["notes.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn relative_components_follow_the_source_tree() {
+        let rel = |source: &str, base: &str| transfer_components(source, base);
+        assert_eq!(rel("/tmp/a/deep/x.txt", "/tmp"), ["a", "deep", "x.txt"]);
+        assert_eq!(rel(r"C:\tmp\a\x.txt", r"C:\tmp"), ["a", "x.txt"]);
+        // Вне базы остаётся имя: приёмник не должен превращаться в копию дерева
+        // источника вплоть до корня тома.
+        assert_eq!(rel("/var/log/app.log", "/tmp"), ["app.log"]);
+        assert_eq!(rel("/tmp/a/x.txt", "/tmp/a/x.txt"), ["x.txt"]);
+        assert_eq!(rel("/tmp/a/x.txt", ""), ["x.txt"]);
+        // SSH-адрес панели: хост обязан отделиться до разбора, иначе он уехал бы
+        // в компоненты как первый сегмент.
+        assert_eq!(
+            rel("macmini:/srv/Отпуск/2024/IMG.jpg", "macmini:/srv/Отпуск"),
+            ["2024", "IMG.jpg"]
+        );
+        assert_eq!(rel("macmini:/srv/Отпуск/2024/IMG.jpg", ""), ["IMG.jpg"]);
+        assert_eq!(rel(r"\\server\share\a\x.txt", r"\\server\share"), ["a", "x.txt"]);
     }
 
     /// Ошибка POSIX не обязана начинаться с имени утилиты: rsync и сетевой стек
@@ -1014,7 +1183,7 @@ mod tests {
         let sources = (0..70)
             .map(|index| format!("/tmp/f{index}.txt"))
             .collect::<Vec<_>>();
-        let commands = posix_transfer_commands(&sources, "/tmp/out", false, false);
+        let commands = posix_transfer_commands(&sources, "/tmp/out", false, false, "");
         assert_eq!(commands.len(), 1 + 2 + sources.len() + 1);
         assert_eq!(commands[0].program, "mkdir");
         assert_eq!(commands[1].program, "cp");
@@ -1024,10 +1193,10 @@ mod tests {
         assert!(commands[3].requires_success);
         assert!(commands.last().unwrap().run_on_failure);
 
-        let overwrite = posix_transfer_commands(&sources[..1], "/tmp/out", true, true);
+        let overwrite = posix_transfer_commands(&sources[..1], "/tmp/out", true, true, "");
         assert_eq!(overwrite[2].args[0], crate::publish::PUBLISH_FLAG);
         assert_eq!(overwrite[2].args.last().map(String::as_str), Some("true"));
-        let safe_move = posix_transfer_commands(&sources[..1], "/tmp/out", true, false);
+        let safe_move = posix_transfer_commands(&sources[..1], "/tmp/out", true, false, "");
         assert_eq!(safe_move[2].args.last().map(String::as_str), Some("false"));
         assert!(safe_move[3].requires_success);
     }
@@ -1042,6 +1211,7 @@ mod tests {
                 sources: vec!["a".into()],
                 destination: "b".into(),
                 overwrite: false,
+                base: String::new(),
             }
         );
 
@@ -1055,7 +1225,23 @@ mod tests {
                 sources: vec!["a".into()],
                 destination: "b".into(),
                 overwrite: true,
+                base: String::new(),
             }
+        );
+
+        let base: Task = serde_json::from_str(
+            r#"{"kind":"move","sources":["a"],"destination":"b","base":"c"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            base,
+            Task::Move {
+                sources: vec!["a".into()],
+                destination: "b".into(),
+                overwrite: false,
+                base: "c".into(),
+            },
+            "`base` должна читаться из плоского snake_case, как и остальные поля Task"
         );
 
         let rename: Task =

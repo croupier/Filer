@@ -906,6 +906,7 @@ pub(crate) fn remote_move_commands_with(
         sources,
         destination,
         overwrite,
+        base,
     } = task
     else {
         return None;
@@ -921,7 +922,7 @@ pub(crate) fn remote_move_commands_with(
     Some(
         froms
             .iter()
-            .flat_map(|from| staged_remote_commands(from, &to, *overwrite, true, use_rsync))
+            .flat_map(|from| staged_remote_commands(from, &to, *overwrite, true, use_rsync, base))
             .collect(),
     )
 }
@@ -955,6 +956,7 @@ pub(crate) fn remote_copy_commands_with(
         sources,
         destination,
         overwrite,
+        base,
     } = task
     else {
         return None;
@@ -971,7 +973,7 @@ pub(crate) fn remote_copy_commands_with(
         sources
             .iter()
             .map(|source| Endpoint::parse(source))
-            .flat_map(|from| staged_remote_commands(&from, &to, *overwrite, false, use_rsync))
+            .flat_map(|from| staged_remote_commands(&from, &to, *overwrite, false, use_rsync, base))
             .collect(),
     )
 }
@@ -982,11 +984,27 @@ fn staged_remote_commands(
     overwrite: bool,
     move_files: bool,
     use_rsync: bool,
+    base: &str,
 ) -> Vec<ExternalCommand> {
     let destination_path = match to {
         Endpoint::Local(path) => path.to_string_lossy().into_owned(),
         Endpoint::Remote { path, .. } => path.clone(),
     };
+    let source_path = match from {
+        Endpoint::Local(path) => path.to_string_lossy().into_owned(),
+        Endpoint::Remote { path, .. } => path.clone(),
+    };
+    // Удалённую половину склеивает `join_remote`: `platform::join_path` на
+    // Windows даёт `/staging\имя`, и шаг публикации ищет файл, которого средства
+    // переноса не создавали (живой прогон G.7 05.12.2026: загрузка на Mac падала
+    // со «код возврата 1»).
+    let join_remote_path = |root: &str, components: &[String]| -> String {
+        components.iter().fold(root.to_string(), |acc, component| {
+            crate::remote::join_remote(&acc, component)
+        })
+    };
+    let components = crate::platform::transfer_components(&source_path, base);
+    let dirs = &components[..components.len().saturating_sub(1)];
     let staging = crate::platform::staging_path(&destination_path);
     let staged = match to {
         Endpoint::Local(_) => Endpoint::Local(PathBuf::from(&staging)),
@@ -1024,26 +1042,62 @@ fn staged_remote_commands(
             )
         }
     };
-    let copy = if use_rsync {
-        rsync_copy_command(from, &staged, true)
-    } else {
-        scp_copy(from, &staged)
+    // TC 2.3: объект с относительным путём попадает в свою подпапку стэйджинга,
+    // поэтому средств переноса касается уже этот каталог, а не корень. На той
+    // стороне тот же приёмник — `staging`, а не каталог назначения: иначе копирование
+    // обошло бы публикацию и пишет прямо в приёмник.
+    let holder = match to {
+        Endpoint::Local(_) => crate::platform::join_components(&staging, dirs),
+        Endpoint::Remote { .. } => join_remote_path(&staging, dirs),
     };
-    let name = match from {
-        Endpoint::Local(path) => crate::platform::file_name(&path.to_string_lossy()),
-        Endpoint::Remote { path, .. } => crate::platform::file_name(path),
+    let prepare_dirs = if dirs.is_empty() {
+        None
+    } else {
+        Some(match to {
+            Endpoint::Local(_) => crate::platform::mkdir_parents("Создать подпапки временного каталога", &holder),
+            Endpoint::Remote { host, .. } => crate::remote::ssh_command(
+                "Создать подпапки временного каталога",
+                host,
+                &format!("mkdir -p -- {}", sh_quote(&holder)),
+            ),
+        })
+    };
+    let copy_target = match to {
+        Endpoint::Local(_) => Endpoint::Local(PathBuf::from(&holder)),
+        Endpoint::Remote { host, .. } => Endpoint::Remote {
+            host: host.clone(),
+            path: holder.clone(),
+        },
+    };
+    let copy = if use_rsync {
+        rsync_copy_command(from, &copy_target, true)
+    } else {
+        scp_copy(from, &copy_target)
     };
     let staged_path = match &staged {
-        // Удалённую половину склеивает `join_remote`: `platform::join_path` на
-        // Windows даёт `/staging\имя`, и шаг публикации ищет файл, которого
-        // средства переноса не создавали (живой прогон G.7 05.12.2026: загрузка
-        // на Mac падала со «код возврата 1»).
-        Endpoint::Local(path) => crate::platform::join_path(&path.to_string_lossy(), &name),
-        Endpoint::Remote { path, .. } => crate::remote::join_remote(path, &name),
+        Endpoint::Local(path) => {
+            crate::platform::join_components(&path.to_string_lossy(), &components)
+        }
+        Endpoint::Remote { path, .. } => join_remote_path(path, &components),
     };
     let target = match to {
-        Endpoint::Local(path) => crate::platform::join_path(&path.to_string_lossy(), &name),
-        Endpoint::Remote { path, .. } => crate::remote::join_remote(path, &name),
+        Endpoint::Local(path) => {
+            crate::platform::join_components(&path.to_string_lossy(), &components)
+        }
+        Endpoint::Remote { path, .. } => join_remote_path(path, &components),
+    };
+    let prepare_target_dirs = if dirs.is_empty() {
+        None
+    } else {
+        Some(match to {
+            Endpoint::Local(_) => crate::platform::mkdir_parents("Создать подпапки приёмника", &crate::platform::parent(&target)),
+            Endpoint::Remote { host, .. } => crate::remote::ssh_command(
+                "Создать подпапки приёмника",
+                host,
+                &format!("mkdir -p -- {}", sh_quote(&crate::platform::parent(&target))),
+            ),
+        })
+        .map(|command| command.after_success())
     };
     let publish = match to {
         Endpoint::Local(_) => crate::platform::internal_publish(&staged_path, &target, overwrite),
@@ -1055,7 +1109,11 @@ fn staged_remote_commands(
             PublishSource::Staging,
         ),
     };
-    let mut commands = vec![prepare, copy, publish.after_success()];
+    let mut commands = vec![prepare];
+    commands.extend(prepare_dirs);
+    commands.push(copy);
+    commands.extend(prepare_target_dirs);
+    commands.push(publish.after_success());
     if move_files {
         commands.push(
             delete_endpoint(from, "Удалить источник после переноса")
@@ -1700,12 +1758,72 @@ mod tests {
         );
     }
 
+    /// TC 2.3 с относительными путями через SSH: подпапки должны появиться и в
+    /// стэйджинге (иначе средств переноса пишут не туда), и в приёмнике (иначе
+    /// публикация не найдёт каталог), а имя приёмника строится через `join_remote`.
+    #[test]
+    fn remote_copy_with_base_stages_and_publishes_the_subpath() {
+        let task = crate::platform::Task::Copy {
+            sources: vec!["/tmp/a/x.txt".into()],
+            destination: "macmini:/srv/out".into(),
+            overwrite: false,
+            base: "/tmp".into(),
+        };
+        let commands = remote_copy_commands_with(&task, false).unwrap();
+        assert_eq!(commands.len(), 6, "план с базой: {commands:#?}");
+        let labels: Vec<&str> = commands.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels[0], "Подготовить временный каталог");
+        assert_eq!(labels[1], "Создать подпапки временного каталога");
+        assert_eq!(labels[2], "Скопировать");
+        assert_eq!(labels[3], "Создать подпапки приёмника");
+        assert!(
+            labels[4].contains("размест"),
+            "публикация ушла с четвёртого шага: {labels:?}"
+        );
+        assert_eq!(labels[5], "Очистить временный путь");
+        assert!(commands[5].run_on_failure, "staging никто не уберёт при отмене");
+        let staging = commands[0].args.last().unwrap();
+        let holder = &commands[1].args.last().unwrap();
+        assert!(
+            holder.contains("mkdir -p --") && holder.contains(".filer-stage-") && holder.contains("/a"),
+            "временная подпапка не собрана: {holder}"
+        );
+        let staging_dir = staging
+            .split("&& ")
+            .find(|part| part.starts_with("mkdir --"))
+            .and_then(|part| part.split('\'').nth(1))
+            .expect("нет создания временного каталога");
+        assert!(
+            holder.contains(&format!("{staging_dir}/a")),
+            "подпапка стэйджинга вне временного каталога: {holder}"
+        );
+        assert_eq!(commands[2].program, "scp");
+        assert!(
+            commands[2].args.last().unwrap().ends_with("/a"),
+            "scp должен класть файл в подпапку стэйджинга: {:?}",
+            commands[2].args
+        );
+        assert!(
+            commands[3].requires_success && commands[3].args.last().unwrap().contains("/srv/out/a"),
+            "каталог приёмника не создан: {:?}",
+            commands[3].args
+        );
+        let publish = commands[4].args.last().unwrap();
+        assert!(
+            publish.contains(&format!("{staging_dir}/a/x.txt"))
+                && publish.contains("/srv/out/a/x.txt")
+                && !publish.contains('\\'),
+            "публикация идёт не по относительному пути: {publish}"
+        );
+    }
+
     #[test]
     fn remote_copy_without_rsync_refuses_no_clobber_and_allows_explicit_overwrite() {
         let task = crate::platform::Task::Copy {
             sources: vec!["/tmp/a b.txt".into()],
             destination: "macmini:/tmp/out dir".into(),
             overwrite: false,
+            base: String::new(),
         };
         let commands = remote_copy_commands_with(&task, false).unwrap();
         assert_eq!(commands.len(), 4);
@@ -1720,6 +1838,7 @@ mod tests {
             sources: vec!["/tmp/a b.txt".into()],
             destination: "macmini:/tmp/out dir".into(),
             overwrite: true,
+            base: String::new(),
         };
         let commands = remote_copy_commands_with(&overwrite, false).unwrap();
         assert_eq!(commands.len(), 4);
@@ -1730,6 +1849,7 @@ mod tests {
             sources: vec!["/tmp/a.txt".into()],
             destination: "/tmp/out".into(),
             overwrite: false,
+            base: String::new(),
         };
         assert!(remote_copy_commands_with(&local, false).is_none());
     }
@@ -1748,6 +1868,7 @@ mod tests {
             sources: vec!["/tmp/in/a.txt".into()],
             destination: "macmini:/tmp/out".into(),
             overwrite: false,
+            base: String::new(),
         };
         let commands = remote_copy_commands_with(&task, false).unwrap();
         let script = commands[2].args.last().unwrap();
@@ -1771,6 +1892,7 @@ mod tests {
             sources: vec!["/tmp/a b.txt".into()],
             destination: "macmini:/tmp/out dir".into(),
             overwrite: false,
+            base: String::new(),
         };
         let commands = remote_copy_commands_with(&task, true).unwrap();
         assert_eq!(commands[1].program, "rsync");
@@ -1785,6 +1907,7 @@ mod tests {
             sources: vec!["/tmp/a b.txt".into()],
             destination: "macmini:/tmp/out dir".into(),
             overwrite: true,
+            base: String::new(),
         };
         let commands = remote_copy_commands_with(&overwrite, true).unwrap();
         assert!(!commands[0].args.contains(&"--ignore-existing".to_string()));
@@ -1796,6 +1919,7 @@ mod tests {
             sources: vec!["/tmp/a.txt".into()],
             destination: "macmini:/tmp/out".into(),
             overwrite: false,
+            base: String::new(),
         };
         let commands = remote_move_commands_with(&upload, true).unwrap();
         assert_eq!(commands.len(), 5);
@@ -1812,6 +1936,7 @@ mod tests {
             sources: vec!["macmini:/tmp/a.txt".into()],
             destination: "/tmp/out".into(),
             overwrite: false,
+            base: String::new(),
         };
         let commands = remote_move_commands_with(&download, true).unwrap();
         assert_eq!(commands.len(), 5);
@@ -1825,6 +1950,7 @@ mod tests {
             sources: vec!["/tmp/a.txt".into()],
             destination: "macmini:/tmp/out".into(),
             overwrite: true,
+            base: String::new(),
         };
         let commands = remote_move_commands_with(&overwrite, false).unwrap();
         assert_eq!(commands.len(), 5);
@@ -1849,6 +1975,7 @@ mod tests {
                     sources: vec!["macmini:/tmp/a.txt".into()],
                     destination: destination.into(),
                     overwrite: true,
+                    base: String::new(),
                 },
                 true,
             )
@@ -1905,6 +2032,7 @@ mod tests {
                 sources: vec!["/tmp/a.txt".into()],
                 destination: "macmini:/tmp/out dir".into(),
                 overwrite: true,
+                base: String::new(),
             },
             true,
         )
