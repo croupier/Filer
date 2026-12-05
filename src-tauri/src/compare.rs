@@ -14,9 +14,8 @@
 
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::fs::{self, FileTimes, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Записей на одну сторону: больше — диалог сводки невозможно прочитать, а IPC
 /// пакет станет сопоставимым по размеру с самим списком.
@@ -59,6 +58,17 @@ pub struct DiffRow {
     pub path: String,
     pub name: String,
     pub is_dir: bool,
+    /// Размер и `modified` в миллисекундах — те же единицы, что отдаёт
+    /// `files::LocalEntry`. Нужны затем, что панель отмечает различия всего
+    /// каталога, а на экране лежит одна страница списка: без этих полей вне
+    /// страницы нечем было бы наполнить выделение, и `F5` молча перенёс бы
+    /// только видимую часть.
+    pub size: Option<u64>,
+    pub modified: Option<u64>,
+    /// Флаг «только чтение» той же стороны, что и список панели: по выделенному
+    /// вне страницы объекту будет диалог конфликта, и он не имеет права узнать там
+    /// защиту, которой нет в листинге, или потерять существующую.
+    pub read_only: bool,
     pub verdict: Verdict,
 }
 
@@ -109,15 +119,13 @@ pub struct CompareOutcome {
 
 /// Что лежит в паре для сравнения. Время — `None`, если ОС его не отдала:
 /// выдумывать «новее» по нулям нельзя, такая пара уходит в `size_only`.
+/// Единица — миллисекунды от эпохи, как в `files::LocalEntry`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Item {
     is_dir: bool,
     size: Option<u64>,
     modified: Option<u64>,
-}
-
-fn seconds_of(time: SystemTime) -> Option<u64> {
-    time.duration_since(UNIX_EPOCH).ok().map(|since| since.as_secs())
+    read_only: bool,
 }
 
 /// Чтение стороны. Ключ — путь относительно корня с прямыми слэшами: он нужен
@@ -169,6 +177,11 @@ fn list_side(
                 continue;
             }
             let is_dir = metadata.is_dir();
+            // `size_and_time` — та же функция, что наполняет список панели: размер
+            // каталога остаётся `None`, а время отсутствует, когда ОС его не
+            // отдаёт. Своя арифметика времени здесь означала бы, что «новее»
+            // считается в одних единицах, а показывается в других.
+            let (size, modified) = crate::files::size_and_time(&metadata);
             let relative = path
                 .strip_prefix(root)
                 .unwrap_or(path.as_path())
@@ -178,8 +191,9 @@ fn list_side(
                 relative,
                 Item {
                     is_dir,
-                    size: (!is_dir).then(|| metadata.len()),
-                    modified: seconds_of(metadata.modified().unwrap_or(UNIX_EPOCH)),
+                    size,
+                    modified,
+                    read_only: metadata.permissions().readonly(),
                 },
             );
             if deep && is_dir {
@@ -242,6 +256,26 @@ fn file_name_of(relative: &str) -> String {
         .to_string()
 }
 
+fn row_of(root: &Path, relative: &str, item: &Item, verdict: Verdict) -> DiffRow {
+    DiffRow {
+        path: join_path(root, relative),
+        name: file_name_of(relative),
+        is_dir: item.is_dir,
+        size: item.size,
+        modified: item.modified,
+        read_only: item.read_only,
+        verdict,
+    }
+}
+
+fn missing_of(root: &Path, relative: &str, item: &Item) -> MissingRow {
+    MissingRow {
+        path: join_path(root, relative),
+        name: file_name_of(relative),
+        is_dir: item.is_dir,
+    }
+}
+
 /// Сопряжение двух деревьев. Порядок строк — по относительному пути, чтобы
 /// одинаковый состав давал одинаковый ответ независимо от порядка чтения каталога.
 pub fn diff_trees(
@@ -258,32 +292,13 @@ pub fn diff_trees(
     for (relative, item) in left {
         match right.get(relative) {
             None => {
-                left_rows.push(DiffRow {
-                    path: join_path(left_root, relative),
-                    name: file_name_of(relative),
-                    is_dir: item.is_dir,
-                    verdict: Verdict::OnlyHere,
-                });
-                right_missing.push(MissingRow {
-                    path: join_path(left_root, relative),
-                    name: file_name_of(relative),
-                    is_dir: item.is_dir,
-                });
+                left_rows.push(row_of(left_root, relative, item, Verdict::OnlyHere));
+                right_missing.push(missing_of(left_root, relative, item));
             }
             Some(other) => {
                 let (left_verdict, right_verdict) = verdicts_of(item, other);
-                left_rows.push(DiffRow {
-                    path: join_path(left_root, relative),
-                    name: file_name_of(relative),
-                    is_dir: item.is_dir,
-                    verdict: left_verdict,
-                });
-                right_rows.push(DiffRow {
-                    path: join_path(right_root, relative),
-                    name: file_name_of(relative),
-                    is_dir: other.is_dir,
-                    verdict: right_verdict,
-                });
+                left_rows.push(row_of(left_root, relative, item, left_verdict));
+                right_rows.push(row_of(right_root, relative, other, right_verdict));
             }
         }
     }
@@ -292,17 +307,8 @@ pub fn diff_trees(
         if left.contains_key(relative) {
             continue;
         }
-        right_rows.push(DiffRow {
-            path: join_path(right_root, relative),
-            name: file_name_of(relative),
-            is_dir: item.is_dir,
-            verdict: Verdict::OnlyHere,
-        });
-        left_missing.push(MissingRow {
-            path: join_path(right_root, relative),
-            name: file_name_of(relative),
-            is_dir: item.is_dir,
-        });
+        right_rows.push(row_of(right_root, relative, item, Verdict::OnlyHere));
+        left_missing.push(missing_of(right_root, relative, item));
     }
 
     (left_rows, right_rows, left_missing, right_missing)
@@ -399,7 +405,8 @@ pub async fn compare_directories(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::fs::{FileTimes, OpenOptions};
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn touch(root: &Path, relative: &str, bytes: usize, modified: u64) {
         let path = root.join(relative);
@@ -468,6 +475,38 @@ mod tests {
     }
 
     #[test]
+    fn rows_carry_the_metadata_a_panel_needs_for_off_page_marks() {
+        let (left, right) = pair("compare-metadata");
+        touch(&left, "fresh.txt", 7, 1_800_000_000);
+        touch(&right, "fresh.txt", 4, 1_700_000_000);
+        fs::create_dir_all(left.join("sub")).unwrap();
+        fs::create_dir_all(right.join("sub")).unwrap();
+
+        let outcome = compare(&left, &right, false);
+        let file = outcome
+            .left
+            .rows
+            .iter()
+            .find(|row| row.name == "fresh.txt")
+            .expect("нет строки свежего файла");
+        // Миллисекунды от эпохи, как у `files::LocalEntry`: панель собирает из
+        // строки обычный `FileEntry`, и расхождение единиц спрятало бы «новее»
+        // в диалоге конфликта, где время показывается в человеческом виде.
+        assert_eq!(file.modified, Some(1_800_000_000_000));
+        assert_eq!(file.size, Some(7));
+        // Каталог остаётся без размера — иначе выделенный вне страницы каталог
+        // попал бы в операцию с нулём вместо прочерка.
+        let dir = outcome
+            .left
+            .rows
+            .iter()
+            .find(|row| row.name == "sub")
+            .expect("нет строки каталога");
+        assert_eq!(dir.size, None);
+        fs::remove_dir_all(left.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn equal_time_different_size_is_not_a_marked_difference() {
         let (left, right) = pair("compare-size");
         touch(&left, "pair.txt", 10, 1_700_000_000);
@@ -487,12 +526,32 @@ mod tests {
         // Время каталога намеренно разное: оно меняется от любой записи внутри,
         // поэтому «новее» для каталога ничего не значит. Ставим пару через чистую
         // функцию: системный вызов не даёт задать mtime каталога переносимо.
-        let newer_dir = Item { is_dir: true, size: None, modified: Some(1_900_000_000) };
-        let older_dir = Item { is_dir: true, size: None, modified: Some(1_500_000_000) };
+        let newer_dir = Item {
+            is_dir: true,
+            size: None,
+            modified: Some(1_900_000_000_000),
+            read_only: false,
+        };
+        let older_dir = Item {
+            is_dir: true,
+            size: None,
+            modified: Some(1_500_000_000_000),
+            read_only: false,
+        };
         assert_eq!(verdicts_of(&newer_dir, &older_dir), (Verdict::Same, Verdict::Same));
 
-        let newer_file = Item { is_dir: false, size: Some(4), modified: Some(1_900_000_000) };
-        let older_file = Item { is_dir: false, size: Some(4), modified: Some(1_500_000_000) };
+        let newer_file = Item {
+            is_dir: false,
+            size: Some(4),
+            modified: Some(1_900_000_000_000),
+            read_only: false,
+        };
+        let older_file = Item {
+            is_dir: false,
+            size: Some(4),
+            modified: Some(1_500_000_000_000),
+            read_only: false,
+        };
         assert_eq!(
             verdicts_of(&newer_file, &older_file),
             (Verdict::Newer, Verdict::Older)

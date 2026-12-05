@@ -1,14 +1,14 @@
 import { formatNumber } from './format';
-import type { CompareSide, CompareVerdict } from '../types';
+import type { CompareSide, CompareVerdict, FileEntry } from '../types';
 
 /// Правила выделения после «Сравнить каталоги» (TC 2.11, `Shift+F2`). Чистый модуль:
-/// здесь нет ни IPC, ни React — только превент ответ `compare_directories` в то, что
+/// здесь нет ни IPC, ни React — он превращает ответ `compare_directories` в то, что
 /// делает панель.
 ///
 /// Донор отмечает не «всё разное». Из декомпилированной `TOTALCMD.CHM`
 /// (`options_compare.htm`): «Newer files are selected. Files missing in one directory
 /// are also selected in the other. Only newer files are marked, not all differing
-/// files.» Поэтому `older` и `size_only` остаются без выделение, а `conflict` (каталог
+/// files.» Поэтому `older` и `size_only` остаются без выделения, а `conflict` (каталог
 /// против файла) добавлен от себя: перенос по такому выделению удаляет объект другого
 /// типа, и молчать в этом месте нельзя.
 export const markedVerdicts: ReadonlySet<CompareVerdict> = new Set<CompareVerdict>([
@@ -29,8 +29,29 @@ export function verdictMap(side: CompareSide): Map<string, CompareVerdict> {
   return map;
 }
 
+/// Помеченные строки как объекты списка. Панель загружает одну страницу, а
+/// различия считаются по всему каталогу: без этих объектов вне страницы нечем
+/// было бы наполнить выделение, и `F5` перенёс бы только видимую часть.
+/// `hidden` выставлен по ответу сравнения — скрытые объекты в него не попали,
+/// потому что читались с настройкой панели.
+export function markedEntries(side: CompareSide): FileEntry[] {
+  return side.rows
+    .filter((row) => isMarked(row.verdict))
+    .map((row) => ({
+      name: row.name,
+      path: row.path,
+      isDir: row.isDir,
+      size: row.size,
+      modified: row.modified,
+      readOnly: row.readOnly,
+      hidden: false,
+      extension: row.name.includes('.') ? row.name.split('.').pop()?.toLowerCase() ?? null : null,
+      unavailable: false,
+    }));
+}
+
 export function markedPaths(side: CompareSide): string[] {
-  return side.rows.filter((row) => isMarked(row.verdict)).map((row) => row.path);
+  return markedEntries(side).map((entry) => entry.path);
 }
 
 /// Что скрывает режим «скрыть одинаковые» (TC «Mark newer, hide same»): ровно `same`.

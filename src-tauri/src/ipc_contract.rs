@@ -381,6 +381,17 @@ mod tests {
                 .starts_with(&left.to_string_lossy().to_string()),
             "строки обязаны быть путями своей стороны"
         );
+        // Размер и время на проводе: панель отмечает различия всего каталога, а
+        // на экране одна страница списка — вне страницы `FileEntry` собирается
+        // именно из строки сравнения.
+        let fresh = outcome["left"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"].as_str() == Some("fresh.txt"))
+            .expect("нет строки свежего файла на проводе");
+        assert_eq!(fresh["size"], json!(3));
+        assert_eq!(fresh["modified"], json!(1_900_000_000_000u64));
 
         let remote = invoke(
             "compare_directories",

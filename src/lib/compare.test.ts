@@ -4,14 +4,24 @@ import {
   compareTotals,
   hiddenSamePaths,
   isMarked,
+  markedEntries,
   markedPaths,
   nextDifferenceIndex,
   verdictMap,
 } from './compare';
 import type { CompareCounts, CompareRow, CompareSide, CompareVerdict } from '../types';
 
-function row(name: string, verdict: CompareVerdict, root = 'D:\\a'): CompareRow {
-  return { path: `${root}\\${name}`, name, isDir: false, verdict };
+function row(name: string, verdict: CompareVerdict, root = 'D:\\a', over: Partial<CompareRow> = {}): CompareRow {
+  return {
+    path: `${root}\\${name}`,
+    name,
+    isDir: false,
+    size: 4,
+    modified: 1_700_000_000_000,
+    readOnly: false,
+    verdict,
+    ...over,
+  };
 }
 
 function side(over: Partial<CompareSide> & { rows?: CompareRow[] } = {}): CompareSide {
@@ -66,6 +76,29 @@ describe('правила выделения после сравнения кат
       ],
     });
     expect(markedPaths(checked)).toEqual(['D:\\a\\b.txt', 'D:\\a\\d.txt', 'D:\\a\\f.txt']);
+  });
+
+  it('отмеченная строка становится объектом списка целиком', () => {
+    const checked = side({
+      rows: [
+        row('a.txt', 'same'),
+        row('b.txt', 'newer', 'D:\\a', { size: 7, modified: 1_900_000_000_000, readOnly: true }),
+        row('dir', 'only_here', 'D:\\a', { isDir: true, size: null }),
+        row('c.tar.gz', 'conflict'),
+      ],
+    });
+    const entries = markedEntries(checked);
+    expect(entries.map((entry) => entry.path)).toEqual(['D:\\a\\b.txt', 'D:\\a\\dir', 'D:\\a\\c.tar.gz']);
+    // Размер и время переходят как есть: вне загруженной страницы это единственный
+    // источник, из которого панель узнаёт объект переноса.
+    expect(entries[0]).toMatchObject({ size: 7, modified: 1_900_000_000_000, readOnly: true, isDir: false });
+    // У каталога размера нет — прочерк в списке, а не ноль.
+    expect(entries[1]).toMatchObject({ isDir: true, size: null, extension: null });
+    // Расширение — последний сегмент имени, как в сборке находок.
+    expect(entries[2]!.extension).toBe('gz');
+    expect(entries.every((entry) => !entry.unavailable && !entry.hidden)).toBe(true);
+    // Порядок совпадает с `markedPaths`: второй источник порядка не заводится.
+    expect(markedPaths(checked)).toEqual(entries.map((entry) => entry.path));
   });
 
   it('режим «скрыть одинаковые» трогает ровно same', () => {
