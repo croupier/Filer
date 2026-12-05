@@ -50,6 +50,17 @@ export function matchesName(name: string, patterns: QueryPattern[]): boolean {
   return !patterns.filter((pattern) => pattern.negated).some(hits);
 }
 
+/// Совпадение имени с исключающей маской каталога — зеркало `matcher::mask_matches`
+/// (строка 2.5 плана TC). Работают те же `* ? [ ]`; `!...` внутри исключения
+/// сознательно игнорируется: отрицание в поле «исключить» означало бы
+/// «исключить всё, кроме».
+export function maskMatches(name: string, patterns: QueryPattern[]): boolean {
+  const lowered = name.toLowerCase();
+  return patterns.some((pattern) => !pattern.negated && (pattern.kind === 'substring'
+    ? lowered.includes(pattern.value.toLowerCase())
+    : globToRegExp(pattern.value).test(name)));
+}
+
 /// Кэш собранных регулярных выражений: фильтр вызывается на каждое имя
 /// перерисовки списка, а сборка RegExp дороже самого сопоставления.
 const globCache = new Map<string, RegExp>();

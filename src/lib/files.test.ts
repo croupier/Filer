@@ -7,8 +7,11 @@ import {
   leftoverSummary,
   listDirectory,
   remoteHomePath,
+  searchDirectory,
   subscribeToListingProgress,
+  type SearchFilter,
 } from './files';
+import { emptySearchFilter } from './searchFilter';
 import type { DirectoryQuery } from '../types';
 
 const query: DirectoryQuery = {
@@ -81,6 +84,81 @@ describe('демо-выборка каталога', () => {
 
     expect(result.entries.slice(0, 3).every((item) => item.isDir)).toBe(true);
     expect(result.entries.slice(3).map((item) => item.name)).toEqual(['README.md', '.gitignore']);
+  });
+});
+
+// Строка 2.5: демо-обход применяет те же ограничения, что и Rust-обход, иначе
+// превь показывает файлы там, где собранное приложение их отсеивает. Отмену
+// подаём счётчиком уровней — `isCancelled` спрашивается раз на уровень, и без
+// неё синтетическое дерево разрасталось бы до предела в 6 уровней.
+describe('демо-обход с ограничениями', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const run = async (root: string, over: Partial<SearchFilter>, levels = 1) => {
+    let calls = 0;
+    const pending = searchDirectory(
+      [root],
+      '*',
+      true,
+      'req-2-5',
+      () => {},
+      () => (calls += 1) > levels,
+      { ...emptySearchFilter(), ...over },
+    );
+    await vi.advanceTimersByTimeAsync(120);
+    return pending;
+  };
+
+  it('тип и размер оставляют только файлы', async () => {
+    const result = await run('/home/demo/Загрузки', { kind: 'files', minSize: 10 * 1024 * 1024 });
+
+    expect(result.hits.map((hit) => hit.name)).toEqual(['filer-prototype.zip', 'Образ.dmg']);
+    expect(result.hits.every((hit) => !hit.isDir)).toBe(true);
+  });
+
+  it('каталог вне окна размера, а спуск от типа не зависит', async () => {
+    const result = await run('/home/demo/Проекты/Filer', { kind: 'files' }, 2);
+
+    expect(result.hits.every((hit) => !hit.isDir)).toBe(true);
+    // Ветки `src` и `src-tauri` не попали в список, но в них спустились:
+    // фильтр строк и фильтр веток — разные вещи.
+    expect(result.hits.some((hit) => hit.depth === 1 && hit.parent === 'src')).toBe(true);
+  });
+
+  it('исключающая маска режет ветку, а не только строку', async () => {
+    const result = await run('/home/demo/Проекты/Filer', { excludeDirs: ['node_modules', 'landing'] }, 2);
+
+    expect([...result.hits.filter((hit) => hit.depth === 0).map((hit) => hit.name)].sort()).toEqual([
+      'README.md',
+      'package.json',
+      'src',
+      'src-tauri',
+      'vite.config.ts',
+    ]);
+    const parents = [...new Set(result.hits.filter((hit) => hit.depth === 1).map((hit) => hit.parent))];
+    expect(parents.sort()).toEqual(['src', 'src-tauri']);
+  });
+
+  it('граница «изменён до» сравнивается с меткой правки', async () => {
+    const result = await run('/home/demo/Загрузки', {
+      kind: 'files',
+      modifiedBefore: Date.now() - 10_000_000,
+    });
+
+    expect(result.hits.map((hit) => hit.name)).toEqual(['Образ.dmg']);
+  });
+
+  it('пустые каталоги: синтетическое дерево не пустует', async () => {
+    const result = await run('/home/demo/Проекты/Filer', { emptyDirsOnly: true });
+
+    expect(result.hits).toEqual([]);
+    expect(result.scanned).toBe(6);
   });
 });
 

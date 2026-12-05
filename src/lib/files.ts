@@ -14,6 +14,13 @@ import type {
 } from '../types';
 import { matchesName, parseQuery } from './matcher';
 import { naturalCompare } from './natural';
+import {
+  dirExcluded,
+  emptySearchFilter,
+  excludePatterns,
+  hitPassesFilter,
+  type FilterProbe,
+} from './searchFilter';
 
 const isWindows = currentPlatform() === 'windows';
 const demoHome = isWindows ? 'C:\\Users\\Demo' : '/home/demo';
@@ -336,6 +343,24 @@ export async function searchDirectory(
   // группировку и счётчик без отдельной мок-иерархии.
   await new Promise((resolve) => window.setTimeout(resolve, 90));
   const patterns = parseQuery(query);
+  // Ограничения применяем и в демо: список превью обязан совпадать с тем, что
+  // даст обход в Rust, иначе «только каталоги от 1 МиБ» показывал бы в превью
+  // файлы. Без `filter` ведём себя как до строки 2.5.
+  const active = filter ?? emptySearchFilter();
+  const excludes = excludePatterns(active.excludeDirs);
+  const probeOf = (entry: FileEntry): FilterProbe => ({
+    isDir: entry.isDir,
+    size: entry.size,
+    modified: entry.modified,
+    hidden: entry.hidden,
+    // Системного атрибута в демо нет ни на одной платформе — как в нативном
+    // обходе вне Windows, где «только системные» означает «ничего».
+    system: false,
+    readOnly: entry.readOnly,
+    // Содержимое смотрим только ради галки «пустые каталоги»: иначе каждая
+    // строка списка обходила бы дерево второй раз.
+    empty: entry.isDir && active.emptyDirsOnly ? demoEntries(entry.path).length === 0 : null,
+  });
   const hits: SearchHit[] = [];
   const unreachable: string[] = [];
   const alive: string[] = [];
@@ -364,7 +389,14 @@ export async function searchDirectory(
       for (const entry of demoEntries(branch.path)) {
         if (!showHidden && entry.hidden) continue;
         scanned += 1;
-        if (matchesName(entry.name, patterns)) {
+        // Исключение ветки работает до отбора строки и снимает ещё и спуск:
+        // «кроме vendor» не должен находить содержимое vendor на глубине 2.
+        const cut = entry.isDir && dirExcluded(entry.name, excludes);
+        if (
+          !cut
+          && matchesName(entry.name, patterns)
+          && hitPassesFilter(probeOf(entry), active)
+        ) {
           const hit: SearchHit = {
             name: entry.name,
             path: entry.path,
@@ -379,7 +411,7 @@ export async function searchDirectory(
           hits.push(hit);
           fresh.push(hit);
         }
-        if (entry.isDir && branch.depth + 1 < DEMO_SEARCH_DEPTH) {
+        if (entry.isDir && !cut && branch.depth + 1 < DEMO_SEARCH_DEPTH) {
           next.push({
             path: entry.path,
             root: branch.root,

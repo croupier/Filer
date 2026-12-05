@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   SIZE_UNITS,
+  dirExcluded,
   draftToFilter,
   draftToRequest,
   emptyDraft,
   emptySearchFilter,
+  excludePatterns,
   filterChips,
+  type FilterProbe,
+  hitPassesFilter,
   isFilterEmpty,
   parseDate,
   parseSize,
@@ -148,5 +152,114 @@ describe('requestToDraft', () => {
   it('пустые каталоги в запросе заменяются текущим каталогом панели', () => {
     const request = { ...draftToRequest({ ...emptyDraft(['  '], true) }), roots: [] };
     expect(requestToDraft(request, ['/tmp/home']).roots).toEqual(['/tmp/home']);
+  });
+});
+
+// Зеркало `search::passes_filter`: порядок условий и смысл «нет метаданных»
+// проверяются здесь так же, как в Rust-тестах, иначе превью и собранное
+// приложение расходятся именно там, где пользователь сравнивает списки.
+const BOUNDARY = 1_700_000_000_000;
+
+const probe = (over: Partial<FilterProbe> = {}): FilterProbe => ({
+  isDir: false,
+  size: 1024 * 1024,
+  modified: BOUNDARY + 1,
+  hidden: false,
+  system: false,
+  readOnly: false,
+  empty: null,
+  ...over,
+});
+
+const dirProbe = (over: Partial<FilterProbe> = {}): FilterProbe =>
+  probe({ isDir: true, size: null, ...over });
+
+describe('hitPassesFilter', () => {
+  it('без ограничений проходит любой объект', () => {
+    expect(hitPassesFilter(probe(), emptySearchFilter())).toBe(true);
+    expect(hitPassesFilter(dirProbe(), emptySearchFilter())).toBe(true);
+  });
+
+  it('тип отделяет файлы от каталогов', () => {
+    expect(hitPassesFilter(dirProbe(), { ...emptySearchFilter(), kind: 'files' })).toBe(false);
+    expect(hitPassesFilter(probe(), { ...emptySearchFilter(), kind: 'files' })).toBe(true);
+    expect(hitPassesFilter(probe(), { ...emptySearchFilter(), kind: 'dirs' })).toBe(false);
+    expect(hitPassesFilter(dirProbe(), { ...emptySearchFilter(), kind: 'dirs' })).toBe(true);
+  });
+
+  it('размер касается файлов, каталог остаётся вне окна', () => {
+    expect(hitPassesFilter(probe({ size: 1024 }), { ...emptySearchFilter(), minSize: 1024 ** 2 })).toBe(false);
+    expect(hitPassesFilter(probe({ size: 1024 ** 3 }), { ...emptySearchFilter(), minSize: 1024 ** 2 })).toBe(true);
+    expect(hitPassesFilter(probe({ size: 1024 ** 3 }), { ...emptySearchFilter(), maxSize: 1024 ** 2 })).toBe(false);
+    expect(hitPassesFilter(dirProbe(), { ...emptySearchFilter(), minSize: 1024 ** 3 })).toBe(true);
+    expect(hitPassesFilter(dirProbe(), { ...emptySearchFilter(), maxSize: 0 })).toBe(true);
+  });
+
+  it('дата сравнивается с меткой правки, границы включительны', () => {
+    expect(hitPassesFilter(probe({ modified: BOUNDARY }), { ...emptySearchFilter(), modifiedAfter: BOUNDARY })).toBe(true);
+    expect(hitPassesFilter(probe({ modified: BOUNDARY - 1 }), { ...emptySearchFilter(), modifiedAfter: BOUNDARY })).toBe(false);
+    expect(hitPassesFilter(probe({ modified: BOUNDARY }), { ...emptySearchFilter(), modifiedBefore: BOUNDARY })).toBe(true);
+    expect(hitPassesFilter(probe({ modified: BOUNDARY + 1 }), { ...emptySearchFilter(), modifiedBefore: BOUNDARY })).toBe(false);
+    // Каталог вне действия поля даты: `len()` и `modified()` каталога — не сумма
+    // содержимого, поэтому «с 2020 года» не должен вычищать ветки.
+    expect(hitPassesFilter(dirProbe({ modified: BOUNDARY - 1 }), { ...emptySearchFilter(), modifiedAfter: BOUNDARY })).toBe(true);
+  });
+
+  it('пустые каталоги: только ветки с прочитанным пустым содержимым', () => {
+    const filter = { ...emptySearchFilter(), emptyDirsOnly: true };
+    expect(hitPassesFilter(dirProbe({ empty: true }), filter)).toBe(true);
+    expect(hitPassesFilter(dirProbe({ empty: false }), filter)).toBe(false);
+    expect(hitPassesFilter(dirProbe({ empty: null }), filter)).toBe(false);
+    expect(hitPassesFilter(probe({ empty: true }), filter)).toBe(false);
+  });
+
+  it('атрибуты — три состояния, «не проверять» пропускает всё', () => {
+    expect(hitPassesFilter(probe({ readOnly: true }), {
+      ...emptySearchFilter(),
+      attributes: { hidden: null, system: null, readOnly: true },
+    })).toBe(true);
+    expect(hitPassesFilter(probe({ readOnly: false }), {
+      ...emptySearchFilter(),
+      attributes: { hidden: null, system: null, readOnly: true },
+    })).toBe(false);
+    expect(hitPassesFilter(probe({ hidden: true }), {
+      ...emptySearchFilter(),
+      attributes: { hidden: false, system: null, readOnly: null },
+    })).toBe(false);
+    // «Системные: да» вне Windows не находит ничего — как `is_system` в Rust.
+    expect(hitPassesFilter(probe({ system: false }), {
+      ...emptySearchFilter(),
+      attributes: { hidden: null, system: true, readOnly: null },
+    })).toBe(false);
+  });
+
+  it('отсутствующие метаданные отбрасывают строку, а не пропускают её', () => {
+    expect(hitPassesFilter(probe({ size: null }), { ...emptySearchFilter(), minSize: 1 })).toBe(false);
+    expect(hitPassesFilter(probe({ size: null }), { ...emptySearchFilter(), maxSize: 10 })).toBe(false);
+    expect(hitPassesFilter(probe({ modified: null }), { ...emptySearchFilter(), modifiedAfter: BOUNDARY })).toBe(false);
+    expect(hitPassesFilter(probe({ hidden: null }), {
+      ...emptySearchFilter(),
+      attributes: { hidden: true, system: null, readOnly: null },
+    })).toBe(false);
+    // Без запроса к атрибутам неизвестность не мешает: имена и тип известны.
+    expect(hitPassesFilter(probe({ hidden: null }), { ...emptySearchFilter(), kind: 'files' })).toBe(true);
+  });
+});
+
+describe('исключающие маски каталогов', () => {
+  it('одна маска режет ветку по имени на любой глубине без учёта регистра', () => {
+    const masks = excludePatterns(['node_modules', 'VEN*']);
+    expect(dirExcluded('node_modules', masks)).toBe(true);
+    expect(dirExcluded('Vendor', masks)).toBe(true);
+    expect(dirExcluded('src', masks)).toBe(false);
+    // Маска сравнивается с именем листка, а не с путём: `vendor/pkg` не отрежет
+    // вложенный `pkg` — ровно как в нативном обходе.
+    expect(dirExcluded('pkg', excludePatterns(['vendor/pkg']))).toBe(false);
+  });
+
+  it('без масок не отсекается ничего, а отрицание внутри исключения молчит', () => {
+    expect(dirExcluded('src', excludePatterns([]))).toBe(false);
+    expect(dirExcluded('src', excludePatterns(['  ']))).toBe(false);
+    expect(dirExcluded('src', excludePatterns(['!src']))).toBe(false);
   });
 });

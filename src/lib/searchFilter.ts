@@ -1,4 +1,5 @@
 import type { SearchAttributes, SearchFilter, SearchKind, SearchRequest } from './files';
+import { maskMatches, parseQuery, type QueryPattern } from './matcher';
 
 /// Состояние проверки атрибута: «не проверять» — частый случай, поэтому оно и
 /// значение по умолчанию. Зеркало `Option<bool>` из Rust.
@@ -213,4 +214,58 @@ export function filterChips(filter: SearchFilter): string[] {
 
 export function describeFilter(filter: SearchFilter): string {
   return filterChips(filter).join(' · ');
+}
+
+/// Срез объекта для проверки ограничениями — зеркало аргументов
+/// `search::passes_filter`. `null` означает «снять не удалось»: тогда условие
+/// отбрасывает строку, а не пропускает её, иначе список под фильтром врал бы.
+export interface FilterProbe {
+  isDir: boolean;
+  size: number | null;
+  modified: number | null;
+  hidden: boolean | null;
+  /// Системного атрибута нет ни в macOS, ни в Linux: там «только системные»
+  /// означает «ничего», как и в нативном обходе.
+  system: boolean | null;
+  readOnly: boolean | null;
+  /// Пуст ли каталог: неизвестно, если содержимое не читали.
+  empty: boolean | null;
+}
+
+function attributeAllows(wanted: boolean | null, actual: boolean | null): boolean {
+  if (wanted === null) return true;
+  return wanted === actual;
+}
+
+/// Зеркало `search::passes_filter` — тот же порядок условий: тип, пустые
+/// каталоги (он коротко замыкает проверку), размер и дата только для файлов,
+/// затем атрибуты. Демо-режим обязан отсеивать ровно как обход в Rust, иначе
+/// одно и то же условие в собранном приложении и в превью даёт разные списки.
+export function hitPassesFilter(probe: FilterProbe, filter: SearchFilter): boolean {
+  if (filter.kind === 'files' && probe.isDir) return false;
+  if (filter.kind === 'dirs' && !probe.isDir) return false;
+  if (filter.emptyDirsOnly) return probe.isDir && probe.empty === true;
+  if (!probe.isDir) {
+    if (filter.minSize !== null && (probe.size === null || probe.size < filter.minSize)) return false;
+    if (filter.maxSize !== null && (probe.size === null || probe.size > filter.maxSize)) return false;
+    if (filter.modifiedAfter !== null || filter.modifiedBefore !== null) {
+      if (probe.modified === null) return false;
+      if (filter.modifiedAfter !== null && probe.modified < filter.modifiedAfter) return false;
+      if (filter.modifiedBefore !== null && probe.modified > filter.modifiedBefore) return false;
+    }
+  }
+  const attributes = filter.attributes;
+  return attributeAllows(attributes.hidden, probe.hidden)
+    && attributeAllows(attributes.system, probe.system)
+    && attributeAllows(attributes.readOnly, probe.readOnly);
+}
+
+/// Каталог под исключающей маской — зеркало `search::dir_excluded`: маски уже
+/// разобраны `parseQuery`, потому что исключение режет ветку, а не строку.
+export function dirExcluded(name: string, masks: QueryPattern[][]): boolean {
+  return masks.some((patterns) => maskMatches(name, patterns));
+}
+
+export function excludePatterns(excludeDirs: string[]): QueryPattern[][] {
+  return excludeDirs.map((mask) => parseQuery(mask));
 }
