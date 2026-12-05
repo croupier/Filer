@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { WORKSPACE_KEY } from './lib/workspace';
+import { LAYOUT_KEY } from './lib/layout';
 
 const mocks = vi.hoisted(() => ({
   expandSelection: vi.fn(),
@@ -143,13 +144,27 @@ vi.mock('./components/MenuBar', () => ({
     onAction,
     compareActive,
     compareHideSame,
+    orientation,
   }: {
     onAction: (action: string, path: string[]) => void;
     compareActive?: boolean;
     compareHideSame?: boolean;
+    orientation?: string;
   }) => (
-    <div data-menu={compareActive ? 'active' : 'idle'} data-menu-hide={compareHideSame ? 'hidden' : 'shown'}>
-      {['panel.compare', 'panel.compareDeep', 'panel.compareHideSame', 'panel.compareClear', 'view.single'].map(
+    <div
+      data-menu={compareActive ? 'active' : 'idle'}
+      data-menu-hide={compareHideSame ? 'hidden' : 'shown'}
+      data-menu-orientation={orientation ?? 'none'}
+    >
+      {[
+        'panel.compare',
+        'panel.compareDeep',
+        'panel.compareHideSame',
+        'panel.compareClear',
+        'view.single',
+        'view.stacked',
+        'view.sideBySide',
+      ].map(
         (action) => (
           <button key={action} type="button" onClick={() => onAction(action, ['Меню', action])}>
             {action}
@@ -907,5 +922,76 @@ describe('окно списка вкладок (TC 2.7)', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(document.querySelector('[data-panel="left"]')?.getAttribute('data-command')).toBe('left:refresh:0');
+  });
+
+  it('Ctrl+Shift+O переключает ориентацию в обе стороны', async () => {
+    render(<App />);
+
+    fireEvent.keyDown(window, { key: 'o', ctrlKey: true, shiftKey: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('stacked');
+
+    fireEvent.keyDown(window, { key: 'o', ctrlKey: true, shiftKey: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('side-by-side');
+  });
+
+  it('Ctrl+O без Shift ориентацию не меняет', async () => {
+    render(<App />);
+
+    fireEvent.keyDown(window, { key: 'o', ctrlKey: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('side-by-side');
+    expect(localStorage.getItem(LAYOUT_KEY)).not.toBe('"stacked"');
+  });
+
+  it('пункт меню ставит панели одна над другой, рельс становится строкой', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'view.stacked' }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('stacked');
+    expect(localStorage.getItem(LAYOUT_KEY)).toBe('"stacked"');
+    expect(document.querySelector('[data-rail]')?.className).toContain('flex-row');
+    expect(document.querySelector('[data-rail-hint]')?.textContent).toContain('L ↓ R');
+    expect(document.querySelector('[data-layout-summary]')?.textContent).toContain('панели одна над другой');
+  });
+
+  it('обратный пункт возвращает панели рядом', async () => {
+    localStorage.setItem(LAYOUT_KEY, '"stacked"');
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'view.sideBySide' }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('side-by-side');
+    expect(localStorage.getItem(LAYOUT_KEY)).toBe('"side-by-side"');
+    expect(document.querySelector('[data-rail]')?.className).toContain('flex-col');
+  });
+
+  it('сохранённая ориентация читается при монтировании', async () => {
+    localStorage.setItem(LAYOUT_KEY, '"stacked"');
+
+    render(<App />);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('stacked');
+    expect(document.querySelector('[data-menu-orientation]')?.getAttribute('data-menu-orientation')).toBe('stacked');
+  });
+
+  it('в стопке одна панель оставляет одну дорожку', async () => {
+    localStorage.setItem(LAYOUT_KEY, '"stacked"');
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'view.single' }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const main = document.querySelector('main');
+    expect(main?.className).toContain('grid-cols-[minmax(0,1fr)]');
+    expect(main?.className).not.toContain('34px');
+    expect(main?.className).not.toContain('46px');
+    expect(document.querySelector('[data-rail]')?.className).toBe('hidden');
+    expect(document.querySelector('[data-layout-summary]')?.textContent).toContain('1 панель');
   });
 });

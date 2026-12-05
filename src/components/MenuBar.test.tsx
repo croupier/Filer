@@ -79,4 +79,32 @@ describe('MenuBar', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: /Снять сравнение/ }));
     expect(onAction).toHaveBeenCalledWith('panel.compareClear', ['Команды', 'Снять сравнение']);
   });
+
+  it('пункт ориентации показывает целевое состояние, а не текущее', () => {
+    const first = render(<MenuBar onAction={vi.fn()} showHidden bookmarks={[]} orientation="side-by-side" />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    expect(screen.getByRole('menuitem', { name: /Панели одна над другой/ })).toBeTruthy();
+    first.unmount();
+
+    render(<MenuBar onAction={vi.fn()} showHidden bookmarks={[]} orientation="stacked" />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    expect(screen.getByRole('menuitem', { name: /^Панели рядом/ })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: /Панели одна над другой/ })).toBeNull();
+  });
+
+  it('пункт ориентации шлёт смену в стопку', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Панели одна над другой/ }));
+    expect(onAction).toHaveBeenCalledWith('view.stacked', ['Вид', 'Панели одна над другой']);
+  });
+
+  it('из стопки тот же пункт шлёт возврат к соседним панелям', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} orientation="stacked" />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Панели рядом/ }));
+    expect(onAction).toHaveBeenCalledWith('view.sideBySide', ['Вид', 'Панели рядом']);
+  });
 });

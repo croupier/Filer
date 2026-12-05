@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
+  ArrowUpDown,
   CheckCircle2,
   ChevronRight,
   CircleHelp,
@@ -36,6 +37,7 @@ import {
   type WorkspaceState,
   type WorkspaceTab,
 } from './lib/workspace';
+import { layoutClasses, loadOrientation, nextOrientation, orientationLabel, saveOrientation, type PanelOrientation } from './lib/layout';
 import type { Bookmark, CompareOutcome, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity, TransferName } from './types';
 import type { RenameRule } from './lib/multiRename';
 import {
@@ -176,6 +178,7 @@ export default function App() {
   const jobTasks = useRef(new Map<string, Task>());
   const [showHidden, setShowHidden] = useState(true);
   const [singlePanel, setSinglePanel] = useState(false);
+  const [orientation, setOrientation] = useState<PanelOrientation>(loadOrientation);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
   const [renameTemplates, setRenameTemplates] = useState<RenameTemplate[]>(loadRenameTemplates);
   const [workspace, setWorkspace] = useState<WorkspaceState>(loadWorkspaceState);
@@ -185,6 +188,12 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(WORKSPACE_KEY, JSON.stringify(workspace));
   }, [workspace]);
+
+  // TC 2.10: ориентация переживает перезапуск — у донора для неё есть
+  // ключ VerticalPanels в wincmd.ini.
+  useEffect(() => {
+    saveOrientation(orientation);
+  }, [orientation]);
 
   useEffect(() => {
     localStorage.setItem(BOOKMARK_KEY, JSON.stringify(bookmarks));
@@ -198,6 +207,14 @@ export default function App() {
     const entry: LogEntry = { id: logId.current++, time: currentTime(), level, message };
     setLogs((current) => [...current.slice(-99), entry]);
   }, []);
+
+  const applyOrientation = useCallback(
+    (next: PanelOrientation) => {
+      setOrientation(next);
+      addLog(`Вид: ${orientationLabel(next)}`);
+    },
+    [addLog],
+  );
 
   // Стартовый осмотр восстановленных панелей: жёсткое завершение процесса между
   // шагами задачи оставляет рядом с приёмником `.filer-stage-*`, `.filer-sync-*`
@@ -1301,6 +1318,7 @@ export default function App() {
             { label: 'Ctrl+V', value: 'Вставить из буфера' },
             { label: 'Ctrl+M', value: 'Групповое переименование (локальная и SSH-панель)' },
             { label: 'Ctrl+Shift+A', value: 'Список вкладок активной панели' },
+            { label: 'Ctrl+Shift+O', value: 'Панели: рядом ↔ одна над другой' },
             { label: 'Ctrl+Shift+L', value: 'Закрепить вкладку: вход в другой каталог уйдёт в новую' },
             { label: 'Alt+S', value: 'Синхронизация' },
             { label: 'Esc', value: 'Отменить задачу' },
@@ -1362,6 +1380,11 @@ export default function App() {
           // Команда идёт панели: замки живут в её списке вкладок.
           event.preventDefault();
           runPanelCommand('lock-tab');
+        } else if (event.key.toLowerCase() === 'o' && event.shiftKey) {
+          // Ctrl+Shift+O (TC 2.10): панели рядом ↔ одна над другой. У донора это
+          // внутренняя команда cm_VerticalPanels без клавиши по умолчанию.
+          event.preventDefault();
+          applyOrientation(nextOrientation(orientation));
         } else if (event.key.toLowerCase() === 'v') {
           event.preventDefault();
           void pasteClipboard();
@@ -1430,7 +1453,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
-  }, [activePanel, activeJob, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, pasteClipboard, putSelectionOnClipboard, refreshPanels, transfer]);
+  }, [activePanel, activeJob, applyOrientation, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, orientation, pasteClipboard, putSelectionOnClipboard, refreshPanels, transfer]);
 
   /// Действия сводки сравнения в панели и пунктов меню. Объявлены до обработчика
   /// меню: `handleMenuAction` берёт их в зависимости, а ссылка на позднюю константу
@@ -1608,15 +1631,20 @@ export default function App() {
           setShowHidden((current) => !current);
           break;
         case 'view.equal':
-        case 'view.horizontal':
           setSinglePanel(false);
+          break;
+        case 'view.stacked':
+          applyOrientation('stacked');
+          break;
+        case 'view.sideBySide':
+          applyOrientation('side-by-side');
           break;
         case 'view.single':
           setSinglePanel(true);
           break;
       }
     },
-    [activePanel, addLog, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, compareState, openKnownDirectory, openPanelTerminal, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, showHelp, toggleCompareHideSame, transfer],
+    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, compareState, openKnownDirectory, openPanelTerminal, orientation, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, showHelp, toggleCompareHideSame, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -1804,6 +1832,8 @@ export default function App() {
 
   const activeSelection = selections[activePanel];
 
+  const layout = layoutClasses(orientation, singlePanel);
+
   return (
     <div className="flex h-full min-h-[640px] flex-col overflow-hidden bg-[#0c0f15] text-slate-200">
       <header className="flex h-9 shrink-0 items-center border-b border-white/8 bg-[#0e1219] pl-2 pr-3">
@@ -1822,6 +1852,7 @@ export default function App() {
           bookmarks={bookmarks}
           compareActive={compareState !== null}
           compareHideSame={compareState?.hideSame ?? false}
+          orientation={orientation}
         />
         <div className="ml-auto flex items-center gap-3">
           <span className="rounded-full border border-blue-400/15 bg-blue-500/8 px-2 py-0.5 text-[10px] font-medium text-blue-300">
@@ -1850,7 +1881,7 @@ export default function App() {
 
       <Toolbar onAction={handleToolbarAction} />
 
-      <main className={`grid min-h-0 flex-1 gap-2 p-2 ${singlePanel ? 'grid-cols-[minmax(0,1fr)]' : 'grid-cols-[minmax(0,1fr)_46px_minmax(0,1fr)]'}`}>
+      <main className={layout.main} data-orientation={orientation}>
         <FilePanel
           side="left"
           active={activePanel === 'left'}
@@ -1878,15 +1909,15 @@ export default function App() {
           onAdvancedSearch={askAdvancedSearch}
         />
 
-        <div className={`${singlePanel ? 'hidden' : 'flex'} flex-col items-center gap-1.5 pt-12`}>
+        <div className={layout.rail} data-rail={orientation}>
           <QuickAction icon={Copy} label="Копировать" onClick={() => runQuickAction('Копировать')} />
           <QuickAction icon={Move} label="Переместить" onClick={() => runQuickAction('Переместить')} />
           <QuickAction icon={RefreshCw} label="Синхронизировать" onClick={() => runQuickAction('Синхронизировать')} />
           <div className="my-1 h-px w-6 bg-white/8" />
           <QuickAction icon={Trash2} label="Удалить" danger onClick={() => runQuickAction('Удалить')} />
-          <div className="mt-auto mb-1 flex flex-col items-center gap-1 text-[9px] uppercase tracking-wider text-slate-600">
-            <ArrowLeftRight size={13} />
-            <span>{activePanel === 'left' ? 'L → R' : 'R → L'}</span>
+          <div className={`${layout.railHint} text-[9px] uppercase tracking-wider text-slate-600`} data-rail-hint>
+            {orientation === 'stacked' ? <ArrowUpDown size={13} /> : <ArrowLeftRight size={13} />}
+            <span>{activePanel === 'left' ? (orientation === 'stacked' ? 'L ↓ R' : 'L → R') : orientation === 'stacked' ? 'R ↑ L' : 'R → L'}</span>
           </div>
         </div>
 
@@ -1972,7 +2003,9 @@ export default function App() {
             </button>
           </span>
         )}
-        <span className="flex items-center gap-1.5"><ChevronRight size={10} /> 2 панели</span>
+        <span className="flex items-center gap-1.5" data-layout-summary>
+          <ChevronRight size={10} /> {singlePanel ? '1 панель' : '2 панели'} · {orientationLabel(orientation)}
+        </span>
         <span className="hidden sm:inline">UTF-8</span>
         <span className="text-slate-600">v{APP_VERSION}</span>
       </footer>

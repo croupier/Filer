@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import type { Bookmark as BookmarkEntry } from '../types';
 import type { MenuNode } from './MenuSurface';
 import { MenuList } from './MenuSurface';
+import { orientationMenuItem, type PanelOrientation } from '../lib/layout';
 import {
   ArrowLeftRight,
   Bookmark,
   Check,
   CircleHelp,
   ClipboardPaste,
+  Columns3,
   Copy,
   EyeOff,
   File,
@@ -20,6 +22,7 @@ import {
   MonitorCog,
   PanelsTopLeft,
   Plus,
+  Rows3,
   Scissors,
   Settings2,
   SquareTerminal,
@@ -121,6 +124,12 @@ const menus: MenuDefinition[] = [
           { label: 'Одна панель', icon: PanelsTopLeft, action: 'view.single' },
         ],
       },
+      {
+        label: 'Панели одна над другой',
+        icon: Rows3,
+        action: 'view.stacked',
+        shortcut: 'Ctrl+Shift+O',
+      },
       { label: 'Показывать скрытые', icon: File, checked: true, action: 'view.hidden' },
       { label: 'Крупные значки', icon: LayoutPanelTop, checked: false, action: 'view.icons', disabled: true },
       { separator: true },
@@ -174,6 +183,8 @@ interface MenuBarProps {
   compareActive?: boolean;
   /** Флажок режима: список скрытых совпадений влияет на вид, а не на отметку. */
   compareHideSame?: boolean;
+  /** TC 2.10: текущая ориентация — пункт показывает целевое состояние. */
+  orientation?: PanelOrientation;
 }
 
 export function MenuBar({
@@ -182,6 +193,7 @@ export function MenuBar({
   bookmarks,
   compareActive = false,
   compareHideSame = false,
+  orientation = 'side-by-side',
 }: MenuBarProps) {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const hoverOpenedRef = useRef<string | null>(null);
@@ -214,6 +226,10 @@ export function MenuBar({
         const isOpen = openMenu === menu.label;
         const items = menu.items.map((item) => {
           if (item.action === 'view.hidden') return { ...item, checked: showHidden };
+          if (item.action === 'view.stacked') {
+            const next = orientationMenuItem(orientation);
+            return { ...item, ...next, icon: orientation === 'stacked' ? Columns3 : Rows3, checked: orientation === 'stacked' };
+          }
           if (item.action === 'panel.compareHideSame') {
             return { ...item, checked: compareHideSame, disabled: !compareActive };
           }
