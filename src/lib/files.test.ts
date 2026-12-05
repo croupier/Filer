@@ -9,6 +9,7 @@ import {
   remoteHomePath,
   searchDirectory,
   subscribeToListingProgress,
+  treeChildren,
   type SearchFilter,
 } from './files';
 import { emptySearchFilter } from './searchFilter';
@@ -22,6 +23,11 @@ const query: DirectoryQuery = {
   query: '',
   showHidden: true,
 };
+
+// Дерево читает Rust; демо-режим его не изображает, поэтому вызов перехватывается.
+const invoked = vi.hoisted(() => vi.fn());
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: invoked }));
 
 // Демо-режим намеренно имитирует задержку IPC, поэтому используем виртуальное время.
 describe('демо-выборка каталога', () => {
@@ -223,5 +229,29 @@ describe('вход по одному хосту', () => {
     vi.useRealTimers();
     expect(resolved).toBe('macmini:/home/demo');
     expect(hostOnlyEntry(resolved)).toBeNull();
+  });
+});
+
+describe('дерево каталогов через IPC (TC 2.9)', () => {
+  const level = { path: '/tmp/дерево', dirs: [], total: 0, truncated: false, hiddenSkipped: 0 };
+
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invoked.mockReset().mockResolvedValue(level);
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('уровень читается командой с путём и галкой скрытых', async () => {
+    await expect(treeChildren('C:\\Temp\\дерево', true)).resolves.toEqual(level);
+    expect(invoked).toHaveBeenCalledWith('tree_children', { path: 'C:\\Temp\\дерево', showHidden: true });
+  });
+
+  it('без Tauri дерево отказывает, а не возвращает пустой список', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(treeChildren('/tmp/дерево', false)).rejects.toThrow('дерево каталогов недоступно');
+    expect(invoked).not.toHaveBeenCalled();
   });
 });
