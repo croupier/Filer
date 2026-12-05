@@ -367,18 +367,11 @@ mod tests {
         let real = fs::canonicalize(&dir).unwrap().to_string_lossy().into_owned();
         assert_eq!(root.canonical, real, "узел не назван своим реальным путём");
 
-        let by_name = |name: &str| {
-            root.dirs
-                .iter()
-                .find(|item| item.name == name)
-                .unwrap_or_else(|| panic!("нет узла {name}"))
-                .clone()
-        };
         // Обычный каталог: цель равна пути, отдельного поля не нужно.
-        assert_eq!(by_name("ветка").canonical, None, "обычный каталог получил цель");
+        assert_eq!(tree_dir(&root, "ветка").canonical, None, "обычный каталог получил цель");
         // Петля: путь — это `dir/петля`, цель — сам `dir`. Именно по цели строка
         // становится листом, иначе спуск повторяет узел до бесконечности.
-        let loop_dir = by_name("петля");
+        let loop_dir = tree_dir(&root, "петля");
         assert_eq!(loop_dir.path, dir.join("петля").to_string_lossy(), "путь симлинка переписан");
         assert_eq!(
             loop_dir.canonical.as_deref(),
@@ -388,11 +381,14 @@ mod tests {
         );
         // Ссылка на соседа ведёт в другой узел: петлёй быть не должна.
         assert_eq!(
-            by_name("двойник").canonical.as_deref(),
+            tree_dir(&root, "двойник").canonical.as_deref(),
             Some(fs::canonicalize(dir.join("ветка")).unwrap().to_string_lossy().as_ref()),
             "ссылка на соседа названа неверно"
         );
-        assert_ne!(by_name("двойник").canonical.as_deref(), Some(real.as_str()));
+        assert_ne!(
+            tree_dir(&root, "двойник").canonical.as_deref(),
+            Some(real.as_str())
+        );
 
         let again = read_tree_level(&dir.join("петля").to_string_lossy(), false).unwrap();
         assert_eq!(names(&again), names(&root), "один уровень читается иначе, чем тот же через петлю");
@@ -412,5 +408,40 @@ mod tests {
         assert!(!level.canonical.is_empty(), "узел без реального пути");
         assert_eq!(level.dirs[0].canonical, None, "нессылочный узел получил цель");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Узел, отданный через симлинк, называется реальным путём: иначе ссылка на
+    /// предка не совпадёт с предком, и петля останется невидимой. Здесь же
+    /// проверяется, что `path` остаётся запросленным написанием — по нему панель
+    /// кликает, и переписывать его нельзя.
+    #[cfg(unix)]
+    #[test]
+    fn a_node_read_through_a_symlink_is_named_by_its_real_path() {
+        let dir = crate::test_sandbox("tree-136-wrapper");
+        fs::create_dir_all(dir.join("ветка")).unwrap();
+        let wrapper = dir.parent().unwrap().join(format!("обёртка-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&wrapper);
+        std::os::unix::fs::symlink(&dir, &wrapper).unwrap();
+
+        let level = read_tree_level(&wrapper.to_string_lossy(), false).unwrap();
+        let real = fs::canonicalize(&dir).unwrap().to_string_lossy().into_owned();
+        assert_eq!(level.path, wrapper.to_string_lossy(), "запрошенный путь переписан");
+        assert_eq!(level.canonical, real, "чтение через симлинк названо ссылкой, а не целью");
+        assert_eq!(
+            tree_dir(&level, "ветка").canonical,
+            None,
+            "нессылочный ребёнок получил цель"
+        );
+
+        let _ = fs::remove_file(&wrapper);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn tree_dir<'a>(level: &'a TreeLevel, name: &str) -> &'a TreeDir {
+        level
+            .dirs
+            .iter()
+            .find(|item| item.name == name)
+            .unwrap_or_else(|| panic!("нет узла {name}"))
     }
 }
