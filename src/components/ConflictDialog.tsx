@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { Conflict } from '../types';
 import { compareContents, isRemotePath } from '../lib/files';
-import { formatBytes, formatDateTime } from '../lib/format';
+import { formatBytes, formatDateTime, formatNumber } from '../lib/format';
 
 /// Диалог конфликта уровня Total Commander (TC 2.2): занятое имя показывается
 /// вместе с двумя объектами, а решение принимается по каждому имени отдельно —
@@ -194,8 +194,10 @@ export function ConflictPanel({
 
   return (
     <div className="space-y-2 text-[12px]">
+      {/* Число после двоеточия: связка «N имён заняты» ломается на согласовании
+          при N = 1, а счётчик уже есть в заголовке диалога. */}
       <p className="text-[11px] text-slate-400">
-        {conflicts.length} из имён заняты в {destination}. Решение по каждому имени: заменить объект, оставить
+        Имена уже заняты в {destination}: {formatNumber(conflicts.length)}. Решение по каждому имени: заменить объект, оставить
         приёмник как есть или положить источник под другим именем.
         {merges > 0 ? ' Для пары каталогов «заменить» означает объединение: содержимое приёмника сохраняется.' : ''}
       </p>

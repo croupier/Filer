@@ -64,6 +64,9 @@ describe('панель конфликта (TC 2.2)', () => {
     expect(line).toContain('2.38 МиБ');
     expect(screen.getByText('пропустится: 1')).toBeInTheDocument();
     expect(screen.getByText('ни одно занятое имя не изменится')).toBeInTheDocument();
+    // Шапка: приёмник назван, а счётчик стоит после двоеточия — иначе «1 имён
+    // заняты» ломается на согласовании.
+    expect(document.querySelector('p')?.textContent).toContain('Имена уже заняты в /tmp/dst: 1');
     expect(document.querySelector('[data-conflict-name="/tmp/src/a.txt"]')).toBeNull();
   });
 
