@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   captureTabView,
-  clampedScrollTop,
   defaultTabView,
   freshTabView,
   restoredCursorIndex,
@@ -16,7 +15,7 @@ const live = (over: Partial<LivePanelView> = {}): LivePanelView => ({
   selectionScope: null,
   cursorIndex: 1,
   entries: ['a.txt', 'b.txt', 'c.txt'],
-  scrollTop: 120,
+  offset: 0,
   ...over,
 });
 
@@ -24,9 +23,9 @@ describe('состояние на вкладку (TC 2.7)', () => {
   it('снимок хранит курсор путём, а не индексом', () => {
     const view = captureTabView(live());
     expect(view.cursorPath).toBe('b.txt');
-    // Индекс в снимке отсутствующий — иначе возврат после вставки строки
-    // поставил бы курсор на соседний файл.
+    // Индекса в снимке нет: он указал бы на чужой файл после вставки строки.
     expect(JSON.stringify(view)).not.toContain('cursorIndex');
+    expect(JSON.stringify(view)).not.toContain('scrollTop');
   });
 
   it('курсор вне загруженной страницы не выдумывается', () => {
@@ -34,13 +33,14 @@ describe('состояние на вкладку (TC 2.7)', () => {
     expect(captureTabView(live({ cursorIndex: -1 })).cursorPath).toBeNull();
   });
 
-  it('снимок уносит выделение, его скоуп, фильтр, колонки и скролл', () => {
+  it('снимок уносит выделение, его скоуп, фильтр, колонки и страницу', () => {
     const scope = { query: '', showHidden: false, total: 3 };
     const view = captureTabView(live({
       query: '*.log',
       columnSet: 'brief',
       selectionScope: scope,
       sort: { key: 'size', direction: 'desc' },
+      offset: 200,
     }));
     expect(view).toEqual({
       sort: { key: 'size', direction: 'desc' },
@@ -49,26 +49,32 @@ describe('состояние на вкладку (TC 2.7)', () => {
       selection: ['b.txt', 'a.txt'],
       selectionScope: scope,
       cursorPath: 'b.txt',
-      scrollTop: 120,
+      offset: 200,
     });
   });
 
-  it('снимок не остаётся ссылкой на живую сортировку панели', () => {
+  it('сортировка снимка не остаётся ссылкой на живое состояние панели', () => {
     const source = live();
     const view = captureTabView(source);
     source.sort.key = 'modified';
     expect(view.sort.key).toBe('name');
   });
 
+  it('выделение снимка — копии путей, а не живого множества', () => {
+    const source = live();
+    const view = captureTabView(source);
+    source.selection.add('d.txt');
+    expect(view.selection).toEqual(['b.txt', 'a.txt']);
+  });
+
   it('новая вкладка наследует вид, но не выделение ушедшей', () => {
-    const view = freshTabView(captureTabView(live({ query: '*.log' })));
-    expect({ view: view.columnSet, sort: view.sort, query: view.query }).toEqual({
-      view: 'detail',
+    const view = freshTabView(captureTabView(live({ query: '*.log', offset: 400 })));
+    expect({ columnSet: view.columnSet, sort: view.sort, query: view.query }).toEqual({
+      columnSet: 'detail',
       sort: { key: 'name', direction: 'asc' },
       query: '*.log',
     });
-    expect({ s: view.selection, scope: view.selectionScope, c: view.cursorPath, top: view.scrollTop })
-      .toEqual({ s: [], scope: null, c: null, top: 0 });
+    expect(view).toMatchObject({ selection: [], selectionScope: null, cursorPath: null, offset: 0 });
   });
 
   it('первая вкладка получает пустое состояние с настройками панели', () => {
@@ -79,7 +85,7 @@ describe('состояние на вкладку (TC 2.7)', () => {
       selection: [],
       selectionScope: null,
       cursorPath: null,
-      scrollTop: 0,
+      offset: 0,
     });
   });
 
@@ -94,22 +100,5 @@ describe('состояние на вкладку (TC 2.7)', () => {
     const view = captureTabView(live());
     expect(restoredCursorIndex(view, ['a.txt', 'c.txt'])).toBeNull();
     expect(restoredCursorIndex(freshTabView(view), ['a.txt', 'b.txt'])).toBeNull();
-  });
-
-  it('скролл ограничен высотой нового содержимого', () => {
-    // Было 30 строк, стало 4 (высота 120 меньше вьюпорта 300): офсет 900
-    // показал бы пустоту вместо строк.
-    expect(clampedScrollTop(900, 4, 30, 300)).toBe(0);
-    expect(clampedScrollTop(900, 10, 30, 300)).toBe(0);
-    expect(clampedScrollTop(120, 10, 30, 300)).toBe(0);
-    // Внутри новой высоты офсет остаётся как был.
-    expect(clampedScrollTop(250, 30, 30, 300)).toBe(250);
-    // 30 строк по 30 = 900, вьюпорт 300 → потолок 600.
-    expect(clampedScrollTop(700, 30, 30, 300)).toBe(600);
-  });
-
-  it('отрицательный скролл и пустой список дают ноль', () => {
-    expect(clampedScrollTop(-50, 30, 30, 300)).toBe(0);
-    expect(clampedScrollTop(400, 0, 30, 300)).toBe(0);
   });
 });
