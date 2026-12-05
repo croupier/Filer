@@ -497,26 +497,44 @@ class Surface:
         """Модальное окно открыто: крестик `aria-label="Закрыть диалог"` есть только в нём."""
         return self.find(type="Button", name="Закрыть диалог") is not None
 
-    def dialog(self, title: str) -> dict | None:
+    def dialog(self, title: str, *, partial: bool = False) -> dict | None:
         """Открытый диалог с таким заголовком; без модального окна узел не считается."""
-        return self.dialog_root(title) if self.dialog_open() else None
+        return self.dialog_root(title, partial=partial) if self.dialog_open() else None
 
-    def dialog_root(self, title: str) -> dict | None:
-        """Узел `role="dialog"`: родитель заголовка, имя которого равно заголовку."""
-        anchor = self.find(type="Text", name=title)
+    def dialog_root(self, title: str, *, partial: bool = False) -> dict | None:
+        """Узел `role="dialog"`: родитель заголовка, имя которого равно заголовку.
+
+        `partial` — для заголовков со счётчиком («Имена уже заняты · 3 объекта»):
+        имя узла известно только с числом, поэтому сверка по началу строки.
+        """
+        anchor = self.find(type="Text", contains=title) if partial else self.find(type="Text", name=title)
         if anchor is None:
             return None
         node = anchor["w"].parent()
+
+        def matches(node) -> bool:
+            name = (node.element_info.name or "").strip()
+            return name.startswith(title) if partial else name == title
+
         for _ in range(6):
             if node is None:
                 return None
-            if (node.element_info.name or "").strip() == title:
+            if matches(node):
                 return self._as_row(node)
             node = node.parent()
         return None
 
-    def dialog_field(self, title: str) -> dict:
-        root = self.dialog_root(title)
+    def dialog_texts(self, root: dict) -> str:
+        """Текст диалога одной строкой.
+
+        Узлы WebView2 отдают фрагменты раздельно и вразнобой по порядку, а тонкий
+        пробел в разрядах (`formatBytes`) дерево передаёт как есть — нормализуем
+        его, чтобы сверка не зависела от того, слиплись узлы или нет.
+        """
+        return "\n".join(row["name"] for row in self.inside(root, type="Text") if row["name"]).replace("\u202f", " ")
+
+    def dialog_field(self, title: str, *, partial: bool = False) -> dict:
+        root = self.dialog_root(title, partial=partial)
         if root is None:
             raise LookupError(f"диалог {title!r} не найден")
         boxes = self.inside(root, type="Edit")
@@ -524,9 +542,9 @@ class Surface:
             raise LookupError(f"в диалоге {title!r} нет поля ввода")
         return boxes[0]
 
-    def press_button(self, label: str, *, title: str | None = None) -> dict:
+    def press_button(self, label: str, *, title: str | None = None, partial: bool = False) -> dict:
         if title:
-            root = self.dialog_root(title)
+            root = self.dialog_root(title, partial=partial)
             if root is None:
                 raise LookupError(f"диалог {title!r} не найден")
             matches = self.inside(root, type="Button", name=label)

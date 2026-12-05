@@ -214,6 +214,13 @@ def prepare_fixtures() -> None:
     (SRC / "big.bin").write_bytes(os.urandom(1024) * (BIG_BYTES // 1024))
 
 
+def fmt_size(path: Path) -> str:
+    """Размер файла так, как его печатает `formatBytes` для значений меньше КиБ:
+    «43 Б». Годится только для мелких фикстур — для крупных нужен КиБ и тонкий
+    пробел в разрядах, а диалог конфликта проверяется на байтовых файлах."""
+    return f"{path.stat().st_size} Б"
+
+
 def read(path: Path) -> str:
     """Содержимое для сравнения: перевод строки нормализован, чтобы CRLF/LF на
     стороне транспорта не маскировали настоящую разницу в байтах."""
@@ -510,24 +517,62 @@ def g4_transfer(s: Surface, r: Report) -> None:
     r.check("G4 передача", "правая панель открыла приёмник",
             s.path_of("П").lower().endswith(r"\gui\dst"), s.path_of("П"))
 
-    # Конфликт: alpha.txt уже есть в приёмнике. «Пропустить» не трогает цель.
+    # Конфликт: alpha.txt уже есть в приёмнике. Диалог уровня Total Commander
+    # (строка 2.2) показывает пару объектов и решает по каждому имени отдельно.
+    CONFLICT = "Имена уже заняты"
+
+    def conflict_body() -> str:
+        node = s.dialog(CONFLICT, partial=True)
+        return s.dialog_texts(node) if node else ""
+
     s.click(s.row("Л", "alpha.txt"))
     s.keys("{F5}")
-    s.wait(lambda: s.dialog("Имена уже заняты") is not None, "диалог конфликта", 25)
-    hint = s.find(type="Text", contains="уже есть в")
-    r.check("G4 передача", "конфликт описан словами, а не молчанием", hint is not None,
-            hint["name"] if hint else "текст не найден")
-    s.press_button("Пропустить", title="Имена уже заняты")
+    s.wait(lambda: s.dialog(CONFLICT, partial=True) is not None, "диалог конфликта", 25)
+    body = conflict_body()
+    r.check("G4 передача", "конфликт описан словами, а не молчанием",
+            "Имена уже заняты в" in body, " / ".join(body.splitlines())[:160])
+    r.check("G4 передача", "диалог показывает два объекта бок о бок",
+            all(word in body for word in ("источник", "приёмник", fmt_size(SRC / "alpha.txt"), fmt_size(DST / "alpha.txt"))),
+            " / ".join(body.splitlines())[:200])
+    s.press_button("Сравнить", title=CONFLICT, partial=True)
+    s.wait(lambda: "содержимое" in conflict_body(), "вердикт сравнения", 40)
+    verdict = [line for line in conflict_body().splitlines() if "содержимое" in line]
+    r.check("G4 передача", "сравнение по содержимому называет разницу",
+            bool(verdict) and "различается" in verdict[0], str(verdict[:1]))
+
+    # Решение по умолчанию — «пропустить»: диалог не имеет права молча трогать цель.
+    r.check("G4 передача", "по умолчанию занятое имя предлагается пропустить",
+            "пропустится: 1" in body and "заменится: 0" in body, " / ".join(body.splitlines())[-120:])
+    s.press_button("Применить", title=CONFLICT, partial=True)
     time.sleep(1.5)
     r.check("G4 передача", "пропуск конфликта не перезаписал цель",
             read(DST / "alpha.txt") == "СТАРЫЙ ФАЙЛ\n", read(DST / "alpha.txt"))
     r.check("G4 передача", "пропуск попал в журнал",
             any("уже в приёмнике" in line for line in s.log_lines()), str(s.log_lines()[-3:]))
 
-    # Тот же конфликт, но «Перезаписать»: цель получает содержимое источника.
+    # «Новое имя»: предложение `база (1).расш` уезжает в приёмник, занятое остаётся.
+    s.click(s.row("Л", "alpha.txt"))
     s.keys("{F5}")
-    s.wait(lambda: s.dialog("Имена уже заняты") is not None, "повторный диалог конфликта", 25)
-    s.press_button("Перезаписать", title="Имена уже заняты")
+    s.wait(lambda: s.dialog(CONFLICT, partial=True) is not None, "диалог конфликта с полем имени", 25)
+    s.press_button("Новое имя", title=CONFLICT, partial=True)
+    s.wait(lambda: "получит новое имя: 1" in conflict_body(), "поле нового имени", 15)
+    box = s.dialog_field(CONFLICT, partial=True)
+    suggested = s.value(box)
+    r.check("G4 передача", "диалог сам предлагает свободное имя",
+            suggested == "alpha (1).txt", suggested)
+    s.press_button("Применить", title=CONFLICT, partial=True)
+    s.wait(lambda: s.dialog("Скопировать?") is not None, "подтверждение передачи с новым именем", 20)
+    s.press_button("Скопировать", title="Скопировать?")
+    s.wait(lambda: (DST / "alpha (1).txt").exists(), "новый объект в приёмнике", 45)
+    r.check("G4 передача", "новое имя положило источник, занятое осталось целым",
+            read(DST / "alpha (1).txt") == read(SRC / "alpha.txt") and read(DST / "alpha.txt") == "СТАРЫЙ ФАЙЛ\n",
+            f"alpha (1).txt: {read(DST / 'alpha (1).txt')[:24]!r}, alpha.txt: {read(DST / 'alpha.txt')[:24]!r}")
+
+    # Тот же конфликт, но «Перезаписать всё»: цель получает содержимое источника.
+    s.click(s.row("Л", "alpha.txt"))
+    s.keys("{F5}")
+    s.wait(lambda: s.dialog(CONFLICT, partial=True) is not None, "повторный диалог конфликта", 25)
+    s.press_button("Перезаписать всё", title=CONFLICT, partial=True)
     s.wait(lambda: s.dialog("Скопировать?") is not None, "подтверждение передачи", 20)
     note = [row["name"] for row in s.find_all(type="Text") if "будут заменены" in row["name"]]
     r.check("G4 передача", "подтверждение честно говорит о замене", bool(note), str(note[:1]))
@@ -883,8 +928,10 @@ def dialog_title(s: Surface) -> str | None:
 
     Нужно именно как разбор: если сетевая передача спрашивает по-другому,
     проверка обязана показать список кнопок, а не упасть на первом заголовке.
+    Диалог конфликта называет счётчик в заголовке («· 3 объекта»), поэтому сверка
+    по началу строки, иначе сетевой конфликт выглядел бы как отсутствие вопроса.
     """
-    return next((title for title in DIALOG_TITLES if s.dialog(title) is not None), None)
+    return next((title for title in DIALOG_TITLES if s.dialog(title, partial=True) is not None), None)
 
 
 def cancel_button_for(s: Surface, needle: str) -> dict | None:
@@ -956,7 +1003,7 @@ def g7_remote(s: Surface, r: Report) -> None:
     if title is None:
         s.evidence("g7-no-dialog")
         return
-    s.press_button("Скопировать", title=title)
+    s.press_button("Скопировать", title=title, partial=True)
     s.wait(lambda: (DST / "g7-alpha.txt").exists(), "файл скачан в приёмник", 90)
     r.check("G7 удалённая панель", "скачанный файл совпадает по содержимому",
             read(DST / "g7-alpha.txt") == "удалённая альфа\n", read(DST / "g7-alpha.txt")[:40])
@@ -972,7 +1019,7 @@ def g7_remote(s: Surface, r: Report) -> None:
     s.wait(lambda: s.dialog_open(), "подтверждение загрузки", 60)
     title = dialog_title(s)
     if title is not None:
-        s.press_button("Скопировать", title=title)
+        s.press_button("Скопировать", title=title, partial=True)
     try:
         wait_remote(f"test -f {REMOTE_ROOT}/gui-src/{REMOTE_UP} && echo yes || echo no", "yes",
                     "файл загружен на Mac", 90)
@@ -1002,7 +1049,7 @@ def g7_remote(s: Surface, r: Report) -> None:
         r.check("G7 удалённая панель", "крупная сетевая передача подтверждается", False,
                 "диалог не появился")
         return
-    s.press_button("Скопировать", title=title)
+    s.press_button("Скопировать", title=title, partial=True)
     tab = s.find(type="Button", contains="Задачи")
     if tab is not None:
         s.click(tab)

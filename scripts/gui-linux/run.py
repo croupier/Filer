@@ -329,7 +329,7 @@ def check_cancel():
     big = SANDBOX / "big.bin"
     dest_dir = SRC / ".sandbox/filer-x-check/gui-linux-dst"
     # Приёмник очищается до прогона: leftover big.bin из прошлого прогона
-    # поднимал диалог «Имена уже заняты» раньше «Скопировать?», и проверка
+    # поднимал диалог коллизии имён раньше «Скопировать?», и проверка
     # падала на мусоре самого прогона.
     shell(["rm", "-rf", "--", str(dest_dir)])
     dest_dir.mkdir(parents=True)
@@ -355,11 +355,24 @@ def check_cancel():
             raise AssertionError("быстрое действие «Копировать» не найдено в дереве")
         activate(launcher)
         submit = wait_for(
-            lambda: find("push button", "Скопировать", contains=True) or find("push button", "Перезаписать"),
+            lambda: find("push button", "Скопировать", contains=True) or find("push button", "Перезаписать всё"),
             timeout=25.0,
         )
         if submit is None:
             raise AssertionError("нет ни диалога «Скопировать?», ни диалога коллизии имён")
+        if (submit.get_name() or "") != "Скопировать":
+            # Диалог коллизии уровня TC (строка 2.2) ничего не применяет сам:
+            # «Перезаписать всё» только выставляет решения, передача стартует
+            # после «Применить» и подтверждения — иначе поиск потомка упал бы на
+            # мусоре прошлого прогона, а не на отмене.
+            activate(submit)
+            apply_button = wait_for(lambda: find("push button", "Применить"), timeout=10.0)
+            if apply_button is None:
+                raise AssertionError("диалог коллизии открыт, но кнопки «Применить» в нём нет")
+            activate(apply_button)
+            submit = wait_for(lambda: find("push button", "Скопировать", contains=True), timeout=25.0)
+            if submit is None:
+                raise AssertionError("подтверждение «Скопировать?» не пришло после разрешения коллизии")
         activate(submit)
 
         pid = app_pid()
