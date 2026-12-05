@@ -95,6 +95,29 @@ describe('JobRates', () => {
     expect(rates.rateFor(job({ bytesDone: null }))).toEqual({ speedPerSec: null, etaMs: null });
   });
 
+  it('событие без байт не оставляет в окне нулевой образец', () => {
+    const rates = new JobRates();
+    // Ни живых байт, ни сводки шага: строка показывает «нет данных» и не должна
+    // попасть в окно как точка отсчёта.
+    expect(rates.rateFor(job({ revision: 1, activeMs: 1_000, bytesDone: null }))).toEqual({
+      speedPerSec: null,
+      etaMs: null,
+    });
+    const next = rates.rateFor(job({ revision: 2, activeMs: 2_000, bytesDone: 5_000 }));
+    // Если первый образец всё же попал в окно, пара даёт 5000 Б/с против средней
+    // за время работы 2500 Б/с — цифра выглядит правдоподобно и ошибки не видно.
+    expect(next.speedPerSec).toBe(2_500);
+    expect(next.etaMs).toBeNull();
+  });
+
+  it('не рисует нулевую скорость для задачи, которая ещё не двинулась', () => {
+    const rates = new JobRates();
+    expect(rates.rateFor(job({ activeMs: 5_000, bytesDone: 0 }))).toEqual({
+      speedPerSec: null,
+      etaMs: null,
+    });
+  });
+
   it('повтор той же ревизии не наполняет окно нулевыми приростами', () => {
     const rates = new JobRates();
     const first = rates.rateFor(job({ revision: 3, activeMs: 6_000, bytesDone: 3_000 }));
