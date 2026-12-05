@@ -93,6 +93,32 @@ vi.mock('./components/FilePanel', () => ({
       >
         {side === 'left' ? 'Выделить один файл слева' : 'Открыть правый приёмник для файла'}
       </button>
+      <button
+        type="button"
+        onClick={() => onSelectionChange(side, side === 'left'
+          ? {
+              path: '/tmp/src',
+              entries: [{
+                name: 'x.txt', path: '/tmp/src/one/x.txt', isDir: false, size: 1, modified: 1,
+                readOnly: false, hidden: false, extension: 'txt', unavailable: false,
+              }, {
+                name: 'y.txt', path: '/tmp/src/two/y.txt', isDir: false, size: 2, modified: 1,
+                readOnly: false, hidden: false, extension: 'txt', unavailable: false,
+              }],
+            }
+          : {
+              path: '/tmp/dst',
+              entries: [{
+                name: 'one', path: '/tmp/dst/one', isDir: true, size: null, modified: 1,
+                readOnly: false, hidden: false, extension: null, unavailable: false,
+              }, {
+                name: 'two', path: '/tmp/dst/two', isDir: true, size: null, modified: 1,
+                readOnly: false, hidden: false, extension: null, unavailable: false,
+              }],
+            })}
+      >
+        {side === 'left' ? 'Выделить объекты из подкаталогов слева' : 'Выделить две папки справа'}
+      </button>
     </div>
   ),
 }));
@@ -176,6 +202,7 @@ describe('App selection scope', () => {
       ['/tmp/src/a.txt', '/tmp/src/b.txt'],
       '/tmp/dst',
       false,
+      '',
     ));
     expect(mocks.runTask).not.toHaveBeenCalled();
 
@@ -189,7 +216,71 @@ describe('App selection scope', () => {
       sources: ['/tmp/src/a.txt', '/tmp/src/b.txt'],
       destination: '/tmp/dst',
       overwrite: false,
+      base: '',
     }, 'Скопировать: a.txt, b.txt → /tmp/dst'));
+  });
+
+  it('спрашивает про структуру каталогов и передаёт базу в пред-проверку и задачу', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+    fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
+
+    // TC 2.3: объекты из разных подкаталогов — вопрос задаётся до пред-проверки,
+    // потому что база меняет сами пути приёмника.
+    const question = await screen.findByRole('dialog', { name: 'Сохранить структуру каталогов?' });
+    expect(mocks.prepareTransfer).not.toHaveBeenCalled();
+    fireEvent.click(within(question).getByRole('button', { name: 'Сохранять подпапки' }));
+
+    await waitFor(() => expect(mocks.prepareTransfer).toHaveBeenCalledWith(
+      ['/tmp/src/one/x.txt', '/tmp/src/two/y.txt'],
+      '/tmp/dst',
+      false,
+      '/tmp/src',
+    ));
+    const confirmation = await screen.findByRole('dialog', { name: 'Скопировать?' });
+    expect(confirmation).toHaveTextContent('Подпапки источника будут сохранены');
+    fireEvent.click(within(confirmation).getByRole('button', { name: 'Скопировать' }));
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith({
+      kind: 'copy',
+      sources: ['/tmp/src/one/x.txt', '/tmp/src/two/y.txt'],
+      destination: '/tmp/dst',
+      overwrite: false,
+      base: '/tmp/src',
+    }, 'Скопировать: x.txt, y.txt → /tmp/dst'));
+  });
+
+  it('не спрашивает про структуру, когда объекты лежат в одном каталоге', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить каталог слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+    fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
+
+    expect(await screen.findByRole('dialog', { name: 'Скопировать?' })).toBeTruthy();
+    expect(screen.queryByRole('dialog', { name: 'Сохранить структуру каталогов?' })).toBeNull();
+  });
+
+  it('выкладывает копирование во все выделенные папки приёмника', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить две папки справа' }));
+    fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
+    const question = await screen.findByRole('dialog', { name: 'Скопировать во все папки?' });
+    expect(question).toHaveTextContent('one, two');
+    fireEvent.click(within(question).getByRole('button', { name: 'Во все 2 папки' }));
+
+    // TC 2.3 Multicopy: одна пред-проверка и одна задача на каждый приёмник.
+    await waitFor(() => expect(mocks.prepareTransfer).toHaveBeenCalledWith(
+      ['/tmp/src/a.txt', '/tmp/src/b.txt'],
+      '/tmp/dst/two',
+      false,
+      '',
+    ));
+    expect(mocks.prepareTransfer).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledTimes(2));
+    const tasks = mocks.runTask.mock.calls.map((call) => call[0]);
+    expect(tasks.map((task) => task.destination)).toEqual(['/tmp/dst/one', '/tmp/dst/two']);
+    expect(tasks.every((task) => task.kind === 'copy' && task.base === '')).toBe(true);
   });
 
   it('не поднимает второй диалог, пока пред-проверка первой операции не готова', async () => {
@@ -245,6 +336,7 @@ describe('App selection scope', () => {
       sources: ['/tmp/src/tree'],
       destination: '/tmp/dst',
       overwrite: true,
+      base: '',
     }, 'Переместить: tree → /tmp/dst'));
   });
 
@@ -329,6 +421,7 @@ describe('App selection scope', () => {
       sources: ['/tmp/src/b.txt'],
       destination: '/tmp/dst',
       overwrite: false,
+      base: '',
     }, 'Скопировать: b.txt → /tmp/dst'));
   });
 

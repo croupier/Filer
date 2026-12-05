@@ -384,16 +384,18 @@ export async function parentDirectory(path: string) {
 
 /// Проверка источника, приёмника и занятых имён до запуска copy/move.
 /// Ошибка доступа — не пустой список конфликтов: операция должна остановиться.
+/// `base` — каталог относительно которого сохраняются подпапки (TC 2.3).
 export async function prepareTransfer(
   sources: string[],
   destination: string,
   moveFiles: boolean,
+  base = '',
 ): Promise<TransferPreflight> {
   if (isTauri()) {
     if (isRemotePath(destination) || sources.some(isRemotePath)) {
-      return invoke<TransferPreflight>('prepare_remote_transfer', { sources, destination, moveFiles });
+      return invoke<TransferPreflight>('prepare_remote_transfer', { sources, destination, moveFiles, base });
     }
-    return invoke<TransferPreflight>('prepare_transfer', { sources, destination, moveFiles });
+    return invoke<TransferPreflight>('prepare_transfer', { sources, destination, moveFiles, base });
   }
   return { conflicts: [], blocked: [] };
 }

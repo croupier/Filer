@@ -20,10 +20,11 @@ import { Toolbar } from './components/Toolbar';
 import { checkTransferCapacity, currentPlatform, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
-import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
+import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from './lib/format';
 import { APP_VERSION } from './lib/version';
 import { isUnmodifiedFileHotkey } from './lib/hotkeys';
 import { algorithmFromAction, DEFAULT_HASH_ALGORITHM, hashLabel } from './lib/hash';
+import { multicopyTargets, structureBase } from './lib/transfer';
 import { entriesFromDroppedPaths, panelSideAtPoint } from './lib/dragDrop';
 import {
   emptyWorkspace,
@@ -455,10 +456,10 @@ export default function App() {
   }, [activePanel, addLog, resolveSelection, selections, startTask]);
 
   const runTransfer = useCallback(
-    (entries: FileEntry[], destination: string, move: boolean, overwrite: boolean) => {
+    (entries: FileEntry[], destination: string, move: boolean, overwrite: boolean, base: string) => {
       const sources = entries.map((entry) => entry.path);
       void startTask(
-        { kind: move ? 'move' : 'copy', sources, destination, overwrite },
+        { kind: move ? 'move' : 'copy', sources, destination, overwrite, base },
         `${move ? 'Переместить' : 'Скопировать'}: ${shortList(entries)} → ${destination}`,
       );
     },
@@ -466,7 +467,14 @@ export default function App() {
   );
 
   const confirmTransfer = useCallback(
-    (entries: FileEntry[], destination: string, move: boolean, overwrite: boolean, capacity?: TransferCapacity) => {
+    (
+      entries: FileEntry[],
+      destination: string,
+      move: boolean,
+      overwrite: boolean,
+      capacity?: TransferCapacity,
+      base = '',
+    ) => {
       const label = move ? 'Переместить' : 'Скопировать';
       setDialog({
         kind: 'confirm',
@@ -474,9 +482,9 @@ export default function App() {
         title: `${label}?`,
         message: `${shortList(entries)} · ${formatCount(entries.length)} → ${destination}. ${
           overwrite ? 'Совпадающие объекты будут заменены.' : 'Существующие объекты не будут перезаписаны.'
-        }${capacitySummary(capacity)}`,
+        }${base ? ' Подпапки источника будут сохранены.' : ''}${capacitySummary(capacity)}`,
         submitLabel: label,
-        onSubmit: () => runTransfer(entries, destination, move, overwrite),
+        onSubmit: () => runTransfer(entries, destination, move, overwrite, base),
       });
     },
     [runTransfer],
@@ -488,7 +496,7 @@ export default function App() {
   const pendingPreflightRef = useRef(false);
 
   const runTransferChecks = useCallback(
-    async (entries: FileEntry[], destination: string, move: boolean) => {
+    async (entries: FileEntry[], destination: string, move: boolean, base: string) => {
       const label = move ? 'Переместить' : 'Скопировать';
       let preflight: Awaited<ReturnType<typeof prepareTransfer>>;
       try {
@@ -496,6 +504,7 @@ export default function App() {
           entries.map((entry) => entry.path),
           destination,
           move,
+          base,
         );
       } catch (error) {
         addLog(`${label}: ${error instanceof Error ? error.message : String(error)}`, 'error');
@@ -528,7 +537,7 @@ export default function App() {
 
       const conflicts = preflight.conflicts;
       if (conflicts.length === 0) {
-        confirmTransfer(eligible, destination, move, false, capacity);
+        confirmTransfer(eligible, destination, move, false, capacity, base);
         return;
       }
 
@@ -547,14 +556,14 @@ export default function App() {
             label: 'Перезаписать',
             danger: true,
             closeOnAction: false,
-            onSubmit: () => confirmTransfer(eligible, destination, move, true, capacity),
+            onSubmit: () => confirmTransfer(eligible, destination, move, true, capacity, base),
           },
           {
             label: 'Пропустить',
             closeOnAction: rest.length === 0,
             onSubmit: () =>
               rest.length > 0
-                ? confirmTransfer(rest, destination, move, false, capacity)
+                ? confirmTransfer(rest, destination, move, false, capacity, base)
                 : addLog(`${label}: все выбранные объекты уже в приёмнике`, 'warning'),
           },
         ],
@@ -563,8 +572,51 @@ export default function App() {
     [addLog, confirmTransfer],
   );
 
+  /// Одна операция = одна пред-проверка. Флаг снят только когда диалог уже
+  /// открыт: пока асинхронные проверки идут, повтор F5 или перетаскивание обязан
+  /// игнорироваться, иначе одна операция запускается дважды.
+  const runChecksGuarded = useCallback(
+    async (entries: FileEntry[], destination: string, move: boolean, base: string) => {
+      const label = move ? 'Переместить' : 'Скопировать';
+      if (pendingPreflightRef.current) {
+        addLog(`${label}: проверка уже выполняется, дождитесь подтверждения`, 'warning');
+        return;
+      }
+      pendingPreflightRef.current = true;
+      try {
+        await runTransferChecks(entries, destination, move, base);
+      } finally {
+        pendingPreflightRef.current = false;
+      }
+    },
+    [addLog, runTransferChecks],
+  );
+
+  /// TC 2.3 «Keep relative paths»: вопрос появляется только когда часть объектов
+  /// лежит глубже общего каталога. Если все объекты из одной папки, относительный
+  /// путь совпадает с именем файла, и спрашивать не о чем.
+  const askStructure = useCallback(
+    (entries: FileEntry[], run: (base: string) => void) => {
+      const base = structureBase(entries);
+      if (!base) {
+        run('');
+        return;
+      }
+      setDialog({
+        kind: 'choice',
+        title: 'Сохранить структуру каталогов?',
+        message: `Объекты взяты из подкаталогов ${base}. Сохранять подпапки в приёмнике или положить всё рядом?`,
+        actions: [
+          { label: 'Сохранять подпапки', onSubmit: () => run(base) },
+          { label: 'Только имена', onSubmit: () => run('') },
+        ],
+      });
+    },
+    [setDialog],
+  );
+
   const transferEntries = useCallback(
-    async (entries: FileEntry[], destination: string, move: boolean) => {
+    (entries: FileEntry[], destination: string, move: boolean) => {
       const label = move ? 'Переместить' : 'Скопировать';
       if (entries.length === 0) {
         addLog(`${label}: сначала выделите объект`, 'warning');
@@ -574,20 +626,85 @@ export default function App() {
         addLog(`${label}: в панели-приёмнике не открыт каталог`, 'warning');
         return;
       }
-      if (pendingPreflightRef.current) {
-        addLog(`${label}: проверка уже выполняется, дождитесь подтверждения`, 'warning');
+      askStructure(entries, (base) => void runChecksGuarded(entries, destination, move, base));
+    },
+    [addLog, askStructure, runChecksGuarded],
+  );
+
+  /// TC 2.3 Multicopy: одна задача на каждый выделенный каталог приёмника — так
+  /// же, как это делает фоновый менеджер копирования Total Commander. Проверка
+  /// идёт для каждой пары «источники → приёмник», а решение о перезаписи одно на
+  /// всю выкладку: иначе диалог повторялся бы по числу папок.
+  const runMulticopy = useCallback(
+    async (entries: FileEntry[], destinations: string[], base: string) => {
+      interface Leg {
+        destination: string;
+        eligible: FileEntry[];
+        conflicts: number;
+      }
+      const legs: Leg[] = [];
+      for (const destination of destinations) {
+        let preflight: Awaited<ReturnType<typeof prepareTransfer>>;
+        try {
+          preflight = await prepareTransfer(
+            entries.map((entry) => entry.path),
+            destination,
+            false,
+            base,
+          );
+        } catch (error) {
+          addLog(`Скопировать → ${destination}: ${error instanceof Error ? error.message : String(error)}`, 'error');
+          continue;
+        }
+        const blocked = new Set(preflight.blocked.map((item) => item.source));
+        preflight.blocked.forEach((item) => {
+          const name = entries.find((candidate) => candidate.path === item.source)?.name ?? item.source;
+          addLog(`Скопировать → ${destination}: ${name} пропущен — ${item.reason}`, 'warning');
+        });
+        const eligible = entries.filter((entry) => !blocked.has(entry.path));
+        if (eligible.length === 0) continue;
+        try {
+          const capacity = await checkTransferCapacity(
+            eligible.map((entry) => entry.path),
+            destination,
+            false,
+          );
+          capacity.warnings.forEach((warning) => addLog(`Скопировать → ${destination}: ${warning}`, 'warning'));
+          if (capacity.blockedReason) {
+            addLog(`Скопировать → ${destination}: ${capacity.blockedReason}`, 'error');
+            continue;
+          }
+        } catch (error) {
+          addLog(
+            `Скопировать → ${destination}: проверка места пропущена — ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+            'warning',
+          );
+        }
+        legs.push({ destination, eligible, conflicts: preflight.conflicts.length });
+      }
+      if (legs.length === 0) return;
+      const conflicts = legs.reduce((total, leg) => total + leg.conflicts, 0);
+      const submit = (overwrite: boolean) =>
+        legs.forEach((leg) => runTransfer(leg.eligible, leg.destination, false, overwrite, base));
+      if (conflicts === 0) {
+        // Диалог «Скопировать во все папки?» уже был подтверждением: второй
+        // вопрос нужен только там, где есть что перезаписывать.
+        submit(false);
         return;
       }
-      pendingPreflightRef.current = true;
-      try {
-        // Флаг снят только когда диалог уже открыт: пока асинхронные проверки
-        // идут, повторный запуск операции обязан игнорироваться.
-        await runTransferChecks(entries, destination, move);
-      } finally {
-        pendingPreflightRef.current = false;
-      }
+      setDialog({
+        kind: 'choice',
+        title: 'Имена уже заняты',
+        message: `${formatCount(conflicts)} занято в ${formatNumber(legs.length)} приёмниках. Перезаписать во всех или пропустить?`,
+        actions: [
+          { label: 'Перезаписать', danger: true, onSubmit: () => submit(true) },
+          { label: 'Пропустить', onSubmit: () => submit(false) },
+        ],
+      });
     },
-    [addLog, runTransferChecks],
+    [addLog, runTransfer, setDialog],
   );
 
   const transfer = useCallback(
@@ -612,9 +729,42 @@ export default function App() {
         addLog(`${label}: во второй панели не открыт каталог`, 'warning');
         return;
       }
+      // TC 2.3 Multicopy: если в панели-приёмнике выделено несколько папок, TC
+      // предлагает выложить объекты в каждую. Перемещение так не работает —
+      // объект мог бы оказаться в двух приёмниках одновременно.
+      const targets = move ? [] : multicopyTargets(selections[otherSide].entries);
+      if (targets.length > 0) {
+        setDialog({
+          kind: 'choice',
+          title: 'Скопировать во все папки?',
+          message: `${shortList(entries)} · ${formatCount(entries.length)} → ${formatNumber(targets.length)} выделенных папок: ${targets
+            .map((path) => baseName(path))
+            .join(', ')}.`,
+          actions: [
+            {
+              label: `Во все ${formatNumber(targets.length)} папки`,
+              onSubmit: () => askStructure(entries, (base) => void runMulticopy(entries, targets, base)),
+            },
+            { label: 'Только в текущую', onSubmit: () => void transferEntries(entries, targetPath, move) },
+          ],
+        });
+        return;
+      }
       await transferEntries(entries, targetPath, move);
     },
-    [activePanel, addLog, resolveSelection, selections, singlePanel, targetPath, transferEntries],
+    [
+      activePanel,
+      addLog,
+      askStructure,
+      otherSide,
+      resolveSelection,
+      runMulticopy,
+      selections,
+      setDialog,
+      singlePanel,
+      targetPath,
+      transferEntries,
+    ],
   );
 
   const selectionsRef = useRef(selections);

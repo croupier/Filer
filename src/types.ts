@@ -119,9 +119,11 @@ export interface RenamePair {
 }
 
 /// Зеркало Rust-enum `Task`: сериализуется как {"kind": "...", ...полей}.
+/// `base` — каталог, относительно которого сохраняются подпапки (TC 2.3);
+/// пустая строка означает плоские имена приёмника.
 export type Task =
-  | { kind: 'copy'; sources: string[]; destination: string; overwrite: boolean }
-  | { kind: 'move'; sources: string[]; destination: string; overwrite: boolean }
+  | { kind: 'copy'; sources: string[]; destination: string; overwrite: boolean; base: string }
+  | { kind: 'move'; sources: string[]; destination: string; overwrite: boolean; base: string }
   | { kind: 'rename'; from: string; to: string; overwrite: boolean }
   | { kind: 'rename_many'; pairs: RenamePair[] }
   | { kind: 'mkdir'; path: string }
