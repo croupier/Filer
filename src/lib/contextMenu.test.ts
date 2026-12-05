@@ -232,6 +232,7 @@ describe('контекстное меню вкладки', () => {
     expect(actions(build(tab))).toEqual([
       'tab.refresh',
       'tab.new-here',
+      'tab.lock',
       'tab.rename',
       'tab.list',
       'tab.close',
@@ -260,6 +261,17 @@ describe('контекстное меню вкладки', () => {
     const item = (duplicates?: number) => build({ ...tab, duplicateTabs: duplicates }).find((node) => node.action === 'tab.list');
     expect(item()?.label).toBe('Список вкладок');
     expect(item(0)?.disabled).toBeFalsy();
+  });
+
+  it('«Закрепить вкладку» меняет подпись по состоянию вкладки', () => {
+    // Действие одно, знак разный: пользователь должен видеть, куда его
+    // вернёт нажатие, а не угадывать по галочке.
+    expect(build({ ...tab, tabLocked: false }).find((node) => node.action === 'tab.lock')?.label).toBe('Закрепить вкладку');
+    const locked = build({ ...tab, tabLocked: true }).find((node) => node.action === 'tab.lock');
+    expect(locked?.label).toBe('Открепить вкладку');
+    // Пункт не гаснет ни у активной вкладки, ни у SSH: закрепление держит
+    // путь, а это работает на обеих панелях.
+    expect(locked?.disabled).toBeFalsy();
   });
 
   it('для SSH-вкладки нет подменю «Система»', () => {

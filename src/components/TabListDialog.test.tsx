@@ -50,6 +50,22 @@ describe('окно «Вкладки панели»', () => {
     expect(screen.getByRole('button', { name: 'Перейти на вкладку /tmp/a' }).textContent).toBe('/tmp/a');
   });
 
+  it('закреплённая вкладка помечена знаком, остальные — нет', () => {
+    renderDialog({
+      rows: [
+        { id: 't1', label: 'a', path: '/tmp/a', active: true, locked: true },
+        { id: 't2', label: 'b', path: '/tmp/b', active: false },
+      ],
+    });
+    expect(document.querySelector('[data-tab-row="t1"]')?.getAttribute('data-tab-locked')).toBe('true');
+    expect(document.querySelector('[data-tab-row="t2"]')?.getAttribute('data-tab-locked')).toBeNull();
+    // Знак рисуется только на закреплённой: `Folder` есть в обоих рядах, поэтому
+    // ищем именно отметку замка.
+    expect(document.querySelectorAll('[data-tab-lock-mark]')).toHaveLength(1);
+    // Знак не съедает имя: переход по-прежнему читается из подписи кнопки.
+    expect(screen.getByRole('button', { name: 'Перейти на вкладку a' })).toBeTruthy();
+  });
+
   it('курсор стартует на активной вкладке, какой бы она ни была', () => {
     renderDialog({ rows: rows.map((row) => ({ ...row, active: row.id === 't3' })) });
     expect(cursorTab()).toBe('t3');

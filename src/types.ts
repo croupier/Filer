@@ -48,8 +48,9 @@ export interface PanelSelection {
   scope?: SelectionScope;
 }
 
-/// `tabs` — окно списка вкладок активной панели (`Ctrl+Shift+A`, TC 2.7).
-export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs';
+/// `tabs` — окно списка вкладок активной панели (`Ctrl+Shift+A`, TC 2.7),
+/// `lock-tab` — закрепление активной вкладки (`Ctrl+Shift+L`, TC 2.7, #229 (а)).
+export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab';
 
 export interface PanelCommand {
   side: PanelSide;

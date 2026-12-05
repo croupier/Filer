@@ -1846,6 +1846,142 @@ describe('FilePanel', () => {
     });
   });
 
+  describe('закрепление вкладки (TC 2.7, #229 (а))', () => {
+    // Замок держит каталог вкладки, а не запрещает переход: проверки идут по
+    // всем векторам входа — поле пути, «Наверх», истории, «Закрыть другие» и
+    // «Закрыть дубликаты».
+    const strip = () => Array.from(document.querySelectorAll('[data-tab-id]'));
+    const lockedAttr = (index = 0) => strip()[index]?.getAttribute('data-tab-locked') ?? null;
+    const lock = async (name: RegExp) => {
+      rightClick(strip()[0]);
+      fireEvent.click(await screen.findByRole('menuitem', { name }));
+    };
+
+    const go = async (path: string) => {
+      const field = screen.getByRole('textbox', { name: 'Путь' });
+      fireEvent.change(field, { target: { value: path } });
+      fireEvent.keyDown(field, { key: 'Enter' });
+      await waitFor(() => expect(mocks.listDirectory.mock.calls.at(-1)?.[0]).toBe(path));
+    };
+
+    it('пункт меню закрепляет вкладку и отпускает её обратно', async () => {
+      const { props } = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await screen.findByRole('button', { name: 'b' });
+      await lock(/Закрепить вкладку/);
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('закреплена — держит каталог'));
+
+      // Открепление — тот же пункт с другой подписью: спрятать его означало бы
+      // оставить замок без мышиного снятия.
+      rightClick(strip()[0]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Открепить вкладку/ }));
+      await waitFor(() => expect(lockedAttr()).toBeNull());
+      expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('откреплена'));
+    });
+
+    it('команда `lock-tab` закрепляет активную вкладку, а не первую', async () => {
+      renderPanel({
+        initialPaths: ['/tmp/a', '/tmp/b'],
+        initialActiveIndex: 1,
+        panelCommand: { side: 'left', kind: 'lock-tab', token: 1 },
+      });
+      await waitFor(() => expect(lockedAttr(1)).toBe('true'));
+      expect(lockedAttr(0)).toBeNull();
+      // Отметка замка в полоске — единственный видимый признак закреплённой
+      // вкладки: `Folder` нарисован у всех.
+      expect(document.querySelectorAll('[data-tab-lock-mark]')).toHaveLength(1);
+    });
+
+    it('вход из закреплённой вкладки открывается в новой вкладке', async () => {
+      const { props } = renderPanel({
+        initialPaths: ['/tmp/a'],
+        panelCommand: { side: 'left', kind: 'lock-tab', token: 1 },
+      });
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      await go('/tmp/elsewhere');
+      await waitFor(() => expect(strip()).toHaveLength(2));
+      expect(lockedAttr()).toBe('true');
+      expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'elsewhere' })).toBeTruthy();
+      // Новая вкладка активна и незакреплена: дальше панель работает в ней,
+      // а закреплённая остаётся отдельной строкой со своим списком.
+      expect(strip()[1]?.getAttribute('data-active')).toBe('true');
+      expect(lockedAttr(1)).toBeNull();
+      expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('открыт в новой вкладке'));
+    });
+
+    it('«Наверх» из закреплённой вкладки не двигает её', async () => {
+      renderPanel({
+        initialPaths: ['/tmp/a'],
+        panelCommand: { side: 'left', kind: 'lock-tab', token: 1 },
+      });
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      fireEvent.click(screen.getByTitle('На уровень вверх'));
+      await waitFor(() => expect(strip()).toHaveLength(2));
+      expect(lockedAttr()).toBe('true');
+      expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'tmp' })).toBeTruthy();
+    });
+
+    it('«Назад» по истории уходит в новую вкладку, замок остаётся на своём пути', async () => {
+      const panel = renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      await go('/tmp/b');
+      // История вкладки: /tmp/a → /tmp/b. Закрепляем её на /tmp/b и идём назад.
+      panel.rerender(<FilePanel {...panel.props} panelCommand={{ side: 'left', kind: 'lock-tab', token: 2 }} />);
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      panel.rerender(<FilePanel {...panel.props} panelCommand={{ side: 'left', kind: 'back', token: 3 }} />);
+      await waitFor(() => expect(strip()).toHaveLength(2));
+      expect(lockedAttr()).toBe('true');
+      expect(strip()[1]?.getAttribute('data-active')).toBe('true');
+      expect(lockedAttr(1)).toBeNull();
+    });
+
+    it('«Закрыть другие» щадит закреплённую вкладку', async () => {
+      const onTabsChange = vi.fn();
+      renderPanel({
+        initialPaths: ['/tmp/a', '/tmp/b', '/tmp/c'],
+        onTabsChange,
+        panelCommand: { side: 'left', kind: 'lock-tab', token: 1 },
+      });
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      rightClick(strip()[1]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Закрыть другие/ }));
+      await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [
+        { path: '/tmp/a', active: false },
+        { path: '/tmp/b', active: true },
+      ]));
+    });
+
+    it('закреплённая копия пути не закрывается как дубликат', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/a'] });
+      await screen.findByRole('button', { name: 'a (2)' });
+      // Замок на втором вхождении: без него именно оно ушло бы как повтор.
+      rightClick(strip()[1]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Закрепить вкладку/ }));
+      await waitFor(() => expect(lockedAttr(1)).toBe('true'));
+      rightClick(strip()[0]);
+      const item = await screen.findByRole('menuitem', { name: /Закрыть дубликаты/ });
+      expect((item as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.click(item);
+      expect(strip()).toHaveLength(2);
+      expect(screen.getByRole('button', { name: 'a (2)' })).toBeTruthy();
+    });
+
+    it('окно списка вкладок показывает закреплённую вкладку', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await screen.findByRole('button', { name: 'b' });
+      await lock(/Закрепить вкладку/);
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      rightClick(strip()[0]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Список вкладок/ }));
+      const dialog = await screen.findByRole('dialog', { name: 'Вкладки панели' });
+      // id вкладок случайны, поэтому знак проверяем по количеству помеченных рядов:
+      // закреплена ровно одна, и в полоске, и в окне.
+      expect(dialog.querySelectorAll('[data-tab-locked="true"]')).toHaveLength(1);
+      expect(dialog.querySelectorAll('[data-tab-lock-mark]')).toHaveLength(1);
+    });
+  });
   it('сообщает о недоступном родительском каталоге вместо молчаливого «Наверх»', async () => {
     mocks.parentDirectory.mockRejectedValue(new Error('ssh: connection closed'));
     const { props } = renderPanel();

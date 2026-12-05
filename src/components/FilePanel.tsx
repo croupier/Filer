@@ -34,6 +34,8 @@ import {
   List,
   LockKeyhole,
   Music2,
+  Pin,
+  PinOff,
   Plus,
   RefreshCw,
   Search,
@@ -218,6 +220,10 @@ interface PanelTab {
   /// Своё имя вкладки (TC 2.7): переживает переходы по каталогам и не участвует
   /// в авто-счётчике имён — пустое поле в диалоге возврата к авто-метке.
   custom?: string;
+  /// Закреплённая вкладка (TC 2.7, #229 (а)): держит свой каталог, и любой
+  /// вход в другой уходит в новую вкладку. Флаг живёт только в панели —
+  /// рабочее пространство пишет пути, без замков.
+  locked?: boolean;
 }
 
 type SortDirection = DirectorySortDirection;
@@ -476,6 +482,11 @@ export function FilePanel({
     sort: TabView['sort'];
   } | null>(null);
   const navigationHistoryRef = useRef(new Map<string, NavigationHistory>());
+  // `loadDirectory` собран без зависимостей от состояния, а замок читается
+  // именно в нём: список вкладок и создатель обходной вкладки держим в ref
+  // рядом с остальными зеркалами рендера.
+  const tabsRef = useRef<PanelTab[]>([]);
+  const addTabAtRef = useRef<(path: string) => void>(() => {});
   const revalidateTimerRef = useRef<number | null>(null);
   const revalidateTabIdRef = useRef<string | null>(null);
   // Удалённая фоновая сверка — такой же листинг, как обычный вход в каталог:
@@ -493,6 +504,7 @@ export function FilePanel({
   sortRef.current = sort;
   showHiddenRef.current = showHidden;
   selectedPathsRef.current = selectedPaths;
+  tabsRef.current = tabs;
 
   /// Пропуск одного сброса ради возврата на вкладку (TC 2.7): возврат меняет
   /// путь, фильтр и сортировку разом, и эффекты сброса сработали бы на том же
@@ -674,6 +686,21 @@ export function FilePanel({
       }
       dropRevalidation();
       const targetTabId = tabId ?? activeTabIdRef.current;
+      // Закреплённая вкладка (TC 2.7, #229 (а)) держит свой каталог: вход,
+      // пришедший в неё из дерева, по «Наверх», из истории, по закладке или по
+      // двойному клику, уходит в новую незакреплённую вкладку. Молча отказать
+      // нельзя — панель выглядела бы зависшей, а повторный клик по дереву так и
+      // вовсе привёл бы к «закреплённая вкладка уехала».
+      const locked = tabsRef.current.find((tab) => tab.id === targetTabId && tab.locked);
+      if (locked && locked.path !== path) {
+        if (tabsRef.current.length >= WORKSPACE_TAB_LIMIT) {
+          onLog(`${panelName}: вход в ${path} не выполнен — вкладок уже ${WORKSPACE_TAB_LIMIT}, а закреплённая держит ${locked.path}`, 'warning');
+          return;
+        }
+        addTabAtRef.current(path);
+        onLog(`${panelName}: вкладка ${locked.path} закреплена — ${path} открыт в новой вкладке`);
+        return;
+      }
       const requestedCursor = pendingCursorRef.current;
       pendingCursorRef.current = null;
       const keepSelection = options.keepSelection === true;
@@ -1588,9 +1615,24 @@ export function FilePanel({
 
   const addTab = () => addTabAt(currentPath);
 
+  // См. `tabsRef`: обходной вход закреплённой вкладки запускается из
+  // `loadDirectory` и обязан видеть свежий список, а не замыкание первого рендера.
+  addTabAtRef.current = addTabAt;
+
   /// Показываемое имя: своё слово пользователя важнее авто-метки, а авто-метка
   /// бывает именем каталога или полным путём — переключатель в окне `Ctrl+Shift+A`.
   const shownTabLabel = (tab: PanelTab) => tab.custom ?? (showTabPaths ? tab.path : tab.label);
+
+  /// Закрепление вкладки (TC 2.7, #229 (а)): пункт меню вкладки и `Ctrl+Shift+L`.
+  /// Закрепляем ту вкладку, по которой пришёл клик, а не активную: правый клик по
+  /// соседней вкладке иначе закреплял бы чужую.
+  const toggleTabLock = (tabId?: string) => {
+    const target = tabs.find((tab) => tab.id === (tabId ?? activeTabId));
+    if (!target) return;
+    const next = target.locked !== true;
+    setTabs((current) => current.map((tab) => (tab.id === target.id ? { ...tab, locked: next } : tab)));
+    onLog(`${panelName}: вкладка ${shownTabLabel(target)} ${next ? 'закреплена — держит каталог' : 'откреплена'}`);
+  };
 
   const startTabRename = (tabId: string) => {
     const tab = tabs.find((item) => item.id === tabId);
@@ -1629,29 +1671,40 @@ export function FilePanel({
   };
 
   /// «Закрыть другие» из контекстного меню вкладки: одна замена списка, иначе на
-  /// каждую закрытую вкладку пришлась бы перечитка каталога.
+  /// каждую закрытую вкладку пришлась бы перечитка каталога. Закреплённые (TC 2.7,
+  /// #229 (а)) остаются в полосе: команда убирает мешающее, а не то, что пользователь
+  /// просил держать.
   const closeOtherTabs = (tabId: string) => {
     const keep = tabs.find((tab) => tab.id === tabId);
     if (!keep || tabs.length === 1) return;
+    const survivors = tabs.filter((tab) => tab.id === tabId || tab.locked === true);
     tabs.forEach((tab) => {
-      if (tab.id === tabId) return;
+      if (survivors.includes(tab)) return;
       tabCachesRef.current.delete(tab.id);
       tabSessionsRef.current.delete(tab.id);
       navigationHistoryRef.current.delete(tab.id);
       tabViewsRef.current.delete(tab.id);
     });
-    setTabs([keep]);
+    setTabs(survivors);
     enterTab(keep);
-    onLog(`${panelName}: закрыты остальные вкладки`);
+    const closed = tabs.length - survivors.length;
+    if (closed === 0) onLog(`${panelName}: остальные вкладки закреплены — не закрыто ничего`, 'warning');
+    else onLog(`${panelName}: закрыто вкладок: ${closed}${survivors.length > 1 ? `, закреплённые остались: ${survivors.length - 1}` : ''}`);
   };
   /// Дубликаты пути в полосе вкладок — донорский «Close Duplicate Tabs» (TC 2.7, #229).
   /// Сравнение по пути, а не по заголовку: переименованная вкладка того же
   /// каталога остаётся дубликатом. Регистр не приводим — вкладки создаёт сама
   /// панель (`addTabAt`, история, закладки), а для ssh `/Tmp` и `/tmp` разные.
+  /// Закреплённая вкладка (TC 2.7, #229 (а)) дубликатом не становится: её держат
+  /// именно за то, что она должна остаться, и закрывать её попутно нельзя.
   const doomedDuplicateTabs = () => {
     const seen = new Set<string>();
     const doomed: string[] = [];
     for (const tab of tabs) {
+      if (tab.locked) {
+        seen.add(tab.path);
+        continue;
+      }
       if (seen.has(tab.path)) doomed.push(tab.id);
       else seen.add(tab.path);
     }
@@ -1765,6 +1818,10 @@ export function FilePanel({
   useEffect(() => {
     const command = panelCommand;
     if (!command || command.side !== side || command.token === appliedPanelCommandRef.current) return;
+    // Вкладки рождаются асинхронно, и закреплённая SSH-панель может принять
+    // `Ctrl+Shift+L` раньше первого списка. Команду не помечаем выполненной:
+    // эффект вернётся к ней на рендере, где вкладка уже есть.
+    if (command.kind === 'lock-tab' && tabs.length === 0) return;
     appliedPanelCommandRef.current = command.token;
     if (command.kind === 'up') {
       void goUp();
@@ -1786,8 +1843,10 @@ export function FilePanel({
       void loadDirectory(command.path);
     } else if (command.kind === 'tabs') {
       setTabsDialog(true);
+    } else if (command.kind === 'lock-tab') {
+      toggleTabLock();
     }
-  }, [goUp, loadDirectory, moveInHistory, panelCommand, side]);
+  }, [goUp, loadDirectory, moveInHistory, panelCommand, side, toggleTabLock]);
 
   // Диалог «Расширенный поиск» открыт из `App`: панель применяет условия как их
   // задал пользователь, включая список каталогов.
@@ -2278,6 +2337,7 @@ export function FilePanel({
     let hitFile: FileEntry | undefined;
     let tabId: string | undefined;
     let isActiveTab = false;
+    let tabLocked = false;
     let localPanel = !remote;
 
     if (tabNode) {
@@ -2287,6 +2347,7 @@ export function FilePanel({
       context = 'tab';
       targets = [{ path: tab.path, isDir: true }];
       isActiveTab = tab.id === activeTabId;
+      tabLocked = tab.locked === true;
       localPanel = !isRemotePath(tab.path);
     } else if (hitNode) {
       const path = hitNode.getAttribute('data-search-hit-path') ?? '';
@@ -2333,6 +2394,7 @@ export function FilePanel({
         clipboardFilled,
         activeTab: isActiveTab,
         duplicateTabs: doomedDuplicateTabs().length,
+        tabLocked,
       }),
       x: event.clientX,
       y: event.clientY,
@@ -2382,6 +2444,9 @@ export function FilePanel({
         break;
       case 'tab.new-here':
         if (tab) addTabAt(tab.path);
+        break;
+      case 'tab.lock':
+        toggleTabLock(tab?.id);
         break;
       case 'tab.rename':
         if (tab) startTabRename(tab.id);
@@ -2452,6 +2517,7 @@ export function FilePanel({
             <div
               key={tab.id}
               data-tab-id={tab.id}
+              data-tab-locked={tab.locked ? 'true' : undefined}
               data-active={tab.id === activeTabId}
               className={`group flex h-8 w-40 shrink-0 items-center rounded-t-md border-x border-t px-2.5 text-[12px] transition-colors ${
                 tab.id === activeTabId
@@ -2485,6 +2551,9 @@ export function FilePanel({
                   className="flex min-w-0 flex-1 items-center gap-2 text-left"
                 >
                   <Folder size={14} className={`shrink-0 ${tab.id === activeTabId ? 'text-amber-300' : 'text-slate-500'}`} />
+                  {/* Замок показан и у неактивной вкладки: именно она продолжит
+                      держать каталог, когда панель уйдёт смотреть другое. */}
+                  {tab.locked && <Pin size={12} data-tab-lock-mark className="shrink-0 text-emerald-300" aria-hidden />}
                   <span className="truncate">{shownTabLabel(tab)}</span>
                 </button>
               )}
@@ -2945,7 +3014,7 @@ export function FilePanel({
       )}
       {tabsDialog && (
         <TabListDialog
-          rows={tabs.map((tab) => ({ id: tab.id, label: shownTabLabel(tab), path: tab.path, active: tab.id === activeTabId }))}
+          rows={tabs.map((tab) => ({ id: tab.id, label: shownTabLabel(tab), path: tab.path, active: tab.id === activeTabId, locked: tab.locked === true }))}
           showPaths={showTabPaths}
           onActivate={(tabId) => {
             const target = tabs.find((tab) => tab.id === tabId);

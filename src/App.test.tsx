@@ -885,6 +885,21 @@ describe('окно списка вкладок (TC 2.7)', () => {
     await waitFor(() => expect(right()).toBe('right:tabs:2'));
   });
 
+  it('Ctrl+Shift+L уходит активной панели, без Shift — нет', async () => {
+    render(<App />);
+    const command = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
+    expect(command()).toBe('left:refresh:0');
+
+    fireEvent.keyDown(window, { key: 'l', ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(command()).toBe('left:lock-tab:1'));
+
+    // `Ctrl+L` без Shift свободы: новый токен здесь означал бы второй вызов
+    // команды панели, а заодно и снятие замка при наборе пути.
+    fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(command()).toBe('left:lock-tab:1');
+  });
+
   it('Ctrl+A без Shift остаётся выделением каталога', async () => {
     render(<App />);
 

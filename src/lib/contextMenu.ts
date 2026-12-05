@@ -16,6 +16,8 @@ import {
   MonitorCog,
   Pencil,
   PanelTop,
+  Pin,
+  PinOff,
   RefreshCw,
   Scissors,
   Search,
@@ -64,6 +66,9 @@ export interface ContextMenuInput {
   /// Сколько вкладок повторяют путь другой вкладки: без них «Закрыть
   /// дубликаты» отключён, а не скрыт, чтобы меню не меняло ширину.
   duplicateTabs?: number;
+  /// Вкладка закреплена (TC 2.7, #229 (а)): состояние влияет только на
+  /// подпись и знак, действие остаётся одно.
+  tabLocked?: boolean;
 }
 
 /// Один вызов на панель: `FilePanel` знает контекст клика, а `App` получает уже
@@ -329,6 +334,12 @@ function tabMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
   return [
     { label: 'Обновить', action: 'tab.refresh', icon: RefreshCw },
     { label: 'Открыть в новой вкладке', action: 'tab.new-here', icon: Folder },
+    {
+      label: input.tabLocked ? 'Открепить вкладку' : 'Закрепить вкладку',
+      shortcut: 'Ctrl+Shift+L',
+      action: 'tab.lock',
+      icon: input.tabLocked ? PinOff : Pin,
+    },
     { label: 'Переименовать вкладку', action: 'tab.rename', icon: Pencil },
     { label: 'Список вкладок', action: 'tab.list', icon: ListChecks },
     DIVIDER,

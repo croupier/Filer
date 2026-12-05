@@ -1301,6 +1301,7 @@ export default function App() {
             { label: 'Ctrl+V', value: 'Вставить из буфера' },
             { label: 'Ctrl+M', value: 'Групповое переименование (локальная и SSH-панель)' },
             { label: 'Ctrl+Shift+A', value: 'Список вкладок активной панели' },
+            { label: 'Ctrl+Shift+L', value: 'Закрепить вкладку: вход в другой каталог уйдёт в новую' },
             { label: 'Alt+S', value: 'Синхронизация' },
             { label: 'Esc', value: 'Отменить задачу' },
           ]
@@ -1356,6 +1357,11 @@ export default function App() {
           // Повторное нажатие окно держит открытым — закрывают его Esc и клик мимо.
           event.preventDefault();
           runPanelCommand('tabs');
+        } else if (event.key.toLowerCase() === 'l' && event.shiftKey) {
+          // Ctrl+Shift+L (TC 2.7, #229 (а)): закрепить активную вкладку.
+          // Команда идёт панели: замки живут в её списке вкладок.
+          event.preventDefault();
+          runPanelCommand('lock-tab');
         } else if (event.key.toLowerCase() === 'v') {
           event.preventDefault();
           void pasteClipboard();

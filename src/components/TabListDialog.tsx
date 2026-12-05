@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { Download, Folder, ListChecks, Save, X } from 'lucide-react';
+import { Download, Folder, ListChecks, Pin, Save, X } from 'lucide-react';
 
 /// Строка окна списка вкладок: показываемое имя, путь и признак активности.
 export interface TabListRow {
@@ -7,6 +7,9 @@ export interface TabListRow {
   label: string;
   path: string;
   active: boolean;
+  /// Закреплённая вкладка (TC 2.7, #229 (а)): без знака окно вводит в
+  /// заблуждение — путь у строки есть, а меняется он в другой вкладке.
+  locked?: boolean;
 }
 
 export interface TabListDialogProps {
@@ -174,6 +177,7 @@ export function TabListDialog({
             <div
               key={item.id}
               data-tab-row={item.id}
+              data-tab-locked={item.locked ? 'true' : undefined}
               data-cursor={index === shown ? 'true' : undefined}
               className={`group flex items-center gap-2 px-2 py-1 ${index === shown ? 'bg-white/6' : ''}`}
             >
@@ -188,6 +192,7 @@ export function TabListDialog({
                 className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-0.5 text-left hover:bg-white/5"
               >
                 <Folder size={13} className={`shrink-0 ${item.active ? 'text-amber-300' : 'text-slate-500'}`} />
+                {item.locked && <Pin size={12} data-tab-lock-mark className="shrink-0 text-emerald-300" aria-hidden />}
                 <span className="truncate">{item.label}</span>
                 {/* Путь нужен как подсказка, когда имя каталога не отличить от соседей. */}
                 {item.label === item.path ? null : (
