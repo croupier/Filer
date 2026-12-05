@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { SyncPlan } from '../types';
 import { Dialog, type DialogRequest } from './Dialog';
@@ -166,5 +166,27 @@ describe('Dialog', () => {
     render(<Dialog request={request} onClose={vi.fn()} />);
 
     expect(screen.getByText('План усечён: счётчики неполные, применение заблокировано.')).toBeVisible();
+  });
+});
+
+describe('Dialog limits', () => {
+  it('рисует панель лимитов и не применяет её по Escape', () => {
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const request: DialogRequest = {
+      kind: 'limits',
+      title: 'Лимиты передачи',
+      limits: { kibPerSec: 1024, priority: null },
+      onApply,
+    };
+    render(<Dialog request={request} onClose={onClose} />);
+
+    const dialog = screen.getByRole('dialog', { name: 'Лимиты передачи' });
+    expect(within(dialog).getByRole('button', { name: '1 МБ/с' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(within(dialog).getByRole('button', { name: '2 МБ/с' }));
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    expect(onApply).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledOnce();
   });
 });

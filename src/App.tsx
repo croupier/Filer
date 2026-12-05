@@ -38,6 +38,7 @@ import {
   type WorkspaceTab,
 } from './lib/workspace';
 import { layoutClasses, loadOrientation, nextOrientation, orientationLabel, saveOrientation, type PanelOrientation } from './lib/layout';
+import { limitsAreDefault, limitsSummary, loadLimits, pushLimits, saveLimits, type TransferLimits } from './lib/jobLimits';
 import type { Bookmark, CompareOutcome, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity, TransferName } from './types';
 import type { RenameRule } from './lib/multiRename';
 import {
@@ -142,6 +143,9 @@ export default function App() {
   ]);
   const logId = useRef(1);
   const [dialog, setDialog] = useState<DialogRequest | null>(null);
+  // TC 2.8: лимиты относятся к очереди целиком, а не к задаче. Задача держит то,
+  // что ей обещано при постановке, поэтому настройка меняет только новые.
+  const [limits, setLimits] = useState<TransferLimits>(() => loadLimits());
   const [reloadToken, setReloadToken] = useState(0);
   const [selectionCommand, setSelectionCommand] = useState<{
     side: PanelSide;
@@ -212,6 +216,24 @@ export default function App() {
     (next: PanelOrientation) => {
       setOrientation(next);
       addLog(`Вид: ${orientationLabel(next)}`);
+    },
+    [addLog],
+  );
+
+  // Настройка переживает перезапуск и сразу уходит в очередь: иначе перезапущенное
+  // приложение молча вернулось бы к значениям по умолчанию, а пользователь видел бы
+  // прежний значок в шапке (TC 2.8).
+  useEffect(() => {
+    saveLimits(limits);
+    pushLimits(limits).catch((error: unknown) =>
+      addLog(`Лимиты передачи: ${error instanceof Error ? error.message : String(error)}`, 'warning'),
+    );
+  }, [limits, addLog]);
+
+  const applyTransferLimits = useCallback(
+    (next: TransferLimits) => {
+      setLimits(next);
+      addLog(`Передача: ${limitsSummary(next)}`);
     },
     [addLog],
   );
@@ -1858,6 +1880,14 @@ export default function App() {
           <span className="rounded-full border border-blue-400/15 bg-blue-500/8 px-2 py-0.5 text-[10px] font-medium text-blue-300">
             Прототип UI
           </span>
+          {!limitsAreDefault(limits) && (
+            <span
+              data-transfer-limits={limitsSummary(limits)}
+              className="rounded-full border border-amber-400/25 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200"
+            >
+              {limitsSummary(limits)}
+            </span>
+          )}
           <button
             type="button"
             title="Справка"
@@ -1869,10 +1899,12 @@ export default function App() {
           </button>
           <button
             type="button"
-            title="Настройки появятся позже"
+            title="Лимиты передачи"
             aria-label="Настройки"
-            disabled
-            className="text-slate-500 transition-colors hover:text-slate-200 disabled:cursor-default disabled:opacity-40"
+            onClick={() =>
+              setDialog({ kind: 'limits', title: 'Лимиты передачи', limits, onApply: applyTransferLimits })
+            }
+            className="text-slate-500 transition-colors hover:text-slate-200"
           >
             <Settings size={15} />
           </button>

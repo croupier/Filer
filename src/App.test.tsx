@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { WORKSPACE_KEY } from './lib/workspace';
 import { LAYOUT_KEY } from './lib/layout';
+import { LIMITS_KEY } from './lib/jobLimits';
 
 const mocks = vi.hoisted(() => ({
   expandSelection: vi.fn(),
@@ -1082,5 +1083,37 @@ describe('ориентация не меняет маршрутизацию (TC 
     expect(left()?.getAttribute('data-command')).toBe(before);
     expect(left()?.getAttribute('data-file-panel')).toBe(tabsBefore);
     expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('stacked');
+  });
+});
+
+describe('App transfer limits', () => {
+  it('отдаёт выбранный лимит в шапку и в хранилище', () => {
+    render(<App />);
+    expect(localStorage.getItem(LIMITS_KEY)).toBe('{"kibPerSec":null,"priority":null}');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Настройки' }));
+    const dialog = screen.getByRole('dialog', { name: 'Лимиты передачи' });
+    fireEvent.click(within(dialog).getByRole('button', { name: '10 МБ/с' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
+
+    const badge = screen.getByText('лимит 10 МБ/с');
+    expect(badge.getAttribute('data-transfer-limits')).toBe('лимит 10 МБ/с');
+    expect(JSON.parse(localStorage.getItem(LIMITS_KEY) ?? '{}')).toEqual({ kibPerSec: 10240, priority: null });
+  });
+
+  it('восстанавливает лимит из хранилища при запуске', () => {
+    localStorage.setItem(LIMITS_KEY, JSON.stringify({ kibPerSec: 5120, priority: 'idle' }));
+    render(<App />);
+
+    expect(screen.getByText('лимит 5 МБ/с · приоритет минимальный')).toBeTruthy();
+  });
+
+  it('не показывает значок, пока настройка по умолчанию', () => {
+    render(<App />);
+
+    expect(document.querySelector('[data-transfer-limits]')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Настройки' }));
+    const dialog = screen.getByRole('dialog', { name: 'Лимиты передачи' });
+    expect(within(dialog).getByRole('button', { name: 'Без ограничения' })).toHaveAttribute('aria-pressed', 'true');
   });
 });

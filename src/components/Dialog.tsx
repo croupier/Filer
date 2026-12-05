@@ -6,6 +6,8 @@ import type { RenameTemplate } from '../lib/renameTemplates';
 import { MultiRenamePanel } from './MultiRenameDialog';
 import { ConflictPanel, type ConflictDecision } from './ConflictDialog';
 import { SearchPanel } from './SearchDialog';
+import { LimitsPanel } from './LimitsDialog';
+import type { TransferLimits } from '../lib/jobLimits';
 import type { SearchRequest } from '../lib/files';
 import type { SearchDraft } from '../lib/searchFilter';
 import { formatBytes } from '../lib/format';
@@ -80,6 +82,13 @@ export type DialogRequest =
       draft: SearchDraft;
       candidates: { label: string; path: string }[];
       onSubmit: (request: SearchRequest) => void;
+    }
+  | {
+      /** Лимиты передачи (TC 2.8): скорость и приоритет процессов для новых задач. */
+      kind: 'limits';
+      title: string;
+      limits: TransferLimits;
+      onApply: (limits: TransferLimits) => void;
     };
 
 const ACTION_LABELS: Record<SyncPlan['entries'][number]['action'], { label: string; tone: string }> =
@@ -146,7 +155,11 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
 
   /// Панели со своими кнопками: «Отмена» и действие рисует сама панель, общий ряд
   /// внизу только дублировал бы их.
-  const panelOwnsActions = request.kind === 'rename_many' || request.kind === 'conflict' || request.kind === 'search';
+  const panelOwnsActions =
+    request.kind === 'rename_many' ||
+    request.kind === 'conflict' ||
+    request.kind === 'search' ||
+    request.kind === 'limits';
 
   return (
     <div
@@ -209,6 +222,8 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
             }}
             onClose={onClose}
           />
+        ) : request.kind === 'limits' ? (
+          <LimitsPanel initial={request.limits} onApply={request.onApply} onClose={onClose} />
         ) : request.kind === 'prompt' ? (
           <label className="block text-[11px] text-slate-400">
             {request.label}
