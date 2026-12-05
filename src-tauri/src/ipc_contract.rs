@@ -440,6 +440,21 @@ mod tests {
         assert_eq!(level["truncated"], json!(false));
         assert_eq!(level["hiddenSkipped"], json!(1), "ключ счётчика не в camelCase: {level}");
         assert!(level.get("hidden_skipped").is_none(), "snake_case ушёл на провод");
+        // Реальный путь узла — часть контракта: по нему дерево опознаёт симлинк на
+        // предка. У нессылочного ребёнка ключ обязан приходить как `null`, иначе
+        // фронтенд не отличает «цели нет» от поля, которое забыли отдать.
+        assert!(
+            level["canonical"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ipc-tree"),
+            "узел не назван реальным путём: {level}"
+        );
+        assert!(
+            level["dirs"][0].get("canonical").is_some(),
+            "у ребёнка потерян ключ цели: {level}"
+        );
+        assert_eq!(level["dirs"][0]["canonical"], json!(null), "нессылочный узел получил цель");
 
         let with_hidden = invoke(
             "tree_children",

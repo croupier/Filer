@@ -17,6 +17,9 @@ export interface TreeNode {
   name: string;
   path: string;
   hidden: boolean;
+  /// Реальный путь узла из ответа `tree.rs`: пустой, пока уровень не прочитан.
+  /// Нужен, чтобы опознать симлинк на предка — путь ссылки его не называет.
+  canonical: string;
   /// `idle` — детей ещё не читали; `loading` — запрос в полёте; `ready` — список
   /// узла лежит в `dirs`; `error` — узел видим, но пуст, с текстом отказа.
   status: TreeNodeStatus;
@@ -50,7 +53,10 @@ export interface TreeRow {
   isRoot: boolean;
   expanded: boolean;
   /// Строка ведёт в узел, который уже стоит выше по этой же ветке: симлинк на
-  /// предка. Такая строка ведёт себя как лист — иначе переключение общего узла
+  /// предка. Совпадение ищется по реальному пути (`canonical`), а не по строке
+  /// пути: ссылка называется иначе, чем её цель, и по пути цикл не поймать
+  /// (замер живого GUI на Linux 06.12.2026 — узел-петля получил треугольник).
+  /// Такая строка ведёт себя как лист — иначе переключение общего узла
   /// сворачивало бы самого предка, у которого видны дети.
   loop: boolean;
   status: TreeNodeStatus;
@@ -85,6 +91,7 @@ function makeNode(path: string, name: string, hidden: boolean, expanded: boolean
     name,
     path,
     hidden,
+    canonical: '',
     status: 'idle',
     dirs: [],
     total: 0,
@@ -230,6 +237,9 @@ export function receiveLevel(state: DirTreeState, path: string, level: TreeLevel
       [key]: {
         ...node,
         status: 'ready',
+        // Реальный путь узла: у чтения через симлинк он совпадает с путём
+        // предка, и именно по нему строка-петля становится листом.
+        canonical: level.canonical || level.path,
         dirs: level.dirs,
         total: level.total,
         truncated: level.truncated,
@@ -306,6 +316,12 @@ export function treeRows(state: DirTreeState): TreeRow[] {
   const rows: TreeRow[] = [];
   const root = state.nodes[state.root];
   if (!root) return rows;
+  // Идентичность узла — его реальный путь, когда он известен: путь симлинка на
+  // предка с путём предка не совпадает, и по строкам цикл не найти. Приоритет
+  // слева направо: ответ самого узла, цель из списка родителя, запросленный путь.
+  const idOf = (path: string, target: string, nodeCanonical: string) =>
+    unified(nodeCanonical || target || path);
+  const rootId = idOf(root.path, '', root.canonical);
   rows.push({
     key: `${state.root}#${state.root}`,
     path: root.path,
@@ -331,10 +347,11 @@ export function treeRows(state: DirTreeState): TreeRow[] {
     for (const dir of dirs) {
       const key = nodeKey(state.nodes, dir.path);
       const node = state.nodes[key];
+      const id = idOf(dir.path, dir.canonical ?? '', node?.canonical ?? '');
       // Узел уже выше по этой ветке — симлинк на предка. Строка остаётся, но
       // ведёт себя как лист: состояние у неё общее с предком, и раскрытие или
       // сворачивание такой строки тронуло бы самого предка с его детьми.
-      const loop = branch.has(key);
+      const loop = branch.has(id);
       const expanded = !loop && (node?.expanded ?? false);
       rows.push({
         key: `${parentPath}#${dir.path}`,
@@ -355,10 +372,10 @@ export function treeRows(state: DirTreeState): TreeRow[] {
       if (loop) continue;
       // Непустой `dirs` бывает только у `ready`: `refreshNode` и `failNode` чистят
       // список. Проверка статуса не даст обходу разойтись со списком, если это нарушат.
-      if (expanded && node?.status === 'ready') walk(dir.path, node.dirs, depth + 1, new Set(branch).add(key));
+      if (expanded && node?.status === 'ready') walk(dir.path, node.dirs, depth + 1, new Set(branch).add(id));
     }
   };
-  walk(state.root, root.dirs, 1, new Set([state.root]));
+  walk(state.root, root.dirs, 1, new Set([rootId]));
   return rows;
 }
 
@@ -409,9 +426,17 @@ export function patchTree(
       ...node,
       path: nextPath,
       name: baseNameOf(nextPath) || nextPath,
+      // Реальный путь узла переименование меняет тоже: без правки он указывал бы
+      // на несуществующую ветку, и петля перестала бы находиться после `Ren`.
+      canonical: node.canonical ? remap(node.canonical) : '',
       dirs: node.dirs
         .filter((dir) => !isGone(dir.path))
-        .map((dir) => ({ ...dir, path: remap(dir.path), name: baseNameOf(remap(dir.path)) })),
+        .map((dir) => ({
+          ...dir,
+          path: remap(dir.path),
+          name: baseNameOf(remap(dir.path)),
+          canonical: dir.canonical ? remap(dir.canonical) : dir.canonical,
+        })),
     };
     const dropped = node.dirs.length - nodes[nextPath].dirs.length;
     if (dropped) {

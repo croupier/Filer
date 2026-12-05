@@ -22,6 +22,7 @@ const dir = (parent: string, name: string): TreeDir => ({
 
 const level = (path: string, names: string[], extra: Partial<TreeLevel> = {}): TreeLevel => ({
   path,
+  canonical: path,
   dirs: names.map((name) => dir(path, name)),
   total: names.length,
   truncated: false,
@@ -414,7 +415,7 @@ describe('дерево каталогов в панели (TC 2.9, Ctrl+F8)', ()
         Promise.resolve(
           path === ROOT
             ? level(path, ['ветка'], { total: 40, truncated: true, hiddenSkipped: 5 })
-            : { path, dirs: [{ name: 'цикл', path: ROOT, hidden: false }], total: 1, truncated: false, hiddenSkipped: 0 },
+            : { path, canonical: path, dirs: [{ name: 'цикл', path: ROOT, hidden: false }], total: 1, truncated: false, hiddenSkipped: 0 },
         ) as Promise<TreeLevel>,
     );
     renderTree();
@@ -458,6 +459,48 @@ describe('дерево каталогов в панели (TC 2.9, Ctrl+F8)', ()
       expect(mocks.treeChildren, `петля заказала чтение общего узла (${key})`).toHaveBeenCalledTimes(2);
     }
     scrollSpy.mockRestore();
+  });
+
+  it('симлинк на предка с собственным путём остаётся листом', async () => {
+    // Форма живого ответа обходчика: у ссылки свой путь, цель лежит в `canonical`.
+    // По строке пути петля не видна вовсе, и в GUI на Linux узел получил треугольник,
+    // а спуск повторял корень (замер 06.12.2026, `scripts/gui-linux/run.py`).
+    const ветка = `${ROOT}/ветка`;
+    const цикл = `${ветка}/цикл`;
+    mocks.treeChildren.mockImplementation(
+      (path: string) =>
+        Promise.resolve(
+          path === ROOT
+            ? level(ROOT, ['ветка'])
+            : {
+                path,
+                // `ветка` — обычный каталог: её реальный путь совпадает с путём
+                // строки. Петля — ребёнок, у которого цель указывает на корень.
+                canonical: path,
+                dirs: [{ name: 'цикл', path: цикл, hidden: false, canonical: ROOT }],
+                total: 1,
+                truncated: false,
+                hiddenSkipped: 0,
+              },
+        ) as Promise<TreeLevel>,
+    );
+    renderTree();
+    await waitFor(() => expect(names()).toEqual(['дерево', 'ветка']));
+    fireEvent.click(toggleOf(ветка)!);
+    await waitFor(() => expect(names()).toEqual(['дерево', 'ветка', 'цикл']));
+    const loopRow = rowsOf()[2]!;
+    expect(loopRow.getAttribute('data-tree-row'), 'путь петли переписан на предка').toBe(цикл);
+    expect(loopRow.getAttribute('aria-expanded'), 'петля числится раскрытой').toBeNull();
+    expect(loopRow.querySelector('[data-tree-toggle]')?.hasAttribute('disabled'), 'у петли есть рабочий треугольник').toBe(true);
+    // Чтений ровно два: корень и «ветка». Третье означало бы спуск в тот же узел.
+    expect(mocks.treeChildren).toHaveBeenCalledTimes(2);
+    fireEvent.click(loopRow);
+    expect(cursorOf(), 'курсор не встал на петлю').toBe(цикл);
+    for (const key of ['+', '=', 'ArrowRight']) {
+      fireEvent.keyDown(shell(), { key });
+      expect(names(), `клавиша ${key} раскрыла петлю`).toEqual(['дерево', 'ветка', 'цикл']);
+      expect(mocks.treeChildren, `петля заказала чтение (${key})`).toHaveBeenCalledTimes(2);
+    }
   });
 
   it('отказ остаётся в строке и перечитывается по F2', async () => {

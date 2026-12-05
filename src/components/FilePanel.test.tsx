@@ -3169,6 +3169,7 @@ describe('панель в режиме поиска по содержимому 
 describe('дерево каталогов в панели (TC 2.9, проводка `Ctrl+F8`)', () => {
   const treeLevel = (path: string, names: string[]) => ({
     path,
+    canonical: path,
     dirs: names.map((name) => ({ name, path: `${path}/${name}`, hidden: name.startsWith('.') })),
     total: names.length,
     truncated: false,

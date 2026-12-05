@@ -534,16 +534,21 @@ export async function cancelContentSearch(requestId: string): Promise<boolean> {
 
 /// Узел дерева каталогов: имя, полный путь и признак скрытости. `hidden` приходит
 /// и при включённой галке — панель по нему рисует метку, а не решает, показывать ли.
+/// `canonical` заполнен только для симлинка на каталог: путь самой ссылки всегда
+/// отличается от пути предка, и без цели петля в дереве невидима.
 export interface TreeDir {
   name: string;
   path: string;
   hidden: boolean;
+  canonical?: string | null;
 }
 
 /// Один уровень дерева. `total` считает все каталоги узла, `dirs` умещается в
 /// потолок `MAX_TREE_CHILDREN`, поэтому `truncated` — часть ответа, а не исключения.
+/// `canonical` — тот же узел без симлинок: им дерево опознаёт возврат на предка.
 export interface TreeLevel {
   path: string;
+  canonical: string;
   dirs: TreeDir[];
   total: number;
   truncated: boolean;
@@ -551,8 +556,9 @@ export interface TreeLevel {
 }
 
 /// Дети одного каталога для дерева (`Ctrl+F8`, `Ctrl+Shift+F8`). Уровень читает
-/// Rust, а не внешняя команда: запуск процесса на раскрытие стоил бы ~1.5 мс, а
-/// сам спуск идёт по клику, поэтому симлинк-петля не опасна.
+/// Rust, а не внешняя команда: запуск процесса на раскрытие стоил бы ~1.5 мс.
+/// Спускаемся по клику, поэтому уровень никогда не обходит дерево сам — но петлю
+/// симлинка на предка всё равно должен видеть фронтенд, и для этого есть `canonical`.
 export async function treeChildren(path: string, showHidden: boolean): Promise<TreeLevel> {
   if (!isTauri()) throw new Error('В демо-режиме дерево каталогов недоступно');
   return invoke<TreeLevel>('tree_children', { path, showHidden });

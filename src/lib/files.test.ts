@@ -233,7 +233,9 @@ describe('вход по одному хосту', () => {
 });
 
 describe('дерево каталогов через IPC (TC 2.9)', () => {
-  const level = { path: '/tmp/дерево', dirs: [], total: 0, truncated: false, hiddenSkipped: 0 };
+  // Форма ответа `tree.rs`: узел назван и своим путём, и реальным — по нему
+  // дерево опознаёт симлинк-петлю.
+  const level = { path: '/tmp/дерево', canonical: '/tmp/дерево', dirs: [], total: 0, truncated: false, hiddenSkipped: 0 };
 
   beforeEach(() => {
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};

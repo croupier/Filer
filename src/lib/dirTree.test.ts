@@ -28,6 +28,7 @@ const child = (path: string, name: string): TreeDir => ({
 /// Ответ `tree.rs`: путь узла возвращается как просили, дети — со своими путями.
 const level = (path: string, names: string[], extra: Partial<TreeLevel> = {}): TreeLevel => ({
   path,
+  canonical: path,
   dirs: names.map((name) => child(path, name)),
   total: names.length,
   truncated: false,
@@ -42,9 +43,10 @@ const patch = (over: Partial<SearchPatch>) => ({ ...emptyPatch(), ...over });
 const opened = (names: string[], extra: Partial<TreeLevel> = {}) =>
   receiveLevel(setRoot(emptyTree(), ROOT).state, ROOT, level(ROOT, names, extra));
 
-/// Петля в дереве: симлинк на предка. `tree.rs` отдаёт его как обычный каталог,
-/// путь детей замыкается на корень. Собирается вручную — цикл проявляется только
-/// когда прочитаны оба конца, и заказ через `load` добавил бы лишь лишний вызов.
+/// Петля в дереве по совпадению путей: узел отдан тем же путём, что уже стоит
+/// выше. Собирается вручную — цикл проявляется только когда прочитаны оба конца,
+/// и заказ через `load` добавил бы лишь лишний вызов. Живой обходчик так не
+/// отвечает (у симлинка свой путь), для него — отдельная проверка ниже.
 const withLoop = (): DirTreeState => {
   const branch = `${ROOT}/ветка`;
   // Плашки на корне нужны, чтобы проверить: строка-петля ведёт себя как лист, а
@@ -52,6 +54,7 @@ const withLoop = (): DirTreeState => {
   const loading = expandNode(opened(['ветка'], { total: 40, truncated: true, hiddenSkipped: 5 }), branch);
   return receiveLevel(loading.state, branch, {
     path: branch,
+    canonical: branch,
     dirs: [{ name: 'цикл', path: ROOT, hidden: false }],
     total: 1,
     truncated: false,
@@ -277,8 +280,8 @@ describe('состояние ленивого дерева каталогов (T
     const двойник = `${ROOT}/двойник`;
     const state = opened(['ветка', 'двойник']);
     // Симлинк указывает на ту же папку, но путь у него свой: узлы не слипаются.
-    const first = receiveLevel(expandNode(state, ветка).state, ветка, { path: ветка, dirs: [child(ветка, 'лист')], total: 1, truncated: false, hiddenSkipped: 0 });
-    const second = receiveLevel(expandNode(first, двойник).state, двойник, { path: двойник, dirs: [child(двойник, 'лист')], total: 1, truncated: false, hiddenSkipped: 0 });
+    const first = receiveLevel(expandNode(state, ветка).state, ветка, { path: ветка, canonical: ветка, dirs: [child(ветка, 'лист')], total: 1, truncated: false, hiddenSkipped: 0 });
+    const second = receiveLevel(expandNode(first, двойник).state, двойник, { path: двойник, canonical: двойник, dirs: [child(двойник, 'лист')], total: 1, truncated: false, hiddenSkipped: 0 });
     const rows = treeRows(second);
     expect(rows.map((row) => row.key)).toEqual([
       `${ROOT}#${ROOT}`,
@@ -302,16 +305,88 @@ describe('состояние ленивого дерева каталогов (T
     expect(new Set(rows.map((row) => row.key)).size, 'дубли ключа — React показал бы одну строку').toBe(3);
   });
 
+  /// Живая форма ответа: `tree.rs` даёт симлинку его собственный путь, а цель
+  /// кладёт в `canonical`, поэтому совпадения строк путей не бывает вовсе. Без цели
+  /// узел-петля получал треугольник и позволял спускаться в себя (замер живого GUI
+  /// на Linux 06.12.2026: `цикл` -> корень песочницы раскрылся в новый уровень).
+  it('петля по реальному пути ловится, пока путь строки не совпадает', () => {
+    const real = '/private/tmp/дерево';
+    const state = receiveLevel(setRoot(emptyTree(), ROOT).state, ROOT, {
+      path: ROOT,
+      // Корень сам отдан через симлинк: реальный путь отличается от запросленного,
+      // и сравнение с путём строки петли его бы не нашло.
+      canonical: real,
+      dirs: [
+        { name: 'ветка', path: `${ROOT}/ветка`, hidden: false },
+        { name: 'цикл', path: `${ROOT}/цикл`, hidden: false, canonical: real },
+        { name: 'двойник', path: `${ROOT}/двойник`, hidden: false, canonical: `${real}/ветка` },
+      ],
+      total: 3,
+      truncated: false,
+      hiddenSkipped: 0,
+    });
+    const rows = treeRows(state);
+    expect(rows.map((row) => row.name)).toEqual(['дерево', 'ветка', 'цикл', 'двойник']);
+    expect(rows[2]).toMatchObject({ loop: true, expanded: false, childCount: 0 });
+    expect(rows[2].path, 'путь петли переписан на предка').toBe(`${ROOT}/цикл`);
+    // Ссылка на соседа петлёй не становится: цель стоит вне текущей ветки, и детей
+    // у неё смотреть можно.
+    expect(rows[1].loop).toBe(false);
+    expect(rows[3].loop).toBe(false);
+  });
+
+  /// Петля смыкается не только на корне: `ветка/назад` -> `ветка`. Ветка к этому
+  /// моменту прочитана, поэтому её реальный путь уже известен из ответа узла.
+  it('петля на середине ветки ловится по ответу самого узла', () => {
+    const ветка = `${ROOT}/ветка`;
+    const state = receiveLevel(expandNode(opened(['ветка']), ветка).state, ветка, {
+      path: ветка,
+      canonical: ветка,
+      dirs: [{ name: 'назад', path: `${ветка}/назад`, hidden: false, canonical: ветка }],
+      total: 1,
+      truncated: false,
+      hiddenSkipped: 0,
+    });
+    const rows = treeRows(state);
+    expect(rows.map((row) => row.name)).toEqual(['дерево', 'ветка', 'назад']);
+    expect(rows[2]).toMatchObject({ loop: true, depth: 2, childCount: 0 });
+    expect(rows[1]).toMatchObject({ loop: false, expanded: true, childCount: 1 });
+  });
+
+  /// Переименование меняет и реальный путь узла. `canonical` обязан уехать за ним
+  /// синхронно на обеих сторонах: если предок переименован, а цель ссылки осталась
+  /// старой (или наоборот), совпадение пропадает, и строка-петля снова получает
+  /// треугольник.
+  it('правка переименования сохраняет опознание петли', () => {
+    const ветка = `${ROOT}/ветка`;
+    const loaded = receiveLevel(expandNode(opened(['ветка']), ветка).state, ветка, {
+      path: ветка,
+      canonical: ветка,
+      dirs: [{ name: 'назад', path: `${ветка}/назад`, hidden: false, canonical: ветка }],
+      total: 1,
+      truncated: false,
+      hiddenSkipped: 0,
+    });
+    expect(treeRows(loaded).map((row) => row.loop)).toEqual([false, false, true]);
+    const moved = `${ROOT}/ветка-новая`;
+    const { state: patched } = patchTree(loaded, patch({ renamed: [{ from: ветка, to: moved }] }));
+    const rows = treeRows(patched);
+    expect(rows.map((row) => row.name)).toEqual(['дерево', 'ветка-новая', 'назад']);
+    expect(rows[2].path, 'путь петли не уехал за переименованием').toBe(`${moved}/назад`);
+    expect(rows[2].loop, 'после переименования петля перестала быть петлёй').toBe(true);
+    expect(rows[2].childCount).toBe(0);
+  });
+
   it('два симлинка на одну ветку держат детей в каждой ветке', () => {
     const левая = `${ROOT}/левая`;
     const правая = `${ROOT}/правая`;
     const цель = `${ROOT}/цель`;
-    const link = (parent: string) => ({ path: parent, dirs: [{ name: 'ссылка', path: цель, hidden: false }], total: 1, truncated: false, hiddenSkipped: 0 });
+    const link = (parent: string) => ({ path: parent, canonical: parent, dirs: [{ name: 'ссылка', path: цель, hidden: false }], total: 1, truncated: false, hiddenSkipped: 0 });
     const state = opened(['левая', 'правая']);
     const left = receiveLevel(expandNode(state, левая).state, левая, link(левая));
     // Общий узел прочитан один раз: обе ветки указывают на `цель`, и обход не имеет
     // права «потратить» её детей на первую ветку.
-    const shared = receiveLevel(expandNode(left, цель).state, цель, { path: цель, dirs: [child(цель, 'лист')], total: 1, truncated: false, hiddenSkipped: 0 });
+    const shared = receiveLevel(expandNode(left, цель).state, цель, { path: цель, canonical: цель, dirs: [child(цель, 'лист')], total: 1, truncated: false, hiddenSkipped: 0 });
     const right = receiveLevel(expandNode(shared, правая).state, правая, link(правая));
     expect(treeRows(right).map((row) => row.name)).toEqual([
       'дерево', 'левая', 'ссылка', 'лист', 'правая', 'ссылка', 'лист',
@@ -352,6 +427,7 @@ describe('состояние ленивого дерева каталогов (T
     const root = 'C:\\Users\\a\\дерево';
     const state = receiveLevel(setRoot(emptyTree(), root).state, root, {
       path: root,
+      canonical: root,
       dirs: [{ name: 'ветка', path: `${root}\\ветка`, hidden: false }],
       total: 1,
       truncated: false,
@@ -386,6 +462,7 @@ describe('состояние ленивого дерева каталогов (T
     const ветка = `${root}\\ветка`;
     const winLevel = (path: string, names: string[]): TreeLevel => ({
       path,
+      canonical: path,
       dirs: names.map((name) => ({ name, path: `${path}\\${name}`, hidden: false })),
       total: names.length,
       truncated: false,
@@ -459,6 +536,7 @@ describe('состояние ленивого дерева каталогов (T
     const root = 'C:\\Users\\a\\дерево';
     const dirs = (path: string, names: string[]): TreeLevel => ({
       path,
+      canonical: path,
       dirs: names.map((name) => ({ name, path: `${path}\\${name}`, hidden: false })),
       total: names.length,
       truncated: false,

@@ -15,8 +15,9 @@
 //! - широкий узел (20 000 каталогов) одним процессом — 0.027 с, с сортировкой —
 //!   0.036 с: сортировку дешевле делать в Rust, чем второй программой;
 //! - `find` без `-L` симлинк-петлю не видит (0.175 с, те же 5 461 строк), а в
-//!   ленивом режиме петля безвредна сама: спуск происходит только по клику, и один
-//!   вызов никогда не обходит дерево.
+//!   ленивом режиме один вызов петли не опасен: спуск происходит только по клику,
+//!   и один вызов никогда не обходит дерево. Ответственность за то, чтобы кликов
+//!   в бесконечность не появилось, лежит на `canonical` ниже.
 //!
 //! Молчаливые поведения, закрытые этим слоем:
 //! - скрытые каталоги зависят от галки панели (`show_hidden`), а не от обходчика:
@@ -26,6 +27,10 @@
 //!   20 000 каталогов выглядел бы «маленьким»;
 //! - недоступный узел отдаёт ошибку с путём, а не пустой список: пустой список и
 //!   «нет прав» для пользователя выглядят одинаково;
+//! - цель симлинка отдаётся рядом с его путём (`canonical`): путь ссылки на предка
+//!   никогда не совпадает со путём предка, и без цели фронтенд не видит петлю — в
+//!   живом GUI узел получал треугольник и позволял спускаться в себя бесконечно
+//!   (замер 06.12.2026, `scripts/gui-linux/run.py`);
 //! - имя узла берётся lossy, как в списке панели. Проверить это на тестовой машине
 //!   нельзя: 05.12.2026 `mkdir` с байтом вне UTF-8 на macOS отдал `EILSEQ` (код 92) —
 //!   APFS не принимает такое имя, так что поведение различимо только на Linux и
@@ -51,6 +56,11 @@ pub struct TreeDir {
     /// появляется и путь одинаков с путями списка панели.
     pub path: String,
     pub hidden: bool,
+    /// Реальный путь цели для симлинка на каталог (`fs::canonicalize`), `None` для
+    /// обычного каталога. Нужен фронтенду, чтобы отличить петлю: путь симлинка
+    /// никогда не совпадает со путём предка, и по строке пути цикла не увидеть
+    /// (замер живого GUI на Linux 06.12.2026 — узел-петля получил треугольник).
+    pub canonical: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -58,6 +68,10 @@ pub struct TreeDir {
 pub struct TreeLevel {
     /// Путь узла, как его просили.
     pub path: String,
+    /// Тот же узел, но раскрытый через симлинки: симлинк-петля на предка даёт
+    /// путь, совпадающий с `canonical` предка, и дерево на этом останавливается.
+    /// Если `canonicalize` отказал (нет прав), возвращается запросленный путь.
+    pub canonical: String,
     pub dirs: Vec<TreeDir>,
     /// Сколько каталогов увидели всего — включая тех, кого не отправили.
     pub total: usize,
@@ -106,7 +120,8 @@ pub(crate) fn read_tree_level_with_limit(
         // это видно глазами: узел есть, а раскрыть нельзя. Поэтому для симлинка
         // читаются метаданные цели, а битая ссылка падает и в каталоги не попадает.
         let kind = entry.file_type().ok();
-        let (is_dir, hidden) = if kind.map(|k| k.is_symlink()).unwrap_or(false) {
+        let symlinked = kind.map(|k| k.is_symlink()).unwrap_or(false);
+        let (is_dir, hidden) = if symlinked {
             match fs::metadata(&child) {
                 Ok(target) => (target.is_dir(), crate::files::is_hidden(&name, &target)),
                 Err(_) => (false, name.starts_with('.')),
@@ -129,10 +144,22 @@ pub(crate) fn read_tree_level_with_limit(
             hidden_skipped += 1;
             continue;
         }
+        // Цель раскрывается только у симлинка: обычный каталог уже назван своим
+        // путём, а `canonicalize` на каждую из 20 000 записей удвоил бы стоимость
+        // уровня ради поля, которое фронтенд всё равно сравнивает со своим путём.
+        let canonical = symlinked.then(|| {
+            fs::canonicalize(&child)
+                .map(|target| target.to_string_lossy().into_owned())
+                // Отказ `canonicalize` у уже прочитанной цели маловероятен, но путь
+                // из него полезнее молчания: цель остаётся неизвестной, и узел
+                // ведёт себя как обычный каталог.
+                .unwrap_or_else(|_| child.to_string_lossy().into_owned())
+        });
         dirs.push(TreeDir {
             name,
             path: child.to_string_lossy().into_owned(),
             hidden,
+            canonical,
         });
     }
 
@@ -146,6 +173,9 @@ pub(crate) fn read_tree_level_with_limit(
 
     Ok(TreeLevel {
         path: path.to_string(),
+        canonical: fs::canonicalize(&directory)
+            .map(|target| target.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string()),
         dirs,
         truncated,
         total,
@@ -313,11 +343,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Симлинк на каталог остаётся раскрываемым узлом, а петля — конечной:
-    /// второй вызов по симлинку отдаёт тот же список, никуда не спускаясь.
+    /// Симлинк на каталог остаётся раскрываемым узлом, а петля называется тем же
+    /// реальным путём, что и её предок: фронтенд ловит цикл по `canonical`, потому
+    /// что путь ссылки (`dir/петля`) с путём предка (`dir`) не совпадает никогда.
+    /// Второй вызов по петле отдаёт тот же список, никуда не спускаясь.
     #[cfg(unix)]
     #[test]
-    fn a_symlinked_node_stays_expandable_and_a_loop_stays_finite() {
+    fn a_symlink_reports_the_canonical_path_of_its_target() {
         let dir = crate::test_sandbox("tree-136-loop");
         fs::create_dir_all(dir.join("ветка/лист")).unwrap();
         std::os::unix::fs::symlink(dir.join("ветка"), dir.join("двойник")).unwrap();
@@ -332,9 +364,53 @@ mod tests {
             vec!["ветка", "двойник", "петля"],
             "симлинки на каталог потерены или битая ссылка прошла каталогом"
         );
+        let real = fs::canonicalize(&dir).unwrap().to_string_lossy().into_owned();
+        assert_eq!(root.canonical, real, "узел не назван своим реальным путём");
+
+        let by_name = |name: &str| {
+            root.dirs
+                .iter()
+                .find(|item| item.name == name)
+                .unwrap_or_else(|| panic!("нет узла {name}"))
+                .clone()
+        };
+        // Обычный каталог: цель равна пути, отдельного поля не нужно.
+        assert_eq!(by_name("ветка").canonical, None, "обычный каталог получил цель");
+        // Петля: путь — это `dir/петля`, цель — сам `dir`. Именно по цели строка
+        // становится листом, иначе спуск повторяет узел до бесконечности.
+        let loop_dir = by_name("петля");
+        assert_eq!(loop_dir.path, dir.join("петля").to_string_lossy(), "путь симлинка переписан");
+        assert_eq!(
+            loop_dir.canonical.as_deref(),
+            Some(real.as_str()),
+            "петля не совпадает целью с предком: {:?}",
+            loop_dir.canonical
+        );
+        // Ссылка на соседа ведёт в другой узел: петлёй быть не должна.
+        assert_eq!(
+            by_name("двойник").canonical.as_deref(),
+            Some(fs::canonicalize(dir.join("ветка")).unwrap().to_string_lossy().as_ref()),
+            "ссылка на соседа названа неверно"
+        );
+        assert_ne!(by_name("двойник").canonical.as_deref(), Some(real.as_str()));
 
         let again = read_tree_level(&dir.join("петля").to_string_lossy(), false).unwrap();
         assert_eq!(names(&again), names(&root), "один уровень читается иначе, чем тот же через петлю");
+        assert_eq!(again.canonical, real, "чтение через петлю названо другим узлом");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `canonicalize` отказывает там, где отказывает и `metadata`: узел обязан
+    /// остаться в выдаче со своим путём, а не исчезнуть или утащить весь уровень.
+    /// Проверка намеренно не эмулирует отказ — вместо этого фиксируется форма
+    /// ответа: у нессылочного узла цели нет, и фронтенд сравнивает путь.
+    #[test]
+    fn plain_nodes_carry_no_target_and_the_level_always_has_one() {
+        let dir = crate::test_sandbox("tree-136-canonical");
+        make(&dir, &["обычный"]);
+        let level = read_tree_level(&dir.to_string_lossy(), false).unwrap();
+        assert!(!level.canonical.is_empty(), "узел без реального пути");
+        assert_eq!(level.dirs[0].canonical, None, "нессылочный узел получил цель");
         let _ = fs::remove_dir_all(&dir);
     }
 }
