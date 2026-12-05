@@ -129,6 +129,14 @@ def extents(node):
     return box.x, box.y, box.width, box.height
 
 
+def click_at(node):
+    x, y, width, height = extents(node)
+    if width <= 0 or height <= 0:
+        raise AssertionError("у узла нулевые координаты, кликнуть некуда")
+    shell(["xdotool", "mousemove", str(x + width // 2), str(y + height // 2), "click", "1"])
+    return "click"
+
+
 def activate(node):
     """Действие узла, а если действий нет - настоящий клик по центру."""
     try:
@@ -138,11 +146,7 @@ def activate(node):
     if count:
         node.do_action(0)
         return "do_action"
-    x, y, width, height = extents(node)
-    if width <= 0 or height <= 0:
-        raise AssertionError("у узла нулевые координаты, кликнуть некуда")
-    shell(["xdotool", "mousemove", str(x + width // 2), str(y + height // 2), "click", "1"])
-    return "click"
+    return click_at(node)
 
 
 def window_id():
@@ -192,16 +196,20 @@ def prepare_sandbox():
     (SANDBOX / "gamma.txt").write_text("CCC\n", encoding="utf-8")
 
 
-def navigate(path):
-    entry = find("entry", "Путь")
+def navigate(path, entry=None):
+    entry = entry if entry is not None else find("entry", "Путь")
     if entry is None:
         raise AssertionError("поле пути «Путь» не найдено в дереве")
-    entry.grab_focus()
-    time.sleep(0.4)
+    # Клик, а не grab_focus: ATK-запрос фокуса не переносит фокус X на второй
+    # WebView-input, и текст уходил в левое поле (замер 05.12.2026 - правая
+    # панель оставалась на прежнем пути).
+    click_at(entry)
+    time.sleep(0.5)
     press_key("ctrl+a")
     press_key("Delete")
     type_text(str(path))
     press_key("Return")
+    time.sleep(1.2)
 
 
 def row_of(name):
@@ -298,6 +306,103 @@ def check_trash():
     return f"{SANDBOX.name}/beta.txt -> {trash}"
 
 
+def app_pid():
+    # Колонки `wmctrl -lp`: id, рабочий стол, pid, хост, заголовок.
+    out = shell(["wmctrl", "-lp"]).stdout
+    for line in out.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) == 5 and parts[4] == WINDOW_NAME:
+            return parts[2]
+    return None
+
+
+@check("Esc обрывает группу процессов копирования")
+def check_cancel():
+    """Самая дешёвая живая проверка правки 72f0f2a.
+
+    Копирование идёт внешним процессом в собственной группе, а отмена бьёт по
+    группе отрицательным pid. Без `--` перед ним procps-ng разбирает аргументы
+    как две записи сигнала, выходит с кодом 0 и не убивает никого: наследник
+    переживал и TERM, и эскалацию. На Windows этот же слой непроверяем, пока в
+    foreground чужое возвышенное окно (#216).
+    """
+    big = SANDBOX / "big.bin"
+    dest_dir = SRC / ".sandbox/filer-x-check/gui-linux-dst"
+    # Приёмник очищается до прогона: leftover big.bin из прошлого прогона
+    # поднимал диалог «Имена уже заняты» раньше «Скопировать?», и проверка
+    # падала на мусоре самого прогона.
+    shell(["rm", "-rf", "--", str(dest_dir)])
+    dest_dir.mkdir(parents=True)
+    if not big.exists():
+        shell(["dd", "if=/dev/zero", "of=" + str(big), "bs=1M", "count=2048", "status=none"])
+    try:
+        # Приёмник задаём явно правым панелем: иначе копирование уйдёт туда, где
+        # правая панель была до прогона, и частичный файл искать негде.
+        entries = [node for node in find_all("entry", "Путь")]
+        if len(entries) < 2:
+            raise AssertionError(f"полей «Путь» найдено {len(entries)}, правая панель не видна")
+        navigate(dest_dir, entries[1])
+        navigate(SANDBOX, entries[0])
+        row = row_of("big.bin")
+        if row is None:
+            raise AssertionError("big.bin не появился в списке после создания")
+        activate(row)
+        time.sleep(0.8)
+        # Быстрое действие подписан «Копировать», кнопка диалога - «Скопировать»,
+        # так что регистр первой буквы различает их без счёта узлов.
+        launcher = wait_for(lambda: find("push button", "Копировать", contains=True), timeout=6.0)
+        if launcher is None:
+            raise AssertionError("быстрое действие «Копировать» не найдено в дереве")
+        activate(launcher)
+        submit = wait_for(
+            lambda: find("push button", "Скопировать", contains=True) or find("push button", "Перезаписать"),
+            timeout=25.0,
+        )
+        if submit is None:
+            raise AssertionError("нет ни диалога «Скопировать?», ни диалога коллизии имён")
+        activate(submit)
+
+        pid = app_pid()
+        child = None
+        pgid = None
+        # Ищем не прямого потомка, а любую строку `ps` с путём песочницы:
+        # планировщик может обернуть команду, и тогда у приложения внук, а не сын.
+        for _ in range(60):
+            listing = shell(["ps", "-eo", "pid=,pgid=,ppid=,args="]).stdout
+            for line in listing.splitlines():
+                fields = line.split(None, 3)
+                if len(fields) != 4 or "python3" in fields[3] or "run.py" in fields[3]:
+                    continue
+                if str(SANDBOX) in fields[3] or str(dest_dir) in fields[3]:
+                    child, pgid = fields[0], fields[1]
+                    break
+            if pgid:
+                break
+            time.sleep(0.1)
+        if not pgid:
+            raise AssertionError(f"за 6.0 с не найден процесс копирования (приложение pid {pid})")
+
+        press_key("Escape")
+        survivors = []
+        deadline = time.time() + 10.0
+        killed = False
+        while time.time() < deadline:
+            survivors = shell(["pgrep", "-g", pgid]).stdout.split()
+            if not survivors:
+                killed = True
+                break
+            time.sleep(0.2)
+        if not killed:
+            raise AssertionError(f"в группе {pgid} после Esc остались: {survivors[:6]}")
+        if app_pid() is None:
+            raise AssertionError("приложение погибло вместе с задачей")
+        partial = sorted(p.name for p in dest_dir.iterdir())
+        return f"копирование {child} группы {pgid} мёртво, приложение живо, в приёмнике: {partial[:3]}"
+    finally:
+        shell(["rm", "-rf", "--", str(dest_dir)])
+        shell(["rm", "-f", "--", str(big)])
+
+
 @check("скриншот сеанса")
 def check_shot():
     path = SHOTS / "live.png"
@@ -322,6 +427,7 @@ def main():
         check_navigate,
         check_select,
         check_trash,
+        check_cancel,
         check_shot,
     ]:
         step()
