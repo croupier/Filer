@@ -22,10 +22,11 @@ EXCLUDES=(
 )
 
 case "${1:-all}" in
-  rust) RUN_RUST=1; RUN_TS=0 ;;
-  ts) RUN_RUST=0; RUN_TS=1 ;;
-  all) RUN_RUST=1; RUN_TS=1 ;;
-  *) echo "использование: scripts/check.sh [rust|ts|all]" >&2; exit 2 ;;
+  rust) RUN_RUST=1; RUN_TS=0; RUN_LIVE=0 ;;
+  ts) RUN_RUST=0; RUN_TS=1; RUN_LIVE=0 ;;
+  live) RUN_RUST=0; RUN_TS=0; RUN_LIVE=1 ;;
+  all) RUN_RUST=1; RUN_TS=1; RUN_LIVE=0 ;;
+  *) echo "использование: scripts/check.sh [rust|ts|live|all]" >&2; exit 2 ;;
 esac
 
 sha="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo 'no-git')"
@@ -37,11 +38,12 @@ echo "==> зеркало обновлено"
 
 # Параметры уходят аргументами: ssh не пробрасывает переменные окружения,
 # а пути toolchain раскрывает уже удалённый bash.
-ssh "$MAC" "bash -s -- $RUN_RUST $RUN_TS '$REMOTE'" <<'REMOTE_SCRIPT'
+ssh "$MAC" "bash -s -- $RUN_RUST $RUN_TS $RUN_LIVE '$REMOTE'" <<'REMOTE_SCRIPT'
 set -euo pipefail
 RUN_RUST="$1"
 RUN_TS="$2"
-REMOTE="$3"
+RUN_LIVE="$3"
+REMOTE="$4"
 export PATH="$PATH:/nix/store/6ks3pm4wf78b4nir9biqy99hbld903yp-cargo-1.95.0/bin:/nix/store/r2pi7zvrvcrbhqnc9yjd08qhi7d0l6p7-rustc-wrapper-1.95.0/bin:/opt/homebrew/bin:$HOME/.nvm/versions/node/v22.20.0/bin"
 cd ~/"$REMOTE"
 
@@ -53,6 +55,22 @@ if [ "$RUN_RUST" = 1 ]; then
     exit 1
   fi
   grep -E 'test result:' /tmp/filer-check-rust.log
+fi
+
+if [ "$RUN_LIVE" = 1 ]; then
+  # Живые тесты помечены #[ignore] и берут адреса из окружения. Формат — host:/path:
+  # с голым именем хоста FILER_MAC_SSH девять тестов падают на собственной проверке
+  # входа (замер 05.12.2026), и в отчёте не отличить продукт от неверного запуска.
+  echo '==> cargo test --lib -- --ignored'
+  if ! (cd src-tauri \
+    && FILER_SYNC_REMOTE=localhost:/tmp/filer-x-check/contour-live \
+       FILER_MAC_SSH=localhost:/tmp/filer-x-check/contour-ssh \
+       cargo test --lib -- --ignored --test-threads=1 >/tmp/filer-check-live.log 2>&1); then
+    grep -A5 '^---- ' /tmp/filer-check-live.log || true
+    echo '!! Живые тесты упали: ssh macmini-files cat /tmp/filer-check-live.log'
+    exit 1
+  fi
+  grep -E 'test result:' /tmp/filer-check-live.log
 fi
 
 if [ "$RUN_TS" = 1 ]; then

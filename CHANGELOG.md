@@ -3075,6 +3075,16 @@ UI-бандлы `assets/index-DahbbjP2.js` и `assets/index-BY0PMVQK.css` сов
 - Гейт `input_probe` проверен на залоченной среде: `--only G7` даёт 1 проверку / 0 пройдено / 1 провалено,
   код возврата 1, приложение не запускается (`Get-Process filer` — 0 процессов), отчёт
   `.sandbox/gui/report-20261205-054145.md`.
+- Содержательная часть группы отмены `G7` закрыта на macOS без мыши (коммит `8d197fc`): живой тест
+  `cancelled_remote_copy_leaves_no_remote_staging` гонит 6 МиБ `rsync --bwlimit=256`, отменяет на 8-й
+  секунде и ssh-запросом проверяет приёмник — ни итогового объекта, ни метки `.filer-stage-*` рядом с
+  ним, источник цел. Остался кликовый слой: отмена из вкладки задач и жизнь панели после неё.
+- Живой контур после переноса работ на macOS: `scripts/check.sh rust` — 230 passed / 0 failed /
+  18 ignored, и те же исходники с `--ignored --test-threads=1` — 18 passed / 0 failed за 49.88 с
+  (`FILER_SYNC_REMOTE=localhost:/tmp/filer-x-check/contour-live`,
+  `FILER_MAC_SSH=localhost:/tmp/filer-x-check/contour-ssh`). Первая попытка дала 9 падений вида
+  «не задан FILER_MAC_SSH в виде host:/path»: тестам нужен адрес с путём, а не голое имя хоста —
+  формат зафиксирован в новом режиме `check.sh live`, чтобы прогон не сбивался вторично.
 
 **Ограничения.**
 
