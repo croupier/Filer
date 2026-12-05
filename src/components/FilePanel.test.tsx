@@ -1342,7 +1342,7 @@ describe('FilePanel', () => {
 
       fireEvent.click(screen.getByRole('button', { name: 'Закрыть вкладку a' }));
       await screen.findByText('b-1.txt');
-      expect(lastPayload().entries).toEqual([]);
+      await waitFor(() => expect(lastPayload().entries).toEqual([]), { timeout: 2000 });
       expect(cursorPath()).toBe('/tmp/b/b-1.txt');
     });
 
@@ -1353,18 +1353,18 @@ describe('FilePanel', () => {
       await screen.findByText('x-2.txt');
 
       fireEvent.click(row('/tmp/ins/x-2.txt')!);
-      await waitFor(() => expect(cursorPath()).toBe('/tmp/ins/x-2.txt'));
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/ins/x-2.txt'), { timeout: 2000 });
       fireEvent.click(screen.getByRole('button', { name: 'b' }));
       await screen.findByText('b-1.txt');
       fireEvent.click(screen.getByRole('button', { name: 'ins' }));
-      await waitFor(() => expect(cursorPath()).toBe('/tmp/ins/x-2.txt'));
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/ins/x-2.txt'), { timeout: 2000 });
       // Строка появляется между возвратом на вкладку (кэш отдаёт прежний
       // список) и фоновой сверкой через `DIRECTORY_REVALIDATE_DELAY`: прежний
       // индекс теперь смотрит на соседа сверху.
       dirs['/tmp/ins'].unshift('x-0.txt');
 
       await screen.findByText('x-0.txt', {}, { timeout: 2000 });
-      expect(cursorPath()).toBe('/tmp/ins/x-2.txt');
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/ins/x-2.txt'), { timeout: 2000 });
     });
 
     it('исчезнувший объект под курсором не сбрасывает список в начало', async () => {
@@ -1374,15 +1374,15 @@ describe('FilePanel', () => {
       await screen.findByText('g-2.txt');
 
       fireEvent.click(row('/tmp/gone/g-2.txt')!);
-      await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-2.txt'));
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-2.txt'), { timeout: 2000 });
       fireEvent.click(screen.getByRole('button', { name: 'b' }));
       await screen.findByText('b-1.txt');
       fireEvent.click(screen.getByRole('button', { name: 'gone' }));
-      await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-2.txt'));
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-2.txt'), { timeout: 2000 });
       dirs['/tmp/gone'].splice(1, 1);
 
       await waitFor(() => expect(screen.queryByText('g-2.txt')).toBeNull(), { timeout: 2000 });
-      expect(cursorPath()).toBe('/tmp/gone/g-3.txt');
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-3.txt'), { timeout: 2000 });
     });
   });
 

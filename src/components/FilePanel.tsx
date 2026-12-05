@@ -481,8 +481,13 @@ export function FilePanel({
   /// рендере, съев только что восстановленные курсор, скоуп и страницу. Стражи
   /// ставятся только у вкладки со своей записью: без неё сбросы и нужны. Живёт
   /// набор до рендера, где восстановленные значения сошлись с состоянием.
-  const skipRestoreOnce = (name: string) => {
+  const skipRestoreOnce = (name: string, path?: string) => {
     if (!restoreGuardsRef.current.has(name)) return false;
+    // Курсор ждём на том рендере, где страница цели уже применена: сброс на
+    // предыдущем безвреден (это ещё вид ушедшей вкладки), а сброс после
+    // восстановления стёр бы возврат — кэш ложится асинхронно, и порядок
+    // этих рендеров зависел от загрузки машины (#230).
+    if (path !== undefined && restorePendingRef.current?.path !== path) return false;
     restoreGuardsRef.current.delete(name);
     return true;
   };
@@ -1380,7 +1385,7 @@ export function FilePanel({
   };
 
   useEffect(() => {
-    if (skipRestoreOnce('cursor')) return;
+    if (skipRestoreOnce('cursor', currentPath)) return;
     setCursor(0);
     anchorRef.current = 0;
   }, [currentPath, query, sort]);
