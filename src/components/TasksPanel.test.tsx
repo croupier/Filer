@@ -88,4 +88,22 @@ describe('TasksPanel', () => {
     expect(screen.getByText('нет данных')).toBeInTheDocument();
     expect(screen.queryByText(/\/с/)).not.toBeInTheDocument();
   });
+
+  /// Этап 134 (TC 2.8): скорость берётся из окна наблюдений — средняя за всю задачу
+  /// не показывает, что канал разогнался или встал.
+  it('показывает скорость по окну наблюдений, а не среднюю за время работы', () => {
+    const props = { onPause: vi.fn(), onResume: vi.fn(), onCancel: vi.fn() };
+    const { rerender } = render(<TasksPanel
+      {...props}
+      jobs={[job('job-1', 'running', { revision: 1, activeMs: 100_000, bytesDone: 10_000_000, bytesTotal: 20_000_000 })]}
+    />);
+    rerender(<TasksPanel
+      {...props}
+      jobs={[job('job-1', 'running', { revision: 2, activeMs: 105_000, bytesDone: 15_000_000, bytesTotal: 20_000_000 })]}
+    />);
+
+    // Пять мегабайт за пять секунд вместо средней сотни кибибайт в секунду.
+    expect(screen.getByText(/977 КиБ/)).toHaveTextContent('977 КиБ/с');
+    expect(screen.getByText(/осталось ~/)).toHaveTextContent('осталось ~5 с');
+  });
 });

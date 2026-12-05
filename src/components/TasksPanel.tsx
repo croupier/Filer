@@ -1,6 +1,8 @@
 import { Clock3, ListTodo, Pause, Play, X } from 'lucide-react';
+import { useRef } from 'react';
 import { formatBytes, formatDuration } from '../lib/format';
 import type { JobEvent, JobStatus } from '../lib/jobs';
+import { JobRates } from '../lib/jobRate';
 
 interface TasksPanelProps {
   jobs: JobEvent[];
@@ -35,14 +37,11 @@ function isActive(status: JobStatus) {
   return status === 'queued' || status === 'started' || status === 'running' || status === 'pausing' || status === 'paused';
 }
 
-// Скорость считаем только по реальным счётчикам нативной утилиты. Для cp/mv/scp/tar
-// backend оставляет bytesDone=null, поэтому UI не показывает выдуманный прогресс.
-function speedFor(job: JobEvent) {
-  if (job.bytesDone === null || job.activeMs < 1000) return null;
-  return (job.bytesDone * 1000) / job.activeMs;
-}
-
+// Окно образцов живёт в ref, а не в состоянии: события прогресса приходят часто, и
+// пересборка React-состояния на каждое из них перерисовывала бы весь список.
 export function TasksPanel({ jobs, onPause, onResume, onCancel }: TasksPanelProps) {
+  const rates = useRef(new JobRates()).current;
+
   if (jobs.length === 0) {
     return (
       <div className="flex h-full items-center justify-center gap-2 text-[11px] text-slate-600">
@@ -68,12 +67,14 @@ export function TasksPanel({ jobs, onPause, onResume, onCancel }: TasksPanelProp
         <tbody>
           {jobs.map((job) => {
             const progress = job.total > 0 ? Math.round((job.step / job.total) * 100) : 0;
-            const speed = speedFor(job);
-            // ETA — оценка, а не обещание: она появляется только когда известны
-            // и уже переданные байты, и общий объём из сводки rsync/Robocopy.
-            const remaining = speed !== null && job.bytesDone !== null && job.bytesTotal !== null && job.bytesTotal > job.bytesDone
-              ? (job.bytesTotal - job.bytesDone) / speed
-              : null;
+            // Скорость — по окну последних наблюдений (TC 2.8): средняя за всю
+            // задачу не отличает «медленно» от «встало».
+            const rate = rates.rateFor(job);
+            const speed = rate.speedPerSec;
+            // ETA — оценка, а не обещание: она появляется только когда известны и
+            // переданные байты, и общий объём из сводки rsync/Robocopy. Живые байты
+            // без сводки дают счётчик, но не знаменатель.
+            const remaining = rate.etaMs;
             return (
               <tr key={job.id} className="border-t border-white/5 align-middle hover:bg-white/[0.025]">
                 <td className="max-w-0 px-3 py-2">
@@ -121,7 +122,7 @@ export function TasksPanel({ jobs, onPause, onResume, onCancel }: TasksPanelProp
                     <>
                       <div>{formatBytes(job.bytesDone)}{job.bytesTotal !== null ? ` / ${formatBytes(job.bytesTotal)}` : ''}</div>
                       {speed !== null && <div className="mt-0.5 text-[9px] text-slate-600">{formatBytes(speed)}/с</div>}
-                      {remaining !== null && <div className="mt-0.5 text-[9px] text-slate-600">осталось ~{formatDuration(remaining * 1000)}</div>}
+                      {remaining !== null && <div className="mt-0.5 text-[9px] text-slate-600">осталось ~{formatDuration(remaining)}</div>}
                     </>
                   )}
                 </td>
