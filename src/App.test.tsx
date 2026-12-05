@@ -47,8 +47,10 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, onSelectionChange, compare, panelCommand }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand }: {
     side: 'left' | 'right';
+    active: boolean;
+    hidden: boolean;
     onSelectionChange: (side: 'left' | 'right', selection: unknown) => void;
     compare?: { data: { root: string }; token: number; deep: boolean; hideSame: boolean };
     panelCommand?: { side: 'left' | 'right'; kind: string; token: number };
@@ -56,6 +58,8 @@ vi.mock('./components/FilePanel', () => ({
     <div
       data-panel={side}
       data-file-panel={side}
+      data-active={String(active)}
+      data-hidden={String(Boolean(hidden))}
       data-command={panelCommand ? `${panelCommand.side}:${panelCommand.kind}:${panelCommand.token}` : undefined}
       data-compare={compare ? `${compare.token}:${compare.data.root}` : undefined}
       data-compare-mode={compare ? `${compare.deep ? 'deep' : 'flat'}:${compare.hideSame ? 'hidden' : 'shown'}` : undefined}
@@ -993,5 +997,90 @@ describe('окно списка вкладок (TC 2.7)', () => {
     expect(main?.className).not.toContain('46px');
     expect(document.querySelector('[data-rail]')?.className).toBe('hidden');
     expect(document.querySelector('[data-layout-summary]')?.textContent).toContain('1 панель');
+  });
+});
+
+describe('ориентация не меняет маршрутизацию (TC 2.10)', () => {
+  const left = () => document.querySelector('[data-panel="left"]');
+  const right = () => document.querySelector('[data-panel="right"]');
+
+  it('в стопке активная панель остаётся активной, а Tab переводит на другую', async () => {
+    render(<App />);
+    expect(left()?.getAttribute('data-active')).toBe('true');
+    expect(right()?.getAttribute('data-active')).toBe('false');
+
+    fireEvent.keyDown(window, { key: 'o', ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('stacked'));
+
+    // Складка панелей — только сетка: перенос активности на другую панель или её
+    // сброс здесь означали бы, что пользователь потерял панель, с которой работал.
+    expect(left()?.getAttribute('data-active')).toBe('true');
+    expect(right()?.getAttribute('data-active')).toBe('false');
+
+    // Переключение панели живёт на клавиатуре, а не на координатах: в стопке тот же
+    // `Tab` обязан уводить команды в верхнюю или нижнюю панель.
+    fireEvent.keyDown(left()!, { key: 'Tab' });
+    // Прежняя активная панель теряет отметку: иначе «активная» подссветка осталась
+    // бы на обеих панелях, и пользователь не видел бы, куда уйдёт команда.
+    expect(left()?.getAttribute('data-active')).toBe('false');
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(right()?.getAttribute('data-command')).toBe('right:tabs:1'));
+    expect(right()?.getAttribute('data-active')).toBe('true');
+    // Команда панели — один объект на обе панели, цель в его поле `side`: маршрутизация
+    // видна по префиксу, а не по тому, у какой панели атрибут изменился.
+    expect(left()?.getAttribute('data-command')).toBe('right:tabs:1');
+    expect(right()?.getAttribute('data-command')).toBe('right:tabs:1');
+  });
+
+  it('в стопке быстрая кнопка ведёт в другую панель, а не в свою', async () => {
+    render(<App />);
+    fireEvent.keyDown(window, { key: 'o', ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('stacked'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+    fireEvent.click(quickAction('Копировать'));
+
+    // Приёмник считается по стороне панели, а не по её положению в окне: иначе в
+    // стопке кнопка копировала бы каталог в себя же.
+    await waitFor(() => expect(mocks.prepareTransfer).toHaveBeenCalledWith(
+      ['/tmp/src/a.txt', '/tmp/src/b.txt'],
+      '/tmp/dst',
+      false,
+      '',
+    ));
+  });
+
+  it('в стопке одна панель прячет неактивную, а не верхнюю', async () => {
+    render(<App />);
+    fireEvent.keyDown(window, { key: 'o', ctrlKey: true, shiftKey: true });
+    fireEvent.click(screen.getByRole('button', { name: 'view.single' }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(left()?.getAttribute('data-hidden')).toBe('false');
+    expect(right()?.getAttribute('data-hidden')).toBe('true');
+
+    // В стопке «скрытая» панель — нижняя. Если бы режим одной панели прятал её по
+    // геометрическому признаку, пользователь видел бы пустую строку вместо своей работы.
+    fireEvent.keyDown(left()!, { key: 'Tab' });
+    await waitFor(() => expect(right()?.getAttribute('data-hidden')).toBe('false'));
+    expect(left()?.getAttribute('data-hidden')).toBe('true');
+  });
+
+  it('складка панелей не перезагружает каталоги и не сбрасывает набор вкладок', async () => {
+    render(<App />);
+    const before = left()?.getAttribute('data-command');
+    const tabsBefore = left()?.getAttribute('data-file-panel');
+
+    fireEvent.keyDown(window, { key: 'o', ctrlKey: true, shiftKey: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fireEvent.click(screen.getByRole('button', { name: 'view.stacked' }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Новый токен команды означал бы перечитку: в стопке она сбрасывает выделение и
+    // позицию курсора, хотя пользователь менял только расположение панелей.
+    expect(left()?.getAttribute('data-command')).toBe(before);
+    expect(left()?.getAttribute('data-file-panel')).toBe(tabsBefore);
+    expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('stacked');
   });
 });
