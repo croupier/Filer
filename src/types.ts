@@ -109,11 +109,21 @@ export interface LogEntry {
   message: string;
 }
 
+/// Зеркало Rust-структуры `RenamePair`: одна строка плана группового
+/// переименования. `caseOnly` — имя отличается только регистром; на случай-
+/// нечувствительной ФС шаг исполняется через промежуточное имя.
+export interface RenamePair {
+  from: string;
+  to: string;
+  caseOnly: boolean;
+}
+
 /// Зеркало Rust-enum `Task`: сериализуется как {"kind": "...", ...полей}.
 export type Task =
   | { kind: 'copy'; sources: string[]; destination: string; overwrite: boolean }
   | { kind: 'move'; sources: string[]; destination: string; overwrite: boolean }
   | { kind: 'rename'; from: string; to: string; overwrite: boolean }
+  | { kind: 'rename_many'; pairs: RenamePair[] }
   | { kind: 'mkdir'; path: string }
   | { kind: 'touch'; path: string; updateExisting: boolean }
   | { kind: 'delete'; paths: string[]; permanent: boolean }

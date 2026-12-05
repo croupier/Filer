@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
-import type { SyncPlan } from '../types';
+import type { FileEntry, SyncPlan } from '../types';
+import type { RenamePlatform, RenameRow } from '../lib/multiRename';
+import { MultiRenamePanel } from './MultiRenameDialog';
 import { formatBytes } from '../lib/format';
 
 export type DialogRequest =
@@ -44,6 +46,14 @@ export type DialogRequest =
       plan: SyncPlan;
       checksum: boolean;
       actions: { label: string; danger?: boolean; closeOnAction?: boolean; onSubmit: () => void }[];
+    }
+  | {
+      /** Групповое переименование (TC 2.1): панель правит правило и план на лету. */
+      kind: 'rename_many';
+      title: string;
+      entries: FileEntry[];
+      platform: RenamePlatform | 'unknown';
+      onApply: (rows: RenameRow[]) => void;
     };
 
 const ACTION_LABELS: Record<SyncPlan['entries'][number]['action'], { label: string; tone: string }> =
@@ -118,7 +128,9 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId.current}
-        className="menu-popover w-[440px] rounded-lg border border-white/10 bg-[#151b24] p-4 shadow-2xl"
+        className={`menu-popover ${
+          request.kind === 'rename_many' ? 'w-[620px]' : 'w-[440px]'
+        } rounded-lg border border-white/10 bg-[#151b24] p-4 shadow-2xl`}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <div className="mb-3 flex items-center gap-2">
@@ -140,7 +152,14 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
           </button>
         </div>
 
-        {request.kind === 'prompt' ? (
+        {request.kind === 'rename_many' ? (
+          <MultiRenamePanel
+            entries={request.entries}
+            platform={request.platform}
+            onApply={request.onApply}
+            onClose={onClose}
+          />
+        ) : request.kind === 'prompt' ? (
           <label className="block text-[11px] text-slate-400">
             {request.label}
             <input
@@ -236,7 +255,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
         )}
 
         <div className="mt-4 flex flex-wrap justify-end gap-2">
-          {request.kind !== 'info' && (
+          {request.kind !== 'info' && request.kind !== 'rename_many' && (
             <button
               type="button"
               onClick={onClose}
@@ -273,7 +292,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
                   {action.label}
                 </button>
               ))
-            : request.kind === 'info'
+            : request.kind === 'info' || request.kind === 'rename_many'
               ? null
               : (
                 <button

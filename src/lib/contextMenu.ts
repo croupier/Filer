@@ -198,6 +198,9 @@ function localMenu(input: ContextMenuInput, flags: Flags, multi: boolean): MenuN
     );
   }
   items.push(
+    // Групповое переименование (TC 2.1) доступно и для одного объекта: поля
+    // шаблона и счётчик полезны не только при массовой правке.
+    { label: 'Групповое переименование', shortcut: 'Ctrl+M', action: 'file.renameMany', icon: ListChecks },
     { label: 'Копировать', shortcut: 'F5', action: 'file.copy', icon: Copy },
     { label: 'Переместить', shortcut: 'F6', action: 'file.move', icon: Upload },
     { label: 'Удалить в корзину', shortcut: 'Del', action: 'file.delete', icon: Trash },

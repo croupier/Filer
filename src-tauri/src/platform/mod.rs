@@ -129,8 +129,12 @@ impl ExternalCommand {
 }
 
 /// Одна строка группового переименования. Пути полные, как их видит панель: для
-/// локальной площадки — обычный путь ОС.
+/// локальной площадки — обычный путь ОС. Имя поля `caseOnly` фиксируется
+/// вариантом ниже: план строится во фронтенде и приходит тем же JSON, а
+/// несовпадение имён serde проглотил бы как `false` (см. тест
+/// `rename_many_json_matches_frontend_payload`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RenamePair {
     pub from: String,
     pub to: String,
@@ -691,6 +695,27 @@ mod tests {
             to: to.into(),
             case_only,
         }
+    }
+
+    /// Фронтенд присылает план как есть, без трансформации ключей, поэтому имена
+    /// полей проверяются на настоящем JSON. `#[serde(default)]` превращает
+    /// опечатку в `false` молча: регистровая строка исполняется одним шагом и
+    /// падает на занятом имени вместо честного отказа.
+    #[test]
+    fn rename_many_json_matches_frontend_payload() {
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "kind": "rename_many",
+            "pairs": [
+                { "from": "/tmp/1.txt", "to": "/tmp/2.txt" },
+                { "from": "/tmp/README.txt", "to": "/tmp/readme.txt", "caseOnly": true },
+            ],
+        }))
+        .expect("план фронтенда должен разбираться");
+        let Task::RenameMany { pairs } = task else {
+            panic!("разобралась другая задача: {task:?}");
+        };
+        assert_eq!(pairs[1].case_only, true);
+        assert_eq!(pairs[0].case_only, false);
     }
 
     /// Регистровая строка на случай-нечувствительной ФС идёт через промежуточное

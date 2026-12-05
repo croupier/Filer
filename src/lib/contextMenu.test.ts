@@ -38,6 +38,7 @@ describe('контекстное меню локального файла', () =
       'file.open',
       'shell.open-with',
       'file.rename',
+      'file.renameMany',
       'file.copy',
       'file.move',
       'file.delete',
@@ -97,6 +98,8 @@ describe('контекстное меню нескольких объектов'
     expect(found).not.toContain('file.rename');
     expect(found).not.toContain('shell.open-with');
     expect(found).toContain('file.copy');
+    // Групповое переименование — как раз про набор: оно остаётся видимым.
+    expect(found).toContain('file.renameMany');
   });
 
   it('пункт буфера во множественном числе', () => {
@@ -126,6 +129,10 @@ describe('контекстное меню SSH-панели', () => {
     const many = actions(build({ ...remote, context: 'entry-remote', entries: [{ path: 'host:/a', isDir: true }, { path: 'host:/b', isDir: false }] }));
     expect(many).not.toContain('file.rename');
     expect(many).not.toContain('file.open');
+    // План группового переименования строится для локального каталога: в SSH-меню
+    // пункта нет, иначе приёмник уехал бы в локальный путь.
+    expect(actions(build({ ...remote, entries: [{ path: 'host:/var/x', isDir: false }] }))).not.toContain('file.renameMany');
+    expect(many).not.toContain('file.renameMany');
   });
 
   it('удаление названо безвозвратным, вход есть только у каталога', () => {

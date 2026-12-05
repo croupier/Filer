@@ -17,7 +17,7 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { checkTransferCapacity, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
+import { checkTransferCapacity, currentPlatform, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime } from './lib/format';
@@ -803,6 +803,39 @@ export default function App() {
     });
   }, [activePanel, addLog, resolveSelection, selections, startTask]);
 
+  /// Групповое переименование (TC 2.1, `Ctrl+M`). План строк и порядок шагов
+  /// считает `lib/multiRename`; здесь — только выбор панели и запуск задачи.
+  const askMultiRename = useCallback(async () => {
+    const entries = await resolveSelection(selections[activePanel]);
+    if (!entries) return;
+    if (entries.length === 0) {
+      addLog('Групповое переименование: сначала выделите файлы', 'warning');
+      return;
+    }
+    // Исполнение — локальные `mv`/`rename`, а приёмник плана — имя в том же
+    // каталоге: для SSH-панели такой план означал бы запись в локальный путь.
+    if (entries.some((entry) => isRemotePath(entry.path))) {
+      addLog('Групповое переименование: доступно только в локальной панели', 'warning');
+      return;
+    }
+    setDialog({
+      kind: 'rename_many',
+      title: `Групповое переименование · ${formatCount(entries.length)}`,
+      entries,
+      platform: currentPlatform(),
+      onApply: (rows) => {
+        const base = directoryOf(rows[0].path);
+        const pairs = rows.map((row) => ({
+          from: row.path,
+          to: joinPath(base, row.to),
+          caseOnly: row.caseOnly,
+        }));
+        setDialog(null);
+        void startTask({ kind: 'rename_many', pairs }, `Групповое переименование: ${shortList(entries)}`);
+      },
+    });
+  }, [activePanel, addLog, resolveSelection, selections, startTask]);
+
   /// Создание объекта. `target` — в панели-приёмнике (`Shift+F7`, как в TC), а не
   /// в активной; `name` — готовое имя для `Shift+F4`, где TC создаёт текстовый
   /// файл, не спрашивая имени.
@@ -984,6 +1017,7 @@ export default function App() {
             { label: 'Ctrl+C', value: 'Копировать в буфер' },
             { label: 'Ctrl+X', value: 'Переместить в буфер' },
             { label: 'Ctrl+V', value: 'Вставить из буфера' },
+            { label: 'Ctrl+M', value: 'Групповое переименование (только локальная панель)' },
             { label: 'Alt+S', value: 'Синхронизация' },
             { label: 'Esc', value: 'Отменить задачу' },
           ]
@@ -1031,6 +1065,9 @@ export default function App() {
         } else if (event.key.toLowerCase() === 'x') {
           event.preventDefault();
           putSelectionOnClipboard(true);
+        } else if (event.key.toLowerCase() === 'm') {
+          event.preventDefault();
+          void askMultiRename();
         } else if (event.key.toLowerCase() === 'v') {
           event.preventDefault();
           void pasteClipboard();
@@ -1089,7 +1126,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
-  }, [activePanel, activeJob, askAddBookmark, askCreate, askDelete, askProperties, askRename, cancel, dialog, pasteClipboard, putSelectionOnClipboard, refreshPanels, transfer]);
+  }, [activePanel, activeJob, askAddBookmark, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, pasteClipboard, putSelectionOnClipboard, refreshPanels, transfer]);
 
   const handleMenuAction = useCallback(
     (action: string, path: string[]) => {
@@ -1126,6 +1163,9 @@ export default function App() {
           break;
         case 'file.rename':
           askRename();
+          break;
+        case 'file.renameMany':
+          void askMultiRename();
           break;
         case 'file.copy':
           void transfer(false);
@@ -1214,7 +1254,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, askAddBookmark, askBookmarkFile, askCreate, askDelete, askHash, askOpen, askProperties, askReveal, askRename, bookmarks, openKnownDirectory, openPanelTerminal, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, showHelp, transfer],
+    [activePanel, addLog, askAddBookmark, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, openKnownDirectory, openPanelTerminal, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, showHelp, transfer],
   );
 
   const handleToolbarAction = useCallback(

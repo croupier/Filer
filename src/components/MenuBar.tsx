@@ -13,6 +13,7 @@ import {
   FolderPlus,
   Hash,
   LayoutPanelTop,
+  ListChecks,
   ListTree,
   MonitorCog,
   PanelsTopLeft,
@@ -54,6 +55,9 @@ const menus: MenuDefinition[] = [
       { label: 'Открыть', icon: Folder, shortcut: 'Enter', action: 'file.open' },
       { separator: true },
       { label: 'Переименовать', icon: Settings2, shortcut: 'F2', action: 'file.rename' },
+      // TC 2.1: тот же диалог доступен и для одного файла — счётчик и дата нужны
+      // не только при массовой правке.
+      { label: 'Групповое переименование', icon: ListChecks, shortcut: 'Ctrl+M', action: 'file.renameMany' },
       { label: 'Копировать', icon: File, shortcut: 'F5', action: 'file.copy' },
       { label: 'Переместить', icon: Upload, shortcut: 'F6', action: 'file.move' },
       { label: 'Удалить', icon: Folder, shortcut: 'Del', action: 'file.delete' },
