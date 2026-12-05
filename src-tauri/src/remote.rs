@@ -75,6 +75,21 @@ pub fn plan_task(task: &Task) -> Option<Vec<ExternalCommand>> {
                 crate::sync::PublishSource::User,
             )])
         }
+        Task::RenameMany { pairs } => {
+            // Групповое переименование в удалённой панели интерфейс этого шага не
+            // предлагает: план строк строится локально и не знает, где лежит
+            // приёмник. Локальная пара обязана уйти в платформу, иначе `plan`
+            // вернёт пустой список («задача без команд»).
+            let remote = pairs.iter().any(|pair| {
+                matches!(Endpoint::parse(&pair.from), Endpoint::Remote { .. })
+                    || matches!(Endpoint::parse(&pair.to), Endpoint::Remote { .. })
+            });
+            if remote {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        }
         Task::Mkdir { path } => {
             let Endpoint::Remote { host, path } = Endpoint::parse(path) else {
                 return None;
@@ -1660,6 +1675,30 @@ mod tests {
         })
         .expect("смешанная пара обязана остаться запланированной как неподдерживаемая");
         assert!(mixed.is_empty());
+    }
+
+    /// Группа строк: локальная обязана дойти до планировщика платформы
+    /// (`plan_task` отвечает `None`), удалённая — запланироваться как
+    /// неподдерживаемая, а не исполниться локальными `mv`.
+    #[test]
+    fn rename_many_stays_local_and_refuses_remote_rows() {
+        let local = plan_task(&Task::RenameMany {
+            pairs: vec![crate::platform::RenamePair {
+                from: "/tmp/1.txt".into(),
+                to: "/tmp/2.txt".into(),
+                case_only: false,
+            }],
+        });
+        assert!(local.is_none(), "локальная группа ушла в удалённый планировщик");
+        let remote = plan_task(&Task::RenameMany {
+            pairs: vec![crate::platform::RenamePair {
+                from: "macmini:/tmp/1.txt".into(),
+                to: "macmini:/tmp/2.txt".into(),
+                case_only: false,
+            }],
+        })
+        .expect("удалённая группа обязана запланироваться как неподдерживаемая");
+        assert!(remote.is_empty());
     }
 
     #[test]

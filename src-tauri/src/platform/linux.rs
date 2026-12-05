@@ -19,6 +19,12 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             to,
             overwrite,
         } => vec![super::posix_rename(from, to, *overwrite)],
+        // Типичная ext4 различает регистр, поэтому промежуточное имя не нужно:
+        // `README → readme` — обычный шаг.
+        Task::RenameMany { pairs } => super::rename_many_steps(pairs, false)
+            .iter()
+            .map(|(from, to, overwrite)| super::posix_rename(from, to, *overwrite))
+            .collect(),
         Task::Mkdir { path } => {
             vec![ExternalCommand::new(
                 "Создать каталог",

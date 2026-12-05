@@ -523,6 +523,7 @@ fn task_label(task: &Task) -> &'static str {
         Task::Copy { .. } => "Копирование",
         Task::Move { .. } => "Перемещение",
         Task::Rename { .. } => "Переименование",
+        Task::RenameMany { .. } => "Групповое переименование",
         Task::Mkdir { .. } => "Создание каталога",
         Task::Touch { .. } => "Создание файла",
         Task::Delete { .. } => "Удаление",

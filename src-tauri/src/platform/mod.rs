@@ -128,6 +128,17 @@ impl ExternalCommand {
     }
 }
 
+/// Одна строка группового переименования. Пути полные, как их видит панель: для
+/// локальной площадки — обычный путь ОС.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenamePair {
+    pub from: String,
+    pub to: String,
+    /// Имя отличается от исходного только регистром.
+    #[serde(default)]
+    pub case_only: bool,
+}
+
 /// Задача, которую умеют все площадки. Фронтенд присылает её тем же JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
@@ -150,6 +161,11 @@ pub enum Task {
         to: String,
         #[serde(default)]
         overwrite: bool,
+    },
+    /// Групповое переименование (TC 2.1): строки приходят уже упорядоченными —
+    /// план зависимостей «моё имя освободит чужой приёмник» строит фронтенд.
+    RenameMany {
+        pairs: Vec<RenamePair>,
     },
     Mkdir {
         path: String,
@@ -624,6 +640,30 @@ pub fn posix_rename(from: &str, to: &str, overwrite: bool) -> ExternalCommand {
     internal_publish(from, to, false)
 }
 
+/// Шаги группового переименования: `(from, to, overwrite)` на каждую строку плана
+/// в присланном порядке. Переименование только по регистру на файловой системе,
+/// которая регистр не различает, — это запись поверх себя: no-clobber публикация
+/// считает приёмник занятым (он же источник в другом регистре) и падает, поэтому
+/// такой шаг разводится через промежуточное имя. Промежуточное имя производно от
+/// источника, а источники в каталоге уникальны, поэтому строки не затирают друг
+/// друга; файл с готовым именем `Имя.filer-case` встречается редко, и шаг честно
+/// упадёт на занятом имени.
+pub fn rename_many_steps(pairs: &[RenamePair], case_insensitive: bool) -> Vec<(String, String, bool)> {
+    pairs
+        .iter()
+        .flat_map(|pair| {
+            if pair.case_only && case_insensitive {
+                let staging = format!("{}.filer-case", pair.from);
+                return vec![
+                    (pair.from.clone(), staging.clone(), true),
+                    (staging, pair.to.clone(), true),
+                ];
+            }
+            vec![(pair.from.clone(), pair.to.clone(), false)]
+        })
+        .collect()
+}
+
 /// Создание файла без подтверждения не должно менять уже существующий файл.
 pub fn posix_touch(path: &str, update_existing: bool) -> ExternalCommand {
     if update_existing {
@@ -644,6 +684,50 @@ pub fn posix_touch(path: &str, update_existing: bool) -> ExternalCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pair(from: &str, to: &str, case_only: bool) -> RenamePair {
+        RenamePair {
+            from: from.into(),
+            to: to.into(),
+            case_only,
+        }
+    }
+
+    /// Регистровая строка на случай-нечувствительной ФС идёт через промежуточное
+    /// имя: прямой no-replace шаг считает приёмник занятым самим источником.
+    #[test]
+    fn case_only_rename_expands_through_staging_name() {
+        let steps = rename_many_steps(&[pair("/tmp/README.txt", "/tmp/readme.txt", true)], true);
+        assert_eq!(
+            steps,
+            vec![
+                ("/tmp/README.txt".into(), "/tmp/README.txt.filer-case".into(), true),
+                ("/tmp/README.txt.filer-case".into(), "/tmp/readme.txt".into(), true),
+            ]
+        );
+        // На различающей регистр ФС тот же шаг — одна обычная переименовка.
+        assert_eq!(
+            rename_many_steps(&[pair("/tmp/README.txt", "/tmp/readme.txt", true)], false),
+            vec![("/tmp/README.txt".into(), "/tmp/readme.txt".into(), false)]
+        );
+    }
+
+    /// Порядок строк плана — порядок исполнения: план зависимостей строит
+    /// фронтенд, планировщик права переставлять шаги не имеет.
+    #[test]
+    fn rename_many_keeps_row_order_and_one_step_per_row() {
+        let steps = rename_many_steps(
+            &[
+                pair("/tmp/3.txt", "/tmp/4.txt", false),
+                pair("/tmp/2.txt", "/tmp/3.txt", false),
+                pair("/tmp/1.txt", "/tmp/2.txt", false),
+            ],
+            true,
+        );
+        let froms: Vec<&str> = steps.iter().map(|(from, _, _)| from.as_str()).collect();
+        assert_eq!(froms, vec!["/tmp/3.txt", "/tmp/2.txt", "/tmp/1.txt"]);
+        assert!(steps.iter().all(|(_, _, overwrite)| !*overwrite));
+    }
 
     #[test]
     fn local_rename_reaches_the_platform_planner() {
@@ -676,6 +760,12 @@ mod tests {
             ("Каталог", Task::Mkdir {
                 path: "/tmp/новый-каталог".into(),
             }),
+            (
+                "Групповое переименование",
+                Task::RenameMany {
+                    pairs: vec![pair("/tmp/1.txt", "/tmp/2.txt", false)],
+                },
+            ),
             ("Файл", Task::Touch {
                 path: "/tmp/новый-файл.txt".into(),
                 update_existing: false,

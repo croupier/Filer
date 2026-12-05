@@ -23,6 +23,12 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             to,
             overwrite,
         } => vec![rename(from, to, *overwrite)],
+        // NTFS различает регистр в имени, но не в поиске, поэтому регистровую
+        // строку нельзя публиковать напрямую: приёмник «уже существует» (mod.rs).
+        Task::RenameMany { pairs } => super::rename_many_steps(pairs, true)
+            .iter()
+            .map(|(from, to, overwrite)| rename(from, to, *overwrite))
+            .collect(),
         Task::Mkdir { path } => vec![powershell(
             "Создать каталог",
             &format!(

@@ -19,6 +19,12 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             to,
             overwrite,
         } => vec![super::posix_rename(from, to, *overwrite)],
+        // APFS на этом Mac по умолчанию не различает регистр, поэтому регистровые
+        // строки идут через промежуточное имя (`mod.rs::rename_many_steps`).
+        Task::RenameMany { pairs } => super::rename_many_steps(pairs, true)
+            .iter()
+            .map(|(from, to, overwrite)| super::posix_rename(from, to, *overwrite))
+            .collect(),
         Task::Mkdir { path } => {
             vec![ExternalCommand::new(
                 "Создать каталог",
@@ -258,6 +264,33 @@ mod tests {
         assert_eq!(renamed[0].args[0], crate::publish::PUBLISH_FLAG);
         assert_eq!(renamed[0].args[1], "/tmp/a");
         assert_eq!(renamed[0].args[2], "/tmp/b");
+    }
+
+    /// Группа из обычной и регистровой строк: обычная остаётся одной публикацией,
+    /// регистровая разводится через промежуточное имя (APFS регистра не различает).
+    #[test]
+    fn rename_many_plan_expands_case_only_rows() {
+        let commands = plan(&Task::RenameMany {
+            pairs: vec![
+                crate::platform::RenamePair {
+                    from: "/tmp/1.txt".into(),
+                    to: "/tmp/2.txt".into(),
+                    case_only: false,
+                },
+                crate::platform::RenamePair {
+                    from: "/tmp/README.txt".into(),
+                    to: "/tmp/readme.txt".into(),
+                    case_only: true,
+                },
+            ],
+        });
+        assert_eq!(commands.len(), 3);
+        assert_eq!(commands[0].args[0], crate::publish::PUBLISH_FLAG);
+        assert_eq!(commands[0].args[2], "/tmp/2.txt");
+        assert_eq!(commands[1].program, "mv");
+        assert_eq!(commands[1].args.last().map(String::as_str), Some("/tmp/README.txt.filer-case"));
+        assert_eq!(commands[2].program, "mv");
+        assert_eq!(commands[2].args.last().map(String::as_str), Some("/tmp/readme.txt"));
     }
 
     #[cfg(target_os = "macos")]
