@@ -71,7 +71,7 @@ export function buildContextMenu(input: ContextMenuInput): MenuNode[] {
     case 'list-empty':
       return emptyAreaMenu(input, flags);
     case 'search-hit':
-      return searchHitMenu(flags);
+      return searchHitMenu(flags, input.entries.length);
     case 'entry-remote':
       return remoteMenu(input, flags);
     case 'entry-local-multi':
@@ -291,16 +291,31 @@ function emptyAreaMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
   ];
 }
 
-function searchHitMenu(flags: Flags): MenuNode[] {
+/// Меню строки результата поиска (TC 2.4). Цель — та же, что и у обычного
+/// выделения: найденные объекты лежат в разных каталогах, поэтому «Показать в
+/// каталоге» и переход имеют смысл только для одной строки, а пакетные операции
+/// работают по всему выделению.
+function searchHitMenu(flags: Flags, count: number): MenuNode[] {
+  const multi = count > 1;
   return [
-    { label: flags.isDir ? 'Войти' : 'Открыть', action: 'file.open', icon: flags.isDir ? FolderOpen : File },
-    { label: flags.revealLabel, action: 'file.reveal', icon: ExternalLink },
-    DIVIDER,
+    ...(multi
+      ? []
+      : [
+          { label: flags.isDir ? 'Войти' : 'Открыть', shortcut: 'Enter', action: 'file.open', icon: flags.isDir ? FolderOpen : File },
+          { label: flags.revealLabel, action: 'file.reveal', icon: ExternalLink },
+          DIVIDER,
+        ]),
     { label: 'Копировать', shortcut: 'F5', action: 'file.copy', icon: Copy },
     { label: 'Переместить', shortcut: 'F6', action: 'file.move', icon: Upload },
+    { label: 'Групповое переименование', shortcut: 'Ctrl+M', action: 'file.renameMany', icon: ListChecks },
     { label: 'Удалить в корзину', shortcut: 'Del', action: 'file.delete', icon: Trash },
     DIVIDER,
-    { label: 'Свойства', action: 'file.properties', icon: Info },
+    { label: 'Вырезать', shortcut: 'Ctrl+X', action: 'clipboard.cut', icon: Scissors },
+    { label: 'Копировать в буфер', shortcut: 'Ctrl+C', action: 'clipboard.copy', icon: ClipboardCopy },
+    { label: multi ? 'Скопировать пути' : 'Скопировать путь', action: 'entry.copy-path', icon: ClipboardCopy },
+    { label: 'Скопировать имена', action: 'entry.copy-name', icon: ClipboardCopy },
+    DIVIDER,
+    { label: 'Свойства', shortcut: 'Alt+Enter', action: 'file.properties', icon: Info },
     { ...hashSubmenu(), icon: Hash },
   ];
 }

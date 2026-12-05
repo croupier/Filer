@@ -171,18 +171,49 @@ describe('контекстное меню пустого списка', () => {
 describe('контекстное меню результата поиска', () => {
   const hit = { context: 'search-hit' as const, entries: [{ path: 'C:\\tmp\\deep\\found.md', isDir: false }] };
 
-  it('файловые команды есть, команд буфера и оболочки нет', () => {
+  it('одной строке доступны переход, показ в оболочке и командный набор (TC 2.4)', () => {
     const found = actions(build(hit));
-    expect(found).toEqual(['file.open', 'file.reveal', 'file.copy', 'file.move', 'file.delete', 'file.properties']);
+    expect(found).toEqual([
+      'file.open',
+      'file.reveal',
+      'file.copy',
+      'file.move',
+      'file.renameMany',
+      'file.delete',
+      'clipboard.cut',
+      'clipboard.copy',
+      'entry.copy-path',
+      'entry.copy-name',
+      'file.properties',
+    ]);
     expect(group(build(hit), 'Хеш').map((item) => item.action)).toEqual([
       'file.hash:md5',
       'file.hash:sha1',
       'file.hash:sha256',
       'file.hash:sha512',
     ]);
+    // Переименование по F2 — одна строка: результат лежит вне страницы списка.
     expect(found).not.toContain('file.rename');
-    expect(found).not.toContain('clipboard.copy');
-    expect(found).not.toContain('entry.copy-path');
+    // Колонок у находки нет: содержимое колонок берётся из загруженного списка.
+    expect(found).not.toContain('entry.copy-columns');
+    expect(found).not.toContain('panel.refresh');
+    expect(found).not.toContain('shell.os-menu');
+  });
+
+  it('по выделению результатов переход скрыт, пакетные команды остаются', () => {
+    const many = {
+      ...hit,
+      entries: [
+        { path: 'C:\\tmp\\deep\\found.md', isDir: false },
+        { path: 'C:\\tmp\\other\\found.txt', isDir: false },
+      ],
+    };
+    const found = actions(build(many));
+    expect(found).not.toContain('file.open');
+    expect(found).not.toContain('file.reveal');
+    expect(found.slice(0, 4)).toEqual(['file.copy', 'file.move', 'file.renameMany', 'file.delete']);
+    expect(labels(build(many))).toContain('Скопировать пути');
+    expect(labels(build(hit))).toContain('Скопировать путь');
   });
 
   it('показ в проводнике остаётся одиночным пунктом, а не подменю', () => {

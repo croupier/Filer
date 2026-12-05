@@ -273,6 +273,69 @@ describe('FilePanel', () => {
     expect(screen.queryByText('readme.txt')).toBeNull();
   });
 
+  it('выделение в результатах поиска становится зеркалом операций панели', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+    fireEvent.change(input, { target: { value: 'main' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByText('main.rs');
+
+    const list = screen.getByRole('listbox', { name: /Результаты поиска/ });
+    fireEvent.click(document.querySelector('[data-search-hit-path="/tmp/home/readme.txt"]')!);
+    await waitFor(() =>
+      expect(lastSelection(props.onSelectionChange).map((item) => item.path)).toEqual(['/tmp/home/readme.txt']),
+    );
+
+    fireEvent.click(document.querySelector('[data-search-hit-path="/tmp/home/src/main.rs"]')!, { ctrlKey: true });
+    expect(lastSelection(props.onSelectionChange).map((item) => item.path)).toEqual([
+      '/tmp/home/readme.txt',
+      '/tmp/home/src/main.rs',
+    ]);
+    expect(screen.getByText('выделено 2')).toBeTruthy();
+
+    // `Shift`+клик от якоря (`main.rs`) тянет диапазон вверх по порядку списка.
+    fireEvent.click(document.querySelector('[data-search-hit-path="/tmp/home/readme.txt"]')!, { shiftKey: true });
+    expect(lastSelection(props.onSelectionChange).map((item) => item.path)).toEqual([
+      '/tmp/home/readme.txt',
+      '/tmp/home/src/main.rs',
+    ]);
+
+    // Закрыли результаты — зеркало возвращается к выделению каталога.
+    fireEvent.keyDown(list, { key: 'Escape' });
+    await waitFor(() => expect(lastSelection(props.onSelectionChange)).toHaveLength(0));
+  });
+
+  it('`Ctrl`+`A` и `Insert` выделяют строки результатов, а не спрятанный каталог', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+    fireEvent.change(input, { target: { value: 'main' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByText('main.rs');
+
+    const list = screen.getByRole('listbox', { name: /Результаты поиска/ });
+    fireEvent.keyDown(list, { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(lastSelection(props.onSelectionChange).map((item) => item.path)).toEqual([
+        '/tmp/home/readme.txt',
+        '/tmp/home/src/main.rs',
+      ]),
+    );
+
+    // `Insert` переключает строку под курсором, а курсор после `Ctrl`+`A` уехал на
+    // последнюю выделенную строку — снимается именно `main.rs`.
+    fireEvent.keyDown(list, { key: 'Insert' });
+    await waitFor(() =>
+      expect(lastSelection(props.onSelectionChange).map((item) => item.path)).toEqual(['/tmp/home/readme.txt']),
+    );
+    // Счётчик в шапке и в нижней строке панели обязан совпадать со списком.
+    expect(screen.getByText('выделено 1')).toBeTruthy();
+    expect(
+      screen.getByText((_content, node) => node?.tagName === 'SPAN' && node.textContent === '1 / 2'),
+    ).toBeTruthy();
+  });
+
   it('на SSH-панели Enter не запускает обход, а называет границу', async () => {
     const { props } = renderPanel({ initialPaths: ['macmini:/tmp/filer-x-check'] });
     await screen.findByText('file-0');
@@ -981,9 +1044,41 @@ describe('контекстное меню панели', () => {
 
     fireEvent.click(screen.getByRole('menuitem', { name: /^Свойства/ }));
     expect(onMenuAction).toHaveBeenCalledWith('file.properties', expect.arrayContaining(['Контекстное меню']));
-    await waitFor(() => expect(lastSelection(props.onSelectionChange)).toHaveLength(0));
+    // Правый клик сузил выделение результатов до этой строки — зеркало остаётся
+    // на ней, а не возвращается к пустому выделению каталога.
+    await waitFor(() => expect(lastSelection(props.onSelectionChange).map((item) => item.path)).toEqual(['/tmp/home/src/main.rs']));
     // Меню отдаёт в App ровно один пункт: служебные действия остаются в панели.
     expect(onMenuAction).toHaveBeenCalledTimes(1);
+  });
+
+  // TC 2.4: список результатов — рабочая панель. Её выделение уходит в то же
+  // зеркало, из которого App берёт цели для F5/F6/Del/Ctrl+M.
+  it('меню по выделенной строке результатов наводит операцию на всё выделение', async () => {
+    const onMenuAction = vi.fn();
+    const { props } = renderPanel({ onMenuAction });
+    await screen.findByText('file-0');
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+    fireEvent.change(input, { target: { value: 'main' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByText('main.rs');
+
+    fireEvent.click(document.querySelector('[data-search-hit-path="/tmp/home/readme.txt"]')!);
+    fireEvent.click(document.querySelector('[data-search-hit-path="/tmp/home/src/main.rs"]')!, { ctrlKey: true });
+    rightClick(document.querySelector('[data-search-hit-path="/tmp/home/src/main.rs"]'));
+    await screen.findByRole('menu');
+
+    // Две строки: переход и «Показать в каталоге» спорны, групповые операции — нет.
+    expect(screen.queryByRole('menuitem', { name: /^Открыть/ })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: /Войти|Показать/ })).toBeNull();
+    expect(screen.getByRole('menuitem', { name: /^Групповое переименование/ })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: /^Скопировать пути/ })).toBeTruthy();
+
+    // Доступное имя пункта склеивает подпись и подсказку клавиш без пробела, поэтому «Копировать»
+    // берём с опережением: простой префикс захватил бы «Копировать в буферCtrl+C».
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Копировать(?! )/ }));
+    expect(onMenuAction).toHaveBeenCalledWith('file.copy', expect.arrayContaining(['Контекстное меню']));
+    // Зеркало на момент команды содержит обе находки: операция идёт по выделению.
+    await waitFor(() => expect(lastSelection(props.onSelectionChange)).toHaveLength(2));
   });
 
   it('SSH-панель не предлагает пунктов локальной оболочки', async () => {

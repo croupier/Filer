@@ -80,6 +80,7 @@ import {
   type DirectorySessionCache,
 } from '../lib/directoryCache';
 import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from '../lib/format';
+import { clearSearchSelection, selectAllSearchRows, type SearchSelection } from '../lib/searchSelect';
 import { pathCrumbs } from '../lib/breadcrumb';
 import {
   cellText,
@@ -303,6 +304,9 @@ export function FilePanel({
   const [dragOver, setDragOver] = useState(false);
   const [listingProgress, setListingProgress] = useState<ListingProgress | null>(null);
   const [search, setSearch] = useState<SearchState | null>(null);
+  /// Выделение списка результатов (TC 2.4): живёт в панели, потому что именно
+  /// панель отдаёт цели операций в `App` через зеркало `onSelectionChange`.
+  const [searchSelection, setSearchSelection] = useState<SearchSelection>(clearSearchSelection);
   const anchorRef = useRef(0);
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
   const activeTabIdRef = useRef('');
@@ -646,6 +650,7 @@ export function FilePanel({
     // Новый запуск всегда с чистого списка: два обхода разными id дали бы одну
     // смесь пакетов, и счётчик «найдено» перестал бы описывать показанное.
     setSearch({ requestId, root, query: needle, hits: [], scanned: 0, found: 0, running: true, note: null });
+    setSearchSelection(clearSearchSelection());
     void searchDirectory(
       root,
       needle,
@@ -697,6 +702,7 @@ export function FilePanel({
     const state = searchRef.current;
     if (state?.running) void cancelLocalSearch(state.requestId).catch(() => {});
     setSearch(null);
+    setSearchSelection(clearSearchSelection());
   }, []);
 
   /// Каталог из результата — переход в него, файл — открытие связанной
@@ -714,6 +720,7 @@ export function FilePanel({
     // Смена каталога — другой контекст: результат прежнего поиска поверх нового
     // пути читался бы как содержимое папки.
     setSearch(null);
+    setSearchSelection(clearSearchSelection());
   }, [currentPath]);
 
   const listingLabel = useMemo(() => {
@@ -818,25 +825,14 @@ export function FilePanel({
     return selected;
   }, [entries, selectedPaths]);
 
-  /// Зеркало выделения для `App` — единый источник целей операций (правило 2 из
-  /// docs/CONTEXT_MENU.md): меню и горячие клавиши передают только команду, а
-  /// объекты берутся отсюда. Контекстное меню результата поиска подменяет зеркало
-  /// найденным объектом, потому что тот лежит вне текущей страницы списка.
-  const publishSelection = useCallback(
-    (override?: FileEntry) => {
-      onSelectionChange(
-        side,
-        override
-          ? { path: currentPathRef.current, entries: [override], scope: undefined }
-          : { path: currentPath, entries: selectedEntries, scope: selectionScope ?? undefined },
-      );
-    },
-    [currentPath, onSelectionChange, selectedEntries, selectionScope, side],
-  );
-
-  useEffect(() => {
-    publishSelection();
-  }, [currentPath, publishSelection]);
+  /// Найденные объекты в порядке списка: зеркало отдаёт операции ровно то, что
+  /// видит пользователь, а не порядок кликов.
+  const searchSelectionEntries = useMemo(() => {
+    if (!search) return [];
+    const picked = new Set(searchSelection.paths);
+    return search.hits.filter((hit) => picked.has(hit.path)).map(hitAsEntry);
+  }, [search, searchSelection.paths]);
+  const searchSelectionSize = searchSelectionEntries.reduce((total, entry) => total + (entry.size ?? 0), 0);
 
   const visibleEntries = entries;
 
@@ -894,6 +890,45 @@ export function FilePanel({
       );
     }
   }, [loading, onLog, panelName, totalEntries, visibleEntries]);
+
+  /// «Выделить всё» для списка результатов: строки виртуализированы, поэтому
+  /// порядок берётся из всех найденных объектов, а не из нарисованных.
+  const selectAllSearchRowsOfHits = useCallback(() => {
+    if (!search) return;
+    setSearchSelection(selectAllSearchRows(search.hits.map((hit) => hit.path), searchSelection.anchor));
+  }, [search, searchSelection.anchor]);
+
+  /// Зеркало выделения для `App` — единый источник целей операций (правило 2 из
+  /// docs/CONTEXT_MENU.md): меню и горячие клавиши передают только команду, а
+  /// объекты берутся отсюда. Контекстное меню результата поиска подменяет зеркало
+  /// найденным объектом, потому что тот лежит вне текущей страницы списка.
+  const publishSelection = useCallback(
+    (override?: FileEntry) => {
+      onSelectionChange(
+        side,
+        override
+          ? { path: currentPathRef.current, entries: [override], scope: undefined }
+          : search
+            // Пока открыты результаты, панель оперирует найденными объектами:
+            // копирование, корзина и `Ctrl`+`M` берут пути отсюда (TC 2.4).
+            ? { path: search.root, entries: searchSelectionEntries, scope: undefined }
+            : { path: currentPath, entries: selectedEntries, scope: selectionScope ?? undefined },
+      );
+    },
+    [
+      currentPath,
+      onSelectionChange,
+      search,
+      searchSelectionEntries,
+      selectedEntries,
+      selectionScope,
+      side,
+    ],
+  );
+
+  useEffect(() => {
+    publishSelection();
+  }, [currentPath, publishSelection]);
 
   /// Инверсия выделения по загруженной странице. Объекты вне видимого списка
   /// (backend-скоуп «весь каталог») сбрасываются: инвертировать их нельзя, пока
@@ -956,12 +991,18 @@ export function FilePanel({
     const command = selectionCommand;
     if (!command || command.side !== side || command.token === appliedCommandRef.current) return;
     appliedCommandRef.current = command.token;
-    if (command.kind === 'all') selectAll();
-    else {
+    // Открытый список результатов — активный список панели, поэтому команды
+    // тулбара относятся к нему, а не к спрятанному содержимому каталога.
+    if (command.kind === 'all') {
+      if (search) selectAllSearchRowsOfHits();
+      else selectAll();
+    } else if (search) {
+      setSearchSelection(clearSearchSelection());
+    } else {
       setSelectedPaths(new Set());
       setSelectionScope(null);
     }
-  }, [selectAll, selectionCommand, side]);
+  }, [selectAll, selectAllSearchRowsOfHits, search, selectionCommand, side]);
 
   const cursorIndex = Math.min(cursor, Math.max(visibleEntries.length - 1, 0));
   const cursorEntry = visibleEntries[cursorIndex];
@@ -1539,8 +1580,15 @@ export function FilePanel({
       const hit = search?.hits.find((item) => item.path === path);
       if (!hit) return;
       context = 'search-hit';
-      hitFile = hitAsEntry(hit);
-      targets = menuEntries([hitFile]);
+      if (searchSelection.paths.includes(path) && searchSelectionEntries.length > 1) {
+        // Клик по выделенной строке оставляет целями всё выделение: иначе
+        // пакетная операция над десятью находками требует десять правых кликов.
+        targets = menuEntries(searchSelectionEntries);
+      } else {
+        hitFile = hitAsEntry(hit);
+        targets = menuEntries([hitFile]);
+        setSearchSelection({ paths: [path], anchor: path });
+      }
     } else if (rowNode) {
       const path = rowNode.getAttribute('data-entry-path') ?? '';
       const entry = entries.find((item) => item.path === path);
@@ -1796,6 +1844,8 @@ export function FilePanel({
       {search ? (
         <SearchResults
           state={search}
+          selection={searchSelection}
+          onSelectionChange={setSearchSelection}
           onCancel={cancelSearch}
           onClose={closeSearch}
           onOpen={openSearchHit}
@@ -2007,14 +2057,20 @@ export function FilePanel({
 
       <div className="flex h-7 shrink-0 items-center justify-between border-t border-white/7 bg-[#151a23] px-3 text-[10px] text-slate-500">
         <span className="truncate">
-          {selectionScope
-            ? `Выделено всё: ${formatCount(selectionScope.total)}`
-            : selectedEntries.length > 0
-              ? `Выделено: ${formatCount(selectedEntries.length)} · ${formatBytes(selectedSize)}`
-              : 'Выделено: ничего'}
+          {search
+            ? searchSelectionEntries.length > 0
+              ? `Выделено в результатах: ${formatCount(searchSelectionEntries.length)} · ${formatBytes(searchSelectionSize)}`
+              : 'Выделено в результатах: ничего'
+            : selectionScope
+              ? `Выделено всё: ${formatCount(selectionScope.total)}`
+              : selectedEntries.length > 0
+                ? `Выделено: ${formatCount(selectedEntries.length)} · ${formatBytes(selectedSize)}`
+                : 'Выделено: ничего'}
         </span>
         <span className="ml-3 shrink-0 tabular-nums">
-          {selectionScope ? formatCount(selectionScope.total) : selectedEntries.length} / {formatCount(totalEntries)}
+          {search
+            ? `${formatNumber(searchSelectionEntries.length)} / ${formatNumber(search.hits.length)}`
+            : `${selectionScope ? formatCount(selectionScope.total) : selectedEntries.length} / ${formatCount(totalEntries)}`}
         </span>
       </div>
       <div className="flex h-7 shrink-0 items-center justify-between gap-3 border-t border-white/7 bg-[#0f131b] px-3 text-[10px] text-slate-500">

@@ -21,6 +21,14 @@ import {
 } from 'lucide-react';
 import type { SearchHit } from '../lib/files';
 import { formatBytes, formatDateTime, formatNumber } from '../lib/format';
+import {
+  clearSearchSelection,
+  edgeSearchRow,
+  pickSearchRow,
+  selectAllSearchRows,
+  toggleSearchRow,
+  type SearchSelection,
+} from '../lib/searchSelect';
 
 /// Строка результата: имя остаётся главным, путь уходит в заголовок группы.
 /// Порядок групп — по мере обхода (сначала текущий каталог, затем уровни
@@ -44,6 +52,10 @@ export interface SearchState {
 
 interface SearchResultsProps {
   state: SearchState;
+  /// Выделение живёт в панели: оттуда уходит в зеркало операций `App`, поэтому
+  /// список результатов только меняет его по клику и клавишам (TC 2.4).
+  selection: SearchSelection;
+  onSelectionChange: (next: SearchSelection) => void;
   onCancel: () => void;
   onClose: () => void;
   onOpen: (hit: SearchHit) => void;
@@ -96,7 +108,14 @@ function groupHits(hits: SearchHit[], separator: string): SearchGroup[] {
   return groups;
 }
 
-export function SearchResults({ state, onCancel, onClose, onOpen }: SearchResultsProps) {
+export function SearchResults({
+  state,
+  selection,
+  onSelectionChange,
+  onCancel,
+  onClose,
+  onOpen,
+}: SearchResultsProps) {
   const [cursor, setCursor] = useState(0);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(300);
@@ -112,6 +131,13 @@ export function SearchResults({ state, onCancel, onClose, onOpen }: SearchResult
     }
     return list;
   }, [groups]);
+  /// Порядок находок без заголовков групп: по нему считаются диапазоны `Shift` и
+  /// `Ctrl`+`A`, поэтому виртуализация списка не влияет на выделение.
+  const order = useMemo(
+    () => rows.flatMap((row) => (row.kind === 'hit' ? [row.hit.path] : [])),
+    [rows],
+  );
+  const chosen = useMemo(() => new Set(selection.paths), [selection.paths]);
   const { offsets, totalHeight } = useMemo(() => {
     const values: number[] = [];
     let top = 0;
@@ -156,26 +182,101 @@ export function SearchResults({ state, onCancel, onClose, onOpen }: SearchResult
     }
   }, [hitCursor, offsets, rows]);
 
+  /// Строка-находка под курсором: заголовок группы курсором быть не может.
+  const hitRow = (index: number): SearchHit | null => {
+    const row = rows[index];
+    return row && row.kind === 'hit' ? row.hit : null;
+  };
+
+  // Курсор не должен оставаться на заголовке группы: первая строка списка —
+  // именно он, и без нормализации `Insert` и `Enter` срабатывали бы вхолостую.
+  useEffect(() => {
+    if (rows.length === 0 || rows[hitCursor]?.kind === 'hit') return;
+    for (let index = hitCursor + 1; index < rows.length; index += 1) {
+      if (rows[index]?.kind === 'hit') {
+        setCursor(index);
+        return;
+      }
+    }
+    for (let index = hitCursor - 1; index >= 0; index -= 1) {
+      if (rows[index]?.kind === 'hit') {
+        setCursor(index);
+        return;
+      }
+    }
+  }, [hitCursor, rows]);
+  const rowIndexOf = (path: string): number => rows.findIndex((row) => row.kind === 'hit' && row.hit.path === path);
+
+  useEffect(() => {
+    // Выделение мог сузить или расширить внешний код (контекстное меню, `Ctrl`+`A`
+    // тулбара): курсор переезжает на последнюю выделенную строку, иначе стрелки
+    // продолжают счёт от невидимой позиции.
+    const last = selection.paths[selection.paths.length - 1];
+    if (!last) return;
+    const index = rowIndexOf(last);
+    if (index >= 0) setCursor((current) => (hitRow(current)?.path === last ? current : index));
+  }, [rows, selection.paths]);
+
+  /// Шаг стрелкой: перепрыгивает заголовки групп в обе стороны.
+  const stepFrom = (index: number, step: number): number => {
+    let next = index + step;
+    while (next >= 0 && next < rows.length && rows[next]?.kind === 'group') next += step;
+    return next;
+  };
+
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Escape') {
       event.preventDefault();
       onClose();
       return;
     }
+    const modifiers = { ctrl: event.ctrlKey || event.metaKey, shift: event.shiftKey };
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
-      const step = event.key === 'ArrowDown' ? 1 : -1;
-      let next = hitCursor + step;
-      // Курсор не ставим на заголовок группы: стрелка перепрыгивает его.
-      while (next >= 0 && next < rows.length && rows[next]?.kind === 'group') next += step;
+      const next = stepFrom(hitCursor, event.key === 'ArrowDown' ? 1 : -1);
+      if (next < 0 || next >= rows.length) return;
+      setCursor(next);
+      const path = hitRow(next)?.path;
+      // `Shift`+стрелка расширяет выделение до новой строки — иначе клавиша
+      // двигает курсор молча, и набор выделения без мыши невозможен.
+      if (event.shiftKey && path) onSelectionChange(pickSearchRow(order, selection, path, modifiers));
+      return;
+    }
+    if (event.key === 'Home' || event.key === 'End') {
+      const path = edgeSearchRow(order, event.key === 'End');
+      if (!path) return;
+      event.preventDefault();
+      const index = rowIndexOf(path);
+      if (index < 0) return;
+      setCursor(index);
+      onSelectionChange(
+        event.shiftKey
+          ? pickSearchRow(order, selection, path, { ctrl: false, shift: true })
+          : pickSearchRow(order, selection, path, { ctrl: false, shift: false }),
+      );
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+      event.preventDefault();
+      onSelectionChange(selectAllSearchRows(order, hitRow(hitCursor)?.path ?? null));
+      return;
+    }
+    if (event.key === 'Insert') {
+      // TC: `Insert` переключает строку и переставляет курсор на следующую — так
+      // выбираются объекты через один пробел клавиш.
+      event.preventDefault();
+      const path = hitRow(hitCursor)?.path;
+      if (!path) return;
+      onSelectionChange(toggleSearchRow(order, selection, path));
+      const next = stepFrom(hitCursor, 1);
       if (next >= 0 && next < rows.length) setCursor(next);
       return;
     }
     if (event.key === 'Enter') {
-      const row = rows[hitCursor];
-      if (row?.kind !== 'hit') return;
+      const hit = hitRow(hitCursor);
+      if (!hit) return;
       event.preventDefault();
-      onOpen(row.hit);
+      onOpen(hit);
     }
   };
 
@@ -189,6 +290,14 @@ export function SearchResults({ state, onCancel, onClose, onOpen }: SearchResult
         <span className="shrink-0 tabular-nums text-slate-500">
           найдено {formatNumber(state.found)} · просмотрено {formatNumber(state.scanned)}
         </span>
+        {selection.paths.length > 0 && (
+          <span
+            className="shrink-0 tabular-nums text-blue-300"
+            title="Ctrl — добавить строку, Shift — диапазон, Insert — переключить, Ctrl+A — весь список"
+          >
+            выделено {formatNumber(selection.paths.length)}
+          </span>
+        )}
         {state.running && (
           <span className="flex shrink-0 items-center gap-1 text-blue-300">
             <LoaderCircle size={12} className="animate-spin" />
@@ -203,6 +312,16 @@ export function SearchResults({ state, onCancel, onClose, onOpen }: SearchResult
             className="shrink-0 rounded px-1.5 py-0.5 text-slate-300 hover:bg-white/10 hover:text-white"
           >
             Отмена
+          </button>
+        )}
+        {selection.paths.length > 0 && (
+          <button
+            type="button"
+            title="Снять выделение со всех строк"
+            onClick={() => onSelectionChange(clearSearchSelection())}
+            className="shrink-0 rounded px-1.5 py-0.5 text-slate-300 hover:bg-white/10 hover:text-white"
+          >
+            Снять
           </button>
         )}
         <button
@@ -226,6 +345,7 @@ export function SearchResults({ state, onCancel, onClose, onOpen }: SearchResult
         ref={listRef}
         tabIndex={0}
         role="listbox"
+        aria-multiselectable
         aria-label={`Результаты поиска «${state.query}» в ${state.root}`}
         onKeyDown={onKeyDown}
         onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
@@ -263,7 +383,7 @@ export function SearchResults({ state, onCancel, onClose, onOpen }: SearchResult
                   </div>
                 );
               }
-              const selected = absolute === hitCursor;
+              const selected = chosen.has(row.hit.path);
               return (
                 <div
                   key={row.key}
@@ -275,12 +395,18 @@ export function SearchResults({ state, onCancel, onClose, onOpen }: SearchResult
                   data-search-hit-path={row.hit.path}
                   aria-selected={selected}
                   title={row.hit.path}
-                  onClick={() => setCursor(absolute)}
+                  onClick={(event) => {
+                    setCursor(absolute);
+                    onSelectionChange(pickSearchRow(order, selection, row.hit.path, {
+                      ctrl: event.ctrlKey || event.metaKey,
+                      shift: event.shiftKey,
+                    }));
+                  }}
                   onDoubleClick={() => onOpen(row.hit)}
                   style={{ position: 'absolute', top, height: HIT_ROW_HEIGHT }}
                   className={`grid w-full cursor-default grid-cols-[minmax(0,1fr)_92px_138px] items-center px-3 text-[12px] transition-colors ${
                     selected ? 'bg-blue-500/22 text-blue-50' : 'text-slate-300 hover:bg-white/4'
-                  }`}
+                  } ${absolute === hitCursor && !selected ? 'bg-white/6' : ''}`}
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
                     <HitGlyph hit={row.hit} />
