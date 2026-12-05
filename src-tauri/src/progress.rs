@@ -70,13 +70,14 @@ impl LiveTracker {
 type ParsedToken = (u64, Option<u64>, Option<u64>);
 
 /// `        1081344   5%    1.02MB/s   00:00:18 (xfer#2, to-check=2/3)` — так
-/// выглядит `--progress` и у GNU rsync 3.2.8, и у openrsync из macOS, и
-/// `--info=progress2` у GNU: байты стоят перед процентом, а отдельного размера
-/// файла строка не содержит, поэтому он выводится из процента.
+/// выглядит `--progress` и у GNU rsync 3.2.8, и у openrsync из macOS: байты
+/// стоят перед процентом, а отдельного размера файла строка не печатает.
 fn parse_rsync_token(line: &str) -> Option<ParsedToken> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    let index = fields.iter().position(|field| is_percent_field(field))?;
-    let percent: u64 = fields[index].trim_end_matches('%').parse().ok()?;
+    let (index, percent) = fields
+        .iter()
+        .enumerate()
+        .find_map(|(index, field)| parse_percent_field(field).map(|percent| (index, percent)))?;
     let bytes = fields
         .iter()
         .take(index)
@@ -91,7 +92,7 @@ fn parse_rsync_token(line: &str) -> Option<ParsedToken> {
 /// Windows не снималось — задача в BACKLOG.
 fn parse_robocopy_token(line: &str) -> Option<ParsedToken> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    let percent: u64 = fields.first()?.strip_suffix('%')?.parse().ok()?;
+    let percent: u64 = parse_percent_field(fields.first()?)?;
     if percent > 100 {
         return None;
     }
@@ -140,10 +141,10 @@ fn unit_factor(unit: &str) -> Option<f64> {
     }
 }
 
-fn is_percent_field(field: &str) -> bool {
-    field
-        .strip_suffix('%')
-        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|ch| ch.is_ascii_digit()))
+/// Поле процента: `5%`, `100%`. Всё остальное — `0/100%`, `1.00MB/s`, пустое
+/// перед знаком — числом процентов не является.
+fn parse_percent_field(field: &str) -> Option<u64> {
+    field.strip_suffix('%')?.parse().ok()
 }
 
 /// Счётчик шага, собранный из пофайловых строк прогресса.
@@ -396,6 +397,15 @@ mod tests {
             done(live.feed("    50%   NewFile      2048   D:\\src\\b.bin")),
             1024 + 1024
         );
+    }
+
+    #[test]
+    fn robocopy_counts_a_new_file_when_the_percent_restarts() {
+        let mut live = LiveTracker::for_program("robocopy");
+        live.feed("   60%   NewFile      1000   D:\\src\\a.bin");
+        // Robocopy байт не печатает: смена файла видна только по откату процента.
+        // Файл без стопроцентного токена вносит прошедшие байты, а не размер.
+        assert_eq!(done(live.feed("   50%   NewFile      2048   D:\\src\\b.bin")), 600 + 1024);
     }
 
     #[test]
