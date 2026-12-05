@@ -1034,12 +1034,16 @@ fn staged_remote_commands(
         Endpoint::Remote { path, .. } => crate::platform::file_name(path),
     };
     let staged_path = match &staged {
+        // Удалённую половину склеивает `join_remote`: `platform::join_path` на
+        // Windows даёт `/staging\имя`, и шаг публикации ищет файл, которого
+        // средства переноса не создавали (живой прогон G.7 05.12.2026: загрузка
+        // на Mac падала со «код возврата 1»).
         Endpoint::Local(path) => crate::platform::join_path(&path.to_string_lossy(), &name),
-        Endpoint::Remote { path, .. } => crate::platform::join_path(path, &name),
+        Endpoint::Remote { path, .. } => crate::remote::join_remote(path, &name),
     };
     let target = match to {
         Endpoint::Local(path) => crate::platform::join_path(&path.to_string_lossy(), &name),
-        Endpoint::Remote { path, .. } => crate::platform::join_path(path, &name),
+        Endpoint::Remote { path, .. } => crate::remote::join_remote(path, &name),
     };
     let publish = match to {
         Endpoint::Local(_) => crate::platform::internal_publish(&staged_path, &target, overwrite),
@@ -1728,6 +1732,37 @@ mod tests {
             overwrite: false,
         };
         assert!(remote_copy_commands_with(&local, false).is_none());
+    }
+
+    /// Регрессия на живом прогоне G.7 (05.12.2026): загрузка файла на Mac с
+    /// Windows обрывалась на шаге «Атомарно разместить» с кодом 1, и объект на
+    /// другую сторону не попадал вовсе. Причина — `platform::join_path` на
+    /// Windows вставляет `\`, поэтому скрипт публикации читал
+    /// `/tmp/.filer-stage-X\a.txt` вместо `/tmp/.filer-stage-X/a.txt`: метка
+    /// staging лежит рядом с каталогом приёмника, а не внутри него.
+    /// На macOS этот же код ставит правильные разделители сам, так что проверка
+    /// — договор, а ловит она только Windows-сборку (#214).
+    #[test]
+    fn remote_publish_paths_keep_posix_separator() {
+        let task = crate::platform::Task::Copy {
+            sources: vec!["/tmp/in/a.txt".into()],
+            destination: "macmini:/tmp/out".into(),
+            overwrite: false,
+        };
+        let commands = remote_copy_commands_with(&task, false).unwrap();
+        let script = commands[2].args.last().unwrap();
+        assert!(
+            !script.contains('\\'),
+            "в удалённом скрипте появился Windows-разделитель: {script}"
+        );
+        assert!(
+            script.contains("to='/tmp/out/a.txt'"),
+            "целевое имя собрано неверно: {script}"
+        );
+        assert!(
+            script.contains("from='/tmp/.filer-stage-") && script.contains("/a.txt'"),
+            "staging и его содержимое склеены не через `/`: {script}"
+        );
     }
 
     #[test]

@@ -556,7 +556,10 @@ fn remote_inside(source: &str, destination: &str) -> bool {
     source == "/" || destination == source || destination.starts_with(&format!("{source}/"))
 }
 
-fn join_remote(base: &str, name: &str) -> String {
+/// Склейка удалённого пути: разделитель всегда `/`, независимо от того, с какой
+/// машины запущен Filer. `platform::join_path` на Windows вставляет `\`, и
+/// собранный им путь другая сторона читает как одно имя с обратным слэшем.
+pub(crate) fn join_remote(base: &str, name: &str) -> String {
     if base == "/" {
         format!("/{name}")
     } else {
