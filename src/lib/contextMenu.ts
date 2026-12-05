@@ -330,6 +330,7 @@ function tabMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     { label: 'Обновить', action: 'tab.refresh', icon: RefreshCw },
     { label: 'Открыть в новой вкладке', action: 'tab.new-here', icon: Folder },
     { label: 'Переименовать вкладку', action: 'tab.rename', icon: Pencil },
+    { label: 'Список вкладок', action: 'tab.list', icon: ListChecks },
     DIVIDER,
     // Активную вкладку закрыть нельзя: пункт отключён, чтобы меню не меняло ширину.
     { label: 'Закрыть вкладку', action: 'tab.close', icon: X, disabled: input.activeTab },

@@ -1300,6 +1300,7 @@ export default function App() {
             { label: 'Ctrl+X', value: 'Переместить в буфер' },
             { label: 'Ctrl+V', value: 'Вставить из буфера' },
             { label: 'Ctrl+M', value: 'Групповое переименование (локальная и SSH-панель)' },
+            { label: 'Ctrl+Shift+A', value: 'Список вкладок активной панели' },
             { label: 'Alt+S', value: 'Синхронизация' },
             { label: 'Esc', value: 'Отменить задачу' },
           ]
@@ -1350,6 +1351,11 @@ export default function App() {
         } else if (event.key.toLowerCase() === 'm') {
           event.preventDefault();
           void askMultiRename();
+        } else if (event.key.toLowerCase() === 'a' && event.shiftKey) {
+          // Ctrl+Shift+A (TC 2.7, #229): окно списка вкладок активной панели.
+          // Повторное нажатие окно держит открытым — закрывают его Esc и клик мимо.
+          event.preventDefault();
+          runPanelCommand('tabs');
         } else if (event.key.toLowerCase() === 'v') {
           event.preventDefault();
           void pasteClipboard();

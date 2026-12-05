@@ -233,6 +233,7 @@ describe('контекстное меню вкладки', () => {
       'tab.refresh',
       'tab.new-here',
       'tab.rename',
+      'tab.list',
       'tab.close',
       'tab.close-others',
       'tab.close-duplicates',
@@ -251,6 +252,14 @@ describe('контекстное меню вкладки', () => {
     expect(item(2)?.disabled).toBe(false);
     // Пункт остаётся на месте и при SSH-вкладке: дубликаты считает панель.
     expect(item(1)?.label).toBe('Закрыть дубликаты');
+  });
+
+  it('«Список вкладок» не зависит ни от чего и всегда включён', () => {
+    // В окне можно закрыть дубликат и переключиться: пункт живёт при любом
+    // количестве вкладок, иначе горячая клавиша остаётся без мышиного аналога.
+    const item = (duplicates?: number) => build({ ...tab, duplicateTabs: duplicates }).find((node) => node.action === 'tab.list');
+    expect(item()?.label).toBe('Список вкладок');
+    expect(item(0)?.disabled).toBeFalsy();
   });
 
   it('для SSH-вкладки нет подменю «Система»', () => {

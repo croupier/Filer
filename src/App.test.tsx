@@ -46,13 +46,16 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, onSelectionChange, compare }: {
+  FilePanel: ({ side, onSelectionChange, compare, panelCommand }: {
     side: 'left' | 'right';
     onSelectionChange: (side: 'left' | 'right', selection: unknown) => void;
     compare?: { data: { root: string }; token: number; deep: boolean; hideSame: boolean };
+    panelCommand?: { side: 'left' | 'right'; kind: string; token: number };
   }) => (
     <div
       data-panel={side}
+      data-file-panel={side}
+      data-command={panelCommand ? `${panelCommand.side}:${panelCommand.kind}:${panelCommand.token}` : undefined}
       data-compare={compare ? `${compare.token}:${compare.data.root}` : undefined}
       data-compare-mode={compare ? `${compare.deep ? 'deep' : 'flat'}:${compare.hideSame ? 'hidden' : 'shown'}` : undefined}
     >
@@ -862,5 +865,32 @@ describe('сравнение каталогов панелей (TC 2.11)', () =>
 
     expect(mocks.compareDirectories).not.toHaveBeenCalled();
     expect(document.querySelector('[data-panel="left"]')?.getAttribute('data-compare')).toBeNull();
+  });
+});
+
+describe('окно списка вкладок (TC 2.7)', () => {
+  it('Ctrl+Shift+A уходит активной панели и получает новый токен', async () => {
+    render(<App />);
+    const left = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
+    const right = () => document.querySelector('[data-panel="right"]')?.getAttribute('data-command');
+    expect(left()).toBe('left:refresh:0');
+
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(left()).toBe('left:tabs:1'));
+
+    // `Tab` меняет активную панель, и окно обязано открыться там, где сейчас
+    // работает пользователь, а не там, где оно открывалось впервые.
+    fireEvent.keyDown(document.querySelector('[data-panel="left"]')!, { key: 'Tab' });
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(right()).toBe('right:tabs:2'));
+  });
+
+  it('Ctrl+A без Shift остаётся выделением каталога', async () => {
+    render(<App />);
+
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(document.querySelector('[data-panel="left"]')?.getAttribute('data-command')).toBe('left:refresh:0');
   });
 });

@@ -86,6 +86,7 @@ import {
   type MenuEntry,
 } from '../lib/contextMenu';
 import { ContextMenu } from './ContextMenu';
+import { TabListDialog } from './TabListDialog';
 import type { MenuNode } from './MenuSurface';
 import { SearchResults, type SearchState } from './SearchResults';
 import {
@@ -382,6 +383,9 @@ export function FilePanel({
   // вернуть прежнее имя, поэтому черновик отдельно от состояния вкладки.
   const [renamingTabId, setRenamingTabId] = useState('');
   const [renameDraft, setRenameDraft] = useState('');
+  // Окно `Ctrl+Shift+A` и переключатель «путь вместо имени каталога» (TC 2.7).
+  const [tabsDialog, setTabsDialog] = useState(false);
+  const [showTabPaths, setShowTabPaths] = useState(false);
   const [activeTabId, setActiveTabId] = useState('');
   const [currentPath, setCurrentPath] = useState('');
   const [parentPath, setParentPath] = useState<string | null>(null);
@@ -1582,8 +1586,9 @@ export function FilePanel({
 
   const addTab = () => addTabAt(currentPath);
 
-  /// Показываемое имя: своё слово пользователя важнее авто-метки (TC 2.7).
-  const shownTabLabel = (tab: PanelTab) => tab.custom ?? tab.label;
+  /// Показываемое имя: своё слово пользователя важнее авто-метки, а авто-метка
+  /// бывает именем каталога или полным путём — переключатель в окне `Ctrl+Shift+A`.
+  const shownTabLabel = (tab: PanelTab) => tab.custom ?? (showTabPaths ? tab.path : tab.label);
 
   const startTabRename = (tabId: string) => {
     const tab = tabs.find((item) => item.id === tabId);
@@ -1672,9 +1677,6 @@ export function FilePanel({
       navigationHistoryRef.current.delete(tab.id);
       tabViewsRef.current.delete(tab.id);
     });
-    // Поле правки не имеет права остаться на закрытой вкладке: переключение
-    // на соседа делает это через `enterTab`, а здесь перехода может и не быть.
-    if (renamingTabId && doomed.has(renamingTabId)) setRenamingTabId('');
     setTabs(tabs.filter((tab) => !doomed.has(tab.id)));
     if (keepActive) enterTab(keepActive);
     onLog(`${panelName}: закрыто дубликатов вкладок: ${doomed.size}`);
@@ -1712,6 +1714,8 @@ export function FilePanel({
       });
     } else if (command.kind === 'open' && command.path) {
       void loadDirectory(command.path);
+    } else if (command.kind === 'tabs') {
+      setTabsDialog(true);
     }
   }, [goUp, loadDirectory, moveInHistory, panelCommand, side]);
 
@@ -1899,7 +1903,9 @@ export function FilePanel({
   };
 
   const onListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+    // Ctrl+Shift+A открывает окно списка вкладок, и оно не должно ещё и
+    // выделять весь каталог: выделение остаётся за обычным Ctrl+A.
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'a') {
       event.preventDefault();
       selectAll();
       return;
@@ -2309,6 +2315,9 @@ export function FilePanel({
         break;
       case 'tab.rename':
         if (tab) startTabRename(tab.id);
+        break;
+      case 'tab.list':
+        setTabsDialog(true);
         break;
       case 'tab.close':
         if (tab) closeTab(tab.id);
@@ -2863,6 +2872,26 @@ export function FilePanel({
 
       {menu && (
         <ContextMenu items={menu.items} x={menu.x} y={menu.y} onAction={pickMenuItem} onClose={closeMenu} />
+      )}
+      {tabsDialog && (
+        <TabListDialog
+          rows={tabs.map((tab) => ({ id: tab.id, label: shownTabLabel(tab), path: tab.path, active: tab.id === activeTabId }))}
+          showPaths={showTabPaths}
+          onActivate={(tabId) => {
+            const target = tabs.find((tab) => tab.id === tabId);
+            setTabsDialog(false);
+            if (target) activateTab(target);
+          }}
+          onCloseTab={closeTab}
+          onRename={(tabId) => {
+            // Переименование остаётся на вкладке: окно закрывается, поле открывается
+            // там же, где и по двойному клику.
+            setTabsDialog(false);
+            startTabRename(tabId);
+          }}
+          onTogglePaths={setShowTabPaths}
+          onClose={() => setTabsDialog(false)}
+        />
       )}
     </section>
   );

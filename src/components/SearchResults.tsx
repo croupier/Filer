@@ -332,7 +332,9 @@ export function SearchResults({
       );
       return;
     }
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+    // `Ctrl+Shift+A` отдаётся окну списка вкладок: выдача не должна ещё и
+    // выделять все находки.
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'a') {
       event.preventDefault();
       onSelectionChange(selectAllSearchRows(order, hitRow(hitCursor)?.path ?? null));
       return;

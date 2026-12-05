@@ -5,7 +5,7 @@ import { emptySearchFilter } from '../lib/searchFilter';
 import type { SearchPatch } from '../lib/searchPatch';
 import { FILTER_PRESETS } from '../lib/filterPresets';
 import { formatNumber } from '../lib/format';
-import type { CompareRow, CompareSide, CompareVerdict, DirectoryPage, FileEntry } from '../types';
+import type { CompareRow, CompareSide, CompareVerdict, DirectoryPage, FileEntry, PanelCommand } from '../types';
 import { FilePanel } from './FilePanel';
 
 const mocks = vi.hoisted(() => ({
@@ -94,6 +94,7 @@ function renderPanel(options: {
   onMenuAction?: (action: string, path: string[]) => void;
   clipboardFilled?: boolean;
   searchCommand?: { side: 'left' | 'right'; request: SearchRequest; token: number };
+  panelCommand?: PanelCommand;
   onAdvancedSearch?: (prefill: SearchRequest) => void;
   compare?: { data: CompareSide; deep: boolean; hideSame: boolean; token: number };
   onCompareClear?: () => void;
@@ -1555,6 +1556,7 @@ describe('FilePanel', () => {
       expect(screen.queryByRole('textbox', { name: /Имя вкладки/ })).toBeNull();
       expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
     });
+  });
 
   describe('дубликаты вкладок (TC 2.7)', () => {
     // Пункт зовётся из меню любой вкладки: количество дубликатов считается по
@@ -1637,6 +1639,124 @@ describe('FilePanel', () => {
       expect(onTabsChange).toHaveBeenCalledTimes(1);
     });
   });
+
+  describe('окно списка вкладок (TC 2.7)', () => {
+    // Здесь проверяется связка «панель ↔ окно»: команда `App`, пункт меню и то,
+    // что выбор в окне действительно переходит в полоску вкладок. Само окно
+    // разобрано поведенчески в `TabListDialog.test.tsx`.
+    const dialog = () => screen.findByRole('dialog', { name: 'Вкладки панели' });
+    const rows = () => Array.from(document.querySelectorAll('[data-tab-row]'));
+    const openViaMenu = async () => {
+      await waitFor(() => expect(document.querySelectorAll('[data-tab-id]').length).toBeGreaterThan(0));
+      rightClick(document.querySelectorAll('[data-tab-id]')[0]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Список вкладок/ }));
+      return dialog();
+    };
+
+    it('команда `tabs` открывает окно внутри своей панели', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 1, panelCommand: { side: 'left', kind: 'tabs', token: 1 } });
+      const surface = await dialog();
+      expect(surface.closest('[data-file-panel]')).not.toBeNull();
+      expect(rows()).toHaveLength(2);
+      expect(screen.getByRole('button', { name: 'Перейти на вкладку b' }).getAttribute('aria-current')).toBe('true');
+    });
+
+    it('Ctrl+Shift+A на списке не выделяет каталог', async () => {
+      const { props } = renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      await screen.findByText('file-0');
+      const before = props.onSelectionChange.mock.calls.length;
+
+      // Окно висит над панелью, а фокус может остаться у списка: сочетание не
+      // имеет права ещё и выделять весь каталог.
+      fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true, shiftKey: true });
+      expect(props.onSelectionChange).toHaveBeenCalledTimes(before);
+
+      fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+      expect(props.onSelectionChange).toHaveBeenCalledTimes(before + 1);
+    });
+
+    it('Ctrl+Shift+A на выдаче поиска не выделяет находки', async () => {
+      const { props } = renderPanel();
+      await screen.findByText('file-0');
+      const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+      fireEvent.change(input, { target: { value: 'main' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      await screen.findByText('main.rs');
+      const before = props.onSelectionChange.mock.calls.length;
+
+      const hits = screen.getByRole('listbox', { name: /Результаты поиска/ });
+      fireEvent.keyDown(hits, { key: 'a', ctrlKey: true, shiftKey: true });
+      expect(props.onSelectionChange).toHaveBeenCalledTimes(before);
+
+      // То же без Shift остаётся обычным «выделить все находки».
+      fireEvent.keyDown(hits, { key: 'a', ctrlKey: true });
+      await waitFor(() => expect(lastSelection(props.onSelectionChange)).toHaveLength(2));
+    });
+
+    it('команда чужой панели окно не открывает', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], panelCommand: { side: 'right', kind: 'tabs', token: 1 } });
+      await screen.findByRole('button', { name: 'b' });
+      expect(screen.queryByRole('dialog', { name: 'Вкладки панели' })).toBeNull();
+    });
+
+    it('пункт меню открывает окно, Enter переходит на вкладку', async () => {
+      const onTabsChange = vi.fn();
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 0, onTabsChange });
+      const surface = await openViaMenu();
+      const first = rows()[0]?.getAttribute('data-tab-row');
+      fireEvent.keyDown(surface, { key: 'ArrowDown' });
+      const second = surface.getAttribute('data-cursor-tab');
+      expect(second).toBeTruthy();
+      expect(second).not.toBe(first);
+      fireEvent.keyDown(surface, { key: 'Enter' });
+      expect(screen.queryByRole('dialog', { name: 'Вкладки панели' })).toBeNull();
+      await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [
+        { path: '/tmp/a', active: false },
+        { path: '/tmp/b', active: true },
+      ]));
+    });
+
+    it('Delete в окне убирает вкладку из полоски', async () => {
+      const onTabsChange = vi.fn();
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b', '/tmp/c'], onTabsChange });
+      const surface = await openViaMenu();
+      fireEvent.keyDown(surface, { key: 'ArrowDown' });
+      fireEvent.keyDown(surface, { key: 'Delete' });
+      expect(rows()).toHaveLength(2);
+      expect(rows().map((row) => row.querySelector('span')?.textContent)).toEqual(['a', 'c']);
+      await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [
+        { path: '/tmp/a', active: true },
+        { path: '/tmp/c', active: false },
+      ]));
+    });
+
+    it('F2 из окна отдаёт правку выбранной вкладке', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      const surface = await openViaMenu();
+      fireEvent.keyDown(surface, { key: 'ArrowDown' });
+      fireEvent.keyDown(surface, { key: 'F2' });
+      expect(screen.queryByRole('dialog', { name: 'Вкладки панели' })).toBeNull();
+      expect(screen.getByRole('textbox', { name: /Имя вкладки/ })).toHaveValue('b');
+    });
+
+    it('переключатель путей меняет подписи и в окне, и в полоске', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await openViaMenu();
+      // Пока показаны имена каталога, путь рядом с именем — единственная подсказка,
+      // по которой окно отличает «a» от «a» из другого каталога.
+      expect(rows().map((row) => row.querySelector('span')?.textContent)).toEqual(['a', 'b']);
+      expect(screen.getByRole('button', { name: 'Перейти на вкладку a' }).textContent).toContain('/tmp/a');
+      const toggle = screen.getByRole('button', { name: 'Показывать полные пути' });
+      expect(toggle.getAttribute('aria-pressed')).toBe('false');
+      fireEvent.click(toggle);
+      expect(screen.getByRole('button', { name: 'Показывать полные пути' }).getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByRole('button', { name: 'Перейти на вкладку /tmp/a' })).toBeTruthy();
+      expect(rows().map((row) => row.querySelector('span')?.textContent)).toEqual(['/tmp/a', '/tmp/b']);
+      expect(screen.getByRole('button', { name: '/tmp/b' })).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Показывать полные пути' }));
+      expect(screen.getByRole('button', { name: 'b' })).toBeTruthy();
+    });
   });
 
   it('сообщает о недоступном родительском каталоге вместо молчаливого «Наверх»', async () => {

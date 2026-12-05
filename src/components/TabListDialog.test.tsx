@@ -1,0 +1,155 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import type { ComponentProps } from 'react';
+import { TabListDialog, type TabListRow } from './TabListDialog';
+
+const rows: TabListRow[] = [
+  { id: 't1', label: 'a', path: '/tmp/a', active: true },
+  { id: 't2', label: 'b', path: '/tmp/b', active: false },
+  { id: 't3', label: 'c', path: '/tmp/c', active: false },
+];
+
+function renderDialog(over: Partial<ComponentProps<typeof TabListDialog>> = {}) {
+  const handlers = {
+    onActivate: vi.fn(),
+    onCloseTab: vi.fn(),
+    onRename: vi.fn(),
+    onTogglePaths: vi.fn(),
+    onClose: vi.fn(),
+  };
+  const result = render(<TabListDialog rows={rows} showPaths={false} {...handlers} {...over} />);
+  return { ...result, ...handlers };
+}
+
+const shell = () => screen.getByRole('dialog', { name: 'Вкладки панели' });
+const cursorTab = () => shell().getAttribute('data-cursor-tab');
+const rowIds = () => Array.from(document.querySelectorAll('[data-tab-row]')).map((node) => node.getAttribute('data-tab-row'));
+
+describe('окно «Вкладки панели»', () => {
+  it('показывает вкладки, помечает активную и получает фокус', () => {
+    renderDialog();
+    expect(rowIds()).toEqual(['t1', 't2', 't3']);
+    expect(screen.getByRole('button', { name: 'Перейти на вкладку a' }).getAttribute('aria-current')).toBe('true');
+    expect(screen.getByRole('button', { name: 'Перейти на вкладку b' }).getAttribute('aria-current')).toBeNull();
+    expect(document.activeElement).toBe(shell());
+    // Курсор стартует на активной вкладке: первая стрелка идёт к соседней, а не
+    // «в никуда» от начала списка.
+    expect(cursorTab()).toBe('t1');
+  });
+
+  it('рядом с именем показывается путь, пока они различаются', () => {
+    const { unmount } = renderDialog();
+    expect(screen.getByRole('button', { name: 'Перейти на вкладку a' }).textContent).toContain('/tmp/a');
+    unmount();
+    renderDialog({ rows: [{ id: 't1', label: '/tmp/a', path: '/tmp/a', active: true }], showPaths: true });
+    expect(screen.getByRole('button', { name: 'Перейти на вкладку /tmp/a' }).textContent).toBe('/tmp/a');
+  });
+
+  it('курсор стартует на активной вкладке, какой бы она ни была', () => {
+    renderDialog({ rows: rows.map((row) => ({ ...row, active: row.id === 't3' })) });
+    expect(cursorTab()).toBe('t3');
+    // Активная не первая: с нулевым курсором первая стрелка вернула бы выбор
+    // к началу списка вместо соседней вкладки.
+    fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+    expect(cursorTab()).toBe('t1');
+  });
+
+  it('стрелки ходят по кругу', () => {
+    renderDialog();
+    fireEvent.keyDown(shell(), { key: 'ArrowUp' });
+    expect(cursorTab()).toBe('t3');
+    fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+    expect(cursorTab()).toBe('t1');
+  });
+
+  it('Enter вызывает переход по выбранной строке', () => {
+    const { onActivate } = renderDialog();
+    fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+    fireEvent.keyDown(shell(), { key: 'Enter' });
+    expect(onActivate).toHaveBeenCalledWith('t2');
+    fireEvent.click(screen.getByRole('button', { name: 'Перейти на вкладку c' }));
+    expect(onActivate).toHaveBeenLastCalledWith('t3');
+  });
+
+  it('Delete закрывает выбранную вкладку, а последняя остаётся', () => {
+    const { onCloseTab, unmount } = renderDialog();
+    fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+    fireEvent.keyDown(shell(), { key: 'Delete' });
+    expect(onCloseTab).toHaveBeenCalledWith('t2');
+    unmount();
+    const once = renderDialog({ rows: [{ id: 't1', label: 'a', path: '/tmp/a', active: true }] });
+    fireEvent.keyDown(shell(), { key: 'Backspace' });
+    expect(once.onCloseTab).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: /Убрать вкладку/ })).toBeNull();
+  });
+
+  it('F2 просит переименование, Esc и крестик — закрыть окно', () => {
+    const { onRename, onClose } = renderDialog();
+    fireEvent.keyDown(shell(), { key: 'F2' });
+    expect(onRename).toHaveBeenCalledWith('t1');
+    fireEvent.keyDown(shell(), { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Закрыть список вкладок' }));
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it('клик по затемнению закрывает окно, клик по shell — нет', () => {
+    const { onClose } = renderDialog();
+    fireEvent.pointerDown(shell());
+    expect(onClose).not.toHaveBeenCalled();
+    const overlay = shell().parentElement;
+    if (!overlay) throw new Error('затемнение окна не найдено');
+    fireEvent.pointerDown(overlay);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('переключатель путей сообщает панели новое значение', () => {
+    const { onTogglePaths } = renderDialog();
+    const toggle = screen.getByRole('button', { name: 'Показывать полные пути' });
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(toggle);
+    expect(onTogglePaths).toHaveBeenCalledWith(true);
+  });
+
+  it('после закрытия вкладки курсор не остаётся за последней строкой', () => {
+    const { rerender } = renderDialog();
+    // Курсор на последней строке: от активной первой две стрелки вниз дают t3.
+    fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+    fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+    expect(cursorTab()).toBe('t3');
+    rerender(
+      <TabListDialog
+        rows={rows.slice(0, 2)}
+        showPaths={false}
+        onActivate={vi.fn()}
+        onCloseTab={vi.fn()}
+        onRename={vi.fn()}
+        onTogglePaths={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(cursorTab()).toBe('t2');
+    // Подсветка обязана сидеть на той же живой строке, иначе видно курсор на
+    // удалённой вкладке.
+    expect(shell().querySelector('[data-cursor]')?.getAttribute('data-tab-row')).toBe('t2');
+    // Шаг вниз продолжается от живой строки, а не от индекса за её концом.
+    fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+    expect(cursorTab()).toBe('t1');
+  });
+
+  it('клавиши окна не доходят до обработчика приложения', () => {
+    const seen: string[] = [];
+    const listener = (event: KeyboardEvent) => seen.push(event.key);
+    document.addEventListener('keydown', listener);
+    try {
+      renderDialog();
+      // `F2` без остановки всплытия открыл бы диалог переименования файла:
+      // приложение слушает клавиатуру на `window`, а не под панелью.
+      fireEvent.keyDown(shell(), { key: 'F2' });
+      fireEvent.keyDown(shell(), { key: 'Enter' });
+    } finally {
+      document.removeEventListener('keydown', listener);
+    }
+    expect(seen).toEqual([]);
+  });
+});

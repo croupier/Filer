@@ -1,0 +1,169 @@
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { Folder, ListChecks, X } from 'lucide-react';
+
+/// Строка окна списка вкладок: показываемое имя, путь и признак активности.
+export interface TabListRow {
+  id: string;
+  label: string;
+  path: string;
+  active: boolean;
+}
+
+export interface TabListDialogProps {
+  rows: TabListRow[];
+  /// Показывать вместо имени каталога полный путь — и в окне, и на вкладках.
+  showPaths: boolean;
+  onActivate: (tabId: string) => void;
+  onCloseTab: (tabId: string) => void;
+  onRename: (tabId: string) => void;
+  onTogglePaths: (next: boolean) => void;
+  onClose: () => void;
+}
+
+/// Окно «Вкладки панели» (`Ctrl+Shift+A`, TC 2.7, #229). Рисуется панелью, а не
+/// `App`: вкладки и их состояние живут в панели, и наружу пришлось бы отдавать
+/// id, которых в контракте `onTabsChange` сознательно нет.
+export function TabListDialog({
+  rows,
+  showPaths,
+  onActivate,
+  onCloseTab,
+  onRename,
+  onTogglePaths,
+  onClose,
+}: TabListDialogProps) {
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const [cursor, setCursor] = useState(() => Math.max(0, rows.findIndex((row) => row.active)));
+
+  // Фокус на оболочку сразу: до первых стрелок он ещё у панели, и клавиши
+  // ушли бы в список файлов.
+  useEffect(() => {
+    shellRef.current?.focus();
+  }, []);
+
+  // Индекс уходит за конец списка, когда панель убрала вкладку под открытым
+  // окном: строка и шаг стрелками считаются уже подтянутыми к последней строке,
+  // иначе курсор повисает на несуществующей вкладке.
+  const shown = Math.max(0, Math.min(cursor, rows.length - 1));
+  const row = rows[shown];
+
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    // Клавиши принадлежат окну: панель под ним иначе отреагирует на Escape,
+    // стрелки и Enter как на список файлов.
+    event.stopPropagation();
+    if (event.key === 'Escape') {
+      onClose();
+      return;
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (rows.length === 0) return;
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      setCursor((shown + delta + rows.length) % rows.length);
+      return;
+    }
+    if (!row) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      onActivate(row.id);
+      return;
+    }
+    if (event.key === 'Delete' || event.key === 'Backspace') {
+      event.preventDefault();
+      // Одна вкладка не закрывается: панель обязана остаться с каталогом.
+      if (rows.length > 1) onCloseTab(row.id);
+      return;
+    }
+    if (event.key === 'F2') {
+      event.preventDefault();
+      onRename(row.id);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-30 flex items-start justify-center bg-black/45 pt-16"
+      onPointerDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={shellRef}
+        role="dialog"
+        aria-label="Вкладки панели"
+        aria-modal="true"
+        tabIndex={-1}
+        onKeyDown={onKeyDown}
+        data-cursor-tab={row?.id ?? ''}
+        className="flex w-[min(560px,92%)] max-h-[70vh] flex-col overflow-hidden rounded-lg border border-white/12 bg-[#121720] text-[12px] text-slate-200 shadow-2xl outline-none"
+      >
+        <div className="flex shrink-0 items-center gap-2 border-b border-white/8 px-3 py-2">
+          <ListChecks size={14} className="text-slate-500" />
+          <span className="font-medium text-slate-100">Вкладки панели</span>
+          <button
+            type="button"
+            aria-pressed={showPaths}
+            onClick={() => onTogglePaths(!showPaths)}
+            className={`ml-auto rounded-md border px-2 py-1 text-[11px] transition-colors ${
+              showPaths ? 'border-blue-400/50 bg-blue-500/12 text-blue-200' : 'border-white/10 text-slate-400 hover:bg-white/6'
+            }`}
+          >
+            Показывать полные пути
+          </button>
+          <button
+            type="button"
+            aria-label="Закрыть список вкладок"
+            onClick={onClose}
+            className="rounded-md p-1 text-slate-500 hover:bg-white/6 hover:text-slate-200"
+          >
+            <X size={14} />
+          </button>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto py-1">
+          {rows.length === 0 && <p className="px-3 py-2 text-slate-500">Вкладок нет.</p>}
+          {rows.map((item, index) => (
+            <div
+              key={item.id}
+              data-tab-row={item.id}
+              data-cursor={index === shown ? 'true' : undefined}
+              className={`group flex items-center gap-2 px-2 py-1 ${index === shown ? 'bg-white/6' : ''}`}
+            >
+              <button
+                type="button"
+                aria-label={`Перейти на вкладку ${item.label}`}
+                aria-current={item.active ? 'true' : undefined}
+                onClick={() => {
+                  setCursor(index);
+                  onActivate(item.id);
+                }}
+                className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-0.5 text-left hover:bg-white/5"
+              >
+                <Folder size={13} className={`shrink-0 ${item.active ? 'text-amber-300' : 'text-slate-500'}`} />
+                <span className="truncate">{item.label}</span>
+                {/* Путь нужен как подсказка, когда имя каталога не отличить от соседей. */}
+                {item.label === item.path ? null : (
+                  <span className="shrink-0 truncate text-slate-500">{item.path}</span>
+                )}
+              </button>
+              {rows.length > 1 && (
+                <button
+                  type="button"
+                  aria-label={`Убрать вкладку ${item.label}`}
+                  onClick={() => onCloseTab(item.id)}
+                  className="shrink-0 rounded p-0.5 text-slate-600 opacity-0 transition-opacity hover:bg-white/8 hover:text-slate-200 group-hover:opacity-100"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+
+        <p className="shrink-0 border-t border-white/8 px-3 py-1.5 text-[11px] text-slate-500">
+          ↑/↓ — выбор · Enter — перейти · Delete — закрыть · F2 — переименовать · Esc — закрыть окно
+        </p>
+      </div>
+    </div>
+  );
+}
