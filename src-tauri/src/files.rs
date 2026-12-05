@@ -417,7 +417,7 @@ pub(crate) fn ensure_selection_limit(count: usize) -> Result<(), String> {
 pub(crate) fn ensure_directory_limit(count: usize) -> Result<(), String> {
     if count > MAX_DIRECTORY_ENTRIES {
         return Err(format!(
-            "В каталоге более {MAX_DIRECTORY_ENTRIES} подходящих объектов. Используйте поиск, чтобы ограничить listing."
+            "В каталоге более {MAX_DIRECTORY_ENTRIES} подходящих объектов. Используйте поиск, чтобы ограничить список."
         ));
     }
     Ok(())
