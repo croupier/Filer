@@ -668,6 +668,21 @@ describe('App selection scope', () => {
     ));
   });
 
+  it('Ctrl+F8 отдаёт панели команду дерева, сдвиг — нет', async () => {
+    render(<App />);
+    const left = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
+    fireEvent.keyDown(window, { key: 'f8', ctrlKey: true });
+    await waitFor(() => expect(left()).toContain('left:tree:'));
+    // `Ctrl+Shift+F8` у донора — «дерево в отдельной панели» (шаг 4). Пока строка
+    // не сделана, клавиша не имеет права отдавать тот же глагол: дерево внутри
+    // панели и дерево колонкой — разные команды.
+    fireEvent.keyDown(window, { key: 'f8', ctrlKey: true, shiftKey: true });
+    expect(left(), 'сдвиг открыл то же дерево').toContain('left:tree:');
+    const token = Number(left()!.split(':')[2]);
+    // Регистр клавиши не важен: `F8` и `f8` — один и тот же глагол донора.
+    fireEvent.keyDown(window, { key: 'F8', ctrlKey: true });
+    await waitFor(() => expect(left()).toBe(`left:tree:${token + 1}`));
+  });
   it('Shift+F4 подставляет имя текстового файла без запроса', async () => {
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));

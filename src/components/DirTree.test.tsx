@@ -403,6 +403,7 @@ describe('дерево каталогов в панели (TC 2.9, Ctrl+F8)', ()
     // каталог. Обход не спускается во второй вход (иначе список расходится
     // бесконечно), а ключ строки различает входы (иначе React показал бы одну строку).
     const warn = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const scrollSpy = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => {});
     mocks.treeChildren.mockImplementation(
       (path: string) =>
         Promise.resolve(
@@ -437,10 +438,14 @@ describe('дерево каталогов в панели (TC 2.9, Ctrl+F8)', ()
     fireEvent.keyDown(shell(), { key: 'ArrowDown' });
     expect(cursorOf(), 'клавиша возврата курсора прыгнула на предка').toBe(ROOT);
     expect(rowsOf().findIndex((row) => row.hasAttribute('data-cursor')), 'подсветка ушла с петли').toBe(2);
+    // Прокрутка идёт по тому же ключу: по пути цель прокрутки совпала бы с предком.
+    expect(scrollSpy.mock.instances.at(-1), 'прокрутка повела курсор к предку').toBe(rowsOf()[2]);
     // Раскрытие и сворачивание на петле гасятся: общий узел — сам предок.
     for (const key of ['+', '=', '-', '_', 'ArrowRight']) fireEvent.keyDown(shell(), { key });
     expect(names(), 'петля тронула детей предка').toEqual(['дерево', 'ветка', 'цикл']);
     expect(rowsOf()[0]?.getAttribute('aria-expanded'), 'предок свернулся через петлю').toBe('true');
+    expect(mocks.treeChildren, 'петля заказала чтение общего узла').toHaveBeenCalledTimes(2);
+    scrollSpy.mockRestore();
   });
 
   it('отказ остаётся в строке и перечитывается по F2', async () => {
