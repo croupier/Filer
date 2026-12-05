@@ -562,7 +562,11 @@ export function FilePanel({
       const index = Math.min(requestedCursor, Math.max(0, nextEntries.length - 1));
       setCursor(index);
       anchorRef.current = index;
-    } else if (page.offset !== previousOffset) {
+    } else if (page.offset !== previousOffset || path !== previousPath) {
+      // Смена каталога без запрошенного курсора — всегда первая строка. Держать
+      // это только на эффекте сброса нельзя: закэшированная страница
+      // применяется в том же такте, и порядок эффекта с применением зависел от
+      // загрузки машины (курсор оставался на индексе ушедшей вкладки).
       setCursor(0);
       anchorRef.current = 0;
     }
