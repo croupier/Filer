@@ -3072,6 +3072,9 @@ UI-бандлы `assets/index-DahbbjP2.js` и `assets/index-BY0PMVQK.css` сов
   «загружено из Filer»; скачанный `g7-alpha.txt` — 30 Б в `.sandbox/filer-x-check/gui/dst`.
 - Билд 05:28: `filer.exe` 3 926 016 Б (sha256 начинается `bb9f85f90faf220e7447`), MSI 2 191 360 Б,
   NSIS 1 475 508 Б.
+- Гейт `input_probe` проверен на залоченной среде: `--only G7` даёт 1 проверку / 0 пройдено / 1 провалено,
+  код возврата 1, приложение не запускается (`Get-Process filer` — 0 процессов), отчёт
+  `.sandbox/gui/report-20261205-054145.md`.
 
 **Ограничения.**
 
