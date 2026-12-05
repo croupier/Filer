@@ -104,6 +104,8 @@ pub fn run() {
             sync::sync_plan,
             search::search_local_directory,
             search::cancel_local_search,
+            content::search_in_content,
+            content::cancel_content_search,
             shell_menu::shell_context_menu,
             shell_menu::shell_open_with,
             jobs::run_task,

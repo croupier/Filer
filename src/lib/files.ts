@@ -290,6 +290,9 @@ export interface SearchRequest {
   query: string;
   showHidden: boolean;
   filter: SearchFilter;
+  /// TC 2.6: маска `query` ищет файлы, а этот образец — их содержимое. Корень
+  /// здесь не нужен: обходчик запускается на каждый корень своим процессом.
+  content?: Omit<ContentQuery, 'root'>;
 }
 
 /// Пакет обхода: `hits` — только новые совпадения, `found` — счётчик всего
@@ -447,6 +450,86 @@ export async function searchDirectory(
 export async function cancelLocalSearch(requestId: string): Promise<boolean> {
   if (!isTauri() || !requestId) return false;
   return invoke<boolean>('cancel_local_search', { requestId });
+}
+
+/// Находка поиска по содержимому: файл, номер строки и текст строки.
+export interface ContentHit {
+  path: string;
+  line: number;
+  text: string;
+}
+
+/// Что ищем в содержимом файлов. `includeMasks` и `excludeDirs` — по одному
+/// значению на переключатель обходчика: списком через запятую он не говорит.
+/// `root` обязан быть существующим каталогом: симлинк на каталог обходчик
+/// проходит молча, и «ничего не найдено» читалось бы ответом.
+export interface ContentQuery {
+  root: string;
+  pattern: string;
+  /// Буквальный текст вместо регулярки.
+  fixed?: boolean;
+  caseSensitive?: boolean;
+  /// Только целые слова.
+  wholeWord?: boolean;
+  includeMasks?: string[];
+  /// Маски имён, которые не читаются вовсе — зеркало `--exclude` обходчика.
+  excludeMasks?: string[];
+  excludeDirs?: string[];
+}
+
+export interface ContentBatch {
+  requestId: string;
+  root: string;
+  hits: ContentHit[];
+  /// Разобрано на момент пакета: счётчик опережает строки, а не отстаёт.
+  found: number;
+  done: boolean;
+}
+
+export interface ContentResult {
+  hits: ContentHit[];
+  truncated: boolean;
+  cancelled: boolean;
+  /// Обходчик вернулся кодом 2: часть файлов не читалась. Показанное валидно, но
+  /// говорить «не найдено» на этот случай нельзя.
+  partial: boolean;
+  notes: string[];
+  notesDropped: number;
+}
+
+/// Поиск по содержимому дерева (TC 2.6). Пакеты приходят событием во время
+/// прогона, поэтому `onBatch` обязана быть идемпотентной к переключению панели:
+/// компоненты отписываются размонтированием. В демо-режиме файлового бэкенда
+/// нет — отдаём пустой список с подсказкой, а не выдуманные находки.
+export async function searchContent(
+  query: ContentQuery,
+  requestId: string,
+  onBatch: (batch: ContentBatch) => void,
+): Promise<ContentResult> {
+  if (!isTauri()) {
+    return {
+      hits: [],
+      truncated: false,
+      cancelled: false,
+      partial: false,
+      notes: ['Поиск по содержимому требует файлового бэкенда'],
+      notesDropped: 0,
+    };
+  }
+  const unlisten = await listen<ContentBatch>('search://content', ({ payload }) => {
+    if (payload.requestId === requestId) onBatch(payload);
+  });
+  try {
+    return await invoke<ContentResult>('search_in_content', { query, requestId });
+  } finally {
+    unlisten();
+  }
+}
+
+/// Останавливает прогон по id. `false` — поиск уже завершился сам.
+export async function cancelContentSearch(requestId: string): Promise<boolean> {
+  if (!isTauri() || !requestId) return false;
+  return invoke<boolean>('cancel_content_search', { requestId });
 }
 
 /// Осиротевшие временные объекты прежних запусков (`.filer-stage-*`,
