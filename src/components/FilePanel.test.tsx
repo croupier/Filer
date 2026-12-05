@@ -1345,6 +1345,45 @@ describe('FilePanel', () => {
       expect(lastPayload().entries).toEqual([]);
       expect(cursorPath()).toBe('/tmp/b/b-1.txt');
     });
+
+    it('фоновая сверка оставляет курсор на том же объекте', async () => {
+      mocks.listDirectory.mockImplementation(listing);
+      dirs['/tmp/ins'] = ['x-1.txt', 'x-2.txt', 'x-3.txt'];
+      props = renderPanel({ initialPaths: ['/tmp/ins', '/tmp/b'], initialActiveIndex: 0 }).props;
+      await screen.findByText('x-2.txt');
+
+      fireEvent.click(row('/tmp/ins/x-2.txt')!);
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/ins/x-2.txt'));
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await screen.findByText('b-1.txt');
+      fireEvent.click(screen.getByRole('button', { name: 'ins' }));
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/ins/x-2.txt'));
+      // Строка появляется между возвратом на вкладку (кэш отдаёт прежний
+      // список) и фоновой сверкой через `DIRECTORY_REVALIDATE_DELAY`: прежний
+      // индекс теперь смотрит на соседа сверху.
+      dirs['/tmp/ins'].unshift('x-0.txt');
+
+      await screen.findByText('x-0.txt', {}, { timeout: 2000 });
+      expect(cursorPath()).toBe('/tmp/ins/x-2.txt');
+    });
+
+    it('исчезнувший объект под курсором не сбрасывает список в начало', async () => {
+      mocks.listDirectory.mockImplementation(listing);
+      dirs['/tmp/gone'] = ['g-1.txt', 'g-2.txt', 'g-3.txt'];
+      props = renderPanel({ initialPaths: ['/tmp/gone', '/tmp/b'], initialActiveIndex: 0 }).props;
+      await screen.findByText('g-2.txt');
+
+      fireEvent.click(row('/tmp/gone/g-2.txt')!);
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-2.txt'));
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await screen.findByText('b-1.txt');
+      fireEvent.click(screen.getByRole('button', { name: 'gone' }));
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-2.txt'));
+      dirs['/tmp/gone'].splice(1, 1);
+
+      await waitFor(() => expect(screen.queryByText('g-2.txt')).toBeNull(), { timeout: 2000 });
+      expect(cursorPath()).toBe('/tmp/gone/g-3.txt');
+    });
   });
 
   it('сообщает о недоступном родительском каталоге вместо молчаливого «Наверх»', async () => {

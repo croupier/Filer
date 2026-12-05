@@ -430,6 +430,9 @@ export function FilePanel({
   // Пути, отданные под текущую страницу: нужны, чтобы при перезагрузке той же
   // страницы отличить исчезнувший объект от выбранного на соседней странице.
   const pagePathsRef = useRef(new Set<string>());
+  // Курсор на последнем рендере: фоновая сверка страницы обязана переснять
+  // подсветку по пути, а не оставить прежний индекс (#230).
+  const cursorMirrorRef = useRef<{ index: number; path: string | null }>({ index: 0, path: null });
   const listRef = useRef<HTMLDivElement>(null);
   const tabStripRef = useRef<HTMLDivElement>(null);
   const appliedCommandRef = useRef(0);
@@ -546,11 +549,13 @@ export function FilePanel({
     }
     setEntries(nextEntries);
     if (cursorPath !== null) {
-      // Возврат на вкладку (TC 2.7): курсор ищем по пути на этой странице —
-      // индекс из прошлого состояния после вставки строки указал бы на чужой
-      // файл, а исчезнувший путь не должен двигать список впустую.
+      // Возврат на вкладку (TC 2.7) и фоновая сверка (#230): курсор ищем по
+      // пути на этой странице — индекс из прошлого состояния после вставки
+      // строки указал бы на чужой файл. Если путь исчез, позицию держим
+      // индексом: прыжок в начало списка потерял бы место в каталоге.
       const index = restoredCursorIndex(cursorPath, nextEntries.map((entry) => entry.path));
-      const next = index ?? 0;
+      const fallback = Math.min(Math.max(requestedCursor ?? 0, 0), Math.max(0, nextEntries.length - 1));
+      const next = index ?? fallback;
       setCursor(next);
       anchorRef.current = next;
     } else if (requestedCursor !== null) {
@@ -676,7 +681,25 @@ export function FilePanel({
               const current = readCachedDirectoryPage(cache, cacheKey, nextOffset);
               if (current && directoryPagesEqual(current.page, fresh)) return;
               writeCachedDirectoryPage(cache, cacheKey, fresh);
-              applyDirectoryPage(path, targetTabId, fresh, cached.parent, true, null);
+              // Курсор переснимается по пути: сверка могла принести строку
+              // выше, и прежний индекс указал бы на чужой объект (#230). Если
+              // объект под курсором исчез, держим хотя бы место — индекс с
+              // видимого списка, поэтому при скрытых совпадениях он близкий.
+              // Путь обязан жить в перечитываемой странице, иначе зеркало
+              // пришло из другой вкладки, которую панель показала мгновение
+              // назад, и курсор уехал бы на её индекс.
+              const live = cursorMirrorRef.current;
+              const anchored = live.path !== null
+                && cached.page.entries.some((entry) => entry.path === live.path);
+              applyDirectoryPage(
+                path,
+                targetTabId,
+                fresh,
+                cached.parent,
+                true,
+                anchored ? live.index : null,
+                anchored ? live.path : null,
+              );
             } catch (reason) {
               if (seq !== requestSeqRef.current || targetTabId !== activeTabIdRef.current) return;
               const message = reason instanceof Error ? reason.message : String(reason);
@@ -1143,6 +1166,14 @@ export function FilePanel({
   const visibleEntries = compareHidden.size > 0
     ? entries.filter((entry) => !compareHidden.has(entry.path))
     : entries;
+
+  // Индекс курсора живёт в списке, а список страничный: чтобы фоновая сверка
+  // вернула подсветку на тот же объект, путь под курсором запоминаем на каждом
+  // рендере (#230).
+  useEffect(() => {
+    const index = Math.min(cursor, Math.max(0, visibleEntries.length - 1));
+    cursorMirrorRef.current = { index, path: visibleEntries[index]?.path ?? null };
+  });
 
   // Крошки пути для breadcrumb-бара: пересчитываются только при смене каталога.
   const crumbs = useMemo(() => pathCrumbs(currentPath), [currentPath]);
