@@ -49,6 +49,10 @@ export interface TreeRow {
   hidden: boolean;
   isRoot: boolean;
   expanded: boolean;
+  /// Строка ведёт в узел, который уже стоит выше по этой же ветке: симлинк на
+  /// предка. Такая строка ведёт себя как лист — иначе переключение общего узла
+  /// сворачивало бы самого предка, у которого видны дети.
+  loop: boolean;
   status: TreeNodeStatus;
   error: string;
   truncated: boolean;
@@ -104,7 +108,9 @@ export function setRoot(state: DirTreeState, root: string): { state: DirTreeStat
   if (unified(state.root) === unified(root) && state.nodes[key]) {
     return { state: { ...state, root: key }, load: [] };
   }
-  const node = makeNode(key, baseNameOf(key) || key, false, true);
+  // Корень заказывается этим же вызовом, поэтому узел создаётся уже читающимся:
+  // иначе первая строка дерева показывает пустую папку вместо спиннера.
+  const node = { ...makeNode(key, baseNameOf(key) || key, false, true), status: 'loading' as const };
   return { state: { root: key, nodes: { [key]: node } }, load: [key] };
 }
 
@@ -183,6 +189,32 @@ export function refreshNode(state: DirTreeState, path: string): { state: DirTree
     },
   };
   return requestLoad(cleared, key);
+}
+
+/// Смена галки «Скрытые» (TC 2.9): прочитанный список зависит от неё, поэтому все
+/// узлы возвращаются в `idle` со снятым списком, а раскрытые заказывают чтение
+/// заново. Свёрнутые не читаются: иначе переключение галки порождает обход всей
+/// известной глубины, хотя на экране только верхний уровень. Тот же вызов — для
+/// `Ctrl+R` («перечитать дерево» у донора).
+export function reloadTree(state: DirTreeState): { state: DirTreeState; load: string[] } {
+  const cleared: DirTreeState = {
+    root: state.root,
+    nodes: Object.fromEntries(
+      Object.entries(state.nodes).map(([path, node]) => [
+        path,
+        { ...node, status: 'idle', dirs: [], total: 0, truncated: false, hiddenSkipped: 0, error: '' },
+      ]),
+    ),
+  };
+  let next = cleared;
+  const load: string[] = [];
+  for (const node of Object.values(cleared.nodes)) {
+    if (!node.expanded) continue;
+    const request = expandNode(next, node.path);
+    next = request.state;
+    load.push(...request.load);
+  }
+  return { state: next, load };
 }
 
 /// Ответ обходчика. Узла в состоянии уже нет — значит корень сменили (или узла
@@ -282,6 +314,7 @@ export function treeRows(state: DirTreeState): TreeRow[] {
     hidden: false,
     isRoot: true,
     expanded: root.expanded,
+    loop: false,
     status: root.status,
     error: root.error,
     truncated: root.truncated,
@@ -290,11 +323,19 @@ export function treeRows(state: DirTreeState): TreeRow[] {
     childCount: root.status === 'ready' ? root.dirs.length : 0,
   });
   if (!root.expanded) return rows;
-  const walk = (parentPath: string, dirs: TreeDir[], depth: number) => {
+  // `branch` — узлы текущей ветки обхода. Симлинк на предка (на Windows это
+  // классические `Application Data` и `Local Settings`) замыкает граф, и спуск
+  // по такому узлу дал бы бесконечный список вместо дерева: строка остаётся
+  // видимой, а вторичный спуск в тот же узел не делается.
+  const walk = (parentPath: string, dirs: TreeDir[], depth: number, branch: Set<string>) => {
     for (const dir of dirs) {
       const key = nodeKey(state.nodes, dir.path);
       const node = state.nodes[key];
-      const expanded = node?.expanded ?? false;
+      // Узел уже выше по этой ветке — симлинк на предка. Строка остаётся, но
+      // ведёт себя как лист: состояние у неё общее с предком, и раскрытие или
+      // сворачивание такой строки тронуло бы самого предка с его детьми.
+      const loop = branch.has(key);
+      const expanded = !loop && (node?.expanded ?? false);
       rows.push({
         key: `${parentPath}#${dir.path}`,
         path: dir.path,
@@ -303,19 +344,21 @@ export function treeRows(state: DirTreeState): TreeRow[] {
         hidden: dir.hidden,
         isRoot: false,
         expanded,
+        loop,
         status: node?.status ?? 'idle',
         error: node?.error ?? '',
-        truncated: node?.truncated ?? false,
-        hiddenSkipped: node?.hiddenSkipped ?? 0,
+        truncated: loop ? false : node?.truncated ?? false,
+        hiddenSkipped: loop ? 0 : node?.hiddenSkipped ?? 0,
         total: node?.total ?? 0,
-        childCount: node?.status === 'ready' ? node.dirs.length : 0,
+        childCount: !loop && node?.status === 'ready' ? node.dirs.length : 0,
       });
+      if (loop) continue;
       // Непустой `dirs` бывает только у `ready`: `refreshNode` и `failNode` чистят
       // список. Проверка статуса не даст обходу разойтись со списком, если это нарушат.
-      if (expanded && node?.status === 'ready') walk(dir.path, node.dirs, depth + 1);
+      if (expanded && node?.status === 'ready') walk(dir.path, node.dirs, depth + 1, new Set(branch).add(key));
     }
   };
-  walk(state.root, root.dirs, 1);
+  walk(state.root, root.dirs, 1, new Set([state.root]));
   return rows;
 }
 
@@ -327,6 +370,9 @@ export function patchTree(
   state: DirTreeState,
   patch: SearchPatch,
 ): { state: DirTreeState; load: string[] } {
+  // Пустое дерево править нечем: корня нет, и «восстановление» корневого узла ниже
+  // завело бы запись с пустым путём и заказала чтение каталога «».
+  if (!state.root) return { state, load: [] };
   const gone = patch.removed.map(unified).filter((path) => path.length > 0);
   const moved = patch.renamed.map((pair) => ({ from: unified(pair.from), to: pair.to }));
   const remap = (path: string): string => {
@@ -373,9 +419,10 @@ export function patchTree(
     }
   }
   // Корень удалён: узел перезаполняется с нуля, иначе панель покажет пустую
-  // колонку вместо каталога, который ей уже отдали.
+  // колонку вместо каталога, который ей уже отдали. Статус — сразу `loading`,
+  // как в `setRoot`: чтение заказывается здесь же.
   if (!nodes[root]) {
-    nodes[root] = makeNode(root, baseNameOf(root) || root, false, true);
+    nodes[root] = { ...makeNode(root, baseNameOf(root) || root, false, true), status: 'loading' as const };
     load.push(root);
   }
   return { state: { root, nodes }, load };

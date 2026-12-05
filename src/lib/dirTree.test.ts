@@ -9,6 +9,7 @@ import {
   patchTree,
   receiveLevel,
   refreshNode,
+  reloadTree,
   revealPath,
   setRoot,
   toggleNode,
@@ -41,13 +42,32 @@ const patch = (over: Partial<SearchPatch>) => ({ ...emptyPatch(), ...over });
 const opened = (names: string[], extra: Partial<TreeLevel> = {}) =>
   receiveLevel(setRoot(emptyTree(), ROOT).state, ROOT, level(ROOT, names, extra));
 
+/// Петля в дереве: симлинк на предка. `tree.rs` отдаёт его как обычный каталог,
+/// путь детей замыкается на корень. Собирается вручную — цикл проявляется только
+/// когда прочитаны оба конца, и заказ через `load` добавил бы лишь лишний вызов.
+const withLoop = (): DirTreeState => {
+  const branch = `${ROOT}/ветка`;
+  // Плашки на корне нужны, чтобы проверить: строка-петля ведёт себя как лист, а
+  // не повторяет подпись общего узла с детьми и «ещё N».
+  const loading = expandNode(opened(['ветка'], { total: 40, truncated: true, hiddenSkipped: 5 }), branch);
+  return receiveLevel(loading.state, branch, {
+    path: branch,
+    dirs: [{ name: 'цикл', path: ROOT, hidden: false }],
+    total: 1,
+    truncated: false,
+    hiddenSkipped: 0,
+  });
+};
+
 describe('состояние ленивого дерева каталогов (TC 2.9)', () => {
   it('корень создаётся раскрытым и требует ровно одного чтения', () => {
     const { state, load } = setRoot(emptyTree(), ROOT);
     expect(state.root).toBe(ROOT);
     expect(load, 'дерево без чтения корня — пустая колонка').toEqual([ROOT]);
     expect(Object.keys(state.nodes)).toEqual([ROOT]);
-    expect(state.nodes[ROOT]).toMatchObject({ status: 'idle', expanded: true, dirs: [] });
+    // `loading`, а не `idle`: чтение корня заказано этим же вызовом, и строка
+    // обязана показать спиннер, а не пустую папку.
+    expect(state.nodes[ROOT]).toMatchObject({ status: 'loading', expanded: true, dirs: [] });
     expect(treeRows(emptyTree()), 'пустое состояние не рисует строк').toEqual([]);
   });
 
@@ -83,10 +103,10 @@ describe('состояние ленивого дерева каталогов (T
   });
 
   it('прочитанный узел при повторном раскрытии не перечитывается', () => {
-    const state = receiveLevel(expandNode(opened(['ветка']), `${ROOT}/ветka`).state, `${ROOT}/ветka`, level(`${ROOT}/ветka`, []));
-    const ready = receiveLevel(state, `${ROOT}/ветka`, level(`${ROOT}/ветka`, []));
-    expect(ready.nodes[`${ROOT}/ветka`]?.status).toBe('ready');
-    const again = expandNode(ready, `${ROOT}/ветka`);
+    const state = receiveLevel(expandNode(opened(['ветка']), `${ROOT}/ветка`).state, `${ROOT}/ветка`, level(`${ROOT}/ветка`, []));
+    const ready = receiveLevel(state, `${ROOT}/ветка`, level(`${ROOT}/ветка`, []));
+    expect(ready.nodes[`${ROOT}/ветка`]?.status).toBe('ready');
+    const again = expandNode(ready, `${ROOT}/ветка`);
     expect(again.load).toEqual([]);
   });
 
@@ -270,6 +290,38 @@ describe('состояние ленивого дерева каталогов (T
     expect(new Set(rows.map((row) => row.key)).size).toBe(rows.length);
   });
 
+  it('симлинк на предка даёт строку, а не бесконечный обход', () => {
+    const rows = treeRows(withLoop());
+    expect(rows.map((row) => row.name), 'ветка повторилась под собственным симлинком').toEqual(['дерево', 'ветка', 'цикл']);
+    expect(rows[2]).toMatchObject({ path: ROOT, depth: 2 });
+    // Петля помечена и оформлена как лист: общее с предком состояние не показано,
+    // иначе строка обещает детей, которых у неё нет, и переключение трогает предка.
+    expect(rows[2]).toMatchObject({ loop: true, expanded: false, childCount: 0, truncated: false, hiddenSkipped: 0 });
+    expect(rows[0]).toMatchObject({ loop: false, expanded: true, childCount: 1, truncated: true, hiddenSkipped: 5 });
+    expect(rows[1]).toMatchObject({ loop: false });
+    expect(new Set(rows.map((row) => row.key)).size, 'дубли ключа — React показал бы одну строку').toBe(3);
+  });
+
+  it('два симлинка на одну ветку держат детей в каждой ветке', () => {
+    const левая = `${ROOT}/левая`;
+    const правая = `${ROOT}/правая`;
+    const цель = `${ROOT}/цель`;
+    const link = (parent: string) => ({ path: parent, dirs: [{ name: 'ссылка', path: цель, hidden: false }], total: 1, truncated: false, hiddenSkipped: 0 });
+    const state = opened(['левая', 'правая']);
+    const left = receiveLevel(expandNode(state, левая).state, левая, link(левая));
+    // Общий узел прочитан один раз: обе ветки указывают на `цель`, и обход не имеет
+    // права «потратить» её детей на первую ветку.
+    const shared = receiveLevel(expandNode(left, цель).state, цель, { path: цель, dirs: [child(цель, 'лист')], total: 1, truncated: false, hiddenSkipped: 0 });
+    const right = receiveLevel(expandNode(shared, правая).state, правая, link(правая));
+    expect(treeRows(right).map((row) => row.name)).toEqual([
+      'дерево', 'левая', 'ссылка', 'лист', 'правая', 'ссылка', 'лист',
+    ]);
+    expect(treeRows(right).map((row) => row.depth)).toEqual([0, 1, 2, 3, 1, 2, 3]);
+    // Общий узел в двух разных ветках — не петля: `branch` содержит только текущую
+    // ветку, иначе вторая «ссылка» потеряла бы детей.
+    expect(treeRows(right).map((row) => row.loop)).toEqual([false, false, false, false, false, false, false]);
+  });
+
   it('переименование корня ведёт дерево за ним без перечитывания', () => {
     const path = `${ROOT}/ветка`;
     const state = receiveLevel(expandNode(opened(['ветка']), path).state, path, level(path, ['лист']));
@@ -436,7 +488,74 @@ describe('состояние ленивого дерева каталогов (T
     const state = opened(['ветка']);
     const { state: patched, load } = patchTree(state, patch({ removed: [`${ROOT}/ветка`, ROOT] }));
     expect(load).toEqual([ROOT]);
-    expect(patched.nodes[ROOT]).toMatchObject({ status: 'idle', expanded: true, dirs: [] });
+    expect(patched.nodes[ROOT]).toMatchObject({ status: 'loading', expanded: true, dirs: [] });
     expect(treeRows(patched).map((row) => row.name)).toEqual(['дерево']);
+  });
+
+  it('правка без корня не заводит узла с пустым путём', () => {
+    const state = emptyTree();
+    expect(patchTree(state, patch({ removed: ['/tmp'] })), 'чтение каталога «» вместо правки').toEqual({
+      state,
+      load: [],
+    });
+  });
+});
+
+describe('перечитывание дерева (галка скрытых и Ctrl+R)', () => {
+  it('списки снимаются, читаются только раскрытые узлы', () => {
+    const branch = `${ROOT}/ветка`;
+    // Ветка прочитана с устаревшими плашками и отказом: перечитывание обязано снять
+    // их вместе со списком, иначе «ещё 40» висело бы над новым ответом.
+    const openedState = receiveLevel(
+      expandNode(opened(['ветка', 'другая']), branch).state,
+      branch,
+      level(branch, ['глубже'], { total: 40, truncated: true, hiddenSkipped: 5 }),
+    );
+    const { state: reloaded, load } = reloadTree(openedState);
+    expect(load, 'порядок заказов детерминирован: как заходили в узлы').toEqual([ROOT, branch]);
+    expect(reloaded.nodes[ROOT]).toMatchObject({
+      status: 'loading',
+      expanded: true,
+      dirs: [],
+      total: 0,
+      truncated: false,
+      hiddenSkipped: 0,
+      error: '',
+    });
+    expect(reloaded.nodes[branch]).toMatchObject({
+      status: 'loading',
+      expanded: true,
+      dirs: [],
+      total: 0,
+      truncated: false,
+      hiddenSkipped: 0,
+    });
+    // Строки старого чтения не должны пережить заказ нового: под старой галкой
+    // скрытые ветки показаны быть не могут.
+    expect(treeRows(reloaded).map((row) => row.name)).toEqual(['дерево']);
+  });
+
+  it('свёрнутый узел дочитывается по клику, а не при перечитывании', () => {
+    const branch = `${ROOT}/ветка`;
+    const collapsed = collapseNode(
+      receiveLevel(expandNode(opened(['ветка']), branch).state, branch, level(branch, ['глубже'])),
+      branch,
+    );
+    const { state: reloaded, load } = reloadTree(collapsed);
+    expect(load, 'обход всей известной глубины вместо одного экрана').toEqual([ROOT]);
+    expect(reloaded.nodes[branch]).toMatchObject({ status: 'idle', expanded: false, dirs: [], total: 0 });
+    expect(expandNode(reloaded, branch).load).toEqual([branch]);
+  });
+
+  it('отказ узла снимается вместе со списком', () => {
+    const broken = failNode(opened(['ветка']), ROOT, 'отказано в доступе');
+    expect(treeRows(broken)[0]).toMatchObject({ status: 'error', error: 'отказано в доступе' });
+    const { state: reloaded, load } = reloadTree(broken);
+    expect(load).toEqual([ROOT]);
+    expect(reloaded.nodes[ROOT]).toMatchObject({ status: 'loading', error: '', dirs: [] });
+  });
+
+  it('пустое дерево перечитывание не трогает', () => {
+    expect(reloadTree(emptyTree())).toEqual({ state: { root: '', nodes: {} }, load: [] });
   });
 });
