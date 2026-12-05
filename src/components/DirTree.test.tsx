@@ -594,4 +594,28 @@ describe('дерево каталогов в панели (TC 2.9, Ctrl+F8)', ()
     }
     expect(seen).toEqual([]);
   });
+
+  it('оконные Ctrl-комбинации проходят сквозь дерево', async () => {
+    serve({ [ROOT]: ['ветка'] });
+    renderTree();
+    await waitFor(() => expect(names()).toEqual(['дерево', 'ветка']));
+    // Замер живого GUI на Linux 06.12.2026: при фокусе на дереве повторный
+    // `Ctrl+F8` его не закрыл — обработчик останавливал всплытие всех клавиш, и
+    // окно не получало ни одной. Наружу уходит всё, что дерево не умеет само.
+    const seen: string[] = [];
+    const listener = (event: KeyboardEvent) => seen.push(`${event.key}${event.ctrlKey ? '+ctrl' : ''}`);
+    window.addEventListener('keydown', listener);
+    try {
+      fireEvent.keyDown(shell(), { key: 'f8', ctrlKey: true });
+      expect(seen, 'Ctrl+F8 не дошла до окна — дерево её проглотило').toEqual(['f8+ctrl']);
+      // `Ctrl+R` дерево перечитывает собой, стрелки — его курсор: наружу их
+      // отдавать нельзя, иначе панель под деревом отреагирует второй раз.
+      fireEvent.keyDown(shell(), { key: 'r', ctrlKey: true });
+      fireEvent.keyDown(shell(), { key: 'R', ctrlKey: true, shiftKey: true });
+      fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+      expect(seen, 'дерево отдало окну свою клавишу').toEqual(['f8+ctrl']);
+    } finally {
+      window.removeEventListener('keydown', listener);
+    }
+  });
 });

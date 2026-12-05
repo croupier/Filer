@@ -165,6 +165,11 @@ export function DirTree({ root, showHidden, patch, onPick, onClose, onLog }: Dir
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    // Оконные горячие клавиши (`Ctrl+F8`, `Ctrl+H`, `Ctrl+D`…) нужны `App` и
+    // тогда, когда фокус стоит на дереве: иначе повторный `Ctrl+F8` дерево не
+    // закрывает (замер живого GUI на Linux 06.12.2026). Наружу уходит всё, кроме
+    // `Ctrl+R` — её дерево перечитывает собой.
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() !== 'r') return;
     // Клавиши принадлежат дереву: панель под ним иначе отреагирует на `Enter`,
     // стрелки и `F2` как на список файлов, а `F2` у донора в дереве — перезапись
     // узла, а не переименование.
