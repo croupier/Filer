@@ -55,7 +55,7 @@ describe('панель группового переименования', () =>
 
   it('шаблон со счётчиком пересчитывается на каждое изменение поля', () => {
     renderPanel();
-    type('[data-rename-template]', 'фото-[n].[ext]');
+    type('[data-rename-template]', 'фото-[C].[ext]');
     expect(screen.getByText('меняется: 3')).toBeInTheDocument();
     expect(preview()).toContain('фото-1.txt');
     expect(preview()).toContain('фото-3.txt');
@@ -64,7 +64,7 @@ describe('панель группового переименования', () =>
   it('маска трогает только совпавшие имена', () => {
     renderPanel([...FILES, entry('readme.md')]);
     type('[data-rename-search]', '*.txt');
-    type('[data-rename-template]', 'отпуск-[n].txt');
+    type('[data-rename-template]', 'отпуск-[C].txt');
     expect(screen.getByText('меняется: 3')).toBeInTheDocument();
     expect(screen.getByText('без изменений: 1')).toBeInTheDocument();
   });
@@ -86,7 +86,7 @@ describe('панель группового переименования', () =>
 
   it('кнопка передаёт строки в порядке исполнения', () => {
     const onApply = renderPanel([entry('1.txt'), entry('2.txt'), entry('3.txt')]);
-    type('[data-rename-template]', '[n].txt');
+    type('[data-rename-template]', '[C].txt');
     type('[data-rename-field="start"]', '2');
     expect(preview()).toContain('3.txt');
     fireEvent.click(applyButton());
@@ -108,10 +108,10 @@ describe('панель группового переименования', () =>
   });
 
   it('клик по чипу подставляет сохранённое правило и пересчитывает план', () => {
-    renderPanel(FILES, 'linux', { templates: [template('t1', 'отпуск', 'фото-[n].[ext]')] });
+    renderPanel(FILES, 'linux', { templates: [template('t1', 'отпуск', 'фото-[C].[ext]')] });
     expect(document.querySelector('[data-rename-template]')).toHaveValue('[name]');
     fireEvent.click(document.querySelector('[data-rename-tpl="t1"]') as HTMLButtonElement);
-    expect(document.querySelector('[data-rename-template]')).toHaveValue('фото-[n].[ext]');
+    expect(document.querySelector('[data-rename-template]')).toHaveValue('фото-[C].[ext]');
     expect(preview()).toContain('фото-1.txt');
     expect(document.querySelector('[data-rename-tpl-active]')?.textContent).toContain('отпуск');
   });
@@ -119,15 +119,15 @@ describe('панель группового переименования', () =>
   it('сохранение отдаёт наружу имя и текущее правило, поле очищается', () => {
     const onSaveTemplate = vi.fn();
     renderPanel(FILES, 'linux', { onSaveTemplate });
-    type('[data-rename-template]', '[n]-копия.[ext]');
+    type('[data-rename-template]', '[C]-копия.[ext]');
     type('[data-rename-tpl-name]', '  копия  ');
     fireEvent.click(document.querySelector('[data-rename-tpl-save]') as HTMLButtonElement);
-    expect(onSaveTemplate).toHaveBeenCalledWith('копия', expect.objectContaining({ template: '[n]-копия.[ext]' }));
+    expect(onSaveTemplate).toHaveBeenCalledWith('копия', expect.objectContaining({ template: '[C]-копия.[ext]' }));
     expect(document.querySelector('[data-rename-tpl-name]')).toHaveValue('');
   });
 
   it('пустое и занятое имя не дают сохранить: кнопка заблокирована', () => {
-    renderPanel(FILES, 'linux', { templates: [template('t1', 'копия', '[n].txt')] });
+    renderPanel(FILES, 'linux', { templates: [template('t1', 'копия', '[C].txt')] });
     expect(document.querySelector('[data-rename-tpl-save]')).toBeDisabled();
     type('[data-rename-tpl-name]', 'КОПИЯ');
     expect(document.querySelector('[data-rename-tpl-save]')).toBeDisabled();
@@ -138,7 +138,7 @@ describe('панель группового переименования', () =>
   it('крестик удаляет только свой шаблон', () => {
     const onDeleteTemplate = vi.fn();
     renderPanel(FILES, 'linux', {
-      templates: [template('t1', 'один', '[n].txt'), template('t2', 'два', '[n].md')],
+      templates: [template('t1', 'один', '[C].txt'), template('t2', 'два', '[C].md')],
       onDeleteTemplate,
     });
     fireEvent.click(document.querySelector('[data-rename-tpl-remove="t1"]') as HTMLButtonElement);

@@ -1,9 +1,8 @@
 /// Групповое переименование (TC 2.1, `Ctrl+M`): план новых имён без обращения к
 /// диску и к IPC. Правило состоит из трёх полей, как в окне TC: набор операций
 /// (`* ** C R N`), поиск с режимом «маска / подстрока / regex» и поле нового имени
-/// с полями `[name] [base] [ext] [n] [date] [time]`. Модуль возвращает строки
-/// «было → стало» в порядке исполнения и список проблем — диалог обязан показать
-/// последствия до первой записи.
+/// с полями. Модуль возвращает строки «было → стало» в порядке исполнения и список
+/// проблем — диалог обязан показать последствия до первой записи.
 ///
 /// Порядок шагов — часть результата, а не деталь реализации: в наборе
 /// «1.txt → 2.txt, 2.txt → 3.txt» первый шаг разрешён только после второго, иначе
@@ -20,9 +19,10 @@ export interface RenameRule {
   /// Набор операций TC (`*` `**` `C` `R` `N` `[текст]`): применяется к имени первым,
   /// пустое поле означает «имя как в панели», а не «сбросить всё».
   ops: string;
-  /// Шаблон нового имени: поля `[name] [base] [ext] [n] [date] [time]` (или `$base`),
-  /// ссылки на группы маски `$1…$9` и `%n`, счётчик `%n`/`%03n`, а `[[` и `]]` —
-  /// фигурные скобки в имени. Пустой шаблон при непустом поиске удаляет найденное.
+  /// Шаблон нового имени: поля `[A] [N] [E] [C] [S] [c] [P] [G] [B0..] [T1..] [YMD]`,
+  /// наши алиасы `[name] [base] [ext] [counter] [date] [time]`, ссылки на группы
+  /// маски `$1…$9` и `%n`, `%3n`, а `[[` и `]]` — фигурные скобки в имени.
+  /// Пустой шаблон при непустом поиске удаляет найденное.
   template: string;
   caseMode: RenameCase;
   start: number;
@@ -35,6 +35,7 @@ export interface RenameInput {
   path: string;
   name: string;
   modified: number | null;
+  size?: number | null;
 }
 
 export type RenameIssue =
@@ -87,23 +88,65 @@ export const DEFAULT_RULE: RenameRule = {
   digits: 0,
 };
 
-/// Поля шаблона в скобках — как поля списка панели (TC 1.9), и имена совпадают с
-/// `ColumnKey`/`SortKey`, чтобы пользователь не держал в голове второй словарь.
-/// Пустое `[ext]` убирает точку перед собой, а `?` после поля — любой символ перед
-/// ним: `[date?]` не оставляет висячий дефис у файла без даты.
-const PLACEHOLDERS = ['name', 'base', 'ext', 'n', 'counter', 'date', 'time'] as const;
+/// Поля шаблона взяты из окна группового переименования TC 9 (список —
+/// `TOTALCMD.CHM`, «Dialog Box - Multi-rename tool»). Регистр буквы значим, как в
+/// TC: `[N]` — имя без расширения, а `[n]` — снять переключатель регистра.
+/// Многословные алиасы `[name] [base] [ext] [counter] [date] [time]` совпадают с
+/// именами колонок панели (TC 1.9) и с TC-буквами не спорят.
+const ALIAS_FIELDS: Record<string, (ctx: TemplateContext) => string> = {
+  name: (ctx) => ctx.name,
+  base: (ctx) => ctx.base,
+  ext: (ctx) => ctx.ext,
+  counter: (ctx) => ctx.counter,
+  date: (ctx) => ctx.date,
+  time: (ctx) => ctx.time,
+};
+
+/// Буквенные поля TC, к которым применим срез символа: `[N2-5]`, `[E1]`, `[A2-]`.
+const LETTER_FIELDS: Record<string, (ctx: TemplateContext) => string> = {
+  A: (ctx) => ctx.name,
+  N: (ctx) => ctx.base,
+  E: (ctx) => ctx.ext,
+};
+
+const CASE_SWITCHES: Record<string, CaseMode> = {
+  U: 'upper',
+  L: 'lower',
+  F: 'title',
+  f: 'titleEnglish',
+  n: 'keep',
+};
+
+/// Разделители слов для «каждое слово с большой»: пробел и обе косые черты
+/// (TC 9.0, fix 29.09.21: слэши тоже разделители).
+const WORD_SEPARATOR = /[\s/\\]/;
+const TITLE_SMALL_WORDS = new Set([
+  'a', 'an', 'the', 'at', 'by', 'for', 'in', 'of', 'on', 'to', 'from', 'up', 'and', 'as', 'but', 'or', 'nor', 'yet', 'so', 'vs',
+]);
+
+type CaseMode = 'keep' | 'upper' | 'lower' | 'title' | 'titleEnglish';
 
 const WINDOWS_FORBIDDEN = '<>:"|?*';
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
-interface TemplateContext {
+export interface TemplateContext {
+  /// Путь целиком: на него ссылается срез без буквы поля (`[2-5]` в TC — символы
+  /// имени вместе с путём и расширением).
+  path: string;
   name: string;
   base: string;
   ext: string;
-  /// Строка счётчика для `{n}`/`{counter}`/`$counter` — уже нужной ширины.
+  /// Строка счётчика из диалога — уже нужной ширины.
   counter: string;
   /// Число счётчика для `%3n`: ширину задаёт сам шаблон, а не поле диалога.
   counterNumber: number;
+  /// Поля «Старт», «Шаг», «Цифр»: их переопределяет `[C10+5:3]`.
+  sequence: { start: number; step: number; digits: number };
+  /// Номер файла в списке, от нуля: по нему считается `[C…]`.
+  index: number;
+  fileCount: number;
+  lastCounter: number;
+  size: number | null;
   date: string;
   time: string;
   groups: string[];
@@ -135,58 +178,252 @@ function timeText(ms: number | null): string {
   return `${pad(d.getHours(), 2)}-${pad(d.getMinutes(), 2)}`;
 }
 
+/// Срез символа имени по TC: `[N2-5]`, `[N1]`, `[N2,5]`, `[N2-]`, `[N02-9]`
+/// (дополнение нулями), `[N 2-9]` (пробелами), `[N-8,5]`, `[N-8-5]`, `[N2--5]`,
+/// `[N-5-]`. Отрицательная позиция считает с конца. В форме `a-b` TC опускает знак
+/// у второго числа, если первое уже отрицательное: `[-8-5]` — «с 8-го с конца по
+/// 5-й с конца», а `2--5` — «со 2-го по 5-й с конца».
+interface Slice {
+  from: number;
+  to?: number;
+  length?: number;
+  fill?: '0' | ' ';
+}
+
+const SLICE_RE = /^([0 ])?(-?\d+)(?:(-)(-?\d+)?|(,)(-?\d+))?$/;
+
+type Parsed = Slice | 'bad' | null;
+
+function parseSlice(raw: string): Parsed {
+  if (!raw) return null;
+  const found = SLICE_RE.exec(raw);
+  if (!found) return 'bad';
+  const from = Number(found[2]);
+  const slice: Slice = { from };
+  if (found[1] === '0') slice.fill = '0';
+  if (found[1] === ' ') slice.fill = ' ';
+  if (found[3] === undefined && found[5] === undefined) {
+    // Одиночная позиция: `[N1]` — один символ, а не «от 1-го до конца».
+    slice.length = 1;
+  } else if (found[5] !== undefined) {
+    slice.length = Number(found[6]);
+  } else if (found[4] !== undefined) {
+    const to = Number(found[4]);
+    slice.to = from < 0 && to > 0 ? -to : to;
+  }
+  return slice;
+}
+
+function takeSlice(value: string, slice: Slice): string {
+  const chars = [...value];
+  // Позиции TC считаются с единицы, отрицательные — с конца.
+  const at = (pos: number) => (pos < 0 ? chars.length + pos : pos - 1);
+  const from = at(slice.from);
+  const to =
+    slice.length !== undefined
+      ? from + slice.length - 1
+      : slice.to === undefined
+        ? chars.length - 1
+        : at(slice.to);
+  // Ширина считается по запрошенному диапазону, а не по тому, что влезло в имя:
+  // `[N02-9]` от «abc» даёт «000000bc» именно потому, что просят 8 символов.
+  const width = Math.max(to - from + 1, 0);
+  if (to < from) return slice.fill ? ''.padStart(width, slice.fill) : '';
+  const taken = chars.slice(Math.max(from, 0), Math.min(to, chars.length - 1) + 1).join('');
+  if (!slice.fill || taken.length >= width) return taken;
+  return taken.padStart(width, slice.fill);
+}
+
+/// Параметры счётчика внутри `[C…]`: `[C]`, `[C10]`, `[C+5]`, `[C:3]`,
+/// `[C10+5:3]`, `[C:a]` (ширина по числу файлов), `[C+1/100]` (шаг раз в N файлов).
+/// Буквенный счётчик TC (`[Caa+1]`) полем не принимается: неизвестный токен виден
+/// как проблема строки, а буквенный молча дал бы числа.
+interface CounterSpec {
+  start?: number;
+  step?: number;
+  digits?: number | 'auto';
+  every?: number;
+}
+
+const COUNTER_RE = /^C(?:(\d+))?([+-]\d+)?(?::(\d+|a))?(?:\/(\d+))?$/;
+
+function parseCounter(raw: string): CounterSpec | 'bad' {
+  const found = COUNTER_RE.exec(raw);
+  if (!found) return 'bad';
+  const spec: CounterSpec = {};
+  if (found[1] !== undefined) spec.start = Number(found[1]);
+  if (found[2] !== undefined) spec.step = Number(found[2]);
+  if (found[3] === 'a') spec.digits = 'auto';
+  else if (found[3] !== undefined) spec.digits = Number(found[3]);
+  if (found[4] !== undefined) spec.every = Math.max(1, Number(found[4]));
+  return spec;
+}
+
+function counterText(spec: CounterSpec, ctx: TemplateContext): string {
+  const start = spec.start ?? ctx.sequence.start;
+  const step = spec.step ?? ctx.sequence.step;
+  const value = start + step * Math.floor(ctx.index / (spec.every ?? 1));
+  const autoWidth = String(Math.trunc(start + step * Math.max(ctx.fileCount - 1, 0))).length;
+  const digits = spec.digits === 'auto'
+    ? autoWidth
+    : typeof spec.digits === 'number'
+      ? spec.digits
+      : ctx.counter.length;
+  return pad(value, digits);
+}
+
+/// Регистр по переключателю `[U] [L] [F] [f]`. Границы слов считаются внутри
+/// куска: слово, начатое ещё до переключателя, с большой буквы не продолжается.
+function applyCase(text: string, mode: CaseMode, prevChar: string): string {
+  if (mode === 'upper') return text.toUpperCase();
+  if (mode === 'lower') return text.toLowerCase();
+  if (mode !== 'title' && mode !== 'titleEnglish') return text;
+  const words = /([^\s/\\]+)([\s/\\]*)/g;
+  let out = '';
+  let last = prevChar;
+  let match: RegExpExecArray | null = words.exec(text);
+  while (match) {
+    const word = match[1];
+    const rest = match[2];
+    const startsWord = !last || WORD_SEPARATOR.test(last);
+    const endsText = words.lastIndex >= text.length;
+    // «First of each word uppercase (English in Titles)»: служебные слова
+    // остаются строчными, кроме первого и последнего слова куска.
+    const small = mode === 'titleEnglish' && TITLE_SMALL_WORDS.has(word.toLowerCase());
+    const capital = startsWord && !(small && out !== '' && !endsText);
+    out += `${capital ? word.slice(0, 1).toUpperCase() : word.slice(0, 1).toLowerCase()}${word.slice(1).toLowerCase()}${rest}`;
+    last = rest ? rest[rest.length - 1] : word[word.length - 1];
+    match = words.exec(text);
+  }
+  return out;
+}
+
+type Field =
+  | { kind: 'value'; text: string }
+  | { kind: 'mode'; mode: CaseMode }
+  | { kind: 'bad' };
+
+/// Разбор содержимого скобок: сначала алиасы и поля TC целиком, потом поля с
+/// диапазоном, потом счётчик с параметрами. Нечитаемое содержимое — `bad`:
+/// подставить его текстом значит молча испортить сотни имён.
+function resolveField(body: string, ctx: TemplateContext): Field {
+  const alias = ALIAS_FIELDS[body];
+  if (alias) return { kind: 'value', text: alias(ctx) };
+  const mode = CASE_SWITCHES[body];
+  if (mode) return { kind: 'mode', mode };
+  if (body === 'S') return { kind: 'value', text: ctx.size === null ? '' : String(ctx.size) };
+  if (body === 'c' || body === 'c1') return { kind: 'value', text: String(ctx.fileCount) };
+  // `[c2]` — то же число, но шириной из поля «Цифр» (в TC), а не по фактическому
+  // счётчику: пользователь задал её сам и ожидает те же разряды.
+  if (body === 'c2') {
+    return { kind: 'value', text: pad(ctx.fileCount, ctx.sequence.digits || ctx.counter.length) };
+  }
+  if (body === 'c3') return { kind: 'value', text: String(ctx.lastCounter) };
+  const letter = LETTER_FIELDS[body[0]];
+  if (letter) {
+    const rest = body.slice(1);
+    // После буквы поля возможен только диапазон: `[Nx]` — опечатка, а не имя.
+    if (rest && !/[0-9\- ,]/.test(rest[0])) return { kind: 'bad' };
+    const slice = parseSlice(rest);
+    if (slice === 'bad') return { kind: 'bad' };
+    const value = letter(ctx);
+    return { kind: 'value', text: slice ? takeSlice(value, slice) : value };
+  }
+  if (body[0] === 'C') {
+    const spec = parseCounter(body);
+    if (spec === 'bad') return { kind: 'bad' };
+    return { kind: 'value', text: counterText(spec, ctx) };
+  }
+  // Срез без буквы поля: `[2-5]` — символы пути вместе с именем и расширением.
+  if (/[0-9]/.test(body[0] ?? '')) {
+    const slice = parseSlice(body);
+    if (slice === 'bad') return { kind: 'bad' };
+    return { kind: 'value', text: slice ? takeSlice(ctx.path, slice) : ctx.path };
+  }
+  if (body.length === 1 && !/[A-Za-z]/.test(body)) {
+    // Одиночный не-буквенный символ — литератор (`[.]`, `[-]`, `[ ]`): так в имя
+    // попадает разделитель, не похожий на имя поля.
+    return { kind: 'value', text: body };
+  }
+  return { kind: 'bad' };
+}
+
 /// Подстановка полей и ссылок. Скобка — синтаксис, поэтому для скобки в имени
 /// служат `[[` и `]]`: «имя без расширения в скобках» пишется как `[[base]]`, а
-/// одиночная `[base]` остаётся полем. Неизвестное поле — не текст имени, а проблема
-/// строки: `[countr]` молча уехал бы в сотни файлов.
+/// одиночная `[base]` остаётся полем.
 export function renderTemplate(
   template: string,
   ctx: TemplateContext,
 ): { text: string; unknown: string[] } {
-  let text = '';
+  /// Текст маски по зонам регистра: граница слова для `[F]` и `[f]` видно только по
+  /// всему куску, поэтому буквы не переключаются порознь.
+  const parts: { text: string; mode: CaseMode }[] = [];
+  /// Текст до подстановки регистра — по нему решается, съедать ли разделитель
+  /// перед пустым полем.
+  let raw = '';
   const unknown: string[] = [];
+  let mode: CaseMode = 'keep';
+  const dropLast = (value: string) => [...value].slice(0, -1).join('');
+
+  const literal = (value: string) => {
+    if (!value) return;
+    const last = parts[parts.length - 1];
+    if (last && last.mode === mode) last.text += value;
+    else parts.push({ text: value, mode });
+    raw += value;
+  };
+
+  const emit = (value: string, field: string, optional = false) => {
+    // Пустое поле съедает символ перед собой: `?` в конце поля убирает любой
+    // разделитель (пользователь выбрал сам), а у `[E]` без расширения убирает
+    // точку — иначе «имя.» осело бы во всех файлах без расширения.
+    if (!value && (optional || (field === 'ext' || field === 'E') && raw.endsWith('.'))) {
+      raw = dropLast(raw);
+      const last = parts[parts.length - 1];
+      if (last) {
+        last.text = dropLast(last.text);
+        if (!last.text) parts.pop();
+      }
+      return;
+    }
+    literal(value);
+  };
+
   for (let i = 0; i < template.length; i += 1) {
     const ch = template[i];
     if (ch === '[') {
       if (template[i + 1] === '[') {
-        text += '[';
+        literal('[');
         i += 1;
         continue;
       }
       const close = template.indexOf(']', i + 1);
-      const word = close < 0 ? '' : template.slice(i + 1, close).replace(/\?$/, '');
-      if (close > 0 && (PLACEHOLDERS as readonly string[]).includes(word)) {
-        const value = word === 'name' ? ctx.name
-          : word === 'base' ? ctx.base
-          : word === 'ext' ? ctx.ext
-          : word === 'n' || word === 'counter' ? ctx.counter
-          : word === 'date' ? ctx.date
-          : ctx.time;
-        // Пустое поле съедает символ перед собой: `?` убирает любой (разделитель
-        // пользователь выбрал сам), а у `[ext]` без расширения убирает точку —
-        // иначе «имя.» осело бы во всех файлах без расширения.
-        if (!value && (template[close - 1] === '?' || (word === 'ext' && text.endsWith('.')))) {
-          text = text.slice(0, -1);
-        }
-        text += value;
+      if (close < 0) {
+        unknown.push(template.slice(i));
+        literal(ch);
+        continue;
+      }
+      const raw = template.slice(i + 1, close);
+      const body = raw.replace(/\?$/, '');
+      const field = resolveField(body, ctx);
+      if (field.kind === 'value') {
+        emit(field.text, body, body !== raw);
         i = close;
         continue;
       }
-      // Одиночный символ в скобках — литератор (`[.]`, `[-]`, `[ ]`): так в имя
-      // попадает разделитель, не похожий на имя поля. Многобуквенное неизвестное
-      // слово — опечатка: `[countr]` молча уехал бы в сотни файлов.
-      if (close > 0 && word.length === 1) {
-        text += word;
+      if (field.kind === 'mode') {
+        mode = field.mode;
         i = close;
         continue;
       }
-      if (close < 0) unknown.push(template.slice(i));
-      else unknown.push(template.slice(i, close + 1));
-      text += ch;
+      // Неизвестное поле — опечатка: `[countr]` и `[Z]` молча уехали бы в сотни
+      // файлов, поэтому это проблема строки, а не текст имени.
+      unknown.push(template.slice(i, close + 1));
+      literal(ch);
       continue;
     }
     if (ch === ']' && template[i + 1] === ']') {
-      text += ']';
+      literal(']');
       i += 1;
       continue;
     }
@@ -194,43 +431,42 @@ export function renderTemplate(
       // `%n` — счётчик шириной как в плане; `%3n` и `%03n` — печатают 3 знака.
       const padded = /^%0*(\d+)n/.exec(template.slice(i));
       if (padded) {
-        text += pad(ctx.counterNumber, Number(padded[1]));
+        emit(pad(ctx.counterNumber, Number(padded[1])), 'n');
         i += padded[0].length - 1;
         continue;
       }
       if (/^%n/.test(template.slice(i))) {
-        text += ctx.counter;
+        emit(ctx.counter, 'n');
         i += 1;
         continue;
       }
       const groups = /^%([1-9])/.exec(template.slice(i));
       if (groups) {
-        text += ctx.groups[Number(groups[1]) - 1] ?? '';
+        emit(ctx.groups[Number(groups[1]) - 1] ?? '', 'group');
         i += groups[0].length - 1;
         continue;
       }
     }
     if (ch === '$') {
-      // `$1` — группа маски; `$base`, `$NN` — то же, что поля в скобках.
+      // `$1` — группа маски; `$base` — то же, что поле в скобках.
       const digit = /^\$([1-9])/.exec(template.slice(i));
       if (digit) {
-        text += ctx.groups[Number(digit[1]) - 1] ?? '';
+        emit(ctx.groups[Number(digit[1]) - 1] ?? '', 'group');
         i += digit[0].length - 1;
         continue;
       }
-      const named = /^\$(name|base|ext|n|counter|date|time)/.exec(template.slice(i));
+      const named = /^\$(name|base|ext|counter|date|time)/.exec(template.slice(i));
       if (named) {
-        text += named[1] === 'name' ? ctx.name
-          : named[1] === 'base' ? ctx.base
-          : named[1] === 'ext' ? ctx.ext
-          : named[1] === 'n' || named[1] === 'counter' ? ctx.counter
-          : named[1] === 'date' ? ctx.date
-          : ctx.time;
+        emit(ALIAS_FIELDS[named[1]](ctx), named[1]);
         i += named[0].length - 1;
         continue;
       }
     }
-    text += ch;
+    literal(ch);
+  }
+  let text = '';
+  for (const part of parts) {
+    text += applyCase(part.text, part.mode, text[text.length - 1] ?? '');
   }
   return { text, unknown };
 }
@@ -407,11 +643,17 @@ export function planRenames(
     // обязан собрать имя без них, а не по исходной строке.
     const { base, ext } = splitName(set.text);
     const ctx: TemplateContext = {
+      path: input.path,
       name: set.text,
       base,
       ext,
       counter: pad(counterNumber, width),
       counterNumber,
+      sequence: { start: rule.start, step: rule.step, digits: rule.digits },
+      index: produced,
+      fileCount: inputs.length,
+      lastCounter,
+      size: input.size ?? null,
       date: dateText(input.modified),
       time: timeText(input.modified),
       groups: [],

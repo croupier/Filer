@@ -40,7 +40,8 @@ const CASE_LABELS: Record<RenameCase, string> = {
   upper: 'верхний',
 };
 
-const FIELDS_HINT = 'поля: [name] [base] [ext] [n] [date] [time] · группы: $1 · счётчик: %n, %3n';
+const FIELDS_HINT =
+  'поля: [A] [N] [E] с срезами ([N2-5]) · [C] счётчик ([C10+5:3], [C:a]) · [S] размер · [c] число файлов · регистр [U] [L] [F] [f] [n] · наши [name] [base] [ext] [date] [time] · группы $1 · счётчик %n, %3n';
 const SETS_HINT = 'операции: * исходное имя · ** до C · C снять хвостовые цифры · Rтекст добавить · Nрасш задать расширение';
 
 /// В демо-режиме браузера площадка неизвестна. Берём терпимую проверку: лишние
@@ -77,7 +78,14 @@ export function MultiRenamePanel({
   const plan = useMemo(
     () =>
       planRenames(
-        entries.map((entry) => ({ path: entry.path, name: entry.name, modified: entry.modified })),
+        entries.map((entry) => ({
+          path: entry.path,
+          name: entry.name,
+          modified: entry.modified,
+          // [S] в шаблоне обязан совпадать с колонкой размера панели, иначе поле
+          // «размер» в имени будет расходиться с тем, что видит пользователь.
+          size: entry.size ?? null,
+        })),
         rule,
         normalizePlatform(platform),
       ),
@@ -148,7 +156,7 @@ export function MultiRenamePanel({
           <input
             data-rename-template
             value={rule.template}
-            placeholder="[base]-[n].[ext]"
+            placeholder="[base]-[C].[ext]"
             onChange={(event) => patch({ template: event.target.value })}
             className={inputClass}
           />

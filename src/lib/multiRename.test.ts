@@ -8,12 +8,14 @@ import {
   splitName,
   type RenameInput,
   type RenameRule,
+  type TemplateContext,
 } from './multiRename';
 
-const at = (name: string, modified: number | null = null): RenameInput => ({
+const at = (name: string, modified: number | null = null, size: number | null = null): RenameInput => ({
   path: `/tmp/${name}`,
   name,
   modified,
+  size,
 });
 
 const rule = (patch: Partial<RenameRule>): RenameRule => ({ ...DEFAULT_RULE, ...patch });
@@ -21,6 +23,25 @@ const rule = (patch: Partial<RenameRule>): RenameRule => ({ ...DEFAULT_RULE, ...
 /// Дата в фикстуре вместо Date.now(): проверка `[date]` перестала бы быть
 /// проверкой в ровно тот момент, когда тесты прогонят завтра (замер 05.12.2026).
 const STAMP = new Date(2026, 11, 5, 13, 7).getTime();
+
+/// Готовый контекст поля: `[C]` обязан дать ту же строку, что и `counter`, а
+/// `[c2]` — ту же ширину, что у счётчика плана.
+const CTX: TemplateContext = {
+  path: '/tmp/Отчёт.TXT',
+  name: 'Отчёт.TXT',
+  base: 'Отчёт',
+  ext: 'TXT',
+  counter: '007',
+  counterNumber: 7,
+  sequence: { start: 7, step: 1, digits: 3 },
+  index: 0,
+  fileCount: 9,
+  lastCounter: 15,
+  size: 4096,
+  date: '2026-12-05',
+  time: '13-07',
+  groups: ['one', 'two'],
+};
 
 describe('разбор имени и маска', () => {
   it('точка в начале — часть имени, а не расширение', () => {
@@ -47,20 +68,11 @@ describe('разбор имени и маска', () => {
 });
 
 describe('шаблон полями', () => {
-  const ctx = {
-    name: 'Отчёт.TXT',
-    base: 'Отчёт',
-    ext: 'TXT',
-    counter: '007',
-    counterNumber: 7,
-    date: '2026-12-05',
-    time: '13-07',
-    groups: ['one', 'two'],
-  };
+  const ctx = CTX;
 
-  it('поля берутся по имени колонки, n — короткий вариант счётчика', () => {
+  it('поля берутся по имени колонки, [C] — счётчик плана', () => {
     expect(renderTemplate('[base].[ext]', ctx).text).toBe('Отчёт.TXT');
-    expect(renderTemplate('[name] [n] [date] [time]', ctx).text).toBe('Отчёт.TXT 007 2026-12-05 13-07');
+    expect(renderTemplate('[name] [C] [date] [time]', ctx).text).toBe('Отчёт.TXT 007 2026-12-05 13-07');
     expect(renderTemplate('[counter] $base %2', ctx).text).toBe('007 Отчёт two');
   });
 
@@ -86,6 +98,57 @@ describe('шаблон полями', () => {
   it('неизвестное поле — проблема, а не текст имени', () => {
     expect(renderTemplate('[countr].txt', ctx).unknown).toEqual(['[countr]']);
     expect(renderTemplate('[base', ctx).unknown).toEqual(['[base']);
+  });
+});
+
+describe('поля TC: буква, срез, параметры', () => {
+  const ctx = CTX;
+
+  it('срезы берут символы имени, расширения и пути целиком', () => {
+    expect(renderTemplate('[A]', ctx).text).toBe('Отчёт.TXT');
+    expect(renderTemplate('[N1]', ctx).text).toBe('О');
+    expect(renderTemplate('[N2-5]', ctx).text).toBe('тчёт');
+    expect(renderTemplate('[E1-2]', ctx).text).toBe('TX');
+    expect(renderTemplate('[N-2-]', ctx).text).toBe('ёт');
+    // Число без буквы поля — срез по пути вместе с каталогом и расширением (TC 9).
+    expect(renderTemplate('[2-5]', ctx).text).toBe('tmp/');
+  });
+
+  it('нуль или пробел перед позицией дополняет короткое имя до запрошенной ширины', () => {
+    const short = { ...ctx, base: 'abc' };
+    // Буквально пример из окна TC: «abc» → «000000bc» для [N02-9].
+    expect(renderTemplate('[N02-9]', short).text).toBe('000000bc');
+    expect(renderTemplate('[N 2-9]', short).text).toBe('      bc');
+    expect(renderTemplate('[N2,2]', short).text).toBe('bc');
+  });
+
+  it('счётчик переопределяет поля диалога прямо в шаблоне', () => {
+    expect(renderTemplate('[C]', ctx).text).toBe('007');
+    expect(renderTemplate('[C10+5:3]', ctx).text).toBe('010');
+    expect(renderTemplate('[C10+5:3]', { ...ctx, index: 2 }).text).toBe('020');
+    expect(renderTemplate('[C:a]', ctx).text).toBe('07');
+    // `[C+1/100]` поднимает номер раз в 100 файлов — для раскладки по подкаталогам.
+    expect(renderTemplate('[C+1/100]', { ...ctx, index: 150 }).text).toBe('008');
+    expect(renderTemplate('[Caa+1]', ctx).unknown).toEqual(['[Caa+1]']);
+  });
+
+  it('размер, число файлов и последний номер берутся из плана', () => {
+    expect(renderTemplate('[S]', ctx).text).toBe('4096');
+    expect(renderTemplate('[S]', { ...ctx, size: null }).text).toBe('');
+    expect(renderTemplate('[c]/[c2]/[c3]', ctx).text).toBe('9/009/15');
+  });
+
+  it('переключатель регистра действует на текст и поля до следующего переключателя', () => {
+    expect(renderTemplate('[U]текст[N]', ctx).text).toBe('ТЕКСТОТЧЁТ');
+    expect(renderTemplate('[U]ТЕКСТ[L][base][n]ОТЧЁТ', ctx).text).toBe('ТЕКСТотчётОТЧЁТ');
+    expect(renderTemplate('[F]иван петров', ctx).text).toBe('Иван Петров');
+    // Английская редакция `[f]`: служебные слова строчные, кроме первого и последнего.
+    expect(renderTemplate('[f]the ring of the world', ctx).text).toBe('The Ring of the World');
+  });
+
+  it('неизвестная буква и поле другого шага остаются проблемой строки', () => {
+    expect(renderTemplate('[Z].txt', ctx).unknown).toEqual(['[Z]']);
+    expect(renderTemplate('[B0]', ctx).unknown).toEqual(['[B0]']);
   });
 });
 
@@ -141,7 +204,7 @@ describe('правило переименования (TC 2.1)', () => {
   it('без поиска поле задаёт имя, операции меняют имя панели', () => {
     const plan = planRenames(
       [at('a.txt'), at('b.txt'), at('c.txt')],
-      rule({ search: '', template: 'фото-[n].[ext]', start: 10, step: 5, digits: 3 }),
+      rule({ search: '', template: 'фото-[C].[ext]', start: 10, step: 5, digits: 3 }),
       'linux',
     );
     expect(plan.rows.map((row) => row.to)).toEqual(['фото-010.txt', 'фото-015.txt', 'фото-020.txt']);
@@ -170,6 +233,15 @@ describe('правило переименования (TC 2.1)', () => {
       'linux',
     );
     expect(plan.rows.map((row) => row.to)).toEqual(['x08.txt', 'x09.txt', 'x10.txt']);
+  });
+
+  it('[C] и [S] берут номер по полям диалога и размер из колонки панели', () => {
+    const plan = planRenames(
+      [at('a.txt', null, 2048), at('b.txt', null, 512)],
+      rule({ search: '', template: '[C]-[S].[ext]', start: 5, step: 5, digits: 3 }),
+      'linux',
+    );
+    expect(plan.rows.map((row) => row.to)).toEqual(['005-2048.txt', '010-512.txt']);
   });
 
   it('несовпавшая маска не тратит номер счётчика', () => {
@@ -267,7 +339,7 @@ describe('конфликты и порядок шагов', () => {
   it('цепочка сдвигов исполняется снизу вверх', () => {
     const plan = planRenames(
       [at('1.txt'), at('2.txt'), at('3.txt')],
-      rule({ mode: 'glob', search: '*.txt', template: '[n].txt', start: 2 }),
+      rule({ mode: 'glob', search: '*.txt', template: '[C].txt', start: 2 }),
       'linux',
     );
     // 1→2, 2→3, 3→4: шаг «1.txt → 2.txt» законен только после «2.txt → 3.txt».
@@ -282,7 +354,7 @@ describe('конфликты и порядок шагов', () => {
   it('обмен именами помечается циклом', () => {
     const plan = planRenames(
       [at('1.txt'), at('2.txt')],
-      rule({ mode: 'glob', search: '*.txt', template: '[n].txt', start: 2, step: -1 }),
+      rule({ mode: 'glob', search: '*.txt', template: '[C].txt', start: 2, step: -1 }),
       'linux',
     );
     expect(plan.rows.map((row) => `${row.from}→${row.to}`)).toEqual(['1.txt→2.txt', '2.txt→1.txt']);
