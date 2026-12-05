@@ -122,7 +122,7 @@ struct Slot {
     /// Байты текущего шага из строк прогресса. Сводка шага появляется только
     /// после выхода процесса, поэтому большое копирование без неё выглядело бы
     /// нулевым прогрессом до последней секунды (TC 2.8).
-    live: Option<TransferStats>,
+    live: Option<u64>,
     pid: Option<u32>,
 }
 
@@ -208,8 +208,8 @@ impl SlotState {
         self.lock().live = None;
     }
 
-    fn set_live(&self, stats: TransferStats) {
-        self.lock().live = Some(stats);
+    fn set_live(&self, done: u64) {
+        self.lock().live = Some(done);
     }
 
     fn stats(&self) -> (Option<u64>, Option<u64>) {
@@ -220,17 +220,13 @@ impl SlotState {
                 (slot.has_stats && slot.bytes_total > 0).then_some(slot.bytes_total),
             );
         };
-        let done = slot.bytes_done.saturating_add(live.done);
-        match live.total {
-            Some(total) => {
-                let overall = slot.bytes_total.saturating_add(total);
-                (Some(done), (overall > 0).then_some(overall))
-            }
-            // Объём остальных файлов шага пофайловый прогресс не показывает,
-            // поэтому знаменателя нет: полоса остаётся неопределённой, а счётчик
-            // байт — живым.
-            None => (Some(done), None),
-        }
+        // Пофайловый прогресс знает размер только текущего файла, а всего в шаге
+        // их может быть тысяча: знаменателя нет, поэтому полоса остаётся
+        // неопределённой, а счётчик байт — живым.
+        (
+            Some(slot.bytes_done.saturating_add(live)),
+            None,
+        )
     }
 
     fn wait_while_paused(&self) -> bool {
@@ -1367,19 +1363,15 @@ impl LiveFeed {
     /// `true` — токен относится к прогрессу и в журнал не идёт: строка
     /// обновляется десятки раз в секунду и вытеснила бы из буфера ошибки.
     fn consume(&mut self, token: &[u8]) -> bool {
-        let Feed::Progress(progress) = self.tracker.feed(&String::from_utf8_lossy(token)) else {
+        let Feed::Progress(done) = self.tracker.feed(&String::from_utf8_lossy(token)) else {
             return false;
         };
-        let stats = TransferStats {
-            done: progress.done,
-            total: progress.total,
-        };
-        self.slot.set_live(stats);
-        if stats.done == self.last_done || self.last_emit.elapsed() < PROGRESS_EMIT {
+        self.slot.set_live(done);
+        if done == self.last_done || self.last_emit.elapsed() < PROGRESS_EMIT {
             return true;
         }
         self.last_emit = Instant::now();
-        self.last_done = stats.done;
+        self.last_done = done;
         (self.on_progress)();
         true
     }
@@ -3642,11 +3634,8 @@ mod tests {
     #[test]
     fn step_summary_replaces_live_bytes_without_double_counting() {
         let slot = Arc::new(SlotState::default());
-        slot.set_live(TransferStats {
-            done: 900,
-            total: Some(1000),
-        });
-        assert_eq!(slot.stats(), (Some(900), Some(1000)));
+        slot.set_live(900);
+        assert_eq!(slot.stats(), (Some(900), None));
 
         slot.add_stats(TransferStats {
             done: 1000,
@@ -3662,10 +3651,7 @@ mod tests {
             done: 400,
             total: Some(400),
         });
-        slot.set_live(TransferStats {
-            done: 100,
-            total: None,
-        });
+        slot.set_live(100);
         assert_eq!(
             slot.stats(),
             (Some(500), None),

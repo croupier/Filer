@@ -3,32 +3,22 @@
 //! Итоговая сводка шага появляется только после выхода процесса, поэтому
 //! многогигабайтная копия выглядела бы нулевым прогрессом вплоть до последней
 //! секунды. Здесь разбираются промежуточные строки: rsync и Robocopy обновляют
-//! счётчик через `\r`, и каждая такая строка даёт байты и процент текущего файла.
+//! счётчик через `\r`. У rsync строка даёт байты и процент текущего файла, у
+//! Robocopy — процент и размер, поэтому байты считаются от размера.
 //!
 //! Значения показывают ход дела, а не бухгалтерию: итог задачи по-прежнему
 //! считается по сводке шага (`jobs::parse_transfer_stats`). Поэтому счётчик
-//! консервативен: файл закрывается ровно один раз, неизвестный объём шага не
-//! превращается в выдуманную сумму, а ход никогда не уменьшается — полоса,
-//! которая пятится назад, выглядела бы испорченной задачей.
-
-/// Что известно о переданном объёме в момент разбора токена.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LiveBytes {
-    /// Байты, переданные в текущем шаге.
-    pub done: u64,
-    /// Ожидаемый объём шага. `None`, пока он не вычислим: rsync в пофайловом
-    /// режиме показывает размер только текущего файла, а всего в шаге их может
-    /// быть тысяча.
-    pub total: Option<u64>,
-}
+//! консервативен: файл закрывается ровно один раз, полным считается только файл
+//! со стопроцентным токеном, а знаменателя шага нет вовсе — полоса неопределённой
+//! честнее процента, нарисованного от выдуманной суммы.
 
 /// Результат разбора одного токена вывода.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feed {
-    /// Токен относится к прогрессу. Он съеден и не попадает в журнал шага:
-    /// строка обновляется несколько раз в секунду, и её поток вытеснил бы из
-    /// ограниченного буфера ошибки и сводку.
-    Progress(LiveBytes),
+    /// Токен относится к прогрессу: столько байт прошло в шаге на этот момент.
+    /// Строка съедена и не попадает в журнал шага: она обновляется несколько раз
+    /// в секунду и её поток вытеснил бы из ограниченного буфера ошибки и сводку.
+    Progress(u64),
     /// Обычная строка вывода — имя файла, предупреждение, сводка.
     Other,
 }
@@ -188,14 +178,11 @@ impl PerFileLive {
         }
     }
 
-    fn observe(&mut self, percent: u64, bytes: Option<u64>, size: Option<u64>) -> LiveBytes {
+    fn observe(&mut self, percent: u64, bytes: Option<u64>, size: Option<u64>) -> u64 {
         if self.cur_closed {
             if percent >= 100 {
                 // Повторная строка 100 % того же файла: байты уже учтены.
-                return LiveBytes {
-                    done: self.finished,
-                    total: None,
-                };
+                return self.finished;
             }
             self.reopen();
         } else if self.cur_seen && percent < self.cur_percent {
@@ -206,15 +193,8 @@ impl PerFileLive {
             self.reopen();
         }
         self.cur_seen = true;
-        if size.is_some() {
-            self.cur_total = size;
-        } else if percent > 0 {
-            // Размер текущего файла rsync не печатает: он выводится из процента.
-            // Ранние токены дают его грубо (средняя скорость только разгоняется),
-            // поэтому оценку обновляем по последнему токену, а не запоминаем первую.
-            if let Some(value) = bytes {
-                self.cur_total = Some(value.saturating_mul(100) / percent);
-            }
+        if let Some(value) = size {
+            self.cur_total = Some(value);
         }
         let cur_done = match bytes {
             Some(value) => value,
@@ -224,32 +204,27 @@ impl PerFileLive {
                 .map(|total| total.saturating_mul(percent) / 100)
                 .unwrap_or(0),
         };
-        self.cur_percent = self.cur_percent.max(percent);
-        self.cur_done = self.cur_done.max(cur_done);
+        // Оба поля обновляются присваиванием: токен с меньшим процентом или
+        // меньшим счётчиком байт закрыл бы файл выше, поэтому внутри файла
+        // значения уже не уменьшаются.
+        self.cur_percent = percent;
+        self.cur_done = cur_done;
         if self.cur_percent >= 100 {
-            // В финальном токене счётчик байт точнее производной от процента.
-            if let Some(value) = bytes {
-                self.cur_done = self.cur_done.max(value);
-                self.cur_total = Some(self.cur_done);
-            }
             self.close();
-            return LiveBytes {
-                done: self.finished,
-                total: None,
-            };
+            return self.finished;
         }
-        LiveBytes {
-            done: self.finished.saturating_add(self.cur_done),
-            total: None,
-        }
+        self.finished.saturating_add(self.cur_done)
     }
 
+    /// Файл учтён один раз. В сумму шага ложатся только прошедшие байты: у
+    /// прерванного до 100 % файла rsync не печатает ни размер, ни итог, и оценка
+    /// полного размера через ранний процент завысила бы счётчик (замер 05.12.2026:
+    /// файл в 12 МиБ на 15 % выглядел как 20 МиБ).
     fn close(&mut self) {
         if !self.cur_seen || self.cur_closed {
             return;
         }
-        let bytes = self.cur_total.unwrap_or(self.cur_done).max(self.cur_done);
-        self.finished = self.finished.saturating_add(bytes);
+        self.finished = self.finished.saturating_add(self.cur_done);
         self.cur_closed = true;
     }
 
@@ -268,7 +243,7 @@ mod tests {
 
     fn done(feed: Feed) -> u64 {
         match feed {
-            Feed::Progress(bytes) => bytes.done,
+            Feed::Progress(bytes) => bytes,
             Feed::Other => panic!("токен не признан прогрессом"),
         }
     }
@@ -327,13 +302,53 @@ mod tests {
     }
 
     #[test]
+    fn rsync_counts_an_interrupted_file_by_bytes_that_passed() {
+        let mut live = rsync();
+        live.feed("        3112960  15%  990.05KB/s   00:00:17");
+        // Имя следующего файла закрывает предыдущий до стопроцентного токена. В
+        // сумму ложатся прошедшие байты: оценка полного размера по раннему
+        // проценту добавила бы в счётчик байты, которых не было.
+        assert!(matches!(live.feed("small.bin"), Feed::Other));
+        assert_eq!(
+            done(live.feed("        102400  10%   78.62MB/s   00:00:00")),
+            3_112_960 + 102_400
+        );
+    }
+
+    #[test]
+    fn rsync_closes_a_file_when_a_plain_line_ends_the_progress() {
+        let mut live = rsync();
+        live.feed("      9000000  90%    1.00MB/s   00:00:01");
+        assert!(matches!(live.feed("b.bin"), Feed::Other));
+        // Следующий файл может начаться с большего процента и больших байт: без
+        // границы по строке имени два файла слиплись бы в один.
+        assert_eq!(
+            done(live.feed("      9500000  95%    1.00MB/s   00:00:01")),
+            18_500_000
+        );
+    }
+
+    #[test]
+    fn rsync_starts_a_new_counter_when_the_byte_counter_restarts() {
+        let mut live = rsync();
+        live.feed("     50000000  50%    1.00MB/s   00:00:10");
+        // Процент следующего файла оказался выше прежнего: смена файла видна
+        // только по тому, что счётчик байт откатился.
+        assert_eq!(
+            done(live.feed("      1000000  60%    1.00MB/s   00:00:05")),
+            51_000_000
+        );
+    }
+
+    #[test]
     fn rsync_keeps_total_unknown_while_only_file_sizes_are_known() {
         let Feed::Progress(bytes) = rsync().feed("        1081344   5%    1.02MB/s   00:00:18")
         else {
             panic!("строка прогресса не распознана");
         };
-        // Пофайловый режим знает размер только текущего файла, а не всего шага.
-        assert_eq!(bytes.total, None);
+        // Пофайловый режим знает только сколько ушло, а не сколько всего в шаге:
+        // знаменателя у живого счётчика нет (см. `jobs::SlotState::stats`).
+        assert_eq!(bytes, 1_081_344);
     }
 
     #[test]
