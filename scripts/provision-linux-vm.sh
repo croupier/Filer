@@ -15,20 +15,39 @@ PNPM_VERSION="${PNPM_VERSION:-10.13.1}"
 GUEST_USER="${GUEST_USER:-admin}"
 
 apt-get update
-apt-get install -y sudo curl ca-certificates rsync git openssh-server unzip xz-utils x11-utils
 
-# Рабочий стол — с recommends: без них xfce4 ставится без полинума сессии,
-# и lightdm не может поднять пользовательский сеанс с D-Bus.
-apt-get install -y xfce4 xfce4-terminal lightdm dbus-x11 at-spi2-core shared-mime-info \
-  gvfs gvfs-daemon xdotool scrot python3-gi python3-dbus gir1.2-atspi-2.0 gir1.2-gtk-3.0
+# Имена проверяем до транзакции: из-за одного неизвестного пакета apt отвергает
+# весь вызов, и первый прогон оборвался на установке рабочего стола.
+install_checked() {
+  local flags=()
+  while [ "${1#-}" != "$1" ]; do flags+=("$1"); shift; done
+  local p missing=0
+  for p in "$@"; do
+    # Без grep -q: досрочный выход убивает apt-cache по SIGPIPE, а pipefail
+    # превращает это в «пакета нет» даже для установленного.
+    if ! apt-cache policy "$p" 2>/dev/null | grep 'Candidate: [0-9]' >/dev/null; then
+      echo "НЕТ ПАКЕТА: $p" >&2
+      missing=$((missing + 1))
+    fi
+  done
+  [ "$missing" -eq 0 ] || return 3
+  apt-get install -y "${flags[@]}" "$@"
+}
+
+install_checked sudo curl ca-certificates rsync git openssh-server unzip xz-utils x11-utils
+
+# Рабочий стол ставим с recommends: часть компонентов сеанса тянется именно ими.
+# Корзина в Ubuntu — gvfs + gvfs-backends, пакета gvfs-daemon здесь нет.
+install_checked xfce4 xfce4-terminal lightdm dbus-x11 at-spi2-core shared-mime-info \
+  gvfs gvfs-backends xdotool scrot python3-gi python3-dbus gir1.2-atspi-2.0 gir1.2-gtk-3.0
 
 # Сборка Tauri на Linux: webkit2gtk-4.1 и GTK-слой. Здесь recommends отключаем —
 # они тащат демо-приложения и полный мультимедийный стек на сотни мегабайт.
-apt-get install -y --no-install-recommends build-essential pkg-config libwebkit2gtk-4.1-dev \
+install_checked --no-install-recommends build-essential pkg-config libwebkit2gtk-4.1-dev \
   libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev
 apt-get clean
 
-# Своп нужен: линковка release-crate в 8 ГиБ ОOM-ается раньше, чем доходит до бандла.
+# Своп — страховка от OOM при линковке release-crate в 8 ГиБ ОЗУ гостя.
 if [ ! -e /swapfile ]; then
   fallocate -l 6GiB /swapfile
   chmod 600 /swapfile
