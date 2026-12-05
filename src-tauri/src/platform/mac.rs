@@ -9,13 +9,15 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             destination,
             overwrite,
             base,
-        } => super::posix_transfer_commands(sources, destination, false, *overwrite, base),
+            renamed,
+        } => super::posix_transfer_commands(sources, destination, false, *overwrite, base, renamed),
         Task::Move {
             sources,
             destination,
             overwrite,
             base,
-        } => super::posix_transfer_commands(sources, destination, true, *overwrite, base),
+            renamed,
+        } => super::posix_transfer_commands(sources, destination, true, *overwrite, base, renamed),
         Task::Rename {
             from,
             to,
@@ -244,6 +246,7 @@ mod tests {
             destination: "/tmp/b".into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         });
         assert_eq!(copy[0].program, "mkdir");
         assert_eq!(copy[1].program, "cp");
@@ -256,6 +259,7 @@ mod tests {
             destination: "/tmp/b".into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         });
         assert_eq!(moved[2].args[0], crate::publish::PUBLISH_FLAG);
         assert!(moved[3].requires_success);
@@ -280,9 +284,9 @@ mod tests {
             destination: "/dst".into(),
             overwrite: false,
             base: "/base".into(),
+            renamed: vec![],
         });
-        let copies: Vec<&ExternalCommand> =
-            commands.iter().filter(|c| c.program == "cp").collect();
+        let copies: Vec<&ExternalCommand> = commands.iter().filter(|c| c.program == "cp").collect();
         assert_eq!(copies.len(), 2, "копирование должно идти по файлу");
         assert!(copies[0].args.last().unwrap().ends_with("/a/x.txt"));
         assert!(copies[1].args.last().unwrap().ends_with("/b/y.txt"));
@@ -315,9 +319,7 @@ mod tests {
             .unwrap();
         let first_publish = commands
             .iter()
-            .position(|c| {
-                c.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG)
-            })
+            .position(|c| c.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG))
             .unwrap();
         assert!(first_dir < first_publish);
     }
@@ -447,6 +449,7 @@ mod tests {
             destination: destination.to_string_lossy().into_owned(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         }));
         assert_eq!(
             fs::read(destination.join("copy skip.txt")).unwrap(),
@@ -475,6 +478,7 @@ mod tests {
             destination: destination.to_string_lossy().into_owned(),
             overwrite: true,
             base: String::new(),
+            renamed: vec![],
         }));
         assert_eq!(
             fs::read(destination.join("same metadata.txt")).unwrap(),
@@ -488,6 +492,7 @@ mod tests {
             destination: destination.to_string_lossy().into_owned(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         }));
         assert!(source.join("move skip.txt").exists());
         assert_eq!(
@@ -505,6 +510,7 @@ mod tests {
             destination: destination.to_string_lossy().into_owned(),
             overwrite: true,
             base: String::new(),
+            renamed: vec![],
         }));
         assert!(!source.join("move overwrite.txt").exists());
         assert_eq!(
@@ -526,6 +532,7 @@ mod tests {
             destination: merge_parent.to_string_lossy().into_owned(),
             overwrite: true,
             base: String::new(),
+            renamed: vec![],
         }));
         assert!(!merge_source.exists());
         assert_eq!(
@@ -577,6 +584,7 @@ mod tests {
             destination: batch_destination.to_string_lossy().into_owned(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         };
         assert_eq!(plan(&task).len(), 1 + 2 + 70 + 1);
         succeeded(&run(task));
@@ -690,6 +698,7 @@ mod tests {
             destination: inside("out").into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         });
         assert!(exists(&inside("out/a.txt")), "cp -a не скопировал");
         step(Task::Touch {
@@ -701,6 +710,7 @@ mod tests {
             destination: inside("out").into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         });
         assert!(
             exists(&inside("out/b.txt")) && !exists(&inside("in/b.txt")),

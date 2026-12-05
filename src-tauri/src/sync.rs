@@ -907,6 +907,7 @@ pub(crate) fn remote_move_commands_with(
         destination,
         overwrite,
         base,
+        renamed,
     } = task
     else {
         return None;
@@ -922,7 +923,9 @@ pub(crate) fn remote_move_commands_with(
     Some(
         froms
             .iter()
-            .flat_map(|from| staged_remote_commands(from, &to, *overwrite, true, use_rsync, base))
+            .flat_map(|from| {
+                staged_remote_commands(from, &to, *overwrite, true, use_rsync, base, renamed)
+            })
             .collect(),
     )
 }
@@ -957,6 +960,7 @@ pub(crate) fn remote_copy_commands_with(
         destination,
         overwrite,
         base,
+        renamed,
     } = task
     else {
         return None;
@@ -973,7 +977,9 @@ pub(crate) fn remote_copy_commands_with(
         sources
             .iter()
             .map(|source| Endpoint::parse(source))
-            .flat_map(|from| staged_remote_commands(&from, &to, *overwrite, false, use_rsync, base))
+            .flat_map(|from| {
+                staged_remote_commands(&from, &to, *overwrite, false, use_rsync, base, renamed)
+            })
             .collect(),
     )
 }
@@ -985,6 +991,7 @@ fn staged_remote_commands(
     move_files: bool,
     use_rsync: bool,
     base: &str,
+    renamed: &[crate::platform::TransferName],
 ) -> Vec<ExternalCommand> {
     let destination_path = match to {
         Endpoint::Local(path) => path.to_string_lossy().into_owned(),
@@ -1074,6 +1081,7 @@ fn staged_remote_commands(
     } else {
         scp_copy(from, &copy_target)
     };
+    let target_components = crate::platform::target_components(&source_path, base, renamed);
     let staged_path = match &staged {
         Endpoint::Local(path) => {
             crate::platform::join_components(&path.to_string_lossy(), &components)
@@ -1082,19 +1090,25 @@ fn staged_remote_commands(
     };
     let target = match to {
         Endpoint::Local(path) => {
-            crate::platform::join_components(&path.to_string_lossy(), &components)
+            crate::platform::join_components(&path.to_string_lossy(), &target_components)
         }
-        Endpoint::Remote { path, .. } => join_remote_path(path, &components),
+        Endpoint::Remote { path, .. } => join_remote_path(path, &target_components),
     };
     let prepare_target_dirs = if dirs.is_empty() {
         None
     } else {
         Some(match to {
-            Endpoint::Local(_) => crate::platform::mkdir_parents("Создать подпапки приёмника", &crate::platform::parent(&target)),
+            Endpoint::Local(_) => crate::platform::mkdir_parents(
+                "Создать подпапки приёмника",
+                &crate::platform::parent(&target),
+            ),
             Endpoint::Remote { host, .. } => crate::remote::ssh_command(
                 "Создать подпапки приёмника",
                 host,
-                &format!("mkdir -p -- {}", sh_quote(&crate::platform::parent(&target))),
+                &format!(
+                    "mkdir -p -- {}",
+                    sh_quote(&crate::platform::parent(&target))
+                ),
             ),
         })
         .map(|command| command.after_success())
@@ -1768,6 +1782,7 @@ mod tests {
             destination: "macmini:/srv/out".into(),
             overwrite: false,
             base: "/tmp".into(),
+            renamed: vec![],
         };
         let commands = remote_copy_commands_with(&task, false).unwrap();
         assert_eq!(commands.len(), 6, "план с базой: {commands:#?}");
@@ -1817,6 +1832,51 @@ mod tests {
         );
     }
 
+    /// «Новое имя» (TC 2.2) через SSH: временный путь остаётся с именем
+    /// источника — его так кладёт `scp`, — а переименованной оказывается только
+    /// цель публикации. Иначе публикация искала бы файл, которого нет.
+    #[test]
+    fn remote_copy_publishes_the_staged_object_under_a_new_name() {
+        let task = crate::platform::Task::Copy {
+            sources: vec!["/tmp/a/x.txt".into()],
+            destination: "macmini:/srv/out".into(),
+            overwrite: false,
+            base: "/tmp".into(),
+            renamed: vec![crate::platform::TransferName {
+                source: "/tmp/a/x.txt".into(),
+                name: "new.txt".into(),
+            }],
+        };
+        let commands = remote_copy_commands_with(&task, false).unwrap();
+        let staging_dir = commands[0]
+            .args
+            .last()
+            .unwrap()
+            .split("&& ")
+            .find(|part| part.starts_with("mkdir --"))
+            .and_then(|part| part.split('\'').nth(1))
+            .expect("нет создания временного каталога");
+        let publish = commands[4].args.last().unwrap();
+        assert!(
+            publish.contains(&format!("from='{staging_dir}/a/x.txt'")),
+            "временный объект переименован до публикации: {publish}"
+        );
+        assert!(
+            publish.contains("to='/srv/out/a/new.txt'"),
+            "приёмник получает имя источника: {publish}"
+        );
+        // Подпапка приёмника заводится по каталогу цели, а не по имени файла.
+        assert!(
+            commands[3].args.last().unwrap().contains("/srv/out/a'"),
+            "подпапка приёмника собрана из старого имени: {:?}",
+            commands[3].args
+        );
+        assert!(
+            !publish.contains("new.txt/") && !commands[2].args.last().unwrap().contains("new.txt"),
+            "переименование ушло в средств переноса: {publish}"
+        );
+    }
+
     #[test]
     fn remote_copy_without_rsync_refuses_no_clobber_and_allows_explicit_overwrite() {
         let task = crate::platform::Task::Copy {
@@ -1824,6 +1884,7 @@ mod tests {
             destination: "macmini:/tmp/out dir".into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         };
         let commands = remote_copy_commands_with(&task, false).unwrap();
         assert_eq!(commands.len(), 4);
@@ -1839,6 +1900,7 @@ mod tests {
             destination: "macmini:/tmp/out dir".into(),
             overwrite: true,
             base: String::new(),
+            renamed: vec![],
         };
         let commands = remote_copy_commands_with(&overwrite, false).unwrap();
         assert_eq!(commands.len(), 4);
@@ -1850,6 +1912,7 @@ mod tests {
             destination: "/tmp/out".into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         };
         assert!(remote_copy_commands_with(&local, false).is_none());
     }
@@ -1869,6 +1932,7 @@ mod tests {
             destination: "macmini:/tmp/out".into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         };
         let commands = remote_copy_commands_with(&task, false).unwrap();
         let script = commands[2].args.last().unwrap();
@@ -1893,6 +1957,7 @@ mod tests {
             destination: "macmini:/tmp/out dir".into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         };
         let commands = remote_copy_commands_with(&task, true).unwrap();
         assert_eq!(commands[1].program, "rsync");
@@ -1908,6 +1973,7 @@ mod tests {
             destination: "macmini:/tmp/out dir".into(),
             overwrite: true,
             base: String::new(),
+            renamed: vec![],
         };
         let commands = remote_copy_commands_with(&overwrite, true).unwrap();
         assert!(!commands[0].args.contains(&"--ignore-existing".to_string()));
@@ -1920,6 +1986,7 @@ mod tests {
             destination: "macmini:/tmp/out".into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         };
         let commands = remote_move_commands_with(&upload, true).unwrap();
         assert_eq!(commands.len(), 5);
@@ -1937,6 +2004,7 @@ mod tests {
             destination: "/tmp/out".into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         };
         let commands = remote_move_commands_with(&download, true).unwrap();
         assert_eq!(commands.len(), 5);
@@ -1951,6 +2019,7 @@ mod tests {
             destination: "macmini:/tmp/out".into(),
             overwrite: true,
             base: String::new(),
+            renamed: vec![],
         };
         let commands = remote_move_commands_with(&overwrite, false).unwrap();
         assert_eq!(commands.len(), 5);
@@ -1976,6 +2045,7 @@ mod tests {
                     destination: destination.into(),
                     overwrite: true,
                     base: String::new(),
+                    renamed: vec![],
                 },
                 true,
             )
@@ -2033,6 +2103,7 @@ mod tests {
                 destination: "macmini:/tmp/out dir".into(),
                 overwrite: true,
                 base: String::new(),
+                renamed: vec![],
             },
             true,
         )

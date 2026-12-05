@@ -34,7 +34,7 @@ import {
   type WorkspaceState,
   type WorkspaceTab,
 } from './lib/workspace';
-import type { Bookmark, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity } from './types';
+import type { Bookmark, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity, TransferName } from './types';
 import type { RenameRule } from './lib/multiRename';
 import {
   addTemplate,
@@ -456,10 +456,17 @@ export default function App() {
   }, [activePanel, addLog, resolveSelection, selections, startTask]);
 
   const runTransfer = useCallback(
-    (entries: FileEntry[], destination: string, move: boolean, overwrite: boolean, base: string) => {
+    (
+      entries: FileEntry[],
+      destination: string,
+      move: boolean,
+      overwrite: boolean,
+      base: string,
+      renamed: TransferName[] = [],
+    ) => {
       const sources = entries.map((entry) => entry.path);
       void startTask(
-        { kind: move ? 'move' : 'copy', sources, destination, overwrite, base },
+        { kind: move ? 'move' : 'copy', sources, destination, overwrite, base, renamed },
         `${move ? 'Переместить' : 'Скопировать'}: ${shortList(entries)} → ${destination}`,
       );
     },
@@ -474,6 +481,7 @@ export default function App() {
       overwrite: boolean,
       capacity?: TransferCapacity,
       base = '',
+      renamed: TransferName[] = [],
     ) => {
       const label = move ? 'Переместить' : 'Скопировать';
       setDialog({
@@ -482,9 +490,11 @@ export default function App() {
         title: `${label}?`,
         message: `${shortList(entries)} · ${formatCount(entries.length)} → ${destination}. ${
           overwrite ? 'Совпадающие объекты будут заменены.' : 'Существующие объекты не будут перезаписаны.'
-        }${base ? ' Подпапки источника будут сохранены.' : ''}${capacitySummary(capacity)}`,
+        }${base ? ' Подпапки источника будут сохранены.' : ''}${
+          renamed.length > 0 ? ' Часть объектов получит новое имя.' : ''
+        }${capacitySummary(capacity)}`,
         submitLabel: label,
-        onSubmit: () => runTransfer(entries, destination, move, overwrite, base),
+        onSubmit: () => runTransfer(entries, destination, move, overwrite, base, renamed),
       });
     },
     [runTransfer],

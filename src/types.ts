@@ -135,12 +135,21 @@ export interface RenamePair {
   caseOnly: boolean;
 }
 
+/// Имя приёмника для одного источника: «Новое имя» в диалоге конфликта (TC 2.2).
+/// Источник остаётся на месте — в отличие от `RenamePair` меняется только цель.
+export interface TransferName {
+  source: string;
+  name: string;
+}
+
 /// Зеркало Rust-enum `Task`: сериализуется как {"kind": "...", ...полей}.
 /// `base` — каталог, относительно которого сохраняются подпапки (TC 2.3);
-/// пустая строка означает плоские имена приёмника.
+/// пустая строка означает плоские имена приёмника. `renamed` — имена приёмника
+/// для отдельных источников (TC 2.2); пустой список означает обычный перенос.
+/// Один вариант на строку: `ipc_contract` разбирает союз построчно.
 export type Task =
-  | { kind: 'copy'; sources: string[]; destination: string; overwrite: boolean; base: string }
-  | { kind: 'move'; sources: string[]; destination: string; overwrite: boolean; base: string }
+  | { kind: 'copy'; sources: string[]; destination: string; overwrite: boolean; base: string; renamed: TransferName[] }
+  | { kind: 'move'; sources: string[]; destination: string; overwrite: boolean; base: string; renamed: TransferName[] }
   | { kind: 'rename'; from: string; to: string; overwrite: boolean }
   | { kind: 'rename_many'; pairs: RenamePair[] }
   | { kind: 'mkdir'; path: string }

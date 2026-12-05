@@ -9,13 +9,15 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             destination,
             overwrite,
             base,
-        } => super::posix_transfer_commands(sources, destination, false, *overwrite, base),
+            renamed,
+        } => super::posix_transfer_commands(sources, destination, false, *overwrite, base, renamed),
         Task::Move {
             sources,
             destination,
             overwrite,
             base,
-        } => super::posix_transfer_commands(sources, destination, true, *overwrite, base),
+            renamed,
+        } => super::posix_transfer_commands(sources, destination, true, *overwrite, base, renamed),
         Task::Rename {
             from,
             to,
@@ -140,6 +142,7 @@ mod tests {
             destination: "/srv/b/".into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         });
         assert_eq!(commands[0].program, "mkdir");
         assert_eq!(commands[1].program, "cp");
@@ -152,6 +155,7 @@ mod tests {
             destination: "/srv/b/".into(),
             overwrite: true,
             base: String::new(),
+            renamed: vec![],
         });
         assert_eq!(overwrite[2].args.last().map(String::as_str), Some("true"));
     }
@@ -214,6 +218,7 @@ mod tests {
             destination: "/srv/b/".into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         });
         assert_eq!(commands[0].program, "mkdir");
         assert_eq!(commands[2].args[0], crate::publish::PUBLISH_FLAG);
@@ -225,6 +230,7 @@ mod tests {
             destination: "/srv/b/".into(),
             overwrite: true,
             base: String::new(),
+            renamed: vec![],
         });
         assert_eq!(overwrite[2].args.last().map(String::as_str), Some("true"));
         let renamed = plan(&Task::Rename {

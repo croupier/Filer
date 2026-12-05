@@ -217,6 +217,7 @@ describe('App selection scope', () => {
       destination: '/tmp/dst',
       overwrite: false,
       base: '',
+      renamed: [],
     }, 'Скопировать: a.txt, b.txt → /tmp/dst'));
   });
 
@@ -247,6 +248,7 @@ describe('App selection scope', () => {
       destination: '/tmp/dst',
       overwrite: false,
       base: '/tmp/src',
+      renamed: [],
     }, 'Скопировать: x.txt, y.txt → /tmp/dst'));
   });
 
@@ -337,6 +339,7 @@ describe('App selection scope', () => {
       destination: '/tmp/dst',
       overwrite: true,
       base: '',
+      renamed: [],
     }, 'Переместить: tree → /tmp/dst'));
   });
 
@@ -422,6 +425,7 @@ describe('App selection scope', () => {
       destination: '/tmp/dst',
       overwrite: false,
       base: '',
+      renamed: [],
     }, 'Скопировать: b.txt → /tmp/dst'));
   });
 

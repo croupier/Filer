@@ -2895,6 +2895,7 @@ mod tests {
             destination: target.clone(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         };
         let preflight =
             find_remote_transfer(&[upload.to_string_lossy().into_owned()], &target, false).unwrap();
@@ -2921,6 +2922,7 @@ mod tests {
             destination: target.clone(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         })
         .unwrap();
         assert!(!run_commands(conflict_commands));
@@ -2941,6 +2943,7 @@ mod tests {
             destination: target.clone(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         };
         let fallback_commands =
             crate::sync::remote_copy_commands_with(&fallback_conflict, false).unwrap();
@@ -2957,6 +2960,7 @@ mod tests {
             destination: download_dir.to_string_lossy().into_owned(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         };
         run_copy(true, download_task);
         assert_eq!(
@@ -2974,6 +2978,7 @@ mod tests {
                 destination: target.clone(),
                 overwrite: false,
                 base: String::new(),
+                renamed: vec![],
             },
         );
         assert_eq!(
@@ -3000,6 +3005,7 @@ mod tests {
                 destination: download_dir.to_string_lossy().into_owned(),
                 overwrite: false,
                 base: String::new(),
+                renamed: vec![],
             },
         );
         assert_eq!(
@@ -3047,6 +3053,7 @@ mod tests {
             destination: format!("{host}:{path}/to"),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         };
         let commands = crate::sync::remote_copy_commands_with(&task, false).unwrap();
         assert!(
@@ -3122,6 +3129,7 @@ mod tests {
             destination: target.clone(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         });
         assert!(!upload.exists());
         assert_eq!(
@@ -3151,6 +3159,7 @@ mod tests {
             destination: target.clone(),
             overwrite: true,
             base: String::new(),
+            renamed: vec![],
         });
         assert!(!merge_source.exists());
         assert_eq!(
@@ -3182,6 +3191,7 @@ mod tests {
             destination: download_dir.to_string_lossy().into_owned(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         });
         assert_eq!(
             fs::read(download_dir.join("remote.txt")).unwrap(),

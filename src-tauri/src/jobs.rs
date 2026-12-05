@@ -432,6 +432,7 @@ impl Jobs {
 
 #[tauri::command]
 pub async fn run_task(app: AppHandle, task: Task, title: String) -> Result<String, String> {
+    crate::platform::validate_transfer(&task)?;
     let (id, start_worker, event) = {
         let jobs = app.state::<Jobs>();
         let (id, start_worker) = jobs.enqueue(task, title);
@@ -2168,6 +2169,7 @@ mod tests {
             true,
             false,
             "",
+            &[],
         );
         let note = state_note(&staged, VisibleChanges::default()).unwrap_or_default();
         assert!(note.contains("приёмник не изменён"), "{note}");
@@ -2727,6 +2729,7 @@ mod tests {
             destination: target,
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         };
         let mut commands = crate::sync::remote_copy_commands_with(&task, true)
             .expect("локальный источник и удалённый приёмник дают сетевой план");
@@ -2825,6 +2828,7 @@ mod tests {
             false,
             true,
             "",
+            &[],
         );
         let slot = Arc::new(SlotState::default());
         let run = run_fault_plan(&plan, &slot);

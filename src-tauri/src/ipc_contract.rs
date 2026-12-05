@@ -442,6 +442,10 @@ mod tests {
                         json!([{ "from": "SENTINEL", "to": "SENTINEL", "caseOnly": true }]),
                         "[RenamePair { from: \"SENTINEL\"".to_owned(),
                     ),
+                    "TransferName[]" => (
+                        json!([{ "source": "SENTINEL", "name": "SENTINEL" }]),
+                        "[TransferName { source: \"SENTINEL\"".to_owned(),
+                    ),
                     "SyncEngine" => (json!("rsync"), "Rsync".to_owned()),
                     other => panic!(
                         "поле `{}::{}` с неизвестным типом `{other}` — добавь ветку в тест",

@@ -143,6 +143,16 @@ pub struct RenamePair {
     pub case_only: bool,
 }
 
+/// Имя приёмника для одного источника: «Новое имя» в диалоге конфликта (TC 2.2).
+/// От `RenamePair` отличается тем, что объект создаётся, а не переименовывается:
+/// источник остаётся на месте, и менять нужно только цель.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferName {
+    pub source: String,
+    pub name: String,
+}
+
 /// Задача, которую умеют все площадки. Фронтенд присылает её тем же JSON, поэтому
 /// имена вариантов остаются змеиными (`kind: "rename_many"`), а имена полей —
 /// верблюжими, как у всех структур на проводе (`RenamePair`, `LocalEntry`).
@@ -163,6 +173,12 @@ pub enum Task {
         /// именем, как до этой функции.
         #[serde(default)]
         base: String,
+        /// Имена приёмника для отдельных источников (TC 2.2, «Новое имя» в
+        /// диалоге конфликта). Меняется только последнее имя цели: подпапки
+        /// остаются относительным путём источника, а стэйджинг — под именем
+        /// источника, потому что средств переноса кладёт объект туда сам.
+        #[serde(default)]
+        renamed: Vec<TransferName>,
     },
     Move {
         sources: Vec<String>,
@@ -172,6 +188,9 @@ pub enum Task {
         /// См. `Copy::base`: перенос тоже умеет сохранять структуру.
         #[serde(default)]
         base: String,
+        /// См. `Copy::renamed`.
+        #[serde(default)]
+        renamed: Vec<TransferName>,
     },
     Rename {
         from: String,
@@ -500,29 +519,36 @@ pub fn join_path(base: &str, name: &str) -> String {
     Path::new(base).join(name).to_string_lossy().into_owned()
 }
 
-/// Имена приёмника, которые встречаются в наборе источников чаще одного раза.
-///
-/// Приёмник получает каждый объект под своим именем (с относительными путями —
-/// под своим путём), поэтому два источника с одинаковым именем сталкиваются в
-/// одной точке: файл перетирается, а каталог ещё и прячется внутрь уже
-/// размещённого. Конфликт виден только по факту — задача возвращает код успеха,
-/// часть данных потеряна, поэтому набор с повтором блокируется на пред-проверке.
-///
-/// `base` пустой — сравниваются имена; с базой — пути относительно неё, потому
-/// что `a/x.txt` и `b/x.txt` при сохранении структуры попадают в разные места.
-pub fn duplicated_transfer_names(sources: &[String], base: &str) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut duplicated = Vec::new();
-    for source in sources {
-        let name = transfer_components(source, base).join("/");
-        if name.is_empty() {
-            continue;
+/// Проверка тела задачи на границе IPC: имена приёмника из диалога конфликта
+/// (TC 2.2) обязаны быть проверены до планирования. Иначе «Новое имя» с
+/// разделителем записало бы объект вне приёмника, а задача вернула бы код успеха.
+pub fn validate_transfer(task: &Task) -> Result<(), String> {
+    match task {
+        Task::Copy {
+            sources,
+            base,
+            renamed,
+            ..
         }
-        if !seen.insert(name.clone()) && !duplicated.contains(&name) {
-            duplicated.push(name);
+        | Task::Move {
+            sources,
+            base,
+            renamed,
+            ..
+        } => {
+            if renamed.is_empty() {
+                return Ok(());
+            }
+            validate_transfer_names(sources, base, renamed)
         }
+        _ => Ok(()),
     }
-    duplicated
+}
+
+/// См. `duplicated_target_names`: пред-проверка вызывается до диалога конфликта,
+/// поэтому переименованных имён там ещё нет.
+pub fn duplicated_transfer_names(sources: &[String], base: &str) -> Vec<String> {
+    duplicated_target_names(sources, base, &[])
 }
 
 /// Путь объекта без хоста: `host:/var/log/app.log` → `/var/log/app.log`.
@@ -580,6 +606,105 @@ pub fn transfer_components(source: &str, base: &str) -> Vec<String> {
         return vec![file_name(source)];
     }
     src[root.len()..].to_vec()
+}
+
+/// Цель для источника с учётом «Новое имя» из диалога конфликта (TC 2.2):
+/// подменяется только последнее имя, подпапки остаются относительным путём
+/// источника. Пустой список `renamed` — обычный перенос.
+///
+/// Стэйджинг намеренно считается по `transfer_components`: средства переноса
+/// (`cp`, Robocopy, scp) кладут объект во временный каталог под именем
+/// источника, а новое имя применяется шагом публикации.
+pub fn target_components(source: &str, base: &str, renamed: &[TransferName]) -> Vec<String> {
+    let mut components = transfer_components(source, base);
+    // Удалённый источник в плане живёт путём без хоста, а фронтенд присылает
+    // полный адрес (`macmini:/tmp/a`), поэтому сравниваются пути, а не строки.
+    let key = endpoint_path(source);
+    let Some(entry) = renamed
+        .iter()
+        .find(|entry| endpoint_path(&entry.source) == key)
+    else {
+        return components;
+    };
+    if let Some(last) = components.last_mut() {
+        *last = entry.name.clone();
+    }
+    components
+}
+
+/// Имя приёмника обязано быть именем объекта: разделитель пути или `..` в
+/// «Новом имени» записали бы файл вне приёмника. Повтор имени для двух
+/// источников — тоже ошибка: часть набора столкнулась бы в одной цели, и задача
+/// завершилась бы успехом поверх потерянных данных. Строка про источник, которого
+/// в операции нет, означала бы, что объект пойдёт под своим именем молча.
+pub fn validate_transfer_names(
+    sources: &[String],
+    base: &str,
+    renamed: &[TransferName],
+) -> Result<(), String> {
+    let mut assigned = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
+    for entry in renamed {
+        let key = endpoint_path(&entry.source);
+        if !sources.iter().any(|source| endpoint_path(source) == key) {
+            return Err(format!(
+                "{}: источник не участвует в операции",
+                entry.source
+            ));
+        }
+        if !assigned.insert(key) {
+            return Err(format!("{}: имя приёмника назначено дважды", entry.source));
+        }
+        let name = entry.name.trim();
+        if name.is_empty() {
+            return Err(format!("{}: пустое имя приёмника", entry.source));
+        }
+        if name.contains(['/', '\\', '\0']) || name == "." || name == ".." {
+            return Err(format!("{}: «{name}» — не имя объекта", entry.source));
+        }
+        if !names.insert(name) {
+            return Err(format!("«{name}»: имя назначено нескольким источникам"));
+        }
+    }
+    let collisions = duplicated_target_names(sources, base, renamed);
+    if collisions.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "в приёмнике несколько объектов с именем {}",
+        collisions.join(", ")
+    ))
+}
+
+/// Пути цели, которые встречаются в наборе источников чаще одного раза.
+///
+/// Приёмник получает каждый объект под своим именем (с относительными путями —
+/// под своим путём), поэтому два источника с одинаковым именем сталкиваются в
+/// одной точке: файл перетирается, а каталог ещё и прячется внутрь уже
+/// размещённого. Конфликт виден только по факту — задача возвращает код успеха,
+/// часть данных потеряна, поэтому набор с повтором блокируется на пред-проверке.
+///
+/// `base` пустой — сравниваются имена; с базой — пути относительно неё, потому
+/// что `a/x.txt` и `b/x.txt` при сохранении структуры попадают в разные места.
+/// `renamed` участвует: «Новое имя» может столкнуть объект с соседом, которого
+/// пред-проверка ещё не видела.
+pub fn duplicated_target_names(
+    sources: &[String],
+    base: &str,
+    renamed: &[TransferName],
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut duplicated = Vec::new();
+    for source in sources {
+        let name = target_components(source, base, renamed).join("/");
+        if name.is_empty() {
+            continue;
+        }
+        if !seen.insert(name.clone()) && !duplicated.contains(&name) {
+            duplicated.push(name);
+        }
+    }
+    duplicated
 }
 
 /// Каталог, в котором безопасно создать staging для объектов приёмника.
@@ -684,6 +809,7 @@ pub fn posix_transfer_commands(
     move_files: bool,
     overwrite: bool,
     base: &str,
+    renamed: &[TransferName],
 ) -> Vec<ExternalCommand> {
     if sources.is_empty() {
         return Vec::new();
@@ -717,14 +843,19 @@ pub fn posix_transfer_commands(
                     &["-p", "--", &holder],
                 ));
             }
-            commands.push(ExternalCommand::new(label, "cp", &["-a", "--", source, &staged]));
+            commands.push(ExternalCommand::new(
+                label,
+                "cp",
+                &["-a", "--", source, &staged],
+            ));
         }
     }
     for source in sources {
         let components = transfer_components(source, base);
         let staged = join_components(&staging, &components);
-        let target = join_components(destination, &components);
-        if components.len() > 1 {
+        let target_components = target_components(source, base, renamed);
+        let target = join_components(destination, &target_components);
+        if target_components.len() > 1 {
             commands.push(
                 ExternalCommand::new(
                     "Создать подпапки приёмника",
@@ -1212,12 +1343,153 @@ mod tests {
         assert_eq!(file_name(r"C:\Users\a\notes.txt"), "notes.txt");
     }
 
+    /// «Новое имя» (TC 2.2) меняет только цель публикации: во временный каталог
+    /// объект попадает под именем источника, потому что так его кладёт средство
+    /// переноса, и шаг публикации обязан искать его именно там.
+    #[test]
+    fn renamed_target_changes_only_the_published_name() {
+        let sources = vec!["/base/a/x.txt".to_string(), "/base/b/z.txt".to_string()];
+        let renamed = vec![TransferName {
+            source: "/base/a/x.txt".into(),
+            name: "new.txt".into(),
+        }];
+        let with_base = posix_transfer_commands(&sources, "/dst", false, true, "/base", &renamed);
+        let published: Vec<&ExternalCommand> = with_base
+            .iter()
+            .filter(|command| {
+                command.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG)
+            })
+            .collect();
+        assert_eq!(published.len(), 2, "по одной публикации на источник");
+        assert!(
+            published[0].args[1].ends_with("/a/x.txt"),
+            "временный каталог получил новое имя источника: {:?}",
+            published[0].args
+        );
+        assert!(
+            published[0].args[2].ends_with("/a/new.txt"),
+            "цель публикации не переименована: {:?}",
+            published[0].args
+        );
+        assert!(
+            published[1].args[2].ends_with("/b/z.txt"),
+            "переименование задело соседний объект: {:?}",
+            published[1].args
+        );
+
+        // Плоский перенос: подпапок нет, меняется только последнее имя цели.
+        let without_base =
+            posix_transfer_commands(&["/base/a/x.txt".to_string()], "/dst", false, true, "", &renamed);
+        let flat: Vec<&ExternalCommand> = without_base
+            .iter()
+            .filter(|command| {
+                command.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG)
+            })
+            .collect();
+        assert!(
+            flat[0].args[2].ends_with("/dst/new.txt"),
+            "плоская цель не переименована: {:?}",
+            flat[0].args
+        );
+    }
+
+    /// Граница IPC: «Новое имя» обязано быть именем объекта. Разделитель или `..`
+    /// записали бы файл вне приёмника, а источник не из набора означал бы, что
+    /// объект ушёл под своим именем молча.
+    #[test]
+    fn transfer_names_are_validated_before_planning() {
+        let sources = vec!["/base/a.txt".to_string(), "/base/b.txt".to_string()];
+        let good = vec![TransferName {
+            source: "/base/a.txt".into(),
+            name: "c.txt".into(),
+        }];
+        assert_eq!(validate_transfer_names(&sources, "", &good), Ok(()));
+
+        for name in [
+            "../escape.txt",
+            "sub/c.txt",
+            "sub\\c.txt",
+            ".",
+            "..",
+            "",
+            "   ",
+        ] {
+            let bad = vec![TransferName {
+                source: "/base/a.txt".into(),
+                name: name.into(),
+            }];
+            assert!(
+                validate_transfer_names(&sources, "", &bad).is_err(),
+                "имя «{name}» прошло проверку"
+            );
+        }
+
+        let unknown = vec![TransferName {
+            source: "/elsewhere/a.txt".into(),
+            name: "c.txt".into(),
+        }];
+        assert!(
+            validate_transfer_names(&sources, "", &unknown).is_err(),
+            "источник вне операции принят"
+        );
+
+        let twice = vec![
+            TransferName {
+                source: "/base/a.txt".into(),
+                name: "c.txt".into(),
+            },
+            TransferName {
+                source: "/base/b.txt".into(),
+                name: "c.txt".into(),
+            },
+        ];
+        assert!(
+            validate_transfer_names(&sources, "", &twice).is_err(),
+            "два источника назначены на одно имя"
+        );
+
+        // Удалённый источник приходит полным адресом, а цель строится путём без
+        // хоста — сравнение обязано учитывать обе формы.
+        let remote_sources = vec!["macmini:/base/a.txt".to_string()];
+        let remote_named = vec![TransferName {
+            source: "/base/a.txt".into(),
+            name: "c.txt".into(),
+        }];
+        assert_eq!(
+            validate_transfer_names(&remote_sources, "", &remote_named),
+            Ok(())
+        );
+
+        let task = Task::Copy {
+            sources: vec!["/base/a.txt".to_string()],
+            destination: "/dst".into(),
+            overwrite: false,
+            base: String::new(),
+            renamed: vec![TransferName {
+                source: "/base/a.txt".into(),
+                name: "../out.txt".into(),
+            }],
+        };
+        assert!(
+            validate_transfer(&task).is_err(),
+            "задача с побегом из приёмника прошла"
+        );
+        let plain = Task::Copy {
+            sources,
+            destination: "/dst".into(),
+            overwrite: false,
+            base: String::new(),
+            renamed: vec![],
+        };
+        assert_eq!(validate_transfer(&plain), Ok(()), "обычный набор отклонён");
+    }
+
     #[test]
     fn posix_transfer_batches_sources_and_publishes_atomically() {
         let sources = (0..70)
             .map(|index| format!("/tmp/f{index}.txt"))
             .collect::<Vec<_>>();
-        let commands = posix_transfer_commands(&sources, "/tmp/out", false, false, "");
+        let commands = posix_transfer_commands(&sources, "/tmp/out", false, false, "", &[]);
         assert_eq!(commands.len(), 1 + 2 + sources.len() + 1);
         assert_eq!(commands[0].program, "mkdir");
         assert_eq!(commands[1].program, "cp");
@@ -1227,10 +1499,10 @@ mod tests {
         assert!(commands[3].requires_success);
         assert!(commands.last().unwrap().run_on_failure);
 
-        let overwrite = posix_transfer_commands(&sources[..1], "/tmp/out", true, true, "");
+        let overwrite = posix_transfer_commands(&sources[..1], "/tmp/out", true, true, "", &[]);
         assert_eq!(overwrite[2].args[0], crate::publish::PUBLISH_FLAG);
         assert_eq!(overwrite[2].args.last().map(String::as_str), Some("true"));
-        let safe_move = posix_transfer_commands(&sources[..1], "/tmp/out", true, false, "");
+        let safe_move = posix_transfer_commands(&sources[..1], "/tmp/out", true, false, "", &[]);
         assert_eq!(safe_move[2].args.last().map(String::as_str), Some("false"));
         assert!(safe_move[3].requires_success);
     }
@@ -1246,6 +1518,7 @@ mod tests {
                 destination: "b".into(),
                 overwrite: false,
                 base: String::new(),
+                renamed: vec![],
             }
         );
 
@@ -1260,13 +1533,13 @@ mod tests {
                 destination: "b".into(),
                 overwrite: true,
                 base: String::new(),
+                renamed: vec![],
             }
         );
 
-        let base: Task = serde_json::from_str(
-            r#"{"kind":"move","sources":["a"],"destination":"b","base":"c"}"#,
-        )
-        .unwrap();
+        let base: Task =
+            serde_json::from_str(r#"{"kind":"move","sources":["a"],"destination":"b","base":"c"}"#)
+                .unwrap();
         assert_eq!(
             base,
             Task::Move {
@@ -1274,6 +1547,7 @@ mod tests {
                 destination: "b".into(),
                 overwrite: false,
                 base: "c".into(),
+                renamed: vec![],
             },
             "`base` должна читаться из плоского snake_case, как и остальные поля Task"
         );

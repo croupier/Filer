@@ -13,13 +13,15 @@ pub fn plan(task: &Task) -> Vec<ExternalCommand> {
             destination,
             overwrite,
             base,
-        } => transfer_commands(sources, destination, false, *overwrite, base),
+            renamed,
+        } => transfer_commands(sources, destination, false, *overwrite, base, renamed),
         Task::Move {
             sources,
             destination,
             overwrite,
             base,
-        } => transfer_commands(sources, destination, true, *overwrite, base),
+            renamed,
+        } => transfer_commands(sources, destination, true, *overwrite, base, renamed),
         Task::Rename {
             from,
             to,
@@ -122,6 +124,7 @@ fn transfer_commands(
     move_files: bool,
     overwrite: bool,
     base: &str,
+    renamed: &[super::TransferName],
 ) -> Vec<ExternalCommand> {
     if sources.is_empty() {
         return Vec::new();
@@ -183,9 +186,13 @@ fn transfer_commands(
     for source in sources {
         let components = super::transfer_components(source, base);
         let staged = super::join_components(&staging, &components);
-        let target = super::join_components(destination, &components);
-        if components.len() > 1 {
-            commands.push(super::mkdir_parents("Создать подпапки приёмника", &parent(&target)).after_success());
+        let target_components = super::target_components(source, base, renamed);
+        let target = super::join_components(destination, &target_components);
+        if target_components.len() > 1 {
+            commands.push(
+                super::mkdir_parents("Создать подпапки приёмника", &parent(&target))
+                    .after_success(),
+            );
         }
         commands.push(super::internal_publish(&staged, &target, overwrite).after_success());
         if move_files {
@@ -439,6 +446,7 @@ mod tests {
             destination: "C:\\dst".into(),
             overwrite: false,
             base: "C:\\base".into(),
+            renamed: vec![],
         });
         let copies: Vec<&ExternalCommand> = commands
             .iter()
@@ -495,6 +503,7 @@ mod tests {
             destination: "D:\\out".into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         });
         assert_eq!(commands.len(), 4);
         assert_eq!(commands[1].program, "Robocopy.exe");
@@ -518,6 +527,7 @@ mod tests {
             destination: "D:\\out".into(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         });
         assert_eq!(commands[1].args[0], "C:\\a");
         assert!(commands[1].args[1].contains(".filer-stage-"));
@@ -555,6 +565,7 @@ mod tests {
             destination: out.to_string_lossy().into_owned(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         });
         let copy = commands
             .iter()
@@ -591,6 +602,7 @@ mod tests {
             destination: root.join("out").to_string_lossy().into_owned(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         });
 
         assert_eq!(commands.len(), 1 + 2 + 70 + 1);
@@ -612,6 +624,62 @@ mod tests {
         );
         assert!(commands[1].args.contains(&"/MT:8".to_string()));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// «Новое имя» (TC 2.2) на Windows касается только шага публикации: Robocopy
+    /// кладёт файл во временный каталог под именем источника, а `internal_publish`
+    /// переносит его в приёмник уже под новым. Разделитель цели — `\`, поэтому
+    /// проверка живёт здесь, а не в общем `platform`-тесте.
+    ///
+    /// ИСПОЛНЯЕТСЯ ТОЛЬКО на Windows (зеркало macOS её не видит): проверено
+    /// сборкой, прогон — в составе разрешённой Windows-сессии тестов, см. #214.
+    #[cfg(windows)]
+    #[test]
+    fn renamed_target_applies_only_to_the_publish_step() {
+        let task = Task::Copy {
+            sources: vec!["D:\\base\\a\\x.txt".into(), "D:\\base\\b\\z.txt".into()],
+            destination: "D:\\dst".into(),
+            overwrite: true,
+            base: "D:\\base".into(),
+            renamed: vec![crate::platform::TransferName {
+                source: "D:\\base\\a\\x.txt".into(),
+                name: "new.txt".into(),
+            }],
+        };
+        let commands = plan(&task);
+        let publish: Vec<&ExternalCommand> = commands
+            .iter()
+            .filter(|command| {
+                command.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG)
+            })
+            .collect();
+        assert_eq!(publish.len(), 2, "по одной публикации на источник: {commands:#?}");
+        assert!(
+            publish[0].args[1].ends_with("\\a\\x.txt"),
+            "временный файл переименован до публикации: {:?}",
+            publish[0].args
+        );
+        assert!(
+            publish[0].args[2].ends_with("\\a\\new.txt"),
+            "приёмник получил имя источника: {:?}",
+            publish[0].args
+        );
+        assert!(
+            publish[1].args[2].ends_with("\\b\\z.txt"),
+            "переименование задело соседний объект: {:?}",
+            publish[1].args
+        );
+        let robocopy: Vec<&ExternalCommand> = commands
+            .iter()
+            .filter(|command| command.program.to_lowercase().contains("robocopy"))
+            .collect();
+        assert!(
+            robocopy.iter().all(|command| !command
+                .args
+                .iter()
+                .any(|arg| arg.contains("new.txt"))),
+            "новое имя ушло в Robocopy: {robocopy:#?}"
+        );
     }
 
     #[cfg(windows)]
@@ -636,12 +704,16 @@ mod tests {
                     sources: vec![source.join(name).to_string_lossy().into_owned()],
                     destination: destination.to_string_lossy().into_owned(),
                     overwrite,
+                    renamed: vec![],
+                    base: String::new(),
                 }
             } else {
                 Task::Move {
                     sources: vec![source.join(name).to_string_lossy().into_owned()],
                     destination: destination.to_string_lossy().into_owned(),
                     overwrite,
+                    renamed: vec![],
+                    base: String::new(),
                 }
             };
             let mut failed = false;
@@ -1018,6 +1090,7 @@ mod tests {
             destination: destination.to_string_lossy().into_owned(),
             overwrite: false,
             base: String::new(),
+            renamed: vec![],
         });
         // План виндовского копирования — не «одна команда на всё»: 1 подготовка
         // временного каталога + 2 пакета Robocopy (`TRANSFER_BATCH_SIZE` = 64) +
@@ -1035,22 +1108,21 @@ mod tests {
         for command in &commands {
             // Публикация планируется как шаг внутреннего CLI этого же бинарника,
             // а тестовый harness флаг не разбирает — вызываем тот же код напрямую.
-            let ok = if command.args.first().map(String::as_str)
-                == Some(crate::publish::PUBLISH_FLAG)
-            {
-                crate::publish::run(&crate::publish::PublishRequest {
-                    from: command.args[1].clone().into(),
-                    to: command.args[2].clone().into(),
-                    overwrite: command.args[3] == "true",
-                })
-                .is_ok()
-            } else {
-                let output = Command::new(&command.program)
-                    .args(&command.args)
-                    .output()
-                    .unwrap();
-                command.succeeded(output.status.code())
-            };
+            let ok =
+                if command.args.first().map(String::as_str) == Some(crate::publish::PUBLISH_FLAG) {
+                    crate::publish::run(&crate::publish::PublishRequest {
+                        from: command.args[1].clone().into(),
+                        to: command.args[2].clone().into(),
+                        overwrite: command.args[3] == "true",
+                    })
+                    .is_ok()
+                } else {
+                    let output = Command::new(&command.program)
+                        .args(&command.args)
+                        .output()
+                        .unwrap();
+                    command.succeeded(output.status.code())
+                };
             assert!(ok, "{}: шаг не завершился успехом", command.label);
         }
         for index in 0..70 {
