@@ -929,6 +929,9 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
     });
 }
 
+/// Запуск одного шага без журнала прогресса — им пользуются только тесты:
+/// прод-очередь идёт через `run_one_inner` с колбэком и учётом отмены.
+#[cfg(test)]
 fn run_one(command: &ExternalCommand, slot: &SharedSlot) -> Result<CommandOutput, String> {
     run_one_inner(command, slot, None, true)
 }

@@ -88,8 +88,9 @@ pub struct SearchOutcome {
     pub skipped: usize,
 }
 
+/// Ключ реестра — id запроса, поэтому отдельной копии ключа в записи нет: она
+/// никогда не читалась.
 struct ActiveSearch {
-    key: String,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -122,7 +123,6 @@ impl SearchGuard {
         registry.insert(
             key.to_string(),
             ActiveSearch {
-                key: key.to_string(),
                 cancelled: Arc::clone(&cancelled),
             },
         );

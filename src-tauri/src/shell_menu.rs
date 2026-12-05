@@ -154,9 +154,11 @@ pub async fn shell_context_menu(
                 .name("filer-shell-menu".to_string())
                 .spawn(move || win::show(owner as *mut c_void, &target))
                 .map_err(|error| format!("Меню оболочки: поток меню не создан: {error}"))?;
+            // Паника потока поймана здесь только в debug: релиз собран с
+            // `panic = "abort"`, и процесс уходит целиком, а не с этой строкой.
             handle
                 .join()
-                .map_err(|_| "Меню оболочки: поток меню завершился аварийно".to_string())?
+                .map_err(|_| "Меню оболочки: поток меню завершился паникой (debug-сборка)".to_string())?
         })
         .await
         .map_err(|error| format!("Меню оболочки: рабочий поток завершился аварийно: {error}"))??;
@@ -354,20 +356,34 @@ mod win {
     const ID_LAST: u32 = 0x7fff;
     const MENU_LABEL_CAPACITY: usize = 256;
 
-    pub(super) fn show(owner: *mut c_void, target: &MenuTarget) -> Result<Option<String>, String> {
-        let owner = HWND(owner);
-        // SAFETY: COM инициализируется и выгружается на одном рабочем потоке;
-        // Show-mode apartment нужен оболочке, а OLE1DDE отключён, чтобы не тянуть
-        // устаревший механизм обмена данными.
-        unsafe {
+    /// Выкуп COM на время одного меню. Поток меню создаётся под каждое открытие и
+    /// после него умирает, но `CoUninitialize` обязан найти себя и при панике
+    /// внутри `track`, иначе поток остаётся с несбалансированным apartment.
+    struct ComGuard;
+
+    impl ComGuard {
+        /// SAFETY: вызывается на потоке, который сам же и выгрузит COM в `Drop`.
+        /// Show-mode apartment нужен оболочке, а OLE1DDE отключён, чтобы не тянуть
+        /// устаревший механизм обмена данными.
+        unsafe fn init() -> Result<Self, String> {
             let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
             if init.is_err() {
                 return Err(format!("Меню оболочки: COM не инициализирован: {init:?}"));
             }
-            let outcome = track(owner, target);
-            CoUninitialize();
-            outcome
+            Ok(Self)
         }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            // SAFETY: конструктор вернул `Some` только после успешного `CoInitializeEx`.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    pub(super) fn show(owner: *mut c_void, target: &MenuTarget) -> Result<Option<String>, String> {
+        let _com = unsafe { ComGuard::init() }?;
+        unsafe { track(HWND(owner), target) }
     }
 
     /// Объект, привязанный к своему каталогу: полный PIDL, родительская папка и
