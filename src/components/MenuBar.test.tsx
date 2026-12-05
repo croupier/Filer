@@ -2,6 +2,12 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { MenuBar } from './MenuBar';
 
+/// Флажок пункта рисует `MenuSurface` галочкой lucide с классом `text-blue-400`;
+/// вторая галочка пункта («Функция подключена») — изумрудная, её проверка не трогает.
+function checkedMark(item: HTMLElement): boolean {
+  return item.querySelector('svg.text-blue-400') !== null;
+}
+
 describe('MenuBar', () => {
   it('подключает «Показать в проводнике» к действию файла', () => {
     const onAction = vi.fn();
@@ -106,5 +112,25 @@ describe('MenuBar', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
     fireEvent.click(screen.getByRole('menuitem', { name: /^Панели рядом/ }));
     expect(onAction).toHaveBeenCalledWith('view.sideBySide', ['Вид', 'Панели рядом']);
+  });
+
+  it('флажок стоит у текущего состояния, а не у цели переключения', () => {
+    const first = render(<MenuBar onAction={vi.fn()} showHidden bookmarks={[]} />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    // Соседние панели уже включены: пункт предлагает «одна над другой» и флажка
+    // не имеет. Иначе галочка вводит в заблуждение — пользователь решит, что
+    // стопка уже включена.
+    expect(checkedMark(first.getByRole('menuitem', { name: /Панели одна над другой/ }))).toBe(false);
+    first.unmount();
+
+    const second = render(<MenuBar onAction={vi.fn()} showHidden bookmarks={[]} orientation="stacked" />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    expect(checkedMark(second.getByRole('menuitem', { name: /^Панели рядом/ }))).toBe(true);
+    expect(checkedMark(second.getByRole('menuitem', { name: /Показывать скрытые/ }))).toBe(true);
+    second.unmount();
+
+    const third = render(<MenuBar onAction={vi.fn()} showHidden={false} bookmarks={[]} />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    expect(checkedMark(third.getByRole('menuitem', { name: /Показывать скрытые/ }))).toBe(false);
   });
 });
