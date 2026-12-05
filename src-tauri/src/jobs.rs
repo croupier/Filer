@@ -6,7 +6,7 @@
 
 use crate::capacity::explain_os_error;
 use crate::platform::{explain_exit_code, is_error_line, plan, ExternalCommand, Task};
-use crate::progress::{Feed, LiveTracker};
+use crate::progress::{tracker_for, Feed, RsyncProgress};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read};
@@ -999,9 +999,8 @@ fn run_one_inner(
     // Живой счёт относится к шагу: остаток прежнего не должен переезжать в
     // следующий, а разбор включается только у утилит, которые прогресс печатают.
     slot.begin_step();
-    let tracker = LiveTracker::for_program(&command.program);
-    let mut live = match (&on_progress, tracker.is_progress_tool()) {
-        (Some(callback), true) => Some(LiveFeed::new(
+    let mut live = match (&on_progress, tracker_for(&command.program)) {
+        (Some(callback), Some(tracker)) => Some(LiveFeed::new(
             tracker,
             Arc::clone(slot),
             Arc::clone(callback),
@@ -1340,7 +1339,7 @@ fn split_tokens(buffer: &[u8]) -> Vec<&[u8]> {
 /// Живой счётчик переданных байт одного шага: состояние разбора, слот задачи,
 /// способ достучаться до панели и ограничение частоты рассылок.
 struct LiveFeed {
-    tracker: LiveTracker,
+    tracker: RsyncProgress,
     slot: SharedSlot,
     on_progress: ProgressCallback,
     last_emit: Instant,
@@ -1348,7 +1347,7 @@ struct LiveFeed {
 }
 
 impl LiveFeed {
-    fn new(tracker: LiveTracker, slot: SharedSlot, on_progress: ProgressCallback) -> Self {
+    fn new(tracker: RsyncProgress, slot: SharedSlot, on_progress: ProgressCallback) -> Self {
         Self {
             tracker,
             slot,
@@ -3601,7 +3600,7 @@ mod tests {
         let emits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&emits);
         let mut feed = LiveFeed::new(
-            LiveTracker::for_program("rsync"),
+            tracker_for("rsync").expect("rsync печатает прогресс"),
             Arc::clone(&slot),
             Arc::new(move || {
                 counter.fetch_add(1, Ordering::Relaxed);

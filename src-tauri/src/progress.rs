@@ -2,9 +2,14 @@
 //!
 //! Итоговая сводка шага появляется только после выхода процесса, поэтому
 //! многогигабайтная копия выглядела бы нулевым прогрессом вплоть до последней
-//! секунды. Здесь разбираются промежуточные строки: rsync и Robocopy обновляют
-//! счётчик через `\r`. У rsync строка даёт байты и процент текущего файла, у
-//! Robocopy — процент и размер, поэтому байты считаются от размера.
+//! секунды. Разбираются промежуточные строки rsync: строка обновляется через `\r`,
+//! и счётчик байт стоит в ней перед процентом.
+//!
+//! Robocopy сюда не входит. Его прогресс печатается только без `/NP` и с `/ETA`,
+//! блок занимает две строки, колонка со 100 % приходит отдельной строкой, а при
+//! выводе в трубу `/ETA` может не дать ничего (замер на Windows не снят — задача
+//! в BACKLOG). Оставлять разборщик по описанному формату означало бы проверять на
+//! тесте выдуманную колонку, поэтому флаг прогресса Robocopy не включён.
 //!
 //! Значения показывают ход дела, а не бухгалтерию: итог задачи по-прежнему
 //! считается по сводке шага (`jobs::parse_transfer_stats`). Поэтому счётчик
@@ -23,122 +28,37 @@ pub enum Feed {
     Other,
 }
 
-/// Разборщик прогресса одного шага.
-#[derive(Default)]
-pub enum LiveTracker {
-    /// Утилита прогресса не даёт: `cp`, `mv`, `ssh`, а также `scp` без терминала.
-    /// Для них вывод не перебираем вовсе.
-    #[default]
-    None,
-    Rsync(PerFileLive),
-    Robocopy(PerFileLive),
+/// Разборщик прогресса шага, запущенного `rsync`. Возвращается `None` для утилит,
+/// которые строк прогресса не печатают: `cp`, `mv`, `ssh`, а также `scp` без
+/// терминала. Выбор по имени программы, а не по флагу запуска: план мог
+/// собраться без флага прогресса, и тогда токенов просто не будет.
+pub fn tracker_for(program: &str) -> Option<RsyncProgress> {
+    let name = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    (name.trim_end_matches(".exe") == "rsync").then(RsyncProgress::default)
 }
-
-impl LiveTracker {
-    /// Трекер по имени программы шага. Выбор по утилите, а не по флагу запуска:
-    /// план мог собраться без флага прогресса, и тогда токенов просто не будет.
-    pub fn for_program(program: &str) -> Self {
-        let name = program
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(program)
-            .to_ascii_lowercase();
-        let name = name.trim_end_matches(".exe");
-        match name {
-            "rsync" => LiveTracker::Rsync(PerFileLive::default()),
-            "robocopy" => LiveTracker::Robocopy(PerFileLive::default()),
-            _ => LiveTracker::None,
-        }
-    }
-
-    /// Даёт ли утилита строки прогресса: для `cp`, `mv` и `ssh` планировщик не
-    /// заводит разборчик и не перебирает их вывод попусту.
-    pub fn is_progress_tool(&self) -> bool {
-        !matches!(self, LiveTracker::None)
-    }
-
-    pub fn feed(&mut self, token: &str) -> Feed {
-        match self {
-            LiveTracker::None => Feed::Other,
-            LiveTracker::Rsync(live) => live.feed(token, parse_rsync_token),
-            LiveTracker::Robocopy(live) => live.feed(token, parse_robocopy_token),
-        }
-    }
-}
-
-/// Строка прогресса: процент, байты внутри файла и его размер, если он печатается.
-type ParsedToken = (u64, Option<u64>, Option<u64>);
 
 /// `        1081344   5%    1.02MB/s   00:00:18 (xfer#2, to-check=2/3)` — так
 /// выглядит `--progress` и у GNU rsync 3.2.8, и у openrsync из macOS: байты
 /// стоят перед процентом, а отдельного размера файла строка не печатает.
-fn parse_rsync_token(line: &str) -> Option<ParsedToken> {
+/// Процент выше сотни или отсутствующее число байт строкой прогресса не считаются.
+fn parse_rsync_token(line: &str) -> Option<(u64, u64)> {
     let fields: Vec<&str> = line.split_whitespace().collect();
     let (index, percent) = fields
         .iter()
         .enumerate()
-        .find_map(|(index, field)| parse_percent_field(field).map(|percent| (index, percent)))?;
+        .find_map(|(index, field)| {
+            parse_percent_field(field).map(|percent| (index, percent))
+        })?;
     let bytes = fields
         .iter()
         .take(index)
         .rev()
         .find_map(|field| field.replace(',', "").parse::<u64>().ok())?;
-    (percent <= 100).then_some((percent, Some(bytes), None))
-}
-
-/// `   50%   NewFile    12.3 m   D:\src\a.bin` — Robocopy ставит процент первым,
-/// а размер даёт следующим числом, степень которого стоит в том же токене или в
-/// соседнем. Форма описана в справке Robocopy (`/ETA`); живое подтверждение на
-/// Windows не снималось — задача в BACKLOG.
-fn parse_robocopy_token(line: &str) -> Option<ParsedToken> {
-    let fields: Vec<&str> = line.split_whitespace().collect();
-    let percent: u64 = parse_percent_field(fields.first()?)?;
-    if percent > 100 {
-        return None;
-    }
-    let mut size = None;
-    let mut index = 1;
-    while index < fields.len() {
-        if let Some((value, attached)) = parse_size_field(fields[index]) {
-            let factor = if attached {
-                1.0
-            } else {
-                fields
-                    .get(index + 1)
-                    .and_then(|next| unit_factor(next))
-                    .unwrap_or(1.0)
-            };
-            size = Some((value * factor) as u64);
-            break;
-        }
-        index += 1;
-    }
-    Some((percent, None, size))
-}
-
-/// Число с опциональной степенью в том же токене: `1048576`, `12.3m`. Поле без
-/// ведущей цифры (`NewFile`, `D:\src\a.bin`) размером не считается. Второй флаг —
-/// степень приклеена к числу; `12.3 m` приходит соседним полем.
-fn parse_size_field(field: &str) -> Option<(f64, bool)> {
-    let letters = field.find(|ch: char| ch.is_ascii_alphabetic()).unwrap_or(field.len());
-    let number = field[..letters].replace(',', "");
-    let value: f64 = number.parse().ok()?;
-    let unit = &field[letters..];
-    if unit.is_empty() {
-        return Some((value, false));
-    }
-    Some((value * unit_factor(unit)?, true))
-}
-
-fn unit_factor(unit: &str) -> Option<f64> {
-    match unit.trim().to_ascii_lowercase().as_str() {
-        "b" => Some(1.0),
-        "k" | "kb" | "kib" => Some(1024.0),
-        "m" | "mb" | "mib" => Some(1024.0 * 1024.0),
-        "g" | "gb" | "gib" => Some(1024.0 * 1024.0 * 1024.0),
-        "t" | "tb" | "tib" => Some(1024.0 * 1024.0 * 1024.0 * 1024.0),
-        _ => None,
-    }
+    (percent <= 100).then_some((percent, bytes))
 }
 
 /// Поле процента: `5%`, `100%`. Всё остальное — `0/100%`, `1.00MB/s`, пустое
@@ -147,29 +67,28 @@ fn parse_percent_field(field: &str) -> Option<u64> {
     field.strip_suffix('%')?.parse().ok()
 }
 
-/// Счётчик шага, собранный из пофайловых строк прогресса.
+/// Счётчик шага, собранный из пофайловых строк прогресса rsync.
 #[derive(Default)]
-struct PerFileLive {
+pub struct RsyncProgress {
     /// Байты файлов, которые уже дошли до конца.
     finished: u64,
-    /// Байты и процент текущего файла, его полный размер, если он известен.
+    /// Байты и процент текущего файла.
     cur_done: u64,
     cur_percent: u64,
-    cur_total: Option<u64>,
     /// По файлу уже прошёл хоть один токен: до него закрывать нечего.
     cur_seen: bool,
     /// Файл учтён в `finished`: строку со 100 % утилита печатает повторно.
     cur_closed: bool,
 }
 
-impl PerFileLive {
-    fn feed(&mut self, token: &str, parse: fn(&str) -> Option<ParsedToken>) -> Feed {
+impl RsyncProgress {
+    pub fn feed(&mut self, token: &str) -> Feed {
         let trimmed = token.trim();
         if trimmed.is_empty() {
             return Feed::Other;
         }
-        match parse(trimmed) {
-            Some((percent, bytes, size)) => Feed::Progress(self.observe(percent, bytes, size)),
+        match parse_rsync_token(trimmed) {
+            Some((percent, bytes)) => Feed::Progress(self.observe(percent, bytes)),
             // Строка без процента — граница: прогресса прежнего файла больше не
             // будет, поэтому закрываем его по последним известным байтам.
             None => {
@@ -179,42 +98,27 @@ impl PerFileLive {
         }
     }
 
-    fn observe(&mut self, percent: u64, bytes: Option<u64>, size: Option<u64>) -> u64 {
+    fn observe(&mut self, percent: u64, bytes: u64) -> u64 {
         if self.cur_closed {
             if percent >= 100 {
                 // Повторная строка 100 % того же файла: байты уже учтены.
                 return self.finished;
             }
             self.reopen();
-        } else if self.cur_seen && percent < self.cur_percent {
-            self.close();
-            self.reopen();
-        } else if self.cur_seen && bytes.is_some_and(|value| value < self.cur_done) {
+        } else if self.cur_seen && (percent < self.cur_percent || bytes < self.cur_done) {
+            // Процент следующего файла может оказаться выше прежнего: смена файла
+            // видна по откату одного из счётчиков.
             self.close();
             self.reopen();
         }
         self.cur_seen = true;
-        if let Some(value) = size {
-            self.cur_total = Some(value);
-        }
-        let cur_done = match bytes {
-            Some(value) => value,
-            // Robocopy байт не печатает: сколько ушло, считаем от размера файла.
-            None => self
-                .cur_total
-                .map(|total| total.saturating_mul(percent) / 100)
-                .unwrap_or(0),
-        };
-        // Оба поля обновляются присваиванием: токен с меньшим процентом или
-        // меньшим счётчиком байт закрыл бы файл выше, поэтому внутри файла
-        // значения уже не уменьшаются.
         self.cur_percent = percent;
-        self.cur_done = cur_done;
-        if self.cur_percent >= 100 {
+        self.cur_done = bytes;
+        if percent >= 100 {
             self.close();
             return self.finished;
         }
-        self.finished.saturating_add(self.cur_done)
+        self.finished.saturating_add(bytes)
     }
 
     /// Файл учтён один раз. В сумму шага ложатся только прошедшие байты: у
@@ -232,7 +136,6 @@ impl PerFileLive {
     fn reopen(&mut self) {
         self.cur_done = 0;
         self.cur_percent = 0;
-        self.cur_total = None;
         self.cur_seen = false;
         self.cur_closed = false;
     }
@@ -249,11 +152,11 @@ mod tests {
         }
     }
 
-    /// Строки сняты живым прогоном 05.12.2026: GNU rsync 3.2.8 (гость
-    /// filer-linux) и openrsync из macOS, оба с `--bwlimit` и выводами в файл,
+    /// Строки сняты живыми прогонами 05.12.2026: GNU rsync 3.2.8 (гость
+    /// filer-linux) и openrsync 29 из macOS с `--bwlimit` и выводом в файл,
     /// поэтому токены разделены `\r` и доходят до планировщика именно так.
-    fn rsync() -> LiveTracker {
-        LiveTracker::for_program("rsync")
+    fn rsync() -> RsyncProgress {
+        tracker_for("rsync").expect("rsync печатает прогресс")
     }
 
     #[test]
@@ -363,77 +266,33 @@ mod tests {
     }
 
     #[test]
-    fn robocopy_derives_bytes_from_percent_and_size() {
-        let mut live = LiveTracker::for_program("Robocopy.exe");
+    fn openrsync_final_line_carries_the_transfer_counters() {
+        let mut live = rsync();
+        live.feed("      2097152   3%    1.98MB/s   00:00:29");
+        // У openrsync итоговая строка дополнена счётчиками передачи — процент
+        // всё равно читается из первого поля, а хвост не мешает.
         assert_eq!(
-            done(live.feed("   50%   NewFile    12.3 m   D:\\src\\a.bin")),
-            (size_mib(12.3) / 2)
-        );
-        assert_eq!(
-            done(live.feed("  100%   NewFile    12.3 m   D:\\src\\a.bin")),
-            size_mib(12.3)
-        );
-        let mut plain = LiveTracker::for_program("robocopy");
-        assert_eq!(
-            done(plain.feed("   10%   NewFile     1048576   D:\\src\\b.bin")),
-            104_857
+            done(live.feed("        4194304 100%  324.12MB/s   00:00:00 (xfer#1, to-check=1/2)")),
+            4_194_304
         );
     }
 
     #[test]
-    fn robocopy_reads_a_size_with_a_glued_unit() {
-        let mut live = LiveTracker::for_program("robocopy");
-        // В узкой колонке Robocopy печатает степень слитно с числом: `12.3m`.
-        // Без множителя такой файл выглядел бы в миллион раз меньше.
-        assert_eq!(
-            done(live.feed("  100%   NewFile     12.3m   D:\\src\\a.bin")),
-            size_mib(12.3)
-        );
+    fn progress_above_hundred_percent_is_not_a_progress_line() {
+        let mut live = rsync();
+        live.feed("      9000000  90%    1.00MB/s   00:00:01");
+        // Строка с невозможным процентом не должна ни закрывать файл наново, ни
+        // попадать в счётчик: она остаётся в журнале как обычный вывод.
+        assert_eq!(live.feed("      9500000 105%    1.00MB/s   00:00:01"), Feed::Other);
+        assert_eq!(done(live.feed("      9500000  95%    1.00MB/s   00:00:01")), 18_500_000);
     }
 
     #[test]
-    fn robocopy_percent_only_token_is_still_eaten() {
-        let mut live = LiveTracker::for_program("robocopy");
-        // Без размера байты не вычислить, но в журнал строка уйти не должна:
-        // Robocopy печатает её десятки раз на файл.
-        let feed = live.feed("   45%");
-        assert!(matches!(feed, Feed::Progress(_)), "процент без размера: {feed:?}");
-    }
-
-    #[test]
-    fn robocopy_accumulates_across_files() {
-        let mut live = LiveTracker::for_program("robocopy");
-        live.feed("  100%   NewFile      1024   D:\\src\\a.bin");
-        assert_eq!(
-            done(live.feed("    50%   NewFile      2048   D:\\src\\b.bin")),
-            1024 + 1024
-        );
-    }
-
-    #[test]
-    fn robocopy_counts_a_new_file_when_the_percent_restarts() {
-        let mut live = LiveTracker::for_program("robocopy");
-        live.feed("   60%   NewFile      1000   D:\\src\\a.bin");
-        // Robocopy байт не печатает: смена файла видна только по откату процента.
-        // Файл без стопроцентного токена вносит прошедшие байты, а не размер.
-        assert_eq!(done(live.feed("   50%   NewFile      2048   D:\\src\\b.bin")), 600 + 1024);
-    }
-
-    #[test]
-    fn tools_without_progress_are_not_parsed() {
-        let mut live = LiveTracker::for_program("cp");
-        assert_eq!(
-            live.feed("        1081344   5%    1.02MB/s   00:00:18"),
-            Feed::Other
-        );
-        assert!(matches!(LiveTracker::for_program(""), LiveTracker::None));
-        assert!(matches!(
-            LiveTracker::for_program("/usr/bin/rsync"),
-            LiveTracker::Rsync(_)
-        ));
-    }
-
-    fn size_mib(value: f64) -> u64 {
-        (value * 1024.0 * 1024.0) as u64
+    fn tools_without_progress_get_no_tracker() {
+        for program in ["cp", "mv", "ssh", "scp", "Robocopy.exe", "", "powershell.exe"] {
+            assert!(tracker_for(program).is_none(), "{program} не печатает прогресс");
+        }
+        assert!(tracker_for("/usr/bin/rsync").is_some());
+        assert!(tracker_for("C:\\tools\\rsync.exe").is_some());
     }
 }
