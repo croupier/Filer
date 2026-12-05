@@ -465,6 +465,11 @@ export function FilePanel({
   const navigationHistoryRef = useRef(new Map<string, NavigationHistory>());
   const revalidateTimerRef = useRef<number | null>(null);
   const revalidateTabIdRef = useRef<string | null>(null);
+  // Удалённая фоновая сверка — такой же листинг, как обычный вход в каталог:
+  // без id её нечем отменить, и осиротевший ssh продолжает читать сервер и
+  // держит канал (#230). В `listingIdRef` она не попадает намеренно: чип
+  // «Загрузка» и блокировка Ctrl+A/F5 описывают блокирующий вход, а не сверку.
+  const revalidateIdRef = useRef<{ tabId: string; id: string } | null>(null);
   const initialPathsRef = useRef(initialPaths);
   const initialActiveIndexRef = useRef(initialActiveIndex);
   const viewSettingsReadyRef = useRef(false);
@@ -610,6 +615,19 @@ export function FilePanel({
     );
   }, []);
 
+  /// Снимает отложенную перечитку страницы, а если она уже ушла в ssh — отменяет
+  /// листинг: молча, потому что отказ означает лишь то, что процесс завершился сам.
+  const dropRevalidation = useCallback(() => {
+    if (revalidateTimerRef.current !== null) {
+      window.clearTimeout(revalidateTimerRef.current);
+      revalidateTimerRef.current = null;
+    }
+    revalidateTabIdRef.current = null;
+    const pending = revalidateIdRef.current;
+    revalidateIdRef.current = null;
+    if (pending) void cancelRemoteListing(pending.id).catch(() => {});
+  }, []);
+
   const loadDirectory = useCallback(
     async (requestedPath: string, tabId?: string, options: LoadOptions = {}) => {
       const seq = requestSeqRef.current + 1;
@@ -641,11 +659,7 @@ export function FilePanel({
         // За время ssh-раундтрипа панель могла успеть уйти на другую папку.
         if (seq !== requestSeqRef.current) return;
       }
-      if (revalidateTimerRef.current !== null) {
-        window.clearTimeout(revalidateTimerRef.current);
-        revalidateTimerRef.current = null;
-        revalidateTabIdRef.current = null;
-      }
+      dropRevalidation();
       const targetTabId = tabId ?? activeTabIdRef.current;
       const requestedCursor = pendingCursorRef.current;
       pendingCursorRef.current = null;
@@ -679,12 +693,16 @@ export function FilePanel({
           revalidateTimerRef.current = null;
           revalidateTabIdRef.current = null;
           void (async () => {
+            // Id нужен, чтобы сверку можно было отменить при уходе с вкладки
+            // или при новом входе (#230).
+            const requestId = isRemotePath(path) && isTauri() ? `${side}-rv-${seq}` : '';
+            if (requestId) revalidateIdRef.current = { tabId: targetTabId, id: requestId };
             try {
               const fresh = await listDirectory(path, {
                 ...settings,
                 offset: nextOffset,
                 limit: DIRECTORY_PAGE_SIZE,
-              });
+              }, requestId);
               if (seq !== requestSeqRef.current || targetTabId !== activeTabIdRef.current) return;
               if (tabSessionsRef.current.get(targetTabId) !== sessionKey) return;
               const current = readCachedDirectoryPage(cache, cacheKey, nextOffset);
@@ -713,6 +731,8 @@ export function FilePanel({
               if (seq !== requestSeqRef.current || targetTabId !== activeTabIdRef.current) return;
               const message = reason instanceof Error ? reason.message : String(reason);
               onLog(`${panelName}: фоновая сверка не удалась: ${message}`, 'warning');
+            } finally {
+              if (revalidateIdRef.current?.id === requestId) revalidateIdRef.current = null;
             }
           })();
         }, DIRECTORY_REVALIDATE_DELAY);
@@ -764,7 +784,7 @@ export function FilePanel({
         }
       }
     },
-    [applyDirectoryPage, commitNavigation, onLog, panelName],
+    [applyDirectoryPage, commitNavigation, dropRevalidation, onLog, panelName],
   );
 
   // Прогресс приходит из Rust асинхронно, поэтому id запроса сверяем на месте:
@@ -1019,14 +1039,14 @@ export function FilePanel({
   }, [activeTabId, onTabsChange, side, tabs]);
 
   useEffect(() => () => {
-    if (revalidateTimerRef.current !== null) window.clearTimeout(revalidateTimerRef.current);
+    dropRevalidation();
     if (quickResetRef.current !== null) window.clearTimeout(quickResetRef.current);
     tabCachesRef.current.clear();
     tabSessionsRef.current.clear();
     navigationHistoryRef.current.clear();
     tabViewsRef.current.clear();
     restorePendingRef.current = null;
-  }, []);
+  }, [dropRevalidation]);
 
   useEffect(() => {
     if (!pathEditingRef.current) setPathDraft(currentPath);
@@ -1556,11 +1576,6 @@ export function FilePanel({
 
   const closeTab = (tabId: string) => {
     if (tabs.length === 1) return;
-    if (revalidateTabIdRef.current === tabId && revalidateTimerRef.current !== null) {
-      window.clearTimeout(revalidateTimerRef.current);
-      revalidateTimerRef.current = null;
-      revalidateTabIdRef.current = null;
-    }
     tabCachesRef.current.delete(tabId);
     tabSessionsRef.current.delete(tabId);
     navigationHistoryRef.current.delete(tabId);
@@ -1588,11 +1603,6 @@ export function FilePanel({
       navigationHistoryRef.current.delete(tab.id);
       tabViewsRef.current.delete(tab.id);
     });
-    if (revalidateTabIdRef.current !== tabId && revalidateTimerRef.current !== null) {
-      window.clearTimeout(revalidateTimerRef.current);
-      revalidateTimerRef.current = null;
-      revalidateTabIdRef.current = null;
-    }
     setTabs([keep]);
     enterTab(keep);
     onLog(`${panelName}: закрыты остальные вкладки`);

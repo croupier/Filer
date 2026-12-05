@@ -1215,10 +1215,12 @@ describe('FilePanel', () => {
       expect(filterInput()).toHaveValue('*.log');
       expect(lastPayload().entries?.map((entry) => entry.name).sort()).toEqual(['a-1.log', 'a-3.log']);
       // Страница взята из кэша вкладки, поэтому запрос появляется только на
-      // фоновой сверке — и он обязан нести восстановленные настройки.
+      // фоновой сверке — и он обязан нести восстановленные настройки. Локальной
+      // сверке id не нужен: отменять нечего, список читается на месте.
       await waitFor(() => expect(mocks.listDirectory).toHaveBeenLastCalledWith(
         '/tmp/a',
         expect.objectContaining({ sort: 'size', direction: 'desc', query: '*.log' }),
+        '',
       ), { timeout: 2000 });
       // Курсор — по пути: на a он сохранён под индексом 1, а на b стоял на 0.
       expect(cursorPath()).toBe('/tmp/a/a-1.log');
@@ -1254,6 +1256,7 @@ describe('FilePanel', () => {
       await waitFor(() => expect(mocks.listDirectory).toHaveBeenLastCalledWith(
         '/tmp/c',
         expect.objectContaining({ offset: 200 }),
+        '',
       ), { timeout: 2000 });
     });
 
@@ -1383,6 +1386,78 @@ describe('FilePanel', () => {
 
       await waitFor(() => expect(screen.queryByText('g-2.txt')).toBeNull(), { timeout: 2000 });
       await waitFor(() => expect(cursorPath()).toBe('/tmp/gone/g-3.txt'), { timeout: 2000 });
+    });
+
+    it('фоновая сверка удалённой страницы отменяется при уходе с вкладки', async () => {
+      // Перечитка SSH — такой же листинг, как вход в каталог: без id её нечем
+      // остановить, и осиротевший ssh дочитывает страницу, которая уже не нужна (#230).
+      mocks.isTauri.mockReturnValue(true);
+      dirs['macmini:/rv'] = ['r-1.txt', 'r-2.txt'];
+      dirs['macmini:/nb'] = ['n-1.txt'];
+      // Ответ висит только у сверки этой вкладки: соседняя завершается сама, и
+      // её id не должен попасть в отмену.
+      const rvIds: string[] = [];
+      mocks.listDirectory.mockImplementation(async (path, query, id?: string) => {
+        if (!id?.includes('-rv-')) return listing(path, query);
+        if (path === 'macmini:/rv') {
+          rvIds.push(id);
+          return new Promise<DirectoryPage>(() => {});
+        }
+        return listing(path, query);
+      });
+
+      const goTo = async (target: string) => {
+        await act(async () => {
+          const box = screen.getByRole('textbox', { name: 'Путь' });
+          fireEvent.change(box, { target: { value: target } });
+          fireEvent.keyDown(box, { key: 'Enter' });
+        });
+      };
+
+      const { unmount } = renderPanel({ initialPaths: ['macmini:/rv'] });
+      await screen.findByText('r-1.txt');
+      await goTo('macmini:/nb');
+      await screen.findByText('n-1.txt');
+      await goTo('macmini:/rv');
+      await waitFor(() => expect(rvIds.length).toBe(1), { timeout: 2000 });
+      // Тот же третий аргумент, что и у блокирующего входа: по нему Rust ищет
+      // процесс для cancel_remote_listing.
+      expect(mocks.listDirectory).toHaveBeenCalledWith(
+        'macmini:/rv',
+        expect.objectContaining({ offset: 0 }),
+        rvIds[0],
+      );
+
+      await goTo('macmini:/nb');
+      await waitFor(() => expect(mocks.cancelRemoteListing).toHaveBeenCalledWith(rvIds[0]));
+
+      // Размонтирование панели — тот же случай: ssh не должен пережить компонент
+      // и остаться висеть в реестре активных листингов.
+      await goTo('macmini:/rv');
+      await waitFor(() => expect(rvIds.length).toBe(2), { timeout: 2000 });
+      act(() => unmount());
+      // Отменены ровно висевшие листинги: завершившаяся сверка соседней вкладки
+      // снимает свой id сама, иначе отмена ушла бы в уже мёртвый запрос.
+      expect(mocks.cancelRemoteListing.mock.calls.map(([id]) => id)).toEqual([rvIds[0], rvIds[1]]);
+    });
+
+    it('локальная сверка обходится без id и не зовёт отмену', async () => {
+      // Отмена нужна только ssh: локальный список читается на месте, и пустой
+      // id в cancel_remote_listing означал бы отмену несуществующего запроса.
+      mocks.listDirectory.mockImplementation(listing);
+      dirs['/tmp/lv'] = ['l-1.txt', 'l-2.txt'];
+      props = renderPanel({ initialPaths: ['/tmp/lv', '/tmp/b'], initialActiveIndex: 0 }).props;
+      await screen.findByText('l-1.txt');
+
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await screen.findByText('b-1.txt');
+      fireEvent.click(screen.getByRole('button', { name: 'lv' }));
+      await waitFor(() => expect(mocks.listDirectory).toHaveBeenLastCalledWith(
+        '/tmp/lv',
+        expect.objectContaining({ offset: 0 }),
+        '',
+      ), { timeout: 2000 });
+      expect(mocks.cancelRemoteListing).not.toHaveBeenCalled();
     });
   });
 
