@@ -3523,7 +3523,7 @@ the same age, Copy all larger, Copy all smaller), горячие клавиши 
 — **256 passed / 0 failed / 18 ignored за 0.39 с** (шаг 1 — 249, шаг 2 — 253, шаг 3 — 256);
 `npx tsc --noEmit` чисто; `npx vitest run` — **29 файлов / 310 проверок** (панель — 11 кейсов,
 поток конфликта в `App.test.tsx` — 3). Живой контур (`cargo test --lib -- --ignored`) — **18
-passed / 0 failed за 52.37 с**. Мутационный контроль новых проверок: вычёркивание `/` из правила
+passed / 0 failed за 52.40 с** (прогнаны уже на финальном дереве `12413f8`). Мутационный контроль новых проверок: вычёркивание `/` из правила
 имени убило две проверки (панель и поток в `App.test.tsx` — 2 failed), инверсия сравнения дат —
 проверку «заменить более старые» (1 failed), а ослабление сепараторов в `validate_transfer_names`
 (`src-tauri/src/platform/mod.rs:662`) — бэкенд-тест `transfer_names_are_validated_before_planning`
