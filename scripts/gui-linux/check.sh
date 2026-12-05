@@ -96,7 +96,10 @@ fi
 
 if [ "$RUN_GUI" = 1 ]; then
   echo '==> живой GUI-прогон (AT-SPI + xdotool + scrot)'
-  gssh "python3 ~/$GUEST_REMOTE/scripts/gui-linux/run.py"
+  # -u обязателен: без TTY stdout буферится блоками, и прогон, убитый на середине,
+  # не печатает ни строки — остаётся только код возврата (замер 06.12.2026:
+  # `exit 0` и пустой отчёт).
+  gssh "python3 -u ~/$GUEST_REMOTE/scripts/gui-linux/run.py"
 fi
 MAC_SCRIPT
 scp -q /tmp/filer-linux-gui-mac.sh "$MAC:/tmp/filer-linux-gui-mac.sh"

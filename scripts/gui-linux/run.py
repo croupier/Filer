@@ -49,14 +49,24 @@ def check(name):
             started = time.time()
             try:
                 detail = func()
-                results.append(("OK", name, detail or "", time.time() - started))
+                row = ("OK", name, detail or "", time.time() - started)
             except Exception as error:  # noqa: BLE001 - прогон обязан дойти до конца
-                results.append(("FAIL", name, f"{type(error).__name__}: {error}", time.time() - started))
+                row = ("FAIL", name, f"{type(error).__name__}: {error}", time.time() - started)
+            results.append(row)
+            # Строка печатается сразу: отчёт копится до конца прогона, и у
+            # оборванного соединения не видно ни одной проверки (замер 06.12.2026 —
+            # лог из трёх служебных строк при зелёном прогоне).
+            print_row(row)
 
         runner.__name__ = func.__name__
         return runner
 
     return wrap
+
+
+def print_row(row):
+    kind, name, detail, seconds = row
+    print(f"{name:<38} {kind:<6} {detail} ({seconds:.2f} с)", flush=True)
 
 
 def shell(args):
@@ -175,11 +185,89 @@ def press_key(key):
     shell(["xdotool", "key", key])
 
 
+HOTKEY_CHANNEL = "xfce4-keyboard-shortcuts"
+WM_F8_PATHS = ["/xfwm4/custom/<Primary>F8", "/xfwm4/default/<Primary>F8"]
+wm_saved = []
+
+
+def console_tty():
+    """Номер VT, на котором живёт X-сервер (`tty7` → `7`)."""
+    out = shell(["bash", "-lc", "ps -o tty= -p $(pgrep -x Xorg | head -1)"]).stdout
+    digits = "".join(char for char in out if char.isdigit())
+    return digits or "7"
+
+
+def wake_console():
+    """Возвращает консоль на VT с X и выключает гашение экрана.
+
+    Замер 06.12.2026: когда активную сессию перехватывает greeter lightdm, X
+    остаётся на неактивном VT. Кадр тогда однородный (2 382 Б вместо 103 КБ), а
+    проверки, которым нужен ввод, падают одна за другой; после `chvt` те же
+    проверки зелёные. Без этой будки прогон даёт семь красных строк вместо
+    одной причины.
+    """
+    shell(["sudo", "chvt", console_tty()])
+    for args in (["xset", "s", "off"], ["xset", "-dpms"], ["xset", "s", "reset"]):
+        shell(args)
+    time.sleep(0.6)
+
+
+def wm_hotkey_owner():
+    owners = []
+    for path in WM_F8_PATHS:
+        proc = shell(["xfconf-query", "-c", HOTKEY_CHANNEL, "-p", path])
+        if proc.returncode == 0 and proc.stdout.strip():
+            owners.append((path, proc.stdout.strip()))
+    return owners
+
+
+def free_wm_hotkey():
+    """Снимает Ctrl+F8 с оконного менеджера на время прогона.
+
+    xfwm4 вешает `<Primary>F8` на `workspace_8_key`, и клавиша до приложения не
+    доходит: все остальные сочетания работают, дерево не открывается (замер
+    06.12.2026). Связка лежит в канале как настоящее значение
+    `/xfwm4/default/<Primary>F8` (`xfconf-query -l` её перечисляет, а
+    `/xfwm4/custom/<Primary>F8` нет), поэтому `-r` по этому пути её убирает, а
+    `-s` на возврате восстанавливает; в `/xfwm4/custom/…` править нечего.
+    """
+    global wm_saved
+    wm_saved = wm_hotkey_owner()
+    for path, _ in wm_saved:
+        shell(["xfconf-query", "-c", HOTKEY_CHANNEL, "-p", path, "-r"])
+    time.sleep(0.8)
+    return [path for path, _ in wm_saved]
+
+
+def restore_wm_hotkey():
+    for path, value in wm_saved:
+        shell(["xfconf-query", "-c", HOTKEY_CHANNEL, "-p", path, "-t", "string", "-s", value, "-n"])
+
+
+def focused_entries():
+    hits = []
+    for node in walk(app_root()):
+        try:
+            if node.get_role_name() == "entry" and node.get_state_set().contains(Atspi.StateType.FOCUSED):
+                hits.append(node.get_name() or "")
+        except Exception:  # noqa: BLE001 - узел мог исчезнуть между запросами
+            continue
+    return hits
+
+
 def launch_app():
     if not BIN.exists():
         raise AssertionError(f"нет бинарника {BIN}: сначала npx tauri build --no-bundle в госте")
     shell(["pkill", "-f", str(BIN)])
-    time.sleep(1.5)
+    # Ждём фактического ухода старого процесса, а не 1.5 с вслепую: `pkill`
+    # возвращается до снятия pid, и за это окно второй инстанс успевает
+    # зарегистрироваться в AT-SPI первым. Замер 06.12.2026: прогон поверх
+    # leftover-инстанса (pid 27182) дал FAIL «приложение видно в AT-SPI» и
+    # оборвался, хотя сам код продукта не менялся.
+    for _ in range(40):
+        if not shell(["pgrep", "-f", str(BIN)]).stdout.strip():
+            break
+        time.sleep(0.25)
     log = open("/tmp/filer-linux-gui/app.log", "w", encoding="utf-8")
     subprocess.Popen([str(BIN)], stdout=log, stderr=log, env=os.environ, start_new_session=True)
     if wait_for(app_root, timeout=25.0) is None:
@@ -194,6 +282,23 @@ def prepare_sandbox():
     (SANDBOX / "alpha.txt").write_text("AAA\n", encoding="utf-8")
     (SANDBOX / "beta.txt").write_text("BBB\n", encoding="utf-8")
     (SANDBOX / "gamma.txt").write_text("CCC\n", encoding="utf-8")
+    # Фикстура строки 2.9: вложенные каталоги, скрытый узел (для плашки «сокрыто»)
+    # и симлинк на сам корень — та петля, на которой обход обязан остановиться.
+    branch = SANDBOX / "ветка"
+    (branch / "вложенный").mkdir(parents=True)
+    (branch / "one.txt").write_text("ONE\n", encoding="utf-8")
+    (branch / "вложенный" / "two.txt").write_text("TWO\n", encoding="utf-8")
+    hidden = SANDBOX / ".скрытая"
+    hidden.mkdir()
+    (hidden / "three.txt").write_text("THREE\n", encoding="utf-8")
+    link = SANDBOX / "цикл"
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    # Цель абсолютная: `SANDBOX` здесь относительный путь («.filer-src/.sandbox/…»),
+    # и симлинк на него из самой песочницы никуда не ведёт. Висячий узел Rust
+    # обходит как не-каталог, и дерево показывало две ветки вместо трёх
+    # (замер 06.12.2026).
+    link.symlink_to(SANDBOX.resolve())
 
 
 def navigate(path, entry=None):
@@ -254,6 +359,26 @@ def check_dom():
     if rows == 0:
         raise AssertionError("в DOM нет ни одной строки списка файлов")
     return f"document web '{doc.get_name()}', строк списка: {rows}"
+
+
+@check("клавиши доходят до DOM")
+def check_hotkeys():
+    """Ранний гейт: погасшая консоль без него выглядит как семь красных строк."""
+    focus_window()
+    press_key("ctrl+F")
+    if wait_for(lambda: any("Поиск" in name for name in focused_entries()), timeout=4.0) is None:
+        raise AssertionError("Ctrl+F не фокусирует поле «Поиск в панели» — клавиши не доходят до WebView")
+    press_key("Escape")
+    focus_window()
+    return "Ctrl+F перевёл фокус в поле поиска"
+
+
+@check("Ctrl+F8 не занята оконным менеджером")
+def check_wm_hotkey():
+    free_wm_hotkey()
+    if not wm_saved:
+        return "связок <Primary>F8 у оконного менеджера нет"
+    return f"снята на время прогона: {', '.join(f'{path} → {value}' for path, value in wm_saved)}"
 
 
 @check("навигация по пути через поле «Путь»")
@@ -416,38 +541,251 @@ def check_cancel():
         shell(["rm", "-f", "--", str(big)])
 
 
+def tree_root():
+    return wait_for(lambda: find("tree"), timeout=10.0)
+
+
+def tree_items():
+    tree = tree_root()
+    if tree is None:
+        return []
+    return [node for node in walk(tree) if safe_role(node) == "tree item"]
+
+
+def safe_role(node):
+    try:
+        return node.get_role_name()
+    except Exception:  # noqa: BLE001 - узел снимается с дерева на глазах
+        return ""
+
+
+def tree_item(name):
+    tree = tree_root()
+    if tree is None:
+        return None
+    return wait_for(lambda: find("tree item", name, root=tree, contains=True), timeout=10.0)
+
+
+def row_button(item, fragment):
+    """Треугольник строки: только прямой потомок, иначе у раскрытой строки
+    попадётся кнопка первого ребёнка."""
+    try:
+        count = item.get_child_count()
+    except Exception:  # noqa: BLE001
+        return None
+    for index in range(count):
+        try:
+            child = item.get_child_at_index(index)
+        except Exception:  # noqa: BLE001
+            continue
+        if child is None or safe_role(child) != "push button":
+            continue
+        if fragment in (child.get_name() or ""):
+            return child
+    return None
+
+
+def has_state(node, state):
+    try:
+        return node.get_state_set().contains(state)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def open_tree():
+    """Ctrl+F8 с мышей в списке: обработчик App игнорирует клавиши, пришедшие
+    из поля ввода (`App.tsx:1365`), поэтому фокус уводим на строку."""
+    navigate(SANDBOX)
+    row = row_of("alpha.txt")
+    if row is None:
+        raise AssertionError("alpha.txt не появился в песочнице")
+    click_at(row)
+    time.sleep(0.4)
+    press_key("ctrl+F8")
+    if tree_root() is None:
+        raise AssertionError("после Ctrl+F8 узел role=tree не появился")
+
+
+@check("Ctrl+F8 заменяет список деревом каталогов")
+def check_tree_open():
+    open_tree()
+    tree = tree_root()
+    if "Дерево каталогов" not in (tree.get_name() or ""):
+        raise AssertionError(f"у дерева имя '{tree.get_name()}' вместо подписи с путём")
+    if row_of("alpha.txt") is not None:
+        raise AssertionError("список файлов под деревом остался: режим не переключился")
+    got = " | ".join((node.get_name() or "") for node in tree_items())
+    # Замер 06.12.2026: галка «Скрытые» включена по умолчанию (`App.tsx:183`),
+    # поэтому скрытый узел стоит в дереве, а плашки «сокрыто» нет. Строки: корень,
+    # `.скрытая`, `ветка`, `цикл`.
+    want = [SANDBOX.name, ".скрытая", "ветка", "цикл"]
+    missing = [name for name in want if name not in got]
+    if missing:
+        raise AssertionError(f"нет строк {missing}: {got[:150]}")
+    rows = len(got.split(" | "))
+    if rows != len(want):
+        raise AssertionError(f"строк дерева {rows} вместо {len(want)}: {got[:150]}")
+    return f"{rows} строк: {', '.join(want)}"
+
+
+@check("галка «Скрытые» перечитывает дерево")
+def check_tree_hidden():
+    """`Ctrl+H` при фокусе на дереве: скрытый узел уходит, и дерево перечитывается.
+
+    Заодно это живое доказательство гейта `DirTree.onKeyDown`: оконные
+    Ctrl-комбинации обязаны проходить наружу (замер 06.12.2026 - без гейта дерево
+    не закрывалось повторным `Ctrl+F8`). Плашка «сокрыто N» видна в AT-SPI как
+    текст строки, поэтому её отсутствие - падение, а не наблюдение.
+    """
+    got = " | ".join((node.get_name() or "") for node in tree_items())
+    if ".скрытая" not in got:
+        raise AssertionError(f"скрытый узел не виден до переключения галки: {got[:150]}")
+    press_key("ctrl+h")
+    if wait_for(lambda: ".скрытая" not in " | ".join((n.get_name() or "") for n in tree_items()), timeout=8.0) is None:
+        raise AssertionError("после Ctrl+H узел «.скрытая» остался в дереве")
+    shown = " | ".join((node.get_name() or "") for node in tree_items())
+    rows = len(shown.split(" | "))
+    if "сокрыто 1" not in shown:
+        raise AssertionError(f"плашка о сокрытом узле не появилась: {shown[:150]}")
+    press_key("ctrl+h")
+    if wait_for(lambda: ".скрытая" in " | ".join((n.get_name() or "") for n in tree_items()), timeout=8.0) is None:
+        raise AssertionError("обратный Ctrl+H не вернул скрытый узел - дерево не следует за галкой")
+    return f"строк стало {rows} вместо 4, плашка «сокрыто 1» видна"
+
+
+@check("треугольник раскрывает узел дерева")
+def check_tree_toggle():
+    item = tree_item("ветка")
+    if item is None:
+        raise AssertionError("строка «ветка» не найдена - дерево закрылось?")
+    toggle = row_button(item, "развернуть")
+    if toggle is None:
+        raise AssertionError("у строки «ветка» нет кнопки «развернуть узел»")
+    if tree_item("вложенный") is not None:
+        raise AssertionError("«вложенный» виден до раскрытия")
+    click_at(toggle)
+    child = tree_item("вложенный")
+    if child is None:
+        raise AssertionError("после клика по треугольнику «вложенный» не появился")
+    if not has_state(tree_item("ветка"), Atspi.StateType.EXPANDED):
+        raise AssertionError("у раскрытой строки «ветка» нет флага EXPANDED")
+    collapse = row_button(tree_item("ветка"), "свернуть")
+    if collapse is None:
+        raise AssertionError("треугольник не подписался «свернуть узел» после раскрытия")
+    return f"детей: {len(tree_items())} строк, флаг EXPANDED и подпись «свернуть» на месте"
+
+
+@check("симлинк на предка не раскрывается")
+def check_tree_loop():
+    """Петля обязана быть листом.
+
+    Живая форма ответа: у симлинка свой путь (`.../цикл`), цель лежит в
+    `canonical`, и совпадения строк путей не бывает. До правки 06.12.2026 строка
+    петли получала `aria-expanded` и треугольник, а спуск повторял корень
+    уровнем за уровнем.
+    """
+    item = tree_item("цикл")
+    if item is None:
+        raise AssertionError("строка «цикл» (симлинк на корень) отсутствует в дереве")
+    if has_state(item, Atspi.StateType.EXPANDED):
+        raise AssertionError("строка-петля числится раскрытой")
+    if has_state(item, Atspi.StateType.EXPANDABLE):
+        raise AssertionError("у строки-петли появился EXPANDABLE - дерево пустит спуск в цикл")
+    toggle = row_button(item, "развернуть")
+    if toggle is not None and has_state(toggle, Atspi.StateType.SENSITIVE):
+        raise AssertionError("треугольник строки-петли доступен для клика")
+    before = len(tree_items())
+    click_at(item)
+    time.sleep(0.4)
+    for key in ("plus", "equal", "Right"):
+        press_key(key)
+        time.sleep(0.6)
+        if len(tree_items()) != before:
+            got = [(node.get_name() or "") for node in tree_items()]
+            raise AssertionError(f"клавиша {key} раскрыла петлю: строк было {before}, стало {got}")
+    if app_pid() is None:
+        raise AssertionError("приложение погибло на попытке раскрыть петлю")
+    return f"клавиши +/-/-> не добавили ни строки (строк: {before})"
+
+
+@check("клавиши дерева: курсор, Enter ведёт в каталог")
+def check_tree_keys():
+    item = tree_item("ветка")
+    if item is None:
+        raise AssertionError("строка «ветка» не найдена")
+    click_at(item)
+    if wait_for(lambda: has_state(tree_item("ветка"), Atspi.StateType.SELECTED), timeout=5.0) is None:
+        raise AssertionError("после клика у строки «ветка» нет флага SELECTED")
+    press_key("Down")
+    if wait_for(lambda: not has_state(tree_item("ветка"), Atspi.StateType.SELECTED), timeout=5.0) is None:
+        raise AssertionError("ArrowDown не снял курсор со строки «ветка»")
+    press_key("Up")
+    if wait_for(lambda: has_state(tree_item("ветка"), Atspi.StateType.SELECTED), timeout=5.0) is None:
+        raise AssertionError("ArrowUp не вернул курсор на «ветка»")
+    press_key("Return")
+    gone = wait_for(lambda: tree_root() is None, timeout=10.0)
+    if not gone:
+        raise AssertionError("Enter не вернул панель в режим списка")
+    if row_of("one.txt") is None:
+        got = [node.get_name() for node in find_all("list item")][:6]
+        raise AssertionError(f"Enter не перевёл панель в «ветка»: {got}")
+    navigate(SANDBOX)
+    return "курсор ходит стрелками, Enter открыл ветка/one.txt и снял дерево"
+
+
 @check("скриншот сеанса")
 def check_shot():
     path = SHOTS / "live.png"
+    # `scrot` не перезаписывает существующий файл, а пишет рядом `live_000.png`.
+    # Без очистки проверка меряла кадр прошлого прогона (замер 06.12.2026: 2 382 Б
+    # из 23:04 вместо свежего кадра в 100 КБ).
+    for stale in [path, *SHOTS.glob("live_*.png")]:
+        if stale.exists():
+            stale.unlink()
     proc = shell(["scrot", str(path)])
     if proc.returncode != 0:
         raise AssertionError(f"scrot вернул {proc.returncode}: {proc.stderr.strip()[:120]}")
+    if not path.exists():
+        got = sorted(p.name for p in SHOTS.glob("live*.png"))
+        raise AssertionError(f"scrot создал не тот файл: {got}")
     size = path.stat().st_size
     if size < 20_000:
-        raise AssertionError(f"кадр {size} Б - подозрительно пустой")
+        raise AssertionError(f"кадр {size} Б - подозрительно пустой (консоль спит?)")
     return f"{path} {size} Б"
 
 
 def main():
     SHOTS.mkdir(parents=True, exist_ok=True)
+    wake_console()
     prepare_sandbox()
     launch_app()
-    for step in [
-        check_app,
-        check_menu,
-        check_buttons,
-        check_dom,
-        check_navigate,
-        check_select,
-        check_trash,
-        check_cancel,
-        check_shot,
-    ]:
-        step()
+    print(f"{'Проверка':<38} {'Итог':<6} Детали", flush=True)
+    try:
+        for step in [
+            check_app,
+            check_menu,
+            check_buttons,
+            check_dom,
+            check_hotkeys,
+            check_navigate,
+            check_select,
+            check_trash,
+            check_cancel,
+            check_wm_hotkey,
+            check_tree_open,
+            check_tree_hidden,
+            check_tree_toggle,
+            check_tree_loop,
+            check_tree_keys,
+            check_shot,
+        ]:
+            step()
+    finally:
+        # Вне цикла, иначе прерванный прогон оставляет гость без связки
+        # переключения рабочего стола 8: каждую проверку обёртка `@check` ловит
+        # сама, а Ctrl+C и падение обёртки проходят насквозь.
+        restore_wm_hotkey()
     passed = sum(1 for kind, *_ in results if kind == "OK")
-    print(f"{'Проверка':<38} {'Итог':<6} Детали")
-    for kind, name, detail, seconds in results:
-        print(f"{name:<38} {kind:<6} {detail} ({seconds:.2f} с)")
     print(f"==> {passed}/{len(results)} проверок зелёные")
     return 0 if passed == len(results) else 1
 
