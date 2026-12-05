@@ -6,7 +6,7 @@
 //! поиска находятся те объекты, которые пользователь ищет чаще всего, а
 //! случайный порядок глубины показал бы первым самую дальнюю ветку.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     fs,
@@ -43,6 +43,56 @@ pub const SEARCH_BATCH_HITS: usize = 100;
 /// счётчика: без него поиск по большому дереву выглядит зависшим, пока
 /// совпадений нет.
 pub const SEARCH_BATCH_SCANNED: usize = 2_000;
+
+/// Что искать: файлы, каталоги или всё подряд (как до правки).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchKind {
+    #[default]
+    Any,
+    Files,
+    Dirs,
+}
+
+/// Проверка атрибута: `None` — не проверять, `Some(true)` — требуется,
+/// `Some(false)` — запрещён. Три состояния, а не два списка, потому что «скрытые
+/// не показывать» и «показывать только скрытые» — разные решения пользователя.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SearchAttributes {
+    pub hidden: Option<bool>,
+    /// Системный атрибут существует только в Windows. На POSIX таких объектов
+    /// нет, поэтому `Some(true)` там не пропускает ни одну строку, а
+    /// `Some(false)` — любую: честнее молча проигнорировать условие.
+    pub system: Option<bool>,
+    pub read_only: Option<bool>,
+}
+
+/// Ограничения поиска кроме имени — строка 2.5 плана TC. Пустой фильтр обязан
+/// давать ровно тот же обход, что и до правки: `#[serde(default)]` позволяет
+/// фронтенду прислать только то, что пользователь действительно задал.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SearchFilter {
+    /// Границы размера — в байтах, и относятся они к файлам: у каталога нет
+    /// размера-суммы, поэтому поле не отсеивает ветки.
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    /// Границы времени правки в миллисекундах от эпохи — та же единица, что в
+    /// `SearchHit::modified`, поэтому конвертировать на границе IPC не нужно.
+    /// Как и размер, проверяются только у файлов.
+    pub modified_after: Option<i64>,
+    pub modified_before: Option<i64>,
+    pub kind: SearchKind,
+    /// Только пустые каталоги. Размер, дата и атрибуты при этом не проверяются:
+    /// «пустой и от 1 МиБ» — недостижимое условие, а не тонкий фильтр.
+    pub empty_dirs_only: bool,
+    /// Маски имён каталогов, в которые не спускаемся. Проверяются по имени
+    /// каталога, а не по полному пути: `node_modules` исключает ветку на любой
+    /// глубине, как в Total Commander.
+    pub exclude_dirs: Vec<String>,
+    pub attributes: SearchAttributes,
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,12 +219,130 @@ struct Pending {
     depth: usize,
 }
 
+/// Системный атрибут: в Windows — бит `0x4` (`FILE_ATTRIBUTE_SYSTEM`), на POSIX
+/// такого понятия нет.
+fn is_system(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x4 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+fn attribute_allows(wanted: Option<bool>, actual: bool) -> bool {
+    match wanted {
+        None => true,
+        Some(required) => required == actual,
+    }
+}
+
+/// Каталог отсекается как исключённый: маски проверяются по имени, поэтому одна
+/// запись `node_modules` вырезает ветку на любой глубине.
+fn dir_excluded(name: &str, excludes: &[Vec<crate::matcher::Pattern>]) -> bool {
+    excludes
+        .iter()
+        .any(|patterns| crate::matcher::mask_matches(name, patterns))
+}
+
+/// Проходит ли объект ограничениям 2.5 кроме исключения ветки: оно проверяется
+/// один раз в обходе и влияет ещё и на спуск, а не только на строку результата.
+///
+/// Порядок проверок — от «что это» к «какое у него содержимое»: тип, пустота
+/// каталога, размер и время (только файлы), атрибуты.
+fn passes_filter(
+    filter: &SearchFilter,
+    name: &str,
+    path: &Path,
+    is_dir: bool,
+    metadata: Option<&fs::Metadata>,
+) -> bool {
+    match filter.kind {
+        SearchKind::Any => {}
+        // Отдельные ветки, а не guard'ы: `Files if is_dir` оставляет
+        // `Files if !is_dir` необработанным.
+        SearchKind::Files => {
+            if is_dir {
+                return false;
+            }
+        }
+        SearchKind::Dirs => {
+            if !is_dir {
+                return false;
+            }
+        }
+    }
+    if filter.empty_dirs_only {
+        if !is_dir {
+            return false;
+        }
+        // Непригодный для чтения каталог — не «пустой», а «неизвестный»:
+        // показывать его в списке пустых нельзя.
+        return match fs::read_dir(path) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(_) => false,
+        };
+    }
+    // Размер и время правки относятся к файлам: у каталога `len()` — не сумма
+    // содержимого (пакетный `du` ещё не сделан), поэтому «от 1 МиБ» оставляет
+    // ветки как в Total Commander, где галка «Каталоги» не зависит от поля
+    // размера, а не отсеивает их как заведомо мелкие.
+    if !is_dir {
+        if let Some(min) = filter.min_size {
+            if metadata.map_or(true, |data| data.len() < min) {
+                return false;
+            }
+        }
+        if let Some(max) = filter.max_size {
+            if metadata.map_or(true, |data| data.len() > max) {
+                return false;
+            }
+        }
+        if filter.modified_after.is_some() || filter.modified_before.is_some() {
+            // Без метаданных условие проверить нечем, а молча показывать строку
+            // под фильтром — врать пользователю.
+            let Some(millis) = metadata
+                .and_then(|data| data.modified().ok())
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis() as i64)
+            else {
+                return false;
+            };
+            if let Some(after) = filter.modified_after {
+                if millis < after {
+                    return false;
+                }
+            }
+            if let Some(before) = filter.modified_before {
+                if millis > before {
+                    return false;
+                }
+            }
+        }
+    }
+    let attributes = &filter.attributes;
+    if attributes == &SearchAttributes::default() {
+        return true;
+    }
+    let Some(metadata) = metadata else {
+        return false;
+    };
+    attribute_allows(attributes.hidden, crate::files::is_hidden(name, metadata))
+        && attribute_allows(attributes.system, is_system(metadata))
+        && attribute_allows(attributes.read_only, metadata.permissions().readonly())
+}
+
 /// Обход по уровням. `on_batch` получает свежие совпадения и текущие счётчики:
 /// команда превращает их в события, тест — проверяет по возврату.
 pub(crate) fn walk(
     root: &Path,
     query: &str,
     show_hidden: bool,
+    filter: &SearchFilter,
     is_cancelled: &dyn Fn() -> bool,
     on_batch: &mut dyn FnMut(&[SearchHit], &SearchOutcome),
 ) -> Result<SearchOutcome, String> {
@@ -185,6 +353,11 @@ pub(crate) fn walk(
         ));
     }
     let patterns = crate::matcher::parse_query(query);
+    let excludes: Vec<Vec<crate::matcher::Pattern>> = filter
+        .exclude_dirs
+        .iter()
+        .map(|mask| crate::matcher::parse_query(mask))
+        .collect();
     let mut outcome = SearchOutcome::default();
     let mut fresh: Vec<SearchHit> = Vec::new();
     let mut since_batch = 0usize;
@@ -238,13 +411,20 @@ pub(crate) fn walk(
             if !show_hidden && hidden {
                 continue;
             }
-            if crate::matcher::matches_name(&name, &patterns) {
+            // Исключение ветки работает до отбора строки: каталог из маски не
+            // попадает в результат и не порождает потомков, иначе «кроме vendor»
+            // нашёл бы содержимое vendor на глубине 2.
+            let excluded = is_dir && dir_excluded(&name, &excludes);
+            if !excluded
+                && crate::matcher::matches_name(&name, &patterns)
+                && passes_filter(filter, &name, &entry_path, is_dir, metadata.as_ref())
+            {
                 if let Some(hit) = build_hit(&name, &entry_path, metadata.as_ref(), is_dir, pending.depth, &parent) {
                     outcome.hits.push(hit.clone());
                     fresh.push(hit);
                 }
             }
-            if is_dir && pending.depth < MAX_SEARCH_DEPTH {
+            if is_dir && !excluded && pending.depth < MAX_SEARCH_DEPTH {
                 let mut components = pending.components.clone();
                 components.push(name);
                 queue.push_back(Pending {
@@ -322,7 +502,9 @@ pub async fn search_local_directory(
     query: String,
     show_hidden: bool,
     request_id: String,
+    filter: Option<SearchFilter>,
 ) -> Result<SearchOutcome, String> {
+    let filter = filter.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
         let Some(guard) = SearchGuard::start(&request_id) else {
             return Err(format!(
@@ -333,6 +515,7 @@ pub async fn search_local_directory(
             Path::new(&path),
             &query,
             show_hidden,
+            &filter,
             &|| guard.is_cancelled(),
             &mut |hits, progress| {
                 let _ = app.emit(
@@ -399,10 +582,22 @@ mod tests {
     }
 
     fn names(root: &Path, query: &str, show_hidden: bool) -> Vec<(usize, String)> {
+        names_with(root, query, show_hidden, &SearchFilter::default())
+    }
+
+    /// Тот же сбор имён, но с ограничениями 2.5: отдельная обёртка держит
+    /// старые проверки без лишнего аргумента.
+    fn names_with(
+        root: &Path,
+        query: &str,
+        show_hidden: bool,
+        filter: &SearchFilter,
+    ) -> Vec<(usize, String)> {
         let outcome = walk(
             root,
             query,
             show_hidden,
+            filter,
             &|| false,
             &mut |_hits, _progress| {},
         )
@@ -445,6 +640,7 @@ mod tests {
             &root,
             "matcher.rs",
             false,
+            &SearchFilter::default(),
             &|| false,
             &mut |_hits, _progress| {},
         )
@@ -493,6 +689,226 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Отсортированные имена: на одном уровне обход идёт в порядке каталога, а он
+    /// системный, поэтому порядок записей assert'ить нельзя — только состав.
+    fn sorted_names_with(root: &Path, query: &str, show_hidden: bool, filter: &SearchFilter) -> Vec<String> {
+        let mut found: Vec<String> = names_with(root, query, show_hidden, filter)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn set_modified(path: &Path, seconds: u64) {
+        use std::{fs::FileTimes, fs::OpenOptions, time::Duration};
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(
+            FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)),
+        )
+        .unwrap();
+    }
+
+    fn set_read_only(path: &Path, on: bool) {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(if on { 0o444 } else { 0o644 });
+        }
+        #[cfg(not(unix))]
+        perms.set_readonly(on);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn size_bounds_apply_to_files_and_leave_directories() {
+        let root = tree("search-size", &[rel(&["sub", "big.txt"]).as_str(), "tiny.txt"]);
+        fs::write(root.join("tiny.txt"), b"x").unwrap();
+        fs::write(root.join("sub").join("big.txt"), vec![b'x'; 4096]).unwrap();
+        let mut filter = SearchFilter::default();
+        filter.min_size = Some(1024);
+        assert_eq!(
+            names_with(&root, "*.txt", false, &filter),
+            vec![(1, "big.txt".to_string())]
+        );
+        filter.min_size = None;
+        filter.max_size = Some(1024);
+        assert_eq!(
+            names_with(&root, "*.txt", false, &filter),
+            vec![(0, "tiny.txt".to_string())]
+        );
+        // Каталог не «проходит» окно и не отсеивается им: он вне действия поля
+        // размера, поэтому `sub` остаётся в списке, а спуск в него не зависит от
+        // границ — иначе `big.txt` на глубине 2 не нашёлся бы.
+        assert_eq!(
+            sorted_names_with(&root, "*", false, &filter),
+            vec!["sub".to_string(), "tiny.txt".to_string()]
+        );
+        filter.kind = SearchKind::Dirs;
+        assert_eq!(
+            names_with(&root, "*", false, &filter),
+            vec![(0, "sub".to_string())]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn date_bounds_use_the_modification_time() {
+        let root = tree("search-date", &["old.txt", "fresh.txt"]);
+        // Границы задаём явными метками, а не «сейчас минус сутки»: тест не должен
+        // зависеть от часового пояса и от того, когда его прогнали.
+        set_modified(&root.join("old.txt"), 946_684_800); // 2000-01-01
+        set_modified(&root.join("fresh.txt"), 1_893_456_000); // 2030-01-01
+        let boundary = 1_700_000_000_000i64; // 2023-11-14 в миллисекундах
+        let mut filter = SearchFilter::default();
+        filter.modified_after = Some(boundary);
+        assert_eq!(
+            names_with(&root, "*.txt", false, &filter),
+            vec![(0, "fresh.txt".to_string())]
+        );
+        filter.modified_after = None;
+        filter.modified_before = Some(boundary);
+        assert_eq!(
+            names_with(&root, "*.txt", false, &filter),
+            vec![(0, "old.txt".to_string())]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn kind_separates_files_from_directories_without_stopping_the_descent() {
+        let root = tree(
+            "search-kind",
+            &["a.txt", rel(&["sub", "b.txt"]).as_str()],
+        );
+        let mut filter = SearchFilter::default();
+        filter.kind = SearchKind::Files;
+        // Запрос `*`, а не `*.txt`: иначе проверка не отличала бы тип от строки
+        // поиска — каталог `sub` под `*.txt` не попадает и без фильтра. `b.txt`
+        // на глубине 2 доказывает, что в ветку мы всё равно спустились: фильтр
+        // строк и фильтр веток здесь разные вещи.
+        assert_eq!(
+            sorted_names_with(&root, "*", false, &filter),
+            vec!["a.txt".to_string(), "b.txt".to_string()]
+        );
+        filter.kind = SearchKind::Dirs;
+        assert_eq!(
+            names_with(&root, "*", false, &filter),
+            vec![(0, "sub".to_string())]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn empty_dirs_only_lists_directories_without_entries() {
+        let root = tree("search-empty", &[rel(&["full", "inside.txt"]).as_str()]);
+        fs::create_dir_all(root.join("vacant")).unwrap();
+        fs::create_dir_all(root.join("nested").join("also-vacant")).unwrap();
+        let mut filter = SearchFilter::default();
+        filter.empty_dirs_only = true;
+        // Пустые каталоги находятся и на глубине: иначе «очистить project/tmp»
+        // показывало бы только верхний уровень.
+        assert_eq!(
+            sorted_names_with(&root, "*", false, &filter),
+            vec!["also-vacant".to_string(), "vacant".to_string()]
+        );
+        // Ограничение по имени работает поверх: `full` под фильтр пустоты не
+        // попадает, и строка запроса обязана это учесть.
+        // Ветка из маски исключений не участвует даже пустой: `also-vacant`
+        // остаётся только `vacant`.
+        filter.exclude_dirs = vec!["nested".to_string()];
+        assert_eq!(
+            sorted_names_with(&root, "*", false, &filter),
+            vec!["vacant".to_string()]
+        );
+        // Строка запроса работает поверх: пустой каталог с другим именем в
+        // узкий поиск не попадает.
+        filter.exclude_dirs = Vec::new();
+        assert_eq!(
+            sorted_names_with(&root, "also*", false, &filter),
+            vec!["also-vacant".to_string()]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn excluded_dir_masks_cut_the_branch_not_only_the_row() {
+        let root = tree(
+            "search-exclude",
+            &[
+                rel(&["vendor", "pkg", "deep.txt"]).as_str(),
+                rel(&["src", "main.txt"]).as_str(),
+            ],
+        );
+        let mut filter = SearchFilter::default();
+        filter.exclude_dirs = vec!["vendor".to_string()];
+        assert_eq!(
+            names_with(&root, "*.txt", false, &filter),
+            vec![(1, "main.txt".to_string())]
+        );
+        // Маска проверяется по имени каталога, а не по пути: `pkg` режет ветку на
+        // любой глубине, а `vendor` как строка результата остаётся.
+        filter.exclude_dirs = vec!["pkg".to_string()];
+        assert_eq!(
+            sorted_names_with(&root, "*", false, &filter),
+            vec!["main.txt".to_string(), "src".to_string(), "vendor".to_string()]
+        );
+        // Glob и регистронезависимость — те же, что у строки поиска.
+        filter.exclude_dirs = vec!["VEN*".to_string()];
+        assert_eq!(
+            sorted_names_with(&root, "*.txt", false, &filter),
+            vec!["main.txt".to_string()]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn attribute_filters_use_the_same_flags_as_the_panel() {
+        let root = tree("search-attrs", &["plain.txt", "locked.txt", ".secret.txt"]);
+        set_read_only(&root.join("locked.txt"), true);
+        let mut filter = SearchFilter::default();
+        filter.attributes.read_only = Some(true);
+        assert_eq!(
+            names_with(&root, "*.txt", true, &filter),
+            vec![(0, "locked.txt".to_string())]
+        );
+        filter.attributes.read_only = None;
+        // Скрытые объекты: `showHidden = true` их пропускает в обход, а атрибутный
+        // фильтр решает, показывать ли их в списке.
+        filter.attributes.hidden = Some(true);
+        assert_eq!(
+            names_with(&root, "*.txt", true, &filter),
+            vec![(0, ".secret.txt".to_string())]
+        );
+        filter.attributes.hidden = Some(false);
+        assert_eq!(
+            sorted_names_with(&root, "*.txt", true, &filter),
+            vec!["locked.txt".to_string(), "plain.txt".to_string()]
+        );
+        // Только что выставленный флаг надо снять: на Windows read-only файл
+        // `remove_dir_all` уже не удалит, и следующий прогон упал бы на мусоре.
+        set_read_only(&root.join("locked.txt"), false);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn default_filter_changes_nothing_in_the_walk() {
+        let root = tree(
+            "search-default",
+            &[
+                "notes.txt",
+                rel(&[".cache", "notes.txt"]).as_str(),
+                rel(&["src", "notes.txt"]).as_str(),
+            ],
+        );
+        assert_eq!(
+            names_with(&root, "notes.txt", true, &SearchFilter::default()),
+            names(&root, "notes.txt", true)
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn batches_reach_the_caller_before_the_walk_finishes() {
         let files: Vec<String> = (0..250)
@@ -504,6 +920,7 @@ mod tests {
             &root,
             "*.log",
             false,
+            &SearchFilter::default(),
             &|| false,
             &mut |hits, progress| batches.push((hits.len(), progress.hits.len())),
         )
@@ -531,6 +948,7 @@ mod tests {
             &root,
             "*.log",
             false,
+            &SearchFilter::default(),
             &|| {
                 polls.set(polls.get() + 1);
                 polls.get() > 10
@@ -559,6 +977,7 @@ mod tests {
             &root,
             "*.log",
             false,
+            &SearchFilter::default(),
             &|| false,
             &mut |_hits, _progress| {},
         )
@@ -571,9 +990,16 @@ mod tests {
     #[test]
     fn unreadable_root_is_an_error_not_an_empty_result() {
         let missing = crate::test_sandbox("search-missing");
-        let error = walk(&missing, "*", false, &|| false, &mut |_, _| {})
-            .err()
-            .unwrap();
+        let error = walk(
+            &missing,
+            "*",
+            false,
+            &SearchFilter::default(),
+            &|| false,
+            &mut |_, _| {},
+        )
+        .err()
+        .unwrap();
         assert!(error.contains("недоступен для поиска"), "{error}");
     }
 

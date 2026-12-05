@@ -141,6 +141,17 @@ pub(crate) fn matches_name(name: &str, patterns: &[Pattern]) -> bool {
         .any(|pattern| pattern.matches(&lowered))
 }
 
+/// Совпадение имени с исключающей маской каталога (строка 2.5 плана TC). Работают
+/// те же `* ? [ ]`, что и в строке поиска, а `!...` внутри исключения сознательно
+/// игнорируется: отрицание в поле «исключить» означало бы «исключить всё, кроме»,
+/// чего пользователь не просил.
+pub(crate) fn mask_matches(name: &str, patterns: &[Pattern]) -> bool {
+    let lowered = name.to_lowercase();
+    patterns
+        .iter()
+        .any(|pattern| pattern.positive() && pattern.matches(&lowered))
+}
+
 /// Тот же предикат в виде ERE для серверного `awk`. Пустая строка — фильтр не
 /// задан, скрипт обязан пропускать все имена.
 pub(crate) fn to_ere(patterns: &[Pattern]) -> String {
