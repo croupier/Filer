@@ -21,6 +21,7 @@ mod tests {
                 crate::files::list_directory,
                 crate::files::prepare_transfer,
                 crate::files::compare_contents,
+                crate::compare::compare_directories,
                 crate::files::prepare_rename,
                 crate::files::prepare_create,
                 crate::files::find_leftover_artifacts,
@@ -304,6 +305,94 @@ mod tests {
             directory.is_err(),
             "каталог принят за файл: {directory:?}"
         );
+    }
+
+    /// Сравнение каталогов доходит до панелей в форме `CompareOutcome`: вердикты
+    /// каждой стороны, пропуски и счётчики в camelCase. Без `missingThere` панель
+    /// не показала бы, что на той стороне объектов больше.
+    #[test]
+    fn compare_directories_answers_with_both_sides() {
+        let root = crate::test_sandbox("ipc-compare-dirs");
+        let left = root.join("left");
+        let right = root.join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(left.join("fresh.txt"), b"abc").unwrap();
+        fs::write(right.join("fresh.txt"), b"abc").unwrap();
+        fs::write(left.join("only.txt"), b"z").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_900_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(right.join("fresh.txt"))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(left.join("fresh.txt"))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(now))
+            .unwrap();
+
+        let outcome = invoke(
+            "compare_directories",
+            json!({
+                "left": left.to_string_lossy(),
+                "right": right.to_string_lossy(),
+                "deep": false,
+                "showHidden": true,
+            }),
+        )
+        .expect("compare_directories должен ответить на двух каталогах");
+
+        let verdicts = |side: &str| -> Vec<String> {
+            outcome[side]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| format!("{}={}", row["name"].as_str().unwrap(), row["verdict"].as_str().unwrap()))
+                .collect()
+        };
+        assert!(
+            verdicts("left").contains(&"fresh.txt=newer".to_string()),
+            "левая сторона: {:?}",
+            verdicts("left")
+        );
+        assert!(
+            verdicts("right").contains(&"fresh.txt=older".to_string()),
+            "правая сторона: {:?}",
+            verdicts("right")
+        );
+        assert!(
+            verdicts("left").contains(&"only.txt=only_here".to_string()),
+            "левая сторона: {:?}",
+            verdicts("left")
+        );
+        assert_eq!(outcome["left"]["counts"]["missingThere"], json!(0));
+        assert_eq!(outcome["right"]["counts"]["missingThere"], json!(1));
+        assert_eq!(outcome["right"]["missing"][0]["name"], json!("only.txt"));
+        assert_eq!(outcome["deep"], json!(false));
+        assert!(outcome["warnings"].is_array(), "предупреждения не списком");
+        assert!(
+            outcome["left"]["rows"][0]["path"]
+                .as_str()
+                .unwrap()
+                .starts_with(&left.to_string_lossy().to_string()),
+            "строки обязаны быть путями своей стороны"
+        );
+
+        let remote = invoke(
+            "compare_directories",
+            json!({
+                "left": "macmini:/tmp",
+                "right": right.to_string_lossy(),
+                "deep": false,
+                "showHidden": true,
+            }),
+        );
+        assert!(remote.is_err(), "удалённый каталог принят за локальный: {remote:?}");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

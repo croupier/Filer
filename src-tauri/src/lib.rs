@@ -1,4 +1,5 @@
 mod capacity;
+mod compare;
 mod files;
 mod jobs;
 mod matcher;
@@ -84,6 +85,7 @@ pub fn run() {
             files::parent_directory,
             files::prepare_transfer,
             files::compare_contents,
+            compare::compare_directories,
             files::prepare_rename,
             files::prepare_create,
             remote::remote_home,

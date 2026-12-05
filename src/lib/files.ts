@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
   Bookmark,
+  CompareOutcome,
   CompareReport,
   CreatePreflight,
   DirectoryPage,
@@ -531,6 +532,20 @@ export async function checkTransferCapacity(
 export async function compareContents(left: string, right: string): Promise<CompareReport> {
   if (!isTauri()) throw new Error('В демо-режиме сравнение содержимого недоступно');
   return invoke<CompareReport>('compare_contents', { left, right });
+}
+
+/// Сравнение каталогов двух панелей (TC 2.11, `Shift+F2`). Оба дерева читает Rust:
+/// панель держит только загруженную страницу, а отмечать донор обязан весь состав,
+/// иначе `F5` по выделению перенёс бы половину различий. `showHidden` передаётся
+/// панелями: счётчики обязаны совпадать с тем, что пользователь видит.
+export async function compareDirectories(
+  left: string,
+  right: string,
+  deep: boolean,
+  showHidden: boolean,
+): Promise<CompareOutcome> {
+  if (!isTauri()) throw new Error('В демо-режиме сравнение каталогов недоступно');
+  return invoke<CompareOutcome>('compare_directories', { left, right, deep, showHidden });
 }
 
 export async function prepareRename(from: string, to: string): Promise<RenamePreflight> {

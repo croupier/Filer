@@ -182,3 +182,50 @@ export interface SyncPlan {
   warnings: string[];
   canApply: boolean;
 }
+
+/// Вердикт строки одной стороны. Относительный: `newer` в левой панели и `older`
+/// в правой — одно и то же различие, увидленное с каждой стороны. `size_only` и
+/// `conflict` сводке принадлежат, а выделению — нет: донор по справке отмечает
+/// только более новые и отсутствующие объекты.
+export type CompareVerdict = 'same' | 'only_here' | 'newer' | 'older' | 'size_only' | 'conflict';
+
+export interface CompareRow {
+  /// Абсолютный путь на своей стороне: панель оперирует абсолютными путями.
+  path: string;
+  name: string;
+  isDir: boolean;
+  verdict: CompareVerdict;
+}
+
+/// Объект той стороны, которого нет здесь. Выделить его нельзя — пути здесь нет.
+export interface CompareMissingRow {
+  path: string;
+  name: string;
+  isDir: boolean;
+}
+
+export interface CompareCounts {
+  same: number;
+  onlyHere: number;
+  newer: number;
+  older: number;
+  sizeOnly: number;
+  conflict: number;
+  missingThere: number;
+}
+
+export interface CompareSide {
+  root: string;
+  rows: CompareRow[];
+  missing: CompareMissingRow[];
+  counts: CompareCounts;
+  /// Достигнут потолок записей или глубины: выделение по такому ответу неполное.
+  truncated: boolean;
+}
+
+export interface CompareOutcome {
+  left: CompareSide;
+  right: CompareSide;
+  deep: boolean;
+  warnings: string[];
+}
