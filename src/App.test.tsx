@@ -319,6 +319,8 @@ describe('App selection scope', () => {
       conflicts: [{
         name: 'tree', source: '/tmp/src/tree', target: '/tmp/dst/tree',
         sourceIsDir: true, targetIsDir: true,
+        sourceSize: null, targetSize: null,
+        sourceModified: 2_000, targetModified: 1_000,
       }],
       blocked: [],
     });
@@ -327,9 +329,10 @@ describe('App selection scope', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
     fireEvent.click(screen.getByRole('button', { name: /Переместить.*F6/ }));
 
-    const choice = await screen.findByRole('dialog', { name: 'Имена уже заняты' });
-    expect(choice).toHaveTextContent('Каталоги будут объединены');
-    fireEvent.click(within(choice).getByRole('button', { name: 'Перезаписать' }));
+    const panel = await screen.findByRole('dialog', { name: /Имена уже заняты/ });
+    expect(panel).toHaveTextContent('означает объединение');
+    fireEvent.click(within(panel).getByRole('button', { name: 'Объединить' }));
+    fireEvent.click(within(panel).getByRole('button', { name: 'Применить' }));
 
     const confirmation = await screen.findByRole('dialog', { name: 'Переместить?' });
     fireEvent.click(within(confirmation).getByRole('button', { name: 'Переместить' }));
@@ -401,6 +404,7 @@ describe('App selection scope', () => {
       conflicts: [{
         name: 'a.txt', source: '/tmp/src/a.txt', target: '/tmp/dst/a.txt',
         sourceIsDir: false, targetIsDir: false,
+        sourceSize: 1, targetSize: 1, sourceModified: 1, targetModified: 1,
       }],
       blocked: [],
     });
@@ -409,8 +413,9 @@ describe('App selection scope', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
     fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
 
-    const choice = await screen.findByRole('dialog', { name: 'Имена уже заняты' });
-    fireEvent.click(within(choice).getByRole('button', { name: 'Пропустить' }));
+    const panel = await screen.findByRole('dialog', { name: /Имена уже заняты/ });
+    fireEvent.click(within(panel).getByRole('button', { name: 'Пропустить' }));
+    fireEvent.click(within(panel).getByRole('button', { name: 'Применить' }));
 
     const confirmation = await screen.findByRole('dialog', { name: 'Скопировать?' });
     expect(confirmation).toHaveTextContent('Существующие объекты не будут перезаписаны');
@@ -429,11 +434,55 @@ describe('App selection scope', () => {
     }, 'Скопировать: b.txt → /tmp/dst'));
   });
 
+  it('кладёт объект с занятым именем под новым именем из диалога конфликта', async () => {
+    mocks.prepareTransfer.mockResolvedValue({
+      conflicts: [{
+        name: 'a.txt', source: '/tmp/src/a.txt', target: '/tmp/dst/a.txt',
+        sourceIsDir: false, targetIsDir: false,
+        sourceSize: 1, targetSize: 1_000, sourceModified: 2_000, targetModified: 1_000,
+      }],
+      blocked: [],
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+    fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
+
+    const panel = await screen.findByRole('dialog', { name: /Имена уже заняты/ });
+    fireEvent.click(within(panel).getByRole('button', { name: 'Новое имя' }));
+    const nameField = within(panel).getByDisplayValue('a (1).txt');
+    // Плохое имя блокирует применение: бэкенд подменяет им последнее имя цели,
+    // поэтому разделитель означал бы запись вне приёмника.
+    fireEvent.change(nameField, { target: { value: 'sub/out.txt' } });
+    expect(panel).toHaveTextContent('имя не должно содержать путь');
+    expect(within(panel).getByRole('button', { name: 'Применить' })).toBeDisabled();
+
+    fireEvent.change(nameField, { target: { value: 'первый.txt' } });
+    fireEvent.click(within(panel).getByRole('button', { name: 'Применить' }));
+
+    const confirmation = await screen.findByRole('dialog', { name: 'Скопировать?' });
+    expect(confirmation).toHaveTextContent('Часть объектов получит новое имя');
+    expect(confirmation).toHaveTextContent('Существующие объекты не будут перезаписаны');
+    fireEvent.click(within(confirmation).getByRole('button', { name: 'Скопировать' }));
+
+    // Свободное имя (b.txt) идёт в задачу как есть: решение касалось только
+    // занятого имени, иначе пользователь потерял бы половину выделения.
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith({
+      kind: 'copy',
+      sources: ['/tmp/src/a.txt', '/tmp/src/b.txt'],
+      destination: '/tmp/dst',
+      overwrite: false,
+      base: '',
+      renamed: [{ source: '/tmp/src/a.txt', name: 'первый.txt' }],
+    }, 'Скопировать: a.txt, b.txt → /tmp/dst'));
+  });
+
   it('завершает операцию без подтверждения, если пропущены все объекты', async () => {
     mocks.prepareTransfer.mockResolvedValue({
       conflicts: ['a.txt', 'b.txt'].map((name) => ({
         name, source: `/tmp/src/${name}`, target: `/tmp/dst/${name}`,
         sourceIsDir: false, targetIsDir: false,
+        sourceSize: 1, targetSize: 1, sourceModified: 1, targetModified: 1,
       })),
       blocked: [],
     });
@@ -442,8 +491,11 @@ describe('App selection scope', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
     fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
 
-    const choice = await screen.findByRole('dialog', { name: 'Имена уже заняты' });
-    fireEvent.click(within(choice).getByRole('button', { name: 'Пропустить' }));
+    const panel = await screen.findByRole('dialog', { name: /Имена уже заняты/ });
+    fireEvent.click(within(panel).getByRole('button', { name: 'Пропустить всё' }));
+    expect(within(panel).getByRole('button', { name: 'Применить' })).toBeEnabled();
+    expect(panel).toHaveTextContent('ни одно занятое имя не изменится');
+    fireEvent.click(within(panel).getByRole('button', { name: 'Применить' }));
 
     // Пустая операция не должна превращаться во второе подтверждение с
     // нулём объектов: пользователю нужен отказ, а не диалог «в никуда».

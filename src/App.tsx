@@ -551,32 +551,31 @@ export default function App() {
         return;
       }
 
-      const taken = new Set(conflicts.map((conflict) => conflict.source));
-      const rest = eligible.filter((entry) => !taken.has(entry.path));
-      const names = conflicts.slice(0, 3).map((conflict) => conflict.name).join(', ');
-      const mergesDirectories = conflicts.some((conflict) => conflict.sourceIsDir && conflict.targetIsDir);
       setDialog({
-        kind: 'choice',
-        title: 'Имена уже заняты',
-        message: `${formatCount(conflicts.length)} уже есть в ${destination}: ${names}${
-          conflicts.length > 3 ? ' и ещё' : ''
-        }. Перезаписать их или пропустить?${mergesDirectories ? ' Каталоги будут объединены; файлы источника имеют приоритет.' : ''}`,
-        actions: [
-          {
-            label: 'Перезаписать',
-            danger: true,
-            closeOnAction: false,
-            onSubmit: () => confirmTransfer(eligible, destination, move, true, capacity, base),
-          },
-          {
-            label: 'Пропустить',
-            closeOnAction: rest.length === 0,
-            onSubmit: () =>
-              rest.length > 0
-                ? confirmTransfer(rest, destination, move, false, capacity, base)
-                : addLog(`${label}: все выбранные объекты уже в приёмнике`, 'warning'),
-          },
-        ],
+        kind: 'conflict',
+        title: `Имена уже заняты · ${formatCount(conflicts.length)}`,
+        destination,
+        conflicts,
+        // Решение по каждому имени приходит из панели: «пропущенные» объекты
+        // снимаются с операции, «заменить» даёт перезапись, «новое имя» уезжает
+        // полем `renamed`. Остальные объекты (без конфликта) идут всегда, иначе
+        // половина выделения исчезла бы молча.
+        onApply: (decisions) => {
+          setDialog(null);
+          const dropped = new Set(
+            decisions.filter((decision) => decision.action === 'skip').map((decision) => decision.source),
+          );
+          const kept = eligible.filter((entry) => !dropped.has(entry.path));
+          if (kept.length === 0) {
+            addLog(`${label}: все выбранные объекты уже в приёмнике`, 'warning');
+            return;
+          }
+          const renamed: TransferName[] = decisions
+            .filter((decision) => decision.action === 'rename' && decision.name)
+            .map((decision) => ({ source: decision.source, name: decision.name ?? '' }));
+          const overwrite = decisions.some((decision) => decision.action === 'overwrite');
+          confirmTransfer(kept, destination, move, overwrite, capacity, base, renamed);
+        },
       });
     },
     [addLog, confirmTransfer],

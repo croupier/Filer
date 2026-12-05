@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
-import type { FileEntry, SyncPlan } from '../types';
+import type { Conflict, FileEntry, SyncPlan } from '../types';
 import type { RenamePlatform, RenameRow, RenameRule } from '../lib/multiRename';
 import type { RenameTemplate } from '../lib/renameTemplates';
 import { MultiRenamePanel } from './MultiRenameDialog';
+import { ConflictPanel, type ConflictDecision } from './ConflictDialog';
 import { formatBytes } from '../lib/format';
 
 export type DialogRequest =
@@ -60,6 +61,14 @@ export type DialogRequest =
       onSaveTemplate: (name: string, rule: RenameRule) => void;
       onDeleteTemplate: (id: string) => void;
       onApply: (rows: RenameRow[]) => void;
+    }
+  | {
+      /** Диалог конфликта TC-класса (TC 2.2): решение по каждому занятому имени. */
+      kind: 'conflict';
+      title: string;
+      destination: string;
+      conflicts: Conflict[];
+      onApply: (decisions: ConflictDecision[]) => void;
     };
 
 const ACTION_LABELS: Record<SyncPlan['entries'][number]['action'], { label: string; tone: string }> =
@@ -135,7 +144,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
         aria-modal="true"
         aria-labelledby={titleId.current}
         className={`menu-popover ${
-          request.kind === 'rename_many' ? 'w-[620px]' : 'w-[440px]'
+          request.kind === 'rename_many' || request.kind === 'conflict' ? 'w-[620px]' : 'w-[440px]'
         } rounded-lg border border-white/10 bg-[#151b24] p-4 shadow-2xl`}
         onMouseDown={(event) => event.stopPropagation()}
       >
@@ -165,6 +174,13 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
             templates={request.templates()}
             onSaveTemplate={request.onSaveTemplate}
             onDeleteTemplate={request.onDeleteTemplate}
+            onApply={request.onApply}
+            onClose={onClose}
+          />
+        ) : request.kind === 'conflict' ? (
+          <ConflictPanel
+            conflicts={request.conflicts}
+            destination={request.destination}
             onApply={request.onApply}
             onClose={onClose}
           />
@@ -264,7 +280,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
         )}
 
         <div className="mt-4 flex flex-wrap justify-end gap-2">
-          {request.kind !== 'info' && request.kind !== 'rename_many' && (
+          {request.kind !== 'info' && request.kind !== 'rename_many' && request.kind !== 'conflict' && (
             <button
               type="button"
               onClick={onClose}
@@ -301,7 +317,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
                   {action.label}
                 </button>
               ))
-            : request.kind === 'info' || request.kind === 'rename_many'
+            : request.kind === 'info' || request.kind === 'rename_many' || request.kind === 'conflict'
               ? null
               : (
                 <button
