@@ -1202,6 +1202,10 @@ describe('FilePanel', () => {
         expect.objectContaining({ query: '', sort: 'size', direction: 'desc' }),
         expect.any(String),
       );
+      // Курсор на b ставим подальше от индекса, который сохранён на a: иначе
+      // проверка «курсор вернулся» совпала бы с номером строки другой вкладки.
+      fireEvent.click(row('/tmp/b/b-2.txt')!);
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/b/b-2.txt'));
 
       fireEvent.click(screen.getByRole('button', { name: 'a' }));
       await screen.findByText('a-1.log');
@@ -1226,16 +1230,20 @@ describe('FilePanel', () => {
       await screen.findByText('c-000.txt');
       fireEvent.click(screen.getByRole('button', { name: 'Следующая страница' }));
       await screen.findByText('c-200.txt');
+      // Курсор уводим на индекс 3: на вкладке a он окажется под другим индексом,
+      // и возврат обязан восстановить строку по пути, а не по номеру.
       fireEvent.keyDown(screen.getByRole('listbox'), { key: 'ArrowDown' });
-      await waitFor(() => expect(cursorPath()).toBe('/tmp/c/c-201.txt'));
+      fireEvent.keyDown(screen.getByRole('listbox'), { key: 'ArrowDown' });
+      fireEvent.keyDown(screen.getByRole('listbox'), { key: 'ArrowDown' });
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/c/c-203.txt'));
 
       fireEvent.click(screen.getByRole('button', { name: 'a' }));
       await screen.findByText('a-1.log');
       fireEvent.click(screen.getByRole('button', { name: 'c' }));
       // Смещение страницы — часть состояния вкладки: без него возврат показал бы
       // начало каталога, хотя пользователь был на второй странице.
-      await screen.findByText('c-201.txt');
-      expect(cursorPath()).toBe('/tmp/c/c-201.txt');
+      await screen.findByText('c-203.txt');
+      expect(cursorPath()).toBe('/tmp/c/c-203.txt');
       await waitFor(() => expect(mocks.listDirectory).toHaveBeenLastCalledWith(
         '/tmp/c',
         expect.objectContaining({ offset: 200 }),
@@ -1259,6 +1267,28 @@ describe('FilePanel', () => {
       // Без пропуска эффекта сброса счётчик обнулился бы на том же рендере, и
       // операция пошла бы по четырём видимым строкам вместо всего каталога.
       expect(lastPayload().scope).toMatchObject({ total: 4, query: '' });
+    });
+
+    it('«выделен весь каталог» под своим фильтром переживает возврат', async () => {
+      mocks.listDirectory.mockImplementation(listing);
+      props = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 0 }).props;
+      await screen.findByText('a-1.log');
+
+      fireEvent.change(filterInput(), { target: { value: '*.log' } });
+      await screen.findByText('a-3.log');
+      fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+      await waitFor(() => expect(lastPayload().scope).toMatchObject({ total: 2, query: '*.log' }));
+
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await screen.findByText('b-1.txt');
+      await waitFor(() => expect(lastPayload().scope ?? null).toBeNull());
+
+      fireEvent.click(screen.getByRole('button', { name: 'a' }));
+      await waitFor(() => expect(lastPayload().entries?.length).toBe(2));
+      // Возврат меняет строку фильтра ('' → '*.log'), и обычный эффект сброса
+      // скоупа сработал бы на этом же рендере: операция ушла бы по двум
+      // видимым строкам вместо «весь каталог под этим фильтром».
+      expect(lastPayload().scope).toMatchObject({ total: 2, query: '*.log' });
     });
 
     it('новый фильтр после возврата всё же снимает «выделен весь каталог»', async () => {

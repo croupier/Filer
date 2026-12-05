@@ -451,6 +451,14 @@ export function FilePanel({
   // тот рендер, который устроил сам возврат, и съели бы только что
   // восстановленное. Имена пропусков живут до конца флаша эффектов.
   const restoreGuardsRef = useRef<Set<string>>(new Set());
+  /// Возврат на вкладку считается состоявшимся, только когда восстановленные
+  /// значения дошли до рендера: панель успевает нарисоваться и со старыми.
+  const restorePendingRef = useRef<{
+    tabId: string;
+    path: string;
+    query: string;
+    sort: TabView['sort'];
+  } | null>(null);
   const navigationHistoryRef = useRef(new Map<string, NavigationHistory>());
   const revalidateTimerRef = useRef<number | null>(null);
   const revalidateTabIdRef = useRef<string | null>(null);
@@ -467,9 +475,9 @@ export function FilePanel({
 
   /// Пропуск одного сброса ради возврата на вкладку (TC 2.7): возврат меняет
   /// путь, фильтр и сортировку разом, и эффекты сброса сработали бы на том же
-  /// рендере, съев только что восстановленные курсор, скоуп и страницу. Набор
-  /// живёт один флаш: эффект, чьи зависимости не изменились, не «съест» чужой
-  /// сброс позже, потому что к концу рендера набор пустеет.
+  /// рендере, съев только что восстановленные курсор, скоуп и страницу. Стражи
+  /// ставятся только у вкладки со своей записью: без неё сбросы и нужны. Живёт
+  /// набор до рендера, где восстановленные значения сошлись с состоянием.
   const skipRestoreOnce = (name: string) => {
     if (!restoreGuardsRef.current.has(name)) return false;
     restoreGuardsRef.current.delete(name);
@@ -985,6 +993,7 @@ export function FilePanel({
     tabSessionsRef.current.clear();
     navigationHistoryRef.current.clear();
     tabViewsRef.current.clear();
+    restorePendingRef.current = null;
   }, []);
 
   useEffect(() => {
@@ -1441,11 +1450,12 @@ export function FilePanel({
     return view;
   };
 
-  /// Вход во вкладку: применяем её сохранённый вид и грузим её страницу.
-  /// У вкладки без истории состояние начинается с настроек панели, но без
-  /// чужого выделения, курсора и страницы.
-  const enterTab = (tab: PanelTab, inherited?: TabView) => {
-    const saved = inherited ?? tabViewsRef.current.get(tab.id) ?? null;
+  /// Вход во вкладку: применяем её сохранённый вид и грузим её страницу. У
+  /// вкладки без записи состояние начинается с настроек панели, но без чужого
+  /// выделения, курсора и страницы. Запись вкладается в реестр до вызова — там
+  /// единственный источник правды.
+  const enterTab = (tab: PanelTab) => {
+    const saved = tabViewsRef.current.get(tab.id) ?? null;
     const nextSort = saved?.sort ?? sort;
     const nextQuery = saved?.query ?? '';
     const nextOffset = saved?.offset ?? 0;
@@ -1456,7 +1466,12 @@ export function FilePanel({
     queryRef.current = nextQuery;
     pageOffsetRef.current = nextOffset;
     selectedPathsRef.current = nextSelection;
-    restoreGuardsRef.current = new Set(['scope', 'reload', 'cursor']);
+    // Стражи нужны только когда возвращать есть что: у вкладки без записи
+    // курсор, скоуп и страница должны встать в начало, а не остаться чужими.
+    restoreGuardsRef.current = saved ? new Set(['scope', 'reload', 'cursor']) : new Set();
+    restorePendingRef.current = saved
+      ? { tabId: tab.id, path: tab.path, query: nextQuery, sort: nextSort }
+      : null;
     setSort(nextSort);
     setColumnSet(saved?.columnSet ?? columnSet);
     setQuery(nextQuery);
@@ -1493,7 +1508,7 @@ export function FilePanel({
     const inherited = freshTabView(stashActiveView() ?? defaultTabView(sort, columnSet));
     setTabs((current) => [...current, tab]);
     tabViewsRef.current.set(id, inherited);
-    enterTab(tab, inherited);
+    enterTab(tab);
     onLog(`${panelName}: открыта новая вкладка`);
   };
 
@@ -2192,10 +2207,16 @@ export function FilePanel({
   };
 
   // Объявлен последним намеренно: пассивные эффекты идут в порядке объявления,
-  // поэтому сброс набора пропусков должен случиться уже после эффектов сброса
+  // поэтому снятие набора пропусков должно случиться уже после эффектов сброса
   // курсора, скоупа и отложенной перечитки (TC 2.7).
   useEffect(() => {
-    if (restoreGuardsRef.current.size > 0) restoreGuardsRef.current = new Set();
+    const pending = restorePendingRef.current;
+    if (!pending) return;
+    if (pending.tabId !== activeTabId || pending.path !== currentPath) return;
+    if (pending.query !== query) return;
+    if (pending.sort.key !== sort.key || pending.sort.direction !== sort.direction) return;
+    restorePendingRef.current = null;
+    restoreGuardsRef.current = new Set();
   });
 
   return (
