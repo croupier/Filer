@@ -19,6 +19,7 @@ import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
 import { checkTransferCapacity, currentPlatform, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer, type SearchRequest } from './lib/files';
 import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
+import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from './lib/format';
@@ -52,6 +53,10 @@ const TEMPLATE_REFUSAL: Record<'duplicate' | 'empty' | 'full', string> = {
 };
 
 const emptySelection: PanelSelection = { path: '', entries: [] };
+
+/// Статусы, после которых задача больше не трогает диск: правка списка находок
+/// привязана к ним, а не к каждому событию прогресса.
+const terminalJobStatuses = new Set(['done', 'failed', 'cancelled']);
 
 function currentTime() {
   return new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -154,6 +159,12 @@ export default function App() {
     request: SearchRequest;
     token: number;
   } | null>(null);
+  // BACKLOG #223: что сделать с открытым списком находок после задачи. Одна правка
+  // уходит на обе панели — каждая решает сама, касается ли её обхода эта операция.
+  const [searchPatch, setSearchPatch] = useState<{ patch: SearchPatch; token: number } | null>(null);
+  // Задача живёт по своему id, а правка строится из её контракта: событие `JobEvent`
+  // несёт подписи и счётчики, но не пути, которые были в задании.
+  const jobTasks = useRef(new Map<string, Task>());
   const [showHidden, setShowHidden] = useState(true);
   const [singlePanel, setSinglePanel] = useState(false);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
@@ -274,7 +285,23 @@ export default function App() {
     }
   }, [activePanel, addLog, selections]);
 
+  /// Устаревший список находок чинится правкой, а не перезагрузкой панелей: обход
+  /// под фильтром стоит секунды, и пользователь мог выделить в нём строки.
+  const routeSearchPatch = useCallback((patch: SearchPatch) => {
+    if (patchIsNoop(patch)) return;
+    setSearchPatch((previous) => ({ patch, token: (previous?.token ?? 0) + 1 }));
+  }, []);
+
   const handleJobEvent = useCallback((event: JobEvent) => {
+    const task = jobTasks.current.get(event.id);
+    if (task && terminalJobStatuses.has(event.status)) jobTasks.current.delete(event.id);
+    // Снимается только то, что задача гарантированно сделала со старыми путями.
+    // Повтор терминального события (снимок после подписки) безопасен: уже снятых
+    // строк в списке нет, а флаг неполноты идемпотентен.
+    if (task && event.status === 'done') routeSearchPatch(patchFromTask(task));
+    if (task && (event.status === 'failed' || event.status === 'cancelled')) {
+      routeSearchPatch(stalePatch(task));
+    }
     if (event.status === 'done') {
       event.warnings.slice(0, 3).forEach((warning) => addLog(warning, 'warning'));
       if (event.label === 'Хеш') {
@@ -299,7 +326,7 @@ export default function App() {
       );
       refreshPanels();
     }
-  }, [addLog, refreshPanels]);
+  }, [addLog, refreshPanels, routeSearchPatch]);
 
   const handleJobIdle = useCallback((idle: JobIdleEvent) => {
     addLog(
@@ -362,7 +389,10 @@ export default function App() {
       try {
         // `description` идёт и в журнал, и в задачу: панель задач обязана показывать
         // то же имя объекта, что пользователь видит в строке лога (#213).
-        await runTask(task, description);
+        const id = await runTask(task, description);
+        // Правка списка находок строится из контракта задачи: событие задачи несёт
+        // подписи и счётчики, но не пути, поэтому соответствие запоминается здесь.
+        if (id) jobTasks.current.set(id, task);
         addLog(activeJob ? `${description} · добавлено в очередь` : `${description} · запущено`);
       } catch (error) {
         addLog(`${description}: ${error instanceof Error ? error.message : String(error)}`, 'error');
@@ -1711,6 +1741,7 @@ export default function App() {
           onMenuAction={handleMenuAction}
           clipboardFilled={fileClipboard !== null}
           searchCommand={searchCommand ?? undefined}
+          searchPatch={searchPatch ?? undefined}
           onAdvancedSearch={askAdvancedSearch}
         />
 
@@ -1746,6 +1777,7 @@ export default function App() {
           onMenuAction={handleMenuAction}
           clipboardFilled={fileClipboard !== null}
           searchCommand={searchCommand ?? undefined}
+          searchPatch={searchPatch ?? undefined}
           onAdvancedSearch={askAdvancedSearch}
         />
       </main>

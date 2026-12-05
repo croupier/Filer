@@ -63,6 +63,8 @@ import {
   type SearchResult,
 } from '../lib/files';
 import { emptySearchFilter, filterChips, isFilterEmpty } from '../lib/searchFilter';
+import { applyPatch, patchAffectsList, type SearchPatch } from '../lib/searchPatch';
+import { parseQuery } from '../lib/matcher';
 import {
   buildContextMenu,
   columnsToClipboard,
@@ -157,6 +159,10 @@ interface FilePanelProps {
   /** Команда «Расширенный поиск» (TC 2.5): условия собирает диалог в `App`, а
    *  обход запускает панель — там живут результат и счётчики. */
   searchCommand?: { side: PanelSide; request: SearchRequest; token: number };
+  /** BACKLOG #223: следствие завершённой задачи для открытого списка находок.
+   *  Правка приходит обеим панелям одним токеном: обход у каждой свой, и решает
+   *  панель — касается ли её списка эта операция. */
+  searchPatch?: { patch: SearchPatch; token: number };
   /** Открыть диалог расширенного поиска с этими условиями — кнопка в заголовке
    *  результата. Модалку рисует не панель, а общий слой `Dialog` в `App`. */
   onAdvancedSearch?: (prefill: SearchRequest) => void;
@@ -323,6 +329,7 @@ export function FilePanel({
   onMenuAction,
   clipboardFilled = false,
   searchCommand,
+  searchPatch,
   onAdvancedSearch,
 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
@@ -386,6 +393,7 @@ export function FilePanel({
   const appliedCommandRef = useRef(0);
   const appliedPanelCommandRef = useRef(0);
   const appliedSearchCommandRef = useRef(0);
+  const appliedSearchPatchRef = useRef(0);
   const pendingCursorRef = useRef<number | null>(null);
   const tabCachesRef = useRef(new Map<string, DirectorySessionCache>());
   const tabSessionsRef = useRef(new Map<string, string>());
@@ -777,6 +785,15 @@ export function FilePanel({
         onLog(`${panelName}: не удалось остановить поиск: ${message}`, 'warning');
       });
   }, [onLog, panelName]);
+
+  /// «Перезапустить обход» из плашки устаревшего списка (BACKLOG #223): условия
+  /// берутся из сохранённого запроса, поэтому повтор даёт тот же фильтр и те же
+  /// корни, а не то, что панель показывает под строкой быстрого отсева.
+  const restartSearch = useCallback(() => {
+    const state = searchRef.current;
+    if (!state?.request) return;
+    runSearch(state.request);
+  }, [runSearch]);
 
   const closeSearch = useCallback(() => {
     searchAbortRef.current = true;
@@ -1401,6 +1418,40 @@ export function FilePanel({
     appliedSearchCommandRef.current = command.token;
     runSearch(command.request);
   }, [runSearch, searchCommand, side]);
+
+  // BACKLOG #223: задача изменила диск под корнями открытого обхода. Снимаем строки,
+  // которых гарантированно нет на старом пути, и помечаем список неполным, если под
+  // корнями могли появиться новые. Токен расходуем только на готовом списке: пакеты
+  // идущего обхода приходят со свежего снимка диска, и правка по чужому контракту
+  // удвоила бы строки — такая правка дождётся, пока обход не завершится.
+  useEffect(() => {
+    const command = searchPatch;
+    const state = searchRef.current;
+    if (!command || command.token === appliedSearchPatchRef.current) return;
+    if (!state || state.running) return;
+    appliedSearchPatchRef.current = command.token;
+    const roots = state.request?.roots ?? [state.root];
+    if (!patchAffectsList(command.patch, state.hits, roots)) return;
+    const outcome = applyPatch(state.hits, command.patch, parseQuery(state.query));
+    setSearch((current) => (current?.requestId !== state.requestId
+      ? current
+      : {
+          ...current,
+          hits: outcome.hits,
+          // Счётчик обязан описывать показанное, иначе «найдено 12» над десятью
+          // строками читается как сбой фильтра.
+          found: Math.max(0, current.found - outcome.dropped),
+          stale: current.stale === true || command.patch.incomplete,
+        }));
+    const changes = [
+      outcome.dropped > 0 ? `снято ${formatNumber(outcome.dropped)}` : '',
+      outcome.renamed > 0 ? `переименовано ${formatNumber(outcome.renamed)}` : '',
+    ].filter(Boolean).join(', ');
+    if (changes) onLog(`${panelName}: список поиска уточнён после задачи — ${changes}`, 'info');
+    if (command.patch.incomplete) {
+      onLog(`${panelName}: список поиска может быть неполным — перезапустите обход`, 'warning');
+    }
+  }, [onLog, panelName, search, searchPatch]);
 
   const selectEntry = (event: MouseEvent, entry: FileEntry) => {
     listRef.current?.focus();
@@ -2070,6 +2121,7 @@ export function FilePanel({
           onSelectionChange={setSearchSelection}
           onCancel={cancelSearch}
           onClose={closeSearch}
+          onRestart={search.request ? restartSearch : undefined}
           onOpen={openSearchHit}
           onDragHit={startSearchHitDrag}
           unfilteredCount={search.hits.length}

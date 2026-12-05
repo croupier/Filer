@@ -48,6 +48,39 @@ export function underPath(child: string, parent: string): boolean {
   return value === base || value.startsWith(`${base}/`);
 }
 
+/// Каталоги, содержимое которых задача могла изменить, — для всех вариантов сразу.
+/// Дубликаты снимаются: перенос внутри одного каталога фигурирует в списке один раз.
+function dirsOf(task: Task): string[] {
+  const dirs: string[] = [];
+  switch (task.kind) {
+    case 'copy':
+    case 'move':
+      dirs.push(task.destination, ...task.sources.map(parentOf));
+      break;
+    case 'rename':
+      dirs.push(parentOf(task.from), parentOf(task.to));
+      break;
+    case 'rename_many':
+      dirs.push(...task.pairs.flatMap((pair) => [parentOf(pair.from), parentOf(pair.to)]));
+      break;
+    case 'mkdir':
+    case 'touch':
+      dirs.push(parentOf(task.path));
+      break;
+    case 'delete':
+      dirs.push(...task.paths.map(parentOf));
+      break;
+    case 'sync':
+      dirs.push(task.destination);
+      break;
+    case 'hash':
+    case 'reveal':
+    case 'open':
+      break;
+  }
+  return [...new Set(dirs)];
+}
+
 /// Правила односторонние и это сознательно: снимаем только то, чего гарантированно
 /// нет на старом пути, и только после успешно завершённой задачи. Новый объект в
 /// список не добавляем — вместо этого `incomplete` и предложение перезапустить
@@ -56,36 +89,46 @@ export function underPath(child: string, parent: string): boolean {
 export function patchFromTask(task: Task): SearchPatch {
   switch (task.kind) {
     case 'delete':
-      return { ...emptyPatch(), removed: [...task.paths], touched: task.paths.map(parentOf) };
+      return { ...emptyPatch(), removed: [...task.paths], touched: dirsOf(task) };
     case 'move':
       // Источник исчезает, а находка оказывается в другом месте тех же корней:
       // строку убираем и помечаем список неполным — на новом месте её нет.
-      return { ...emptyPatch(), removed: [...task.sources], touched: [task.destination], incomplete: true };
+      return { ...emptyPatch(), removed: [...task.sources], touched: dirsOf(task), incomplete: true };
     case 'copy':
+      // Источник на месте, поэтому из корней обхода уходит только приёмник.
       return { ...emptyPatch(), touched: [task.destination], incomplete: true };
     case 'rename':
-      return { ...emptyPatch(), renamed: [{ from: task.from, to: task.to }], touched: [parentOf(task.from)] };
+      return { ...emptyPatch(), renamed: [{ from: task.from, to: task.to }], touched: dirsOf(task) };
     case 'rename_many':
       return {
         ...emptyPatch(),
         renamed: task.pairs.map((pair) => ({ from: pair.from, to: pair.to })),
-        touched: [...new Set(task.pairs.map((pair) => parentOf(pair.from)))],
+        touched: dirsOf(task),
       };
     case 'mkdir':
-      return { ...emptyPatch(), touched: [parentOf(task.path)], incomplete: true };
+      return { ...emptyPatch(), touched: dirsOf(task), incomplete: true };
     case 'touch':
       // Правка mtime под диапазон дат меняет состав найденного, а переснимать
       // метаданные каждой строки на каждое событие мы не будем.
-      return { ...emptyPatch(), touched: [parentOf(task.path)], incomplete: true };
+      return { ...emptyPatch(), touched: dirsOf(task), incomplete: true };
     case 'sync':
       // Зеркало удаляет и создаёт неизвестное нам множество объектов внутри
       // приёмника, поэтому здесь только «перезапусти обход».
-      return { ...emptyPatch(), touched: [task.destination], incomplete: true };
+      return { ...emptyPatch(), touched: dirsOf(task), incomplete: true };
     case 'hash':
     case 'reveal':
     case 'open':
       return emptyPatch();
   }
+}
+
+/// Прерванная задача (ошибка или отмена): какие шаги успели исполниться —
+/// неизвестно, поэтому строки не снимаем, а только помечаем список неполным там,
+/// где что-то могло измениться. Ложная строка, по которой потом «откроется»
+/// отсутствующий файл, дороже честного «перезапусти обход».
+export function stalePatch(task: Task): SearchPatch {
+  const touched = dirsOf(task);
+  return { ...emptyPatch(), touched, incomplete: touched.length > 0 };
 }
 
 export function patchIsNoop(patch: SearchPatch): boolean {

@@ -8,6 +8,7 @@ import {
   patchAffectsList,
   patchFromTask,
   patchIsNoop,
+  stalePatch,
   underPath,
 } from './searchPatch';
 
@@ -54,7 +55,7 @@ describe('patchFromTask', () => {
       renamed: [],
     });
     expect(patch.removed).toEqual(['D:\\a\\b.txt']);
-    expect(patch.touched).toEqual(['D:\\b']);
+    expect(patch.touched).toEqual(['D:\\b', 'D:\\a']);
     expect(patch.incomplete).toBe(true);
   });
 
@@ -111,6 +112,31 @@ describe('patchFromTask', () => {
     expect(patchIsNoop(patchFromTask({ kind: 'reveal', path: 'D:\\a' }))).toBe(true);
     expect(patchIsNoop(patchFromTask({ kind: 'open', path: 'D:\\a' }))).toBe(true);
     expect(patchIsNoop(emptyPatch())).toBe(true);
+  });
+});
+
+describe('stalePatch', () => {
+  it('прерванная задача не снимает строк, но помечает неполноту', () => {
+    const patch = stalePatch({ kind: 'delete', paths: ['D:\\a\\b.txt'], permanent: false });
+    expect(patch.removed).toEqual([]);
+    expect(patch.renamed).toEqual([]);
+    expect(patch.touched).toEqual(['D:\\a']);
+    expect(patch.incomplete).toBe(true);
+  });
+
+  it('прерванная группа переименований оставляет оба родителя в затронутых', () => {
+    const patch = stalePatch({
+      kind: 'rename_many',
+      pairs: [{ from: 'D:\\a\\1.txt', to: 'D:\\b\\1.txt', caseOnly: false }],
+    });
+    expect(patch.touched).toEqual(['D:\\a', 'D:\\b']);
+    expect(patchIsNoop(patch)).toBe(false);
+  });
+
+  it('хеш и показ в проводнике не устаревают даже при сбое', () => {
+    expect(patchIsNoop(stalePatch({ kind: 'hash', paths: ['D:\\a'], algorithm: 'sha256' }))).toBe(true);
+    expect(patchIsNoop(stalePatch({ kind: 'reveal', path: 'D:\\a' }))).toBe(true);
+    expect(patchIsNoop(stalePatch({ kind: 'open', path: 'D:\\a' }))).toBe(true);
   });
 });
 

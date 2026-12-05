@@ -2,6 +2,7 @@ import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-l
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ListingProgress, SearchBatch, SearchHit, SearchRequest } from '../lib/files';
 import { emptySearchFilter } from '../lib/searchFilter';
+import type { SearchPatch } from '../lib/searchPatch';
 import { FILTER_PRESETS } from '../lib/filterPresets';
 import { formatNumber } from '../lib/format';
 import type { DirectoryPage, FileEntry } from '../types';
@@ -424,6 +425,147 @@ describe('FilePanel', () => {
     fireEvent.keyDown(screen.getByRole('listbox', { name: /Результаты поиска/ }), { key: 'Escape' });
     expect(await screen.findByText('file-0')).toBeTruthy();
     expect(screen.queryByText('readme.txt')).toBeNull();
+  });
+
+  // BACKLOG #223: завершённая задача правит открытый список находок, а не оставляет
+  // в нём строки на несуществующие пути.
+  describe('правка результата поиска после задачи', () => {
+    const request = (query: string): SearchRequest => ({
+      roots: ['/tmp/home'],
+      query,
+      showHidden: true,
+      filter: emptySearchFilter(),
+    });
+    const patch = (over: Partial<SearchPatch>): SearchPatch => ({
+      removed: [],
+      renamed: [],
+      touched: [],
+      incomplete: false,
+      ...over,
+    });
+    const shownPaths = () => Array.from(
+      document.querySelectorAll('[data-search-hit-path]'),
+      (node) => node.getAttribute('data-search-hit-path'),
+    );
+
+    /// Обход уже показал строки: панель в этот момент не занята, и правка
+    /// применяется сразу.
+    const settled = async (query = '') => {
+      const panel = renderPanel();
+      await screen.findByText('file-0');
+      panel.rerender(
+        <FilePanel {...panel.props} searchCommand={{ side: 'left', request: request(query), token: 21 }} />,
+      );
+      await screen.findByText('main.rs');
+      return panel;
+    };
+
+    it('снятый путь уходит из списка, а счётчик описывает показанное', async () => {
+      const panel = await settled();
+      panel.rerender(<FilePanel {...panel.props}
+        searchCommand={{ side: 'left', request: request(''), token: 21 }}
+        searchPatch={{ token: 1, patch: patch({ removed: ['/tmp/home/src/main.rs'], touched: ['/tmp/home/src'], incomplete: true }) }} />);
+      await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/readme.txt']));
+      expect(screen.getByText(/найдено 1 · просмотрено 12/)).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Перезапустить обход' })).toBeTruthy();
+      expect(panel.props.onLog).toHaveBeenCalledWith(
+        'Левая панель: список поиска уточнён после задачи — снято 1',
+        'info',
+      );
+      expect(panel.props.onLog).toHaveBeenCalledWith(
+        'Левая панель: список поиска может быть неполным — перезапустите обход',
+        'warning',
+      );
+    });
+
+    it('переименование меняет путь строки, не трогая группу и счётчик', async () => {
+      const panel = await settled();
+      panel.rerender(<FilePanel {...panel.props}
+        searchCommand={{ side: 'left', request: request(''), token: 21 }}
+        searchPatch={{ token: 2, patch: patch({ renamed: [{ from: '/tmp/home/readme.txt', to: '/tmp/home/README.md' }] }) }} />);
+      await waitFor(() => expect(shownPaths()).toContain('/tmp/home/README.md'));
+      expect(shownPaths().sort()).toEqual(['/tmp/home/README.md', '/tmp/home/src/main.rs']);
+      expect(screen.getByText(/найдено 2 · просмотрено 12/)).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Перезапустить обход' })).toBeNull();
+    });
+
+    it('новое имя вне маски запроса уходит вместе с путём', async () => {
+      const panel = await settled('readme');
+      panel.rerender(<FilePanel {...panel.props}
+        searchCommand={{ side: 'left', request: request('readme'), token: 21 }}
+        searchPatch={{ token: 3, patch: patch({ renamed: [{ from: '/tmp/home/readme.txt', to: '/tmp/home/notes.md' }] }) }} />);
+      await waitFor(() => expect(shownPaths()).not.toContain('/tmp/home/notes.md'));
+      expect(shownPaths()).toEqual(['/tmp/home/src/main.rs']);
+      expect(screen.getByText(/найдено 1 ·/)).toBeTruthy();
+    });
+
+    it('чужой каталог список не касается: ни правки, ни плашки', async () => {
+      const panel = await settled();
+      panel.rerender(<FilePanel {...panel.props}
+        searchCommand={{ side: 'left', request: request(''), token: 21 }}
+        searchPatch={{ token: 4, patch: patch({ touched: ['/tmp/other'], incomplete: true }) }} />);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(shownPaths().sort()).toEqual(['/tmp/home/readme.txt', '/tmp/home/src/main.rs']);
+      expect(screen.queryByRole('button', { name: 'Перезапустить обход' })).toBeNull();
+      expect(panel.props.onLog).not.toHaveBeenCalledWith(
+        expect.stringContaining('список поиска'),
+        expect.anything(),
+      );
+    });
+
+    it('правка ждёт конца обхода и применяется после', async () => {
+      let emit: ((batch: SearchBatch) => void) | null = null;
+      let finish: (() => void) | null = null;
+      mocks.searchDirectory.mockImplementation(
+        async (_roots: string[], _query: string, _hidden: boolean, _requestId: string, onBatch: (batch: SearchBatch) => void) => {
+          emit = onBatch;
+          // Обход «висит» до явного разрешения: панель обязана отличать его от готового списка.
+          await new Promise<void>((resolve) => {
+            finish = resolve;
+          });
+          return { hits: [], scanned: 9, truncated: false, cancelled: false, skipped: 0, unreachable: [] };
+        },
+      );
+      const panel = renderPanel();
+      await screen.findByText('file-0');
+      panel.rerender(<FilePanel {...panel.props} searchCommand={{ side: 'left', request: request(''), token: 31 }} />);
+      const requestId = mocks.searchDirectory.mock.calls[0][3] as string;
+      act(() => emit?.({
+        requestId,
+        root: '/tmp/home',
+        hits: [hit('readme.txt', ''), hit('main.rs', 'src')],
+        scanned: 9,
+        found: 2,
+        done: false,
+      }));
+      panel.rerender(<FilePanel {...panel.props}
+        searchCommand={{ side: 'left', request: request(''), token: 31 }}
+        searchPatch={{ token: 5, patch: patch({ removed: ['/tmp/home/src/main.rs'] }) }} />);
+      // Пока обход идёт, список не правим: его пакеты придут по свежему снимку диска.
+      expect(shownPaths()).toContain('/tmp/home/src/main.rs');
+      act(() => finish?.());
+      await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/readme.txt']));
+    });
+
+    it('«Перезапустить обход» повторяет запрос теми же условиями и снимает плашку', async () => {
+      const panel = await settled();
+      panel.rerender(<FilePanel {...panel.props}
+        searchCommand={{ side: 'left', request: request(''), token: 21 }}
+        searchPatch={{ token: 6, patch: patch({ removed: ['/tmp/home/src/main.rs'], touched: ['/tmp/home/src'], incomplete: true }) }} />);
+      const button = await screen.findByRole('button', { name: 'Перезапустить обход' });
+      fireEvent.click(button);
+      await waitFor(() => expect(mocks.searchDirectory).toHaveBeenCalledTimes(2));
+      expect(mocks.searchDirectory).toHaveBeenLastCalledWith(
+        ['/tmp/home'],
+        '',
+        true,
+        expect.any(String),
+        expect.any(Function),
+        expect.any(Function),
+      );
+      await screen.findByText('main.rs');
+      expect(screen.queryByRole('button', { name: 'Перезапустить обход' })).toBeNull();
+    });
   });
 
   it('выделение в результатах поиска становится зеркалом операций панели', async () => {

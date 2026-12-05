@@ -61,6 +61,9 @@ export interface SearchState {
   /// Условия, которыми список получен (TC 2.5): по ним рисуются чипы фильтра и
   /// повторно открывается диалог. У загруженного списка их нет.
   request?: SearchRequest;
+  /// После задачи список правился (BACKLOG #223): строки сняты или переименованы,
+  /// и под корнями могли появиться объекты, которых в обходе нет.
+  stale?: boolean;
 }
 
 interface SearchResultsProps {
@@ -71,6 +74,9 @@ interface SearchResultsProps {
   onSelectionChange: (next: SearchSelection) => void;
   onCancel: () => void;
   onClose: () => void;
+  /// Повторить обход с теми же условиями (BACKLOG #223): кнопка у плашки
+  /// устаревшего списка. Есть только у списка, полученного из обхода.
+  onRestart?: () => void;
   onOpen: (hit: SearchHit) => void;
   /// Внутренний drag строки: панель собирает из него тот же контракт, что и для
   /// строк каталога, поэтому приёмник работает без отдельного кода (TC 2.4).
@@ -167,6 +173,7 @@ export function SearchResults({
   onSelectionChange,
   onCancel,
   onClose,
+  onRestart,
   onOpen,
   onDragHit,
   unfilteredCount,
@@ -513,6 +520,29 @@ export function SearchResults({
           </span>
         )}
       </div>
+
+      {/* BACKLOG #223: список правился после задачи. Причина на виду и действие
+          рядом — иначе расхождение замечают только тогда, когда строка перестаёт
+          открываться. */}
+      {state.stale && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-sky-400/15 bg-sky-500/10 px-3 py-1.5 text-[11px] text-sky-200">
+          <AlertCircle size={13} className="shrink-0" />
+          <span className="min-w-0 break-words" title="Снятые строки вели на исчезнувшие пути, а новых объектов под корнями в списке может не быть">
+            после задачи список мог разойтись с диском
+          </span>
+          {onRestart && (
+            <button
+              type="button"
+              data-restart-search
+              title="Запустить обход заново с теми же условиями"
+              onClick={onRestart}
+              className="ml-auto shrink-0 rounded bg-sky-500/20 px-2 py-0.5 hover:bg-sky-500/30"
+            >
+              Перезапустить обход
+            </button>
+          )}
+        </div>
+      )}
 
       {state.note && (
         <div className="flex shrink-0 items-start gap-2 border-b border-amber-400/15 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
