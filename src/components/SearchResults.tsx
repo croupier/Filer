@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -22,6 +23,11 @@ import {
   X,
 } from 'lucide-react';
 import type { SearchHit, SearchRequest } from '../lib/files';
+import {
+  CONTENT_LINE_HEIGHT,
+  contentLinesHeight,
+  type ContentIndex,
+} from '../lib/contentRows';
 import { formatBytes, formatDateTime, formatNumber } from '../lib/format';
 import {
   clearSearchSelection,
@@ -64,6 +70,10 @@ export interface SearchState {
   /// После задачи список правился (BACKLOG #223): строки сняты или переименованы,
   /// и под корнями могли появиться объекты, которых в обходе нет.
   stale?: boolean;
+  /// TC 2.6: список получен по содержимому файлов. Строки `hits` — файлы, а
+  /// совпавшие строки текста лежат здесь; без них строка выглядела бы находкой
+  /// по имени.
+  content?: ContentIndex;
 }
 
 interface SearchResultsProps {
@@ -214,15 +224,25 @@ export function SearchResults({
     [rows],
   );
   const chosen = useMemo(() => new Set(selection.paths), [selection.paths]);
+  /// Список по содержимому (TC 2.6): строка файла несёт ещё и его совпавшие
+  /// строки, поэтому высота разная — и виртуализация обязана считать окно по ней.
+  const content = state.content ?? null;
+  const rowHeight = useCallback(
+    (row: ResultRow): number =>
+      row.kind === 'group'
+        ? GROUP_ROW_HEIGHT
+        : HIT_ROW_HEIGHT + (content ? contentLinesHeight(content.lines[row.hit.path]) : 0),
+    [content],
+  );
   const { offsets, totalHeight } = useMemo(() => {
     const values: number[] = [];
     let top = 0;
     for (const row of rows) {
       values.push(top);
-      top += row.kind === 'group' ? GROUP_ROW_HEIGHT : HIT_ROW_HEIGHT;
+      top += rowHeight(row);
     }
     return { offsets: values, totalHeight: top };
-  }, [rows]);
+  }, [rows, rowHeight]);
   const firstVisible = Math.max(0, binaryRow(scrollTop, offsets) - OVERSCAN);
   let lastVisible = firstVisible;
   const windowBottom = scrollTop + viewportHeight;
@@ -249,14 +269,14 @@ export function SearchResults({
     const row = rows[hitCursor];
     if (!row) return;
     const top = offsets[hitCursor] ?? 0;
-    const height = row.kind === 'group' ? GROUP_ROW_HEIGHT : HIT_ROW_HEIGHT;
+    const height = rowHeight(row);
     const list = listRef.current;
     if (!list) return;
     if (top < list.scrollTop) list.scrollTop = Math.max(0, top - 4);
     else if (top + height > list.scrollTop + list.clientHeight) {
       list.scrollTop = top + height - list.clientHeight + 4;
     }
-  }, [hitCursor, offsets, rows]);
+  }, [hitCursor, offsets, rows, rowHeight]);
 
   /// Строка-находка под курсором: заголовок группы курсором быть не может.
   const hitRow = (index: number): SearchHit | null => {
@@ -370,11 +390,17 @@ export function SearchResults({
   // Пустая маска в диалоге означает «любые имена», а не «пользователь забыл ввести»:
   // поиск по размеру или атрибутам запускают именно так.
   const maskLabel = state.query ? `«${state.query}»` : 'любые имена';
+  // В режиме содержимого образец чтения и маска имён — разные строки. Подпись с
+  // маской обещала бы найти «*.log» внутри файла, а без образца пользователь не
+  // видит, чем именно список порождён.
+  const contentPattern = state.request?.content?.pattern ?? '';
   const heading = state.listFile === ''
     ? 'Список ждёт файл с путями'
     : state.listFile
       ? `Список из ${state.listFile}`
-      : `Рекурсивно в ${state.root} · ${maskLabel}`;
+      : content
+        ? `Содержимое файлов в ${state.root} · образец «${contentPattern}»${state.query ? ` · имена ${state.query}` : ''}`
+        : `Рекурсивно в ${state.root} · ${maskLabel}`;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[#11161e]">
@@ -386,7 +412,11 @@ export function SearchResults({
         <span className="shrink-0 tabular-nums text-slate-500">
           {fromList
             ? `строк ${formatNumber(state.hits.length)}`
-            : `найдено ${formatNumber(state.found)} · просмотрено ${formatNumber(state.scanned)}`}
+            : content
+              ? // Обходчик по содержимому не считает просмотренные объекты —
+                // «просмотрено 0» под живым списком читалось бы сломанным счётчиком.
+                `совпадений ${formatNumber(state.found)} · файлов ${formatNumber(state.hits.length)}`
+              : `найдено ${formatNumber(state.found)} · просмотрено ${formatNumber(state.scanned)}`}
         </span>
         {unfilteredCount !== state.hits.length && (
           <span className="shrink-0 tabular-nums text-slate-500">
@@ -561,7 +591,9 @@ export function SearchResults({
         aria-label={
           fromList
             ? `Список файлов${state.listFile ? ` из ${state.listFile}` : ''}`
-            : `Результаты поиска «${state.query}» в ${state.root}`
+            : content
+              ? `Совпадения в содержимом «${contentPattern || state.query}» в ${state.root}`
+              : `Результаты поиска «${state.query}» в ${state.root}`
         }
         onKeyDown={onKeyDown}
         onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
@@ -575,7 +607,9 @@ export function SearchResults({
                 ? 'Задайте путь текстовому файлу: по одному пути на строку'
                 : fromList
                   ? 'В файле списка нет строк'
-                  : 'Ничего не найдено во всей папке'}
+                  : content
+                    ? 'Совпадений в содержимом подходящих файлов нет'
+                    : 'Ничего не найдено во всей папке'}
             </span>
           </div>
         ) : (
@@ -606,6 +640,8 @@ export function SearchResults({
                 );
               }
               const selected = chosen.has(row.hit.path);
+              const lines = content ? content.lines[row.hit.path] ?? [] : [];
+              const hidden = content ? content.hidden[row.hit.path] ?? 0 : 0;
               return (
                 <div
                   key={row.key}
@@ -627,21 +663,49 @@ export function SearchResults({
                   onDoubleClick={() => onOpen(row.hit)}
                   draggable
                   onDragStart={(event) => onDragHit(event, row.hit)}
-                  style={{ position: 'absolute', top, height: HIT_ROW_HEIGHT }}
-                  className={`grid w-full cursor-default grid-cols-[minmax(0,1fr)_92px_138px] items-center px-3 text-[12px] transition-colors ${
+                  style={{ position: 'absolute', top, height: rowHeight(row) }}
+                  className={`w-full cursor-default transition-colors ${
                     selected ? 'bg-blue-500/22 text-blue-50' : 'text-slate-300 hover:bg-white/4'
                   } ${absolute === hitCursor && !selected ? 'bg-white/6' : ''}`}
                 >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <HitGlyph hit={row.hit} />
-                    <span className={`truncate ${row.hit.hidden ? 'text-slate-500' : ''}`}>{row.hit.name}</span>
+                  <div
+                    className="grid w-full grid-cols-[minmax(0,1fr)_92px_138px] items-center px-3 text-[12px]"
+                    style={{ height: HIT_ROW_HEIGHT }}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <HitGlyph hit={row.hit} />
+                      <span className={`truncate ${row.hit.hidden ? 'text-slate-500' : ''}`}>{row.hit.name}</span>
+                      {hidden > 0 && (
+                        <span
+                          data-content-hidden={hidden}
+                          title={`ещё ${hidden} совпадений этого файла не показаны`}
+                          className="shrink-0 rounded bg-white/8 px-1 tabular-nums text-[10px] text-slate-400"
+                        >
+                          +{hidden}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-right tabular-nums text-slate-500">
+                      {row.hit.isDir ? '—' : formatBytes(row.hit.size)}
+                    </span>
+                    <span className="text-right tabular-nums text-slate-500">
+                      {formatDateTime(row.hit.modified)}
+                    </span>
                   </div>
-                  <span className="text-right tabular-nums text-slate-500">
-                    {row.hit.isDir ? '—' : formatBytes(row.hit.size)}
-                  </span>
-                  <span className="text-right tabular-nums text-slate-500">
-                    {formatDateTime(row.hit.modified)}
-                  </span>
+                  {/* Совпавшие строки — продолжение той же записи: выделение,
+                      перетаскивание и открытие остаются на файле, а не на строке. */}
+                  {lines.map((line) => (
+                    <div
+                      key={`${row.key}:${line.line}`}
+                      data-content-line={line.line}
+                      title={`${row.hit.path}:${line.line}`}
+                      className="flex items-center gap-2 px-3 text-[11px]"
+                      style={{ height: CONTENT_LINE_HEIGHT }}
+                    >
+                      <span className="w-14 shrink-0 text-right tabular-nums text-slate-600">{line.line}</span>
+                      <span className="truncate font-mono text-slate-400">{line.text.trimEnd()}</span>
+                    </div>
+                  ))}
                 </div>
               );
             })}

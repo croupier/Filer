@@ -1,6 +1,15 @@
 import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ListingProgress, SearchBatch, SearchHit, SearchRequest } from '../lib/files';
+import type {
+  ContentBatch,
+  ContentHit,
+  ContentQuery,
+  ContentResult,
+  ListingProgress,
+  SearchBatch,
+  SearchHit,
+  SearchRequest,
+} from '../lib/files';
 import { emptySearchFilter } from '../lib/searchFilter';
 import type { SearchPatch } from '../lib/searchPatch';
 import { FILTER_PRESETS } from '../lib/filterPresets';
@@ -17,6 +26,8 @@ const mocks = vi.hoisted(() => ({
   remoteHomePath: vi.fn(),
   subscribeToListingProgress: vi.fn(),
   searchDirectory: vi.fn(),
+  searchContent: vi.fn(),
+  cancelContentSearch: vi.fn(),
   cancelLocalSearch: vi.fn(),
   exportFileList: vi.fn(),
   importFileList: vi.fn(),
@@ -38,6 +49,8 @@ vi.mock('../lib/files', async (importOriginal) => {
     remoteHomePath: mocks.remoteHomePath,
     subscribeToListingProgress: mocks.subscribeToListingProgress,
     searchDirectory: mocks.searchDirectory,
+    searchContent: mocks.searchContent,
+    cancelContentSearch: mocks.cancelContentSearch,
     cancelLocalSearch: mocks.cancelLocalSearch,
     exportFileList: mocks.exportFileList,
     importFileList: mocks.importFileList,
@@ -2772,5 +2785,368 @@ describe('сравнение каталогов в панели (TC 2.11)', () =
       'left',
       expect.objectContaining({ scope: undefined }),
     );
+  });
+});
+
+// TC 2.6: режим содержимого идёт другим обходчиком, но выдаёт тот же список
+// находок: панели важны те же выделение, перетаскивание и `SAVELIST`, поэтому
+// проверяем здесь именно маршрутизацию запроса, ключи прогонов и правку списка.
+describe('панель в режиме поиска по содержимому (TC 2.6)', () => {
+  const contentRequest = (over: Partial<SearchRequest> = {}): SearchRequest => ({
+    roots: ['/tmp/left', '/tmp/right'],
+    query: '*.log; !vendor',
+    showHidden: false,
+    filter: emptySearchFilter(),
+    content: {
+      pattern: 'закат',
+      fixed: true,
+      caseSensitive: false,
+      wholeWord: false,
+      includeMasks: ['*.log'],
+      excludeMasks: ['vendor'],
+      excludeDirs: ['node_modules'],
+    },
+    ...over,
+  });
+
+  const contentOutcome = (over: Partial<ContentResult> = {}): ContentResult => ({
+    hits: [],
+    truncated: false,
+    cancelled: false,
+    partial: false,
+    notes: [],
+    notesDropped: 0,
+    ...over,
+  });
+
+  const linesShown = () => Array.from(
+    document.querySelectorAll('[data-content-line]'),
+    (node) => node.getAttribute('data-content-line'),
+  );
+  const pathsShown = () => Array.from(
+    document.querySelectorAll('[data-search-hit-path]'),
+    (node) => node.getAttribute('data-search-hit-path'),
+  );
+
+  async function startWith(request: SearchRequest) {
+    const panel = renderPanel();
+    await screen.findByText('file-0');
+    panel.rerender(<FilePanel {...panel.props} searchCommand={{ side: 'left', request, token: 5 }} />);
+    return panel;
+  }
+
+  beforeEach(() => {
+    // По умолчанию обходчик отдаёт по находке на корень и завершается без
+    // замечаний: отдельный тест подменяет выдачу, когда важен исход прогона.
+    mocks.searchContent.mockReset().mockImplementation(
+      async (query: ContentQuery, requestId: string, onBatch: (batch: ContentBatch) => void) => {
+        const hits: ContentHit[] = [{ path: `${query.root}/закат.log`, line: 3, text: 'вечерний закат  ' }];
+        onBatch({ requestId, root: query.root, hits, found: hits.length, done: false });
+        return contentOutcome({ hits });
+      },
+    );
+    mocks.cancelContentSearch.mockReset().mockResolvedValue(true);
+  });
+
+  it('режим содержимого ведёт обходчик по содержимому, а не обход имён', async () => {
+    const panel = await startWith(contentRequest());
+    await waitFor(() => expect(mocks.searchContent).toHaveBeenCalledTimes(2));
+    expect(mocks.searchDirectory, 'обычный обход в этом режиме не запускается').not.toHaveBeenCalled();
+    // Корень подставляется на каждый прогон, остальные поля — из диалога как есть.
+    expect(mocks.searchContent.mock.calls[0][0]).toEqual({
+      root: '/tmp/left', pattern: 'закат', fixed: true, caseSensitive: false, wholeWord: false,
+      includeMasks: ['*.log'], excludeMasks: ['vendor'], excludeDirs: ['node_modules'],
+    });
+    expect(mocks.searchContent.mock.calls[1][0].root).toBe('/tmp/right');
+    // Реестр бэкенда хранит один процесс на ключ: `id:номер` корня, иначе второй
+    // прогон перезаписал бы первый и остался бы живым после «отмены».
+    const keys = mocks.searchContent.mock.calls.map((call) => call[1] as string);
+    expect(keys.map((key) => key.split(':').pop())).toEqual(['0', '1']);
+    expect(new Set(keys.map((key) => key.split(':')[0])).size).toBe(1);
+    panel.unmount();
+  });
+
+  it('находки разных корней склеиваются в один список с совпадениями под файлом', async () => {
+    await startWith(contentRequest());
+    expect(await screen.findByText(/Содержимое файлов в \/tmp\/left/)).toBeTruthy();
+    expect(screen.getByText(/образец «закат»/)).toBeTruthy();
+    expect(screen.getByText(/корней 2/)).toBeTruthy();
+    // Обходчик по содержимому просмотренных объектов не считает — счётчик другой.
+    expect(screen.getByText('совпадений 2 · файлов 2')).toBeTruthy();
+    expect(pathsShown()).toEqual(['/tmp/left/закат.log', '/tmp/right/закат.log']);
+    expect(linesShown()).toEqual(['3', '3']);
+    // Список называется образцом содержимого, а не маской имени: «совпадения в
+    // содержимом «*.log»» обещала бы найти маску внутри файла.
+    expect(screen.getByRole('listbox', { name: /Совпадения в содержимом «закат»/ })).toBeTruthy();
+    expect(document.querySelector('[data-content-line="3"]')?.textContent).toContain('вечерний закат');
+    expect(document.querySelector('[data-content-line="3"]')?.textContent, 'хвостовые пробелы не нужны').not.toMatch(/закат  $/);
+    // Металюдейность находки показана прочерком, а не выдуманным значением.
+    expect(document.querySelector('[data-search-hit-path="/tmp/left/закат.log"]')?.textContent).toContain('—');
+  });
+
+  it('лишние совпадения файла прячутся за капом и считаются в плашке', async () => {
+    mocks.searchContent.mockImplementation(
+      async (query: ContentQuery, requestId: string, onBatch: (batch: ContentBatch) => void) => {
+        const hits: ContentHit[] = [1, 2, 3, 4, 5].map((line) => ({
+          path: '/tmp/left/а.log', line, text: `строка ${line}`,
+        }));
+        onBatch({ requestId, root: query.root, hits, found: hits.length, done: false });
+        return contentOutcome({ hits });
+      },
+    );
+    await startWith(contentRequest({ roots: ['/tmp/left'] }));
+    expect(await screen.findByText('совпадений 5 · файлов 1')).toBeTruthy();
+    // Кап — часть раскладки виртуального списка: выше трёх строк файл не растёт.
+    expect(linesShown()).toEqual(['1', '2', '3']);
+    // Строка обязана вырасти на свои совпадения: без надбавки текст залез бы под
+    // следующую строку, а виртуализация посчитала бы высоту чужого ряда.
+    // 28 — высота ряда файла, 17 — `CONTENT_LINE_HEIGHT` совпадения.
+    const row = document.querySelector('[data-search-hit-path="/tmp/left/а.log"]') as HTMLElement;
+    expect(row.style.height).toBe(`${28 + 3 * 17}px`);
+    expect(document.querySelector('[data-content-hidden]')?.getAttribute('data-content-hidden')).toBe('2');
+    expect(screen.getByText('+2')).toBeTruthy();
+    expect(pathsShown()).toEqual(['/tmp/left/а.log']);
+  });
+
+  it('несколько пакетов одного корня не удваивают строку файла', async () => {
+    mocks.searchContent.mockImplementation(
+      async (query: ContentQuery, requestId: string, onBatch: (batch: ContentBatch) => void) => {
+        const first: ContentHit[] = [{ path: '/tmp/left/а.log', line: 1, text: 'раз' }];
+        const second: ContentHit[] = [
+          { path: '/tmp/left/а.log', line: 1, text: 'раз' },
+          { path: '/tmp/left/а.log', line: 2, text: 'два' },
+        ];
+        onBatch({ requestId, root: query.root, hits: first, found: 1, done: false });
+        onBatch({ requestId, root: query.root, hits: second, found: 2, done: false });
+        return contentOutcome({ hits: [...first, ...second] });
+      },
+    );
+    await startWith(contentRequest({ roots: ['/tmp/left'] }));
+    // Три строки пришли, а совпадений два: счётчик считается по списку.
+    expect(await screen.findByText('совпадений 2 · файлов 1')).toBeTruthy();
+    expect(linesShown(), 'повтор той же строки — не второе совпадение').toEqual(['1', '2']);
+    expect(document.querySelector('[data-content-hidden]')).toBeNull();
+    expect(pathsShown()).toEqual(['/tmp/left/а.log']);
+  });
+
+  it('отмена закрывает все прогоны запроса и оставляет показанное', async () => {
+    let release: ((value: ContentResult) => void) | null = null;
+    const started: string[] = [];
+    mocks.searchContent.mockImplementation(
+      (query: ContentQuery, requestId: string, onBatch: (batch: ContentBatch) => void) => {
+        started.push(requestId);
+        onBatch({
+          requestId,
+          root: query.root,
+          hits: [{ path: `${query.root}/а.log`, line: 1, text: 'закат' }],
+          found: 1,
+          done: false,
+        });
+        return new Promise<ContentResult>((resolve) => { release = resolve; });
+      },
+    );
+    const panel = await startWith(contentRequest());
+    await waitFor(() => expect(mocks.searchContent).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: 'Отмена' }));
+    expect(mocks.cancelContentSearch).toHaveBeenCalledTimes(1);
+    expect(mocks.cancelContentSearch).toHaveBeenCalledWith(started[0]);
+    expect(mocks.cancelLocalSearch, 'ключ содержимого не отдаётся отменыю имён').not.toHaveBeenCalled();
+    // Второй корень под отменой не запускается: показанное остаётся, а не растёт.
+    act(() => release?.(contentOutcome({ cancelled: true })));
+    expect(await screen.findByText(/обход остановлен вручную/)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Отмена' })).toBeNull());
+    expect(mocks.searchContent).toHaveBeenCalledTimes(1);
+    expect(pathsShown()).toEqual(['/tmp/left/а.log']);
+    panel.unmount();
+  });
+
+  it('предел и замечания обходчика называются в плашке, а не молчат', async () => {
+    mocks.searchContent.mockImplementation(
+      async (query: ContentQuery, requestId: string, onBatch: (batch: ContentBatch) => void) => {
+        onBatch({
+          requestId,
+          root: query.root,
+          hits: [{ path: '/tmp/left/а.log', line: 7, text: 'закат' }],
+          found: 1,
+          done: false,
+        });
+        return contentOutcome({
+          truncated: true,
+          partial: true,
+          notes: ['skip: /tmp/left/диск', 'binary file matches /tmp/left/б.bin'],
+          notesDropped: 4,
+        });
+      },
+    );
+    await startWith(contentRequest({ roots: ['/tmp/left'] }));
+    const note = await screen.findByText(/Результат неполный/);
+    expect(note.textContent).toContain('достигнут предел совпадений');
+    expect(note.textContent).toContain('часть файлов не читалась');
+    expect(note.textContent).toContain('skip: /tmp/left/диск');
+    expect(note.textContent).toContain('ещё 4');
+    // Находка при этом остаётся в списке: плашка про неполноту, а не про пустоту.
+    expect(linesShown()).toEqual(['7']);
+  });
+
+  it('журнал обрезается тремя строками и считает спрятанные', async () => {
+    mocks.searchContent.mockImplementation(
+      async (query: ContentQuery, requestId: string, onBatch: (batch: ContentBatch) => void) => {
+        onBatch({
+          requestId,
+          root: query.root,
+          hits: [{ path: '/tmp/left/а.log', line: 2, text: 'закат' }],
+          found: 1,
+          done: false,
+        });
+        return contentOutcome({
+          partial: true,
+          notes: ['пропуск а', 'пропуск б', 'пропуск в', 'пропуск г', 'пропуск д'],
+          notesDropped: 1,
+        });
+      },
+    );
+    await startWith(contentRequest({ roots: ['/tmp/left'] }));
+    const note = await screen.findByText(/Обходчик:/);
+    expect(note.textContent).toContain('пропуск а / пропуск б / пропуск в');
+    expect(note.textContent, 'четвёртая строка уже не помещается').not.toContain('пропуск г');
+    // «ещё» = обрезанные здесь плюс отброшенные бэкендом: 2 + 1. Иначе число
+    // описывало бы только половину спрятанного журнала.
+    expect(note.textContent).toContain('ещё 3');
+  });
+
+  it('отменённый вне панели прогон не поднимает следующий корень', async () => {
+    const started: string[] = [];
+    mocks.searchContent.mockImplementation(
+      async (query: ContentQuery, requestId: string, onBatch: (batch: ContentBatch) => void) => {
+        started.push(requestId);
+        onBatch({
+          requestId,
+          root: query.root,
+          hits: [{ path: `${query.root}/а.log`, line: 1, text: 'закат' }],
+          found: 1,
+          done: false,
+        });
+        // Первый корень закрылся сам (процесс убит вне панели), второй ещё жив.
+        return contentOutcome({ cancelled: started.length === 1 });
+      },
+    );
+    const panel = await startWith(contentRequest());
+    expect(await screen.findByText(/обход остановлен вручную/)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Отмена' })).toBeNull());
+    expect(started, 'под отменённым первым корнем второй не запускается').toEqual([
+      expect.stringMatching(/:0$/),
+    ]);
+    expect(mocks.cancelContentSearch, 'панель ничего не отменяла — ключи не закрываются заново').not.toHaveBeenCalled();
+    expect(pathsShown()).toEqual(['/tmp/left/а.log']);
+    panel.unmount();
+  });
+
+  it('перезапуск закрывает прежний обходчик, а не оставляет его читать диск', async () => {
+    const keys: string[] = [];
+    mocks.searchContent.mockImplementation(
+      (query: ContentQuery, requestId: string, onBatch: (batch: ContentBatch) => void) => {
+        keys.push(requestId);
+        onBatch({
+          requestId,
+          root: query.root,
+          hits: [{ path: `${query.root}/а.log`, line: 1, text: 'закат' }],
+          found: 1,
+          done: false,
+        });
+        // Ответ висит: прогон живёт процессом, пока его явно не закроют.
+        return new Promise<ContentResult>(() => {});
+      },
+    );
+    const panel = await startWith(contentRequest({ roots: ['/tmp/left'] }));
+    await waitFor(() => expect(keys).toHaveLength(1));
+    panel.rerender(<FilePanel {...panel.props} searchCommand={{ side: 'left', request: contentRequest({ roots: ['/tmp/left'] }), token: 6 }} />);
+    await waitFor(() => expect(keys).toHaveLength(2));
+    expect(keys[0].split(':')[0], 'новый запуск — новый запрос').not.toBe(keys[1].split(':')[0]);
+    expect(mocks.cancelContentSearch).toHaveBeenCalledWith(keys[0]);
+    panel.unmount();
+  });
+
+  it('упавший обходчик не оставляет панель в «идёт поиск»', async () => {
+    mocks.searchContent.mockRejectedValueOnce(new Error('grep не найден'));
+    const panel = await startWith(contentRequest());
+    expect(await screen.findByText(/grep не найден/)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Отмена' })).toBeNull());
+    panel.unmount();
+  });
+
+  it('«Перезапустить обход» повторяет запрос содержимого с новыми ключами', async () => {
+    const panel = await startWith(contentRequest({ roots: ['/tmp/left'] }));
+    await screen.findByText('совпадений 1 · файлов 1');
+    // Только правка: новый объект `searchCommand` поднял бы второй обход, и число
+    // вызовов перестало бы описывать именно перезапуск.
+    panel.rerender(<FilePanel {...panel.props}
+      searchPatch={{ token: 2, patch: { removed: [], renamed: [], touched: ['/tmp/left'], incomplete: true } }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Перезапустить обход' }));
+    await waitFor(() => expect(mocks.searchContent).toHaveBeenCalledTimes(2));
+    const before = mocks.searchContent.mock.calls[0][1] as string;
+    const after = mocks.searchContent.mock.calls[1][1] as string;
+    expect(after, 'новый прогон — новый ключ, иначе отмена снимет прошлый реестр').not.toBe(before);
+    expect(mocks.searchContent.mock.calls[1][0].root).toBe('/tmp/left');
+    // Плашка относится к конкретному списку: свежий обход её снимает.
+    await waitFor(() => expect(screen.queryByText(/мог разойтись с диском/)).toBeNull());
+    panel.unmount();
+  });
+
+  it('правка не теряется, если список подменён в том же рендере', async () => {
+    const panel = await startWith(contentRequest({ roots: ['/tmp/left'] }));
+    await screen.findByText('совпадений 1 · файлов 1');
+    // Новый объект команды при том же токене поднимает второй обход в той же
+    // порции эффектов: правка обязана дождаться его списка, а не уйти в отменённый.
+    panel.rerender(<FilePanel {...panel.props}
+      searchCommand={{ side: 'left', request: contentRequest({ roots: ['/tmp/left'] }), token: 5 }}
+      searchPatch={{ token: 2, patch: { removed: [], renamed: [], touched: ['/tmp/left'], incomplete: true } }} />);
+    expect(await screen.findByText(/мог разойтись с диском/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Перезапустить обход' })).toBeTruthy();
+    expect(await screen.findByText('совпадений 1 · файлов 1')).toBeTruthy();
+    panel.unmount();
+  });
+
+  // Правка списка после задачи (TC 2.4) обязана догонять и карту совпадений:
+  // переименованный файл без строк читался бы как файл без находок.
+  it('правка после задачи переносит совпадения на новый путь', async () => {
+    const panel = await startWith(contentRequest({ roots: ['/tmp/left'] }));
+    await screen.findByText('совпадений 1 · файлов 1');
+    panel.rerender(<FilePanel {...panel.props}
+      searchCommand={{ side: 'left', request: contentRequest({ roots: ['/tmp/left'] }), token: 5 }}
+      searchPatch={{
+        token: 9,
+        patch: {
+          removed: [],
+          renamed: [{ from: '/tmp/left/закат.log', to: '/tmp/left/закат-2.log' }],
+          touched: ['/tmp/left'],
+          incomplete: false,
+        },
+      }} />);
+    await waitFor(() => expect(pathsShown()).toEqual(['/tmp/left/закат-2.log']));
+    expect(linesShown(), 'строки остались на новом пути').toEqual(['3']);
+    expect(screen.getByText('закат-2.log')).toBeTruthy();
+  });
+
+  it('удалённый файл уходит из списка вместе со своими строками', async () => {
+    mocks.searchContent.mockImplementation(
+      async (query: ContentQuery, requestId: string, onBatch: (batch: ContentBatch) => void) => {
+        const hits: ContentHit[] = [
+          { path: '/tmp/left/а.log', line: 1, text: 'раз' },
+          { path: '/tmp/left/б.log', line: 2, text: 'два' },
+        ];
+        onBatch({ requestId, root: query.root, hits, found: hits.length, done: false });
+        return contentOutcome({ hits });
+      },
+    );
+    const panel = await startWith(contentRequest({ roots: ['/tmp/left'] }));
+    await screen.findByText('совпадений 2 · файлов 2');
+    panel.rerender(<FilePanel {...panel.props}
+      searchCommand={{ side: 'left', request: contentRequest({ roots: ['/tmp/left'] }), token: 5 }}
+      searchPatch={{
+        token: 3,
+        patch: { removed: ['/tmp/left/б.log'], renamed: [], touched: [], incomplete: false },
+      }} />);
+    await waitFor(() => expect(pathsShown()).toEqual(['/tmp/left/а.log']));
+    expect(linesShown()).toEqual(['1']);
   });
 });

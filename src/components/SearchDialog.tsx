@@ -3,6 +3,8 @@ import { Plus, Search, Trash2 } from 'lucide-react';
 import type { SearchKind, SearchRequest } from '../lib/files';
 import {
   SIZE_UNITS,
+  contentIsUsable,
+  contentSummary,
   describeFilter,
   draftToRequest,
   type SearchDraft,
@@ -43,6 +45,9 @@ export function SearchPanel({
   const [draft, setDraft] = useState<SearchDraft>(initialDraft);
   const request = useMemo(() => draftToRequest(draft), [draft]);
   const summary = describeFilter(request.filter);
+  /// Образец содержимого обязателен, когда включён поиск по нему: без него обходчик
+  /// выложил бы всё дерево, а кнопка «Найти» выглядела бы всемогущей.
+  const runIsBlocked = request.roots.length === 0 || (draft.inContent && !contentIsUsable(draft));
   const patch = (changes: Partial<SearchDraft>) => setDraft((current) => ({ ...current, ...changes }));
   const setRoot = (index: number, value: string) =>
     setDraft((current) => ({
@@ -124,7 +129,7 @@ export function SearchPanel({
             value={draft.query}
             onChange={(event) => patch({ query: event.target.value })}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && request.roots.length > 0) {
+              if (event.key === 'Enter' && !runIsBlocked) {
                 event.preventDefault();
                 onSubmit(request);
               }
@@ -233,6 +238,55 @@ export function SearchPanel({
         <label className="flex items-center gap-1.5">
           <input
             type="checkbox"
+            data-search-content
+            checked={draft.inContent}
+            onChange={(event) => patch({ inContent: event.target.checked })}
+            className="accent-blue-500"
+          />
+          <span title="Читается содержимое файлов обходчиком ОС: маска имени остаётся фильтром файлов, а остальные условия к содержимому не применяются.">
+            Искать в содержимом
+          </span>
+        </label>
+        {draft.inContent && (
+          <div className="w-full space-y-1.5 rounded-md border border-white/8 bg-[#0e1219]/60 p-2">
+            <input
+              value={draft.contentPattern}
+              onChange={(event) => patch({ contentPattern: event.target.value })}
+              spellCheck={false}
+              placeholder={draft.contentFixed ? 'буквальный текст' : 'регулярное выражение (ERE)'}
+              aria-label="Образец содержимого"
+              className={inputClass}
+            />
+            <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-300">
+              <ContentToggle
+                label="как текст"
+                hint="Без регулярки: скобки, звёздочки и точки читаются буквально."
+                value={draft.contentFixed}
+                onChange={(contentFixed) => patch({ contentFixed })}
+              />
+              <ContentToggle
+                label="учитывать регистр"
+                hint="По умолчанию регистр не важен — кириллица складывается только в UTF-8-локали, обходчику она задаётся явно."
+                value={draft.contentCase}
+                onChange={(contentCase) => patch({ contentCase })}
+              />
+              <ContentToggle
+                label="целое слово"
+                hint="Совпадением считается слово целиком: «порт» не найдётся в «портов»."
+                value={draft.contentWord}
+                onChange={(contentWord) => patch({ contentWord })}
+              />
+            </div>
+            <p className="text-[11px] text-slate-500">
+              {contentIsUsable(draft)
+                ? 'Файлы читаются целиком; на каждое имя показывается не больше трёх совпадений, а список ограничен сверху пятью тысячами строк. Скрытые файлы и папки обходчик читает независимо от галки показ скрытых.'
+                : 'Образец пуст: без него обходчик выложил бы всё дерево.'}
+            </p>
+          </div>
+        )}
+        <label className="flex items-center gap-1.5">
+          <input
+            type="checkbox"
             checked={draft.emptyDirsOnly}
             onChange={(event) => patch({ emptyDirsOnly: event.target.checked })}
             className="accent-blue-500"
@@ -255,7 +309,7 @@ export function SearchPanel({
       </div>
 
       <p data-search-summary className="text-[11px] text-slate-500">
-        {summary ? `Условия: ${summary}` : 'Ограничения кроме имени не заданы — обход найдёт все подходящие по маске.'}
+        {contentSummary(draft, summary)}
       </p>
 
       <div className="mt-1 flex items-center justify-between gap-2">
@@ -273,10 +327,10 @@ export function SearchPanel({
           <button
             type="button"
             data-search-run
-            disabled={request.roots.length === 0}
+            disabled={runIsBlocked}
             onClick={() => onSubmit(request)}
             className={`flex items-center gap-1.5 rounded-md px-3 py-1 text-[11px] font-medium transition-colors ${
-              request.roots.length > 0 ? 'bg-blue-500/85 text-white hover:bg-blue-500' : 'cursor-not-allowed bg-white/5 text-slate-500'
+              runIsBlocked ? 'cursor-not-allowed bg-white/5 text-slate-500' : 'bg-blue-500/85 text-white hover:bg-blue-500'
             }`}
           >
             <Search size={12} /> Найти
@@ -284,6 +338,30 @@ export function SearchPanel({
         </div>
       </div>
     </div>
+  );
+}
+
+function ContentToggle({
+  label,
+  hint,
+  value,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  value: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <label className="flex items-center gap-1.5" title={hint}>
+      <input
+        type="checkbox"
+        checked={value}
+        onChange={(event) => onChange(event.target.checked)}
+        className="accent-blue-500"
+      />
+      <span>{label}</span>
+    </label>
   );
 }
 

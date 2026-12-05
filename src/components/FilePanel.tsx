@@ -42,6 +42,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  cancelContentSearch,
   cancelLocalSearch,
   cancelRemoteListing,
   currentPlatform,
@@ -59,8 +60,11 @@ import {
   openShellOpenWith,
   parentDirectory,
   remoteHomePath,
+  searchContent,
   searchDirectory,
   subscribeToListingProgress,
+  type ContentHit,
+  type ContentResult,
   type ListingProgress,
   type SearchHit,
   type SearchRequest,
@@ -68,6 +72,7 @@ import {
 } from '../lib/files';
 import { emptySearchFilter, filterChips, isFilterEmpty } from '../lib/searchFilter';
 import { applyPatch, patchAffectsList, type SearchPatch } from '../lib/searchPatch';
+import { contentHitCount, contentListView, mergeContentViews, patchContentIndex } from '../lib/contentRows';
 import {
   captureTabView,
   defaultTabView,
@@ -268,6 +273,25 @@ function searchOutcomeNote(outcome: SearchResult) {
   return reasons.length > 0 ? `Результат неполный: ${reasons.join('; ')}.` : null;
 }
 
+/// То же для обходчика по содержимому (TC 2.6): у него нет счётчика просмотренных
+/// объектов и есть журнал строк stderr — именно он объясняет «мало найдено» в
+/// дереве с нечитаемыми файлами.
+function contentOutcomeNote(outcome: ContentResult) {
+  const reasons: string[] = [];
+  if (outcome.cancelled) reasons.push('обход остановлен вручную');
+  if (outcome.truncated) reasons.push('достигнут предел совпадений — часть не показана');
+  if (outcome.partial) reasons.push('часть файлов не читалась');
+  const note = reasons.length > 0 ? `Результат неполный: ${reasons.join('; ')}.` : null;
+  if (outcome.notes.length === 0) return note;
+  // «ещё» считает все строки, которых нет в подписи: и отброшенные бэкендом, и
+  // обрезанные здесь — иначе плашка обещает больше журнала, чем показывает.
+  const shown = outcome.notes.slice(0, 3);
+  const hidden = outcome.notes.length - shown.length + outcome.notesDropped;
+  const more = hidden > 0 ? ` …ещё ${formatNumber(hidden)}` : '';
+  const journal = `Обходчик: ${shown.join(' / ')}${more}`;
+  return note ? `${note} ${journal}` : journal;
+}
+
 /// Находка рекурсивного поиска превращается в запись списка: у открытия файла и
 /// у команд выделения один формат объекта, поля `depth` и `parent` им не нужны.
 function hitAsEntry(hit: SearchHit): FileEntry {
@@ -436,6 +460,13 @@ export function FilePanel({
   // но демо-цикл читает именно эту переменную — иначе в превью кнопка «Отмена»
   // выглядела бы неработающей.
   const searchAbortRef = useRef(false);
+  // Ключи прогонов обходчика по содержимому (TC 2.6): их несколько на один запрос
+  // — по процессу на корень, — и отменить панель обязана все, а не первый.
+  const contentKeysRef = useRef<string[]>([]);
+  // `requestId` последнего запущенного обхода: в состоянии он появится только на
+  // следующем рендере, а правке после задачи нужно замечать подмену списка в этой
+  // же порции эффектов — иначе её токен уйдёт на уже отменённый обход.
+  const searchRunIdRef = useRef<string | null>(null);
   const searchRef = useRef<SearchState | null>(null);
   const currentPathRef = useRef('');
   const pathEditingRef = useRef(false);
@@ -864,6 +895,62 @@ export function FilePanel({
       });
   }, [onLog, panelName]);
 
+  /// TC 2.6: обходчик по содержимому идёт одним процессом на корень и
+  /// последовательно: параллельные обходчики на одном диске только делят очередь
+  /// чтения, а выигрыш от второго процесса не окупает смешанную выдачу. Ключ
+  /// прогона — `requestId:номер`, потому что реестр бэкенда хранит один процесс на
+  /// ключ, а отменить панель обязана все.
+  const runContentSearch = useCallback((roots: string[], request: SearchRequest, requestId: string) => {
+    const content = request.content;
+    if (!content) return;
+    const buckets: ContentHit[][] = roots.map(() => []);
+    const keys: string[] = [];
+    const notes: string[] = [];
+    contentKeysRef.current = keys;
+    const publish = (running: boolean, note?: string | null) =>
+      setSearch((current) => {
+        if (current?.requestId !== requestId) return current;
+        const view = mergeContentViews(
+          buckets.map((hits, index) => contentListView(hits, roots[index])),
+        );
+        return {
+          ...current,
+          hits: view.hits,
+          content: view.index,
+          // Счётчик считается по списку, а не по числу пакетов: повторная строка
+          // того же файла схлопывается, и «найдено» стало бы больше показанного.
+          found: contentHitCount(view.index),
+          running,
+          ...(note === undefined ? {} : { note }),
+        };
+      });
+    void (async () => {
+      for (const [index, root] of roots.entries()) {
+        if (searchAbortRef.current) {
+          publish(false, 'Результат неполный: обход остановлен вручную.');
+          return;
+        }
+        const key = `${requestId}:${index}`;
+        keys.push(key);
+        const outcome = await searchContent({ ...content, root }, key, (batch) => {
+          // Пакет `done` приходит без находок: обновлять список на нём незачем.
+          if (batch.hits.length === 0) return;
+          buckets[index].push(...batch.hits);
+          publish(true);
+        });
+        const note = contentOutcomeNote(outcome);
+        if (note) notes.push(`${baseName(root) || root}: ${note}`);
+        // Отменённый прогон — отменённый запрос: остальные корни под отменой
+        // запускать нельзя, а показанное остаётся в списке.
+        if (outcome.cancelled) break;
+      }
+      publish(false, notes.length > 0 ? notes.join(' ') : null);
+    })().catch((reason: unknown) => {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      setSearch((current) => (current?.requestId !== requestId ? current : { ...current, running: false, note: message }));
+    });
+  }, []);
+
   /// Один проход для двух входов: Enter в строке фильтра и диалог «Расширенный
   /// поиск» (TC 2.5). Запрос хранится в результате целиком, поэтому чипы над
   /// списком и повторное открытие диалога показывают ровно те условия, которыми
@@ -883,7 +970,15 @@ export function FilePanel({
     }
     const local = roots.filter((root) => !isRemotePath(root));
     const requestId = createId();
+    searchRunIdRef.current = requestId;
     searchAbortRef.current = false;
+    // Прошлый прогон содержимого — живой обходчик: без остановки он дочитывал бы
+    // диск, когда список уже заменён новым запросом.
+    const staleKeys = contentKeysRef.current;
+    contentKeysRef.current = [];
+    for (const key of staleKeys) {
+      void cancelContentSearch(key).catch(() => {});
+    }
     // Новый запуск всегда с чистого списка: два обхода разными id дали бы одну
     // смесь пакетов, и счётчик «найдено» перестал бы описывать показанное.
     setSearch({
@@ -899,6 +994,10 @@ export function FilePanel({
       request: { ...request, roots: local },
     });
     setSearchSelection(clearSearchSelection());
+    if (request.content) {
+      runContentSearch(local, request, requestId);
+      return;
+    }
     // Пустой фильтр на границу не уходит: обход без него и с пустым `SearchFilter`
     // одинаков, а лишних полей в вызове меньше.
     const filter = isFilterEmpty(request.filter) ? undefined : request.filter;
@@ -931,7 +1030,7 @@ export function FilePanel({
             running: false,
             note: reason instanceof Error ? reason.message : String(reason),
           }));
-  }, [onLog, panelName]);
+  }, [onLog, panelName, runContentSearch]);
 
   const startRecursiveSearch = useCallback(() => {
     const root = currentPathRef.current;
@@ -948,6 +1047,19 @@ export function FilePanel({
     const state = searchRef.current;
     if (!state?.running) return;
     searchAbortRef.current = true;
+    const keys = contentKeysRef.current;
+    if (keys.length > 0) {
+      // Один запрос — несколько прогонов: живым оставшийся обходчик дописывает
+      // список после «отменено», и плашка про отмену становится неправдой.
+      Promise.all(keys.map((key) => cancelContentSearch(key).catch(() => false)))
+        .then((stopped) => {
+          if (isTauri() && !stopped.some(Boolean)) {
+            onLog(`${panelName}: поиск по содержимому завершился раньше отмены`, 'info');
+          }
+        })
+        .catch(() => {});
+      return;
+    }
     void cancelLocalSearch(state.requestId)
       .then((stopped) => {
         if (!stopped && isTauri()) {
@@ -972,7 +1084,13 @@ export function FilePanel({
   const closeSearch = useCallback(() => {
     searchAbortRef.current = true;
     const state = searchRef.current;
-    if (state?.running) void cancelLocalSearch(state.requestId).catch(() => {});
+    const keys = contentKeysRef.current;
+    contentKeysRef.current = [];
+    if (keys.length > 0) {
+      for (const key of keys) void cancelContentSearch(key).catch(() => {});
+    } else if (state?.running) {
+      void cancelLocalSearch(state.requestId).catch(() => {});
+    }
     setSearch(null);
     setSearchSelection(clearSearchSelection());
   }, []);
@@ -980,6 +1098,7 @@ export function FilePanel({
   /// TC 2.4 `LOADLIST` без предварительного обхода: панель сразу открывает вид
   /// списка, где остаётся задать путь файлу.
   const openFileList = useCallback(() => {
+    searchRunIdRef.current = 'list:new';
     setSearch({
       requestId: 'list:new',
       root: currentPathRef.current,
@@ -1198,6 +1317,7 @@ export function FilePanel({
         const reasons: string[] = [];
         if (skipped > 0) reasons.push(`удалённых строк пропущено: ${formatNumber(skipped)}`);
         if (missing > 0) reasons.push(`исчезло с диска: ${formatNumber(missing)}`);
+        searchRunIdRef.current = `list:${file}`;
         setSearch({
           requestId: `list:${file}`,
           root: currentPathRef.current,
@@ -1867,6 +1987,9 @@ export function FilePanel({
     const state = searchRef.current;
     if (!command || command.token === appliedSearchPatchRef.current) return;
     if (!state || state.running) return;
+    // Новый обход поднят в этой же порции эффектов: правка легла бы на список,
+    // который уже отменён, а токен скрыл бы потерю. Ждём готовности нового списка.
+    if (searchRunIdRef.current !== state.requestId) return;
     appliedSearchPatchRef.current = command.token;
     const roots = state.request?.roots ?? [state.root];
     if (!patchAffectsList(command.patch, state.hits, roots)) return;
@@ -1877,6 +2000,9 @@ export function FilePanel({
       : {
           ...current,
           hits: outcome.hits,
+          // Список по содержимому (TC 2.6): карта строк правится вместе со
+          // строками, иначе переименованный файл остаётся без совпадений.
+          ...(current.content ? { content: patchContentIndex(current.content, command.patch) } : {}),
           // Счётчик обязан описывать показанное, иначе «найдено 12» над десятью
           // строками читается как сбой фильтра.
           found: Math.max(0, current.found - outcome.dropped),

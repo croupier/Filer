@@ -1,4 +1,4 @@
-import type { SearchAttributes, SearchFilter, SearchKind, SearchRequest } from './files';
+import type { ContentQuery, SearchAttributes, SearchFilter, SearchKind, SearchRequest } from './files';
 import { maskMatches, parseQuery, type QueryPattern } from './matcher';
 
 /// Состояние проверки атрибута: «не проверять» — частый случай, поэтому оно и
@@ -51,6 +51,13 @@ export interface SearchDraft {
   system: TriState;
   readOnly: TriState;
   showHidden: boolean;
+  /// TC 2.6: содержимое файлов ищет обходчик ОС, поэтому его условия живут
+  /// отдельно от фильтра имён — маска `query` остаётся маской имён.
+  inContent: boolean;
+  contentPattern: string;
+  contentFixed: boolean;
+  contentCase: boolean;
+  contentWord: boolean;
 }
 
 export function emptyDraft(roots: string[], showHidden: boolean): SearchDraft {
@@ -69,6 +76,11 @@ export function emptyDraft(roots: string[], showHidden: boolean): SearchDraft {
     system: 'any',
     readOnly: 'any',
     showHidden,
+    inContent: false,
+    contentPattern: '',
+    contentFixed: false,
+    contentCase: false,
+    contentWord: false,
   };
 }
 
@@ -139,12 +151,81 @@ export function draftToFilter(draft: SearchDraft): SearchFilter {
   };
 }
 
+/// Образец содержимого или `null`: пустое поле — не запрос, а невыключенный
+/// режим. Обходчик с пустым `-e` выложил бы всё дерево.
+export function draftToContent(draft: SearchDraft): Omit<ContentQuery, 'root'> | null {
+  const pattern = draft.contentPattern.trim();
+  if (!draft.inContent || !pattern) return null;
+  const masks = contentFileMasks(draft.query);
+  return {
+    pattern,
+    fixed: draft.contentFixed,
+    caseSensitive: draft.contentCase,
+    wholeWord: draft.contentWord,
+    includeMasks: masks.include,
+    excludeMasks: masks.exclude,
+    // Поле «Исключить каталоги» работает и здесь: обходчик по содержимому сам
+    // решает, в какие папки заходить, и фильтр обхода имён ему не передан.
+    excludeDirs: splitMasks(draft.excludeDirs),
+  };
+}
+
+/// Маска имени в режиме содержимого работает иначе, чем в обходе по именам:
+/// обходчик сам решает, какие файлы читать. `!маска` становится исключением
+/// файла, остальное — списком включений; без масок читаются все текстовые файлы.
+export function contentFileMasks(query: string): { include: string[]; exclude: string[] } {
+  const include: string[] = [];
+  const exclude: string[] = [];
+  for (const part of splitMasks(query)) {
+    if (!part.startsWith('!')) {
+      include.push(part);
+      continue;
+    }
+    // Обходчик не умеет отрицание дважды: `!!` и `!` сами по себе маской не
+    // являются, а строка из одних восклицательных знаков ушла бы в `--exclude`.
+    const mask = part.replace(/^!+/, '').trim();
+    if (mask) exclude.push(mask);
+  }
+  return { include, exclude };
+}
+
+/// Чем «включён режим содержимого»: кнопка запуска обязана отказать тихо
+/// неотправленному образцу, а не запустить обход по именам.
+export function contentIsUsable(draft: SearchDraft): boolean {
+  return draftToContent(draft) !== null;
+}
+
+/// Строка статуса под полями. Здесь же честно сказано, что размер, дата, тип и
+/// атрибуты в режиме содержимого не применяются: обходчик читает файлы и ничего
+/// не знает про чипы фильтра, а молча проигнорированное условие пользователь
+/// прочитал бы как «в дереве таких файлов нет».
+export function contentSummary(draft: SearchDraft, filterSummary: string): string {
+  const pattern = draft.contentPattern.trim();
+  if (!draft.inContent) {
+    return filterSummary
+      ? `Условия: ${filterSummary}`
+      : 'Ограничения кроме имени не заданы — обход найдёт все подходящие по маске.';
+  }
+  if (!pattern) return 'Режим содержимого включён, но образец пуст: обход не запустится.';
+  const flags = [
+    draft.contentFixed ? 'буквально' : 'регулярка',
+    draft.contentCase ? 'регистр важен' : 'без регистра',
+    draft.contentWord ? 'целые слова' : null,
+  ]
+    .filter((flag): flag is string => Boolean(flag))
+    .join(', ');
+  const ignored = filterSummary ? ` Размер, дата, тип и атрибуты (${filterSummary}) в этом режиме не проверяются.` : '';
+  return `Читаем содержимое по образцу «${pattern}» (${flags}).${ignored}`;
+}
+
 export function draftToRequest(draft: SearchDraft): SearchRequest {
+  const content = draftToContent(draft);
   return {
     roots: draft.roots.map((root) => root.trim()).filter((root) => root.length > 0),
     query: draft.query.trim(),
     showHidden: draft.showHidden,
     filter: draftToFilter(draft),
+    ...(content ? { content } : {}),
   };
 }
 
@@ -172,6 +253,12 @@ export function requestToDraft(request: SearchRequest, fallbackRoots: string[]):
   draft.hidden = optionToTri(request.filter.attributes.hidden);
   draft.system = optionToTri(request.filter.attributes.system);
   draft.readOnly = optionToTri(request.filter.attributes.readOnly);
+  const content = request.content;
+  draft.inContent = Boolean(content?.pattern);
+  draft.contentPattern = content?.pattern ?? '';
+  draft.contentFixed = content?.fixed ?? false;
+  draft.contentCase = content?.caseSensitive ?? false;
+  draft.contentWord = content?.wholeWord ?? false;
   return draft;
 }
 

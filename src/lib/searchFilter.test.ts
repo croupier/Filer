@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   SIZE_UNITS,
+  type SearchDraft,
+  contentFileMasks,
+  contentIsUsable,
+  contentSummary,
   dirExcluded,
+  draftToContent,
   draftToFilter,
   draftToRequest,
   emptyDraft,
@@ -263,3 +268,115 @@ describe('исключающие маски каталогов', () => {
     expect(dirExcluded('src', excludePatterns(['!src']))).toBe(false);
   });
 });
+
+describe('режим поиска по содержимому (TC 2.6)', () => {
+  const contentDraft = (over: Partial<SearchDraft> = {}): SearchDraft => ({
+    ...emptyDraft(['/tmp/дерево'], false),
+    query: '*.log; !vendor',
+    excludeDirs: 'node_modules; vendor',
+    inContent: true,
+    contentPattern: '  закат  ',
+    contentFixed: true,
+    contentCase: true,
+    contentWord: true,
+    ...over,
+  });
+
+  it('без включённого режима запроса на обходчик не уходит', () => {
+    const off = contentDraft({ inContent: false });
+    expect(contentIsUsable(off)).toBe(false);
+    expect(draftToContent(off)).toBeNull();
+    expect(draftToRequest(off).content, 'обычный обход не должен нести пустой режим').toBeUndefined();
+    // Образец без режима молчит: поле заполнено, но галка снята.
+    expect(draftToContent({ ...contentDraft(), inContent: false, contentPattern: 'закат' })).toBeNull();
+  });
+
+  it('пустой или пробельный образец считается пустым черновиком', () => {
+    const blank = contentDraft({ contentPattern: '' });
+    expect(contentIsUsable(blank)).toBe(false);
+    expect(draftToRequest(blank).content).toBeUndefined();
+    expect(contentIsUsable(contentDraft({ contentPattern: '   ' })), 'пробелы — не образец').toBe(false);
+    expect(contentIsUsable(contentDraft()), 'режим с образцом пригоден').toBe(true);
+  });
+
+  it('условия черновика переходят в запрос, а поля маски остаются своими', () => {
+    const content = draftToContent(contentDraft());
+    expect(content).not.toBeNull();
+    expect(content!.pattern, 'обрамляющие пробелы съедены').toBe('закат');
+    expect(content!.fixed).toBe(true);
+    expect(content!.caseSensitive).toBe(true);
+    expect(content!.wholeWord).toBe(true);
+    expect(content!.includeMasks).toEqual(['*.log']);
+    expect(content!.excludeMasks).toEqual(['vendor']);
+    expect(content!.excludeDirs).toEqual(['node_modules', 'vendor']);
+    const request = draftToRequest(contentDraft());
+    expect(request.query, 'поле маски не переписывается ради режима').toBe('*.log; !vendor');
+    expect(request.content).toEqual(content);
+    expect(request.filter.excludeDirs).toEqual(['node_modules', 'vendor']);
+  });
+
+  it('включения и исключения маски имени разделяются по «!»', () => {
+    expect(contentFileMasks('*.log; !vendor')).toEqual({ include: ['*.log'], exclude: ['vendor'] });
+    expect(contentFileMasks('!')).toEqual({ include: [], exclude: [] });
+    expect(contentFileMasks('!!')).toEqual({ include: [], exclude: [] });
+    expect(contentFileMasks('a;!!b;c')).toEqual({ include: ['a', 'c'], exclude: ['b'] });
+    expect(contentFileMasks(' !  vendor ; ')).toEqual({ include: [], exclude: ['vendor'] });
+    expect(contentFileMasks('')).toEqual({ include: [], exclude: [] });
+  });
+
+  it('исключаемые каталоги уходят в содержимое, даже когда фильтр пуст', () => {
+    const content = draftToContent({ ...contentDraft(), query: '', excludeDirs: '  node_modules  ; vendor;; ' });
+    expect(content!.includeMasks).toEqual([]);
+    expect(content!.excludeMasks).toEqual([]);
+    expect(content!.excludeDirs).toEqual(['node_modules', 'vendor']);
+    expect(draftToContent({ ...contentDraft(), excludeDirs: '' })!.excludeDirs).toEqual([]);
+  });
+
+  it('запрос без режима оставляет черновик в обычном обходе', () => {
+    const plain = draftToRequest(contentDraft({ inContent: false }));
+    const restored = requestToDraft(plain, ['/tmp/дом']);
+    expect(restored.inContent).toBe(false);
+    expect(restored.contentPattern).toBe('');
+    expect(contentIsUsable(restored)).toBe(false);
+    expect(restored.roots).toEqual(['/tmp/дерево']);
+  });
+
+  it('поля режима возвращаются в черновик и не теряют маски', () => {
+    const content = draftToContent(contentDraft());
+    const request = draftToRequest(contentDraft());
+    const restored = requestToDraft(request, []);
+    expect(restored.inContent).toBe(true);
+    expect(restored.contentPattern).toBe('закат');
+    expect(restored.contentFixed).toBe(true);
+    expect(restored.contentCase).toBe(true);
+    expect(restored.contentWord).toBe(true);
+    expect(restored.query, 'маски живут в поле имени — туда и возвращаются').toBe('*.log; !vendor');
+    expect(restored.excludeDirs).toBe('node_modules; vendor');
+    expect(draftToContent(restored)).toEqual(content);
+  });
+
+  it('строка статуса называет режим и его флаги', () => {
+    expect(contentSummary(contentDraft(), '')).toBe(
+      'Читаем содержимое по образцу «закат» (буквально, регистр важен, целые слова).',
+    );
+    expect(contentSummary(contentDraft({ contentFixed: false, contentCase: false, contentWord: false }), '')).toBe(
+      'Читаем содержимое по образцу «закат» (регулярка, без регистра).',
+    );
+    // Условие, которое обходчик по содержимому проверить не может, обязано быть сказано.
+    const ignored = contentSummary(contentDraft(), 'только файлы');
+    expect(ignored).toContain('только файлы');
+    expect(ignored).toContain('не проверяются');
+    expect(ignored.startsWith('Читаем содержимое')).toBe(true);
+  });
+
+  it('строка статуса различает выключенный режим и пустой образец', () => {
+    expect(contentSummary(contentDraft({ inContent: false }), '')).toBe(
+      'Ограничения кроме имени не заданы — обход найдёт все подходящие по маске.',
+    );
+    expect(contentSummary(contentDraft({ inContent: false }), 'только файлы')).toBe('Условия: только файлы');
+    const empty = contentSummary(contentDraft({ contentPattern: '' }), '');
+    expect(empty).toContain('образец пуст');
+    expect(empty).not.toContain('Читаем содержимое');
+  });
+});
+
