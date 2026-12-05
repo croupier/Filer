@@ -75,6 +75,8 @@ pub fn run() {
             files::known_directory,
             files::export_bookmarks,
             files::import_bookmarks,
+            files::export_file_list,
+            files::import_file_list,
             files::list_directory,
             files::find_leftover_artifacts,
             capacity::local_transfer_capacity,

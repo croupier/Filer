@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, time::UNIX_EPOCH};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
 use tauri::async_runtime::spawn_blocking;
 
 #[derive(Debug, Serialize)]
@@ -51,7 +55,14 @@ pub struct Bookmark {
 
 #[tauri::command]
 pub fn export_bookmarks(path: String, bookmarks: Vec<Bookmark>) -> Result<(), String> {
-    let target = PathBuf::from(&path);
+    let json = serde_json::to_vec_pretty(&bookmarks).map_err(|error| error.to_string())?;
+    write_file_atomically(&PathBuf::from(&path), &json)
+}
+
+/// Атомарная запись готового содержимого: временный файл рядом, резервная копия
+/// заменяемого, откат при неудаче. Общая для закладок и списков файлов (TC 2.4):
+/// опечатка в пути не должна съедать прежнее содержимое.
+fn write_file_atomically(target: &PathBuf, payload: &[u8]) -> Result<(), String> {
     let parent = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -63,7 +74,7 @@ pub fn export_bookmarks(path: String, bookmarks: Vec<Bookmark>) -> Result<(), St
             parent.display()
         ));
     }
-    let target_exists = match fs::symlink_metadata(&target) {
+    let target_exists = match fs::symlink_metadata(target) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
                 return Err(format!(
@@ -76,10 +87,9 @@ pub fn export_bookmarks(path: String, bookmarks: Vec<Bookmark>) -> Result<(), St
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(format!("{}: {error}", target.display())),
     };
-    let json = serde_json::to_vec_pretty(&bookmarks).map_err(|error| error.to_string())?;
     let stem = target
         .file_name()
-        .ok_or_else(|| "У файла закладок должно быть имя".to_string())?
+        .ok_or_else(|| "У записываемого файла должно быть имя".to_string())?
         .to_string_lossy()
         .into_owned();
     let nonce = std::time::SystemTime::now()
@@ -88,7 +98,7 @@ pub fn export_bookmarks(path: String, bookmarks: Vec<Bookmark>) -> Result<(), St
         .as_nanos();
     let temporary = parent.join(format!(".filer-{stem}-{}-{nonce}.tmp", std::process::id()));
     let backup = parent.join(format!(".filer-{stem}-{}-{nonce}.bak", std::process::id()));
-    fs::write(&temporary, json).map_err(|error| format!("{}: {error}", temporary.display()))?;
+    fs::write(&temporary, payload).map_err(|error| format!("{}: {error}", temporary.display()))?;
     if target_exists {
         fs::rename(&target, &backup).map_err(|error| format!("{}: {error}", target.display()))?;
     }
@@ -121,6 +131,112 @@ pub fn export_bookmarks(path: String, bookmarks: Vec<Bookmark>) -> Result<(), St
 pub fn import_bookmarks(path: String) -> Result<Vec<Bookmark>, String> {
     let data = fs::read(&path).map_err(|error| format!("{path}: {error}"))?;
     serde_json::from_slice(&data).map_err(|error| format!("{path}: неверный JSON: {error}"))
+}
+
+/// TC 2.4 `SAVELIST`: список путей простым текстом, по одному на строку. Формат
+/// сознательно без заголовка и экранирования — его читает любой редактор и
+/// `Get-Content`. Пустой список не пишется: одно лишнее нажатие не должно
+/// затирать ранее сохранённый список.
+#[tauri::command]
+pub fn export_file_list(path: String, paths: Vec<String>) -> Result<usize, String> {
+    if paths.is_empty() {
+        return Err("Список пуст: сохранять нечего".to_string());
+    }
+    let mut text = String::new();
+    for line in &paths {
+        if line.is_empty() || line.contains('\0') {
+            return Err("В списке есть пустой путь или путь с нулевым символом".to_string());
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    write_file_atomically(&PathBuf::from(&path), text.as_bytes())?;
+    Ok(paths.len())
+}
+
+/// TC 2.4 `LOADLIST`: строки файла как пути. Относительные считаются от каталога
+/// самого файла, повторяющиеся строки складываются в одну, а исчезнувшие объекты
+/// остаются в списке с флагом `unavailable`: «файл не найден» и «списка нет» —
+/// разные ситуации, и первую должна видеть панель.
+#[tauri::command]
+pub async fn import_file_list(path: String) -> Result<Vec<LocalEntry>, String> {
+    spawn_blocking(move || read_file_list(&path))
+        .await
+        .map_err(|error| format!("Загрузка списка прервана: {error}"))?
+}
+
+fn read_file_list(path: &str) -> Result<Vec<LocalEntry>, String> {
+    let data = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+    let mut text = std::str::from_utf8(&data)
+        .map_err(|_| format!("{path}: список должен быть текстом в UTF-8"))?
+        .to_string();
+    // Notepad иногда ставит BOM: иначе первая строка читается как несуществующий путь.
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    let base = PathBuf::from(path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut entries = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() || line.contains('\0') {
+            continue;
+        }
+        let candidate = PathBuf::from(line);
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else {
+            base.join(candidate)
+        };
+        if !seen.insert(resolved.to_string_lossy().into_owned()) {
+            continue;
+        }
+        entries.push(entry_from_path(&resolved));
+    }
+    ensure_selection_limit(entries.len())?;
+    Ok(entries)
+}
+
+/// Запись для загруженного списка: путь уже известен целиком, поэтому имя и
+/// расширение берутся из него, а тип и размер — из `stat`.
+fn entry_from_path(path: &Path) -> LocalEntry {
+    let name = path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let mut item = LocalEntry {
+        extension: path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_lowercase()),
+        hidden: name.starts_with('.'),
+        name,
+        path: path.to_string_lossy().into_owned(),
+        is_dir: false,
+        size: None,
+        modified: None,
+        read_only: false,
+        unavailable: false,
+    };
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            item.is_dir = metadata.is_dir();
+            item.size = (!item.is_dir).then_some(metadata.len());
+            item.modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis() as u64);
+            item.read_only = metadata.permissions().readonly();
+            item.hidden = is_hidden(&item.name, &metadata);
+        }
+        Err(_) => item.unavailable = true,
+    }
+    item
 }
 
 /// Чтение каталога дорогое (на System32 это тысячи записей), поэтому команда
@@ -827,6 +943,78 @@ mod tests {
         fs::write(directory.join("keep.txt"), b"keep")?;
         assert!(super::export_bookmarks(directory.to_string_lossy().into_owned(), vec![]).is_err());
         assert_eq!(fs::read(directory.join("keep.txt"))?, b"keep");
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn file_list_round_trip_keeps_order_and_marks_missing_entries() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = crate::test_sandbox("file-list");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub"))?;
+        fs::write(root.join("one.txt"), b"12345")?;
+        fs::write(root.join("sub").join("two.txt"), b"")?;
+
+        let list = root.join("find-list.txt");
+        let paths = vec![
+            root.join("one.txt").to_string_lossy().into_owned(),
+            root.join("sub").to_string_lossy().into_owned(),
+        ];
+        assert_eq!(
+            super::export_file_list(list.to_string_lossy().into_owned(), paths.clone())?,
+            2
+        );
+        // Формат — обычный текст: по пути на строку, файл заканчивается переводом строки.
+        assert_eq!(
+            fs::read_to_string(&list)?,
+            format!("{}\n{}\n", paths[0], paths[1])
+        );
+
+        // Загрузка: порядок сохранён, тип и размер взяты из `stat`, каталог помечен каталогом.
+        let entries = super::read_file_list(&list.to_string_lossy())?;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, paths[0]);
+        assert_eq!(entries[0].size, Some(5));
+        assert!(!entries[0].is_dir);
+        assert!(entries[1].is_dir);
+        assert!(!entries[1].unavailable);
+
+        // CRLF, BOM, пустые строки, дубли и относительные пути от каталога файла.
+        let mixed = root.join("mixed.txt");
+        fs::write(
+            &mixed,
+            format!(
+                "\u{feff}one.txt\r\n\r\n{}\r\nsub/two.txt\r\n{}\r\n",
+                paths[0], paths[0]
+            ),
+        )?;
+        let entries = super::read_file_list(&mixed.to_string_lossy())?;
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["one.txt", "two.txt"]
+        );
+
+        // Исчезнувший объект остаётся в списке, но помечен недоступным: «списка нет»
+        // и «файлы пропали» обязаны читаться по-разному.
+        let stale = root.join("stale.txt");
+        fs::write(
+            &stale,
+            format!("{}\n", root.join("gone.txt").to_string_lossy()),
+        )?;
+        let entries = super::read_file_list(&stale.to_string_lossy())?;
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].unavailable);
+        assert_eq!(entries[0].name, "gone.txt");
+
+        // Пустой список не затирает прежний файл, каталог вместо файла отклоняется.
+        assert!(super::export_file_list(list.to_string_lossy().into_owned(), vec![]).is_err());
+        assert_eq!(fs::read_to_string(&list)?, format!("{}\n{}\n", paths[0], paths[1]));
+        assert!(super::export_file_list(root.to_string_lossy().into_owned(), paths).is_err());
+        assert!(super::read_file_list(&root.join("nope.txt").to_string_lossy()).is_err());
         fs::remove_dir_all(&root)?;
         Ok(())
     }

@@ -110,6 +110,19 @@ export async function importBookmarks(path: string): Promise<Bookmark[]> {
   return invoke<Bookmark[]>('import_bookmarks', { path });
 }
 
+/// TC 2.4 `SAVELIST`: список путей как текст, по строке на путь.
+export async function exportFileList(path: string, paths: string[]): Promise<number> {
+  if (!isTauri()) throw new Error('В демо-режиме сохранение списка отключено');
+  return invoke<number>('export_file_list', { path, paths });
+}
+
+/// TC 2.4 `LOADLIST`: текст обратно в список. Несуществующие пути приходят с
+/// флагом `unavailable`, а не пропадают.
+export async function importFileList(path: string): Promise<FileEntry[]> {
+  if (!isTauri()) throw new Error('В демо-режиме загрузка списка отключена');
+  return invoke<FileEntry[]>('import_file_list', { path });
+}
+
 export async function knownDirectory(kind: string) {
   if (isTauri()) return invoke<string | null>('known_directory', { kind });
   const paths: Record<string, string> = {
