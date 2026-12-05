@@ -723,9 +723,12 @@ fn terminate_process_group(pid: u32) -> bool {
 
 #[cfg(unix)]
 fn send_signal(signal: &str, target: &str) -> bool {
+    // `--` перед отрицательным pid: без него procps-ng считает оба аргумента
+    // записями сигнала, выходит с кодом 0 и не трогает группу — тот же замер,
+    // что застал `terminate` в jobs.rs.
     ["/bin/kill", "kill"].iter().any(|program| {
         Command::new(program)
-            .args([format!("-{signal}"), target.to_string()])
+            .args([format!("-{signal}"), "--".to_string(), target.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
