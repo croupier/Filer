@@ -1290,7 +1290,10 @@ fn rsync_copy_command(from: &Endpoint, to: &Endpoint, overwrite: bool) -> Extern
     let source = rsync_endpoint(from);
     let destination = rsync_endpoint(to);
     let remote_rsync = remote_rsync_path();
-    let mut args = vec!["-a", "--stats", "-e", "ssh"];
+    // `--progress` понятен и GNU rsync, и openrsync из macOS (замер 05.12.2026:
+    // `--info=progress2` openrsync отвергает с кодом 1). Строки прогресса идут в
+    // stdout по `\r`, и планировщик считает по ним байты шага, не дожидаясь сводки.
+    let mut args = vec!["-a", "--stats", "--progress", "-e", "ssh"];
     if !overwrite {
         args.push("--ignore-existing");
     }
@@ -1365,7 +1368,8 @@ pub fn apply_commands(
     }
     match engine {
         Engine::Rsync => {
-            let mut args: Vec<String> = vec!["-a".to_string(), "--stats".to_string()];
+            let mut args: Vec<String> =
+                vec!["-a".to_string(), "--stats".to_string(), "--progress".to_string()];
             if checksum {
                 args.push("-c".to_string());
             }
@@ -1963,8 +1967,11 @@ mod tests {
         assert_eq!(commands[1].program, "rsync");
         assert_eq!(commands[1].args[0], "-a");
         assert_eq!(commands[1].args[1], "--stats");
-        assert_eq!(commands[1].args[2], "-e");
-        assert_eq!(commands[1].args[3], "ssh");
+        // Живой прогресс шага (TC 2.8): флаг стоит до адресов, чтобы оболочка на
+        // той стороне не прочитала его как программу.
+        assert_eq!(commands[1].args[2], "--progress");
+        assert_eq!(commands[1].args[3], "-e");
+        assert_eq!(commands[1].args[4], "ssh");
         assert!(!commands[1].args.contains(&"--ignore-existing".to_string()));
         assert!(commands[1].args.last().unwrap().contains(".filer-stage-"));
         assert_eq!(commands[2].program, "ssh");
@@ -2746,6 +2753,7 @@ mod tests {
         let commands = apply_commands("host:/srv/src", "host:/srv/dst", false, Engine::Rsync, true);
         assert!(commands[0].args.contains(&"-c".to_string()));
         assert!(commands[0].args.contains(&"--stats".to_string()));
+        assert!(commands[0].args.contains(&"--progress".to_string()));
         let quick = apply_commands(
             "host:/srv/src",
             "host:/srv/dst",

@@ -6,6 +6,7 @@
 
 use crate::capacity::explain_os_error;
 use crate::platform::{explain_exit_code, is_error_line, plan, ExternalCommand, Task};
+use crate::progress::{Feed, LiveTracker};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read};
@@ -36,6 +37,11 @@ const CANCEL_KILL_GRACE: Duration = Duration::from_millis(1500);
 /// Интервал опроса watchdog'а: с такой задержкой замечаются и выход процесса, и
 /// отмена задачи.
 const WATCHDOG_TICK: Duration = Duration::from_millis(250);
+
+/// Как часто живой счётчик переданных байт доходит до панели. Утилиты обновляют
+/// строку прогресса десятки раз в секунду, и каждое обновление в отдельном
+/// событии превратило бы панель задач в мигающий счётчик (TC 2.8).
+const PROGRESS_EMIT: Duration = Duration::from_millis(500);
 
 /// Живой процесс не убиваем: большая копия может честно молчать дольше.
 /// Через минуту тишины предупреждаем пользователя и повторяем раз в 5 минут.
@@ -113,6 +119,10 @@ struct Slot {
     bytes_done: u64,
     bytes_total: u64,
     has_stats: bool,
+    /// Байты текущего шага из строк прогресса. Сводка шага появляется только
+    /// после выхода процесса, поэтому большое копирование без неё выглядело бы
+    /// нулевым прогрессом до последней секунды (TC 2.8).
+    live: Option<TransferStats>,
     pid: Option<u32>,
 }
 
@@ -187,14 +197,40 @@ impl SlotState {
         if let Some(total) = stats.total {
             slot.bytes_total = slot.bytes_total.saturating_add(total);
         }
+        // Сводка шага точнее процентов из строк прогресса, и живой счёт снимается
+        // ровно тогда же, когда сводка попадает в сумму: иначе те же байты
+        // посчитались бы дважды.
+        slot.live = None;
+    }
+
+    /// Начало шага: живой счёт относится к нему, а не к задаче целиком.
+    fn begin_step(&self) {
+        self.lock().live = None;
+    }
+
+    fn set_live(&self, stats: TransferStats) {
+        self.lock().live = Some(stats);
     }
 
     fn stats(&self) -> (Option<u64>, Option<u64>) {
         let slot = self.lock();
-        (
-            slot.has_stats.then_some(slot.bytes_done),
-            (slot.has_stats && slot.bytes_total > 0).then_some(slot.bytes_total),
-        )
+        let Some(live) = slot.live else {
+            return (
+                slot.has_stats.then_some(slot.bytes_done),
+                (slot.has_stats && slot.bytes_total > 0).then_some(slot.bytes_total),
+            );
+        };
+        let done = slot.bytes_done.saturating_add(live.done);
+        match live.total {
+            Some(total) => {
+                let overall = slot.bytes_total.saturating_add(total);
+                (Some(done), (overall > 0).then_some(overall))
+            }
+            // Объём остальных файлов шага пофайловый прогресс не показывает,
+            // поэтому знаменателя нет: полоса остаётся неопределённой, а счётчик
+            // байт — живым.
+            None => (Some(done), None),
+        }
     }
 
     fn wait_while_paused(&self) -> bool {
@@ -211,6 +247,9 @@ impl SlotState {
 
 type SharedSlot = Arc<SlotState>;
 type IdleCallback = Arc<dyn Fn(u64) + Send + Sync + 'static>;
+/// Рассылка живого прогресса: счётчик байт уже лежит в слоте, поэтому колбэку
+/// нужно только разослать снимок очереди.
+type ProgressCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
 #[derive(Default)]
 struct QueueState {
@@ -854,7 +893,17 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 },
             );
         });
-        match run_one_inner(command, slot, Some(on_idle), true) {
+        // Живые байты шага: читатель труб кладёт их в слот, а этот колбэк только
+        // рассылает снимок очереди. Статус, журнал и счётчики шагов не меняются —
+        // событие несёт исключительно обновлённый счётчик.
+        let progress_app = app.clone();
+        let progress_id = id.to_string();
+        let on_progress: ProgressCallback = Arc::new(move || {
+            progress_app
+                .state::<Jobs>()
+                .publish(&progress_app, &progress_id, |_event| {});
+        });
+        match run_one_inner(command, slot, Some(on_idle), Some(on_progress), true) {
             Ok(result) => {
                 let command_errors = step_error_lines(command, &result.lines);
                 let step_ok = command_errors.is_empty();
@@ -935,21 +984,35 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
 /// прод-очередь идёт через `run_one_inner` с колбэком и учётом отмены.
 #[cfg(test)]
 fn run_one(command: &ExternalCommand, slot: &SharedSlot) -> Result<CommandOutput, String> {
-    run_one_inner(command, slot, None, true)
+    run_one_inner(command, slot, None, None, true)
 }
 
 /// Запускает шаг очистки после отмены: отменённая передача всё равно обязана
 /// убрать временный каталог, иначе он останется в приёмнике мусором.
 fn run_cleanup(command: &ExternalCommand, slot: &SharedSlot) -> Result<CommandOutput, String> {
-    run_one_inner(command, slot, None, false)
+    run_one_inner(command, slot, None, None, false)
 }
 
 fn run_one_inner(
     command: &ExternalCommand,
     slot: &SharedSlot,
     on_idle: Option<IdleCallback>,
+    on_progress: Option<ProgressCallback>,
     respect_cancel: bool,
 ) -> Result<CommandOutput, String> {
+    // Живой счёт относится к шагу: остаток прежнего не должен переезжать в
+    // следующий, а разбор включается только у утилит, которые прогресс печатают.
+    slot.begin_step();
+    let tracker = LiveTracker::for_program(&command.program);
+    let mut live = match (&on_progress, tracker.is_progress_tool()) {
+        (Some(callback), true) => Some(LiveFeed::new(
+            tracker,
+            Arc::clone(slot),
+            Arc::clone(callback),
+        )),
+        _ => None,
+    };
+
     let mut builder = Command::new(&command.program);
     builder
         .args(&command.args)
@@ -1007,15 +1070,18 @@ fn run_one_inner(
     );
 
     // stderr читается отдельным потоком: иначе процесс, заполнивший обе трубы,
-    // дожидается читателя, а читатель — процесса.
+    // дожидается читателя, а читатель — процесса. Живой счёт подключён только к
+    // stdout: у rsync и Robocopy строки прогресса идут в него (замер 05.12.2026
+    // на GNU rsync 3.2.8 и openrsync из macOS), а два независимых счётчика
+    // считает бы один и тот же файл дважды.
     let stderr_activity = Arc::clone(&activity);
     let stderr_thread = std::thread::spawn(move || {
         stderr
-            .map(|pipe| collect_lines(pipe, stderr_activity, started))
+            .map(|pipe| collect_lines(pipe, stderr_activity, started, None))
             .unwrap_or_default()
     });
     let mut lines = stdout
-        .map(|pipe| collect_lines(pipe, Arc::clone(&activity), started))
+        .map(|pipe| collect_lines(pipe, Arc::clone(&activity), started, live.as_mut()))
         .unwrap_or_default();
 
     let status = waiter
@@ -1232,9 +1298,15 @@ impl OutputAccumulator {
     }
 }
 
-/// Читает трубу построчно: сам вывод разбирает `OutputAccumulator`, здесь
-/// отмечается только время последней строки для watchdog'а.
-fn collect_lines<R: Read>(pipe: R, activity: Arc<AtomicU64>, started: Instant) -> Vec<String> {
+/// Читает трубу и режет вывод по `\n` и по `\r`: второе — разделитель строк
+/// прогресса у rsync и Robocopy. Без него счётчик дожил бы до конца шага,
+/// потому что промежуточное обновление строку не заканчивает.
+fn collect_lines<R: Read>(
+    pipe: R,
+    activity: Arc<AtomicU64>,
+    started: Instant,
+    mut live: Option<&mut LiveFeed>,
+) -> Vec<String> {
     let mut reader = std::io::BufReader::new(pipe);
     let mut buffer: Vec<u8> = Vec::new();
     let mut accumulator = OutputAccumulator::default();
@@ -1245,12 +1317,72 @@ fn collect_lines<R: Read>(pipe: R, activity: Arc<AtomicU64>, started: Instant) -
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 activity.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                accumulator.absorb_bytes(&buffer);
+                for token in split_tokens(&buffer) {
+                    if let Some(feed) = live.as_deref_mut() {
+                        if feed.consume(token) {
+                            continue;
+                        }
+                    }
+                    accumulator.absorb_bytes(token);
+                }
             }
         }
     }
 
     accumulator.into_lines()
+}
+
+/// Куски между `\r` и `\n`. Пустые отбрасываем: `\r\n` оставлял бы между
+/// разделителями ноль байт, и он считался бы отдельной строкой вывода.
+fn split_tokens(buffer: &[u8]) -> Vec<&[u8]> {
+    buffer
+        .split(|byte| *byte == b'\r' || *byte == b'\n')
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+/// Живой счётчик переданных байт одного шага: состояние разбора, слот задачи,
+/// способ достучаться до панели и ограничение частоты рассылок.
+struct LiveFeed {
+    tracker: LiveTracker,
+    slot: SharedSlot,
+    on_progress: ProgressCallback,
+    last_emit: Instant,
+    last_done: u64,
+}
+
+impl LiveFeed {
+    fn new(tracker: LiveTracker, slot: SharedSlot, on_progress: ProgressCallback) -> Self {
+        Self {
+            tracker,
+            slot,
+            on_progress,
+            // Первый отчёт уходит сразу: с момента запуска шага панель видела
+            // только нули, и ждать полсекунды ради «симметрии» незачем.
+            last_emit: Instant::now() - PROGRESS_EMIT,
+            last_done: 0,
+        }
+    }
+
+    /// `true` — токен относится к прогрессу и в журнал не идёт: строка
+    /// обновляется десятки раз в секунду и вытеснила бы из буфера ошибки.
+    fn consume(&mut self, token: &[u8]) -> bool {
+        let Feed::Progress(progress) = self.tracker.feed(&String::from_utf8_lossy(token)) else {
+            return false;
+        };
+        let stats = TransferStats {
+            done: progress.done,
+            total: progress.total,
+        };
+        self.slot.set_live(stats);
+        if stats.done == self.last_done || self.last_emit.elapsed() < PROGRESS_EMIT {
+            return true;
+        }
+        self.last_emit = Instant::now();
+        self.last_done = stats.done;
+        (self.on_progress)();
+        true
+    }
 }
 
 fn is_cancelled(slot: &SharedSlot) -> bool {
@@ -1438,7 +1570,7 @@ mod tests {
     use super::*;
 
     fn collect_bytes(bytes: &[u8]) -> Vec<String> {
-        collect_lines(bytes, Arc::new(AtomicU64::new(0)), Instant::now())
+        collect_lines(bytes, Arc::new(AtomicU64::new(0)), Instant::now(), None)
     }
 
     fn collect(text: &str) -> Vec<String> {
@@ -2102,7 +2234,7 @@ mod tests {
         );
         let slot = Arc::new(SlotState::default());
         let worker = slot.clone();
-        let handle = std::thread::spawn(move || run_one_inner(&command, &worker, None, true));
+        let handle = std::thread::spawn(move || run_one_inner(&command, &worker, None, None, true));
 
         let grandchild = wait_for_recorded_pid(&pidfile);
         let pid = slot.cancel().expect("процесс задачи зарегистрировал pid");
@@ -3465,6 +3597,91 @@ mod tests {
         assert_eq!(
             accumulator.into_lines(),
             vec!["готово".to_string(), "хвост без перевода строки".to_string()]
+        );
+    }
+
+    /// Строки сняты живым прогоном 05.12.2026 (GNU rsync 3.2.8 и openrsync из
+    /// macOS, выводы в файл): промежуточные обновления идут по `\r` в stdout, и
+    /// именно их должен съесть живой счётчик, не выбросив из журнала остальное.
+    #[test]
+    fn live_progress_reaches_the_slot_and_stays_out_of_the_log() {
+        let slot = Arc::new(SlotState::default());
+        let emits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&emits);
+        let mut feed = LiveFeed::new(
+            LiveTracker::for_program("rsync"),
+            Arc::clone(&slot),
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        let stream = "big.bin\r        1081344   5%    1.02MB/s   00:00:18\r        3112960  15%  990.05KB/s   00:00:17\nsent 3,112,960 bytes  received 20 bytes  1.00MB/s\n";
+
+        let lines = collect_lines(
+            stream.as_bytes(),
+            Arc::new(AtomicU64::new(0)),
+            Instant::now(),
+            Some(&mut feed),
+        );
+
+        assert_eq!(
+            emits.load(Ordering::Relaxed),
+            1,
+            "чаще `PROGRESS_EMIT` рассылка не повторяется"
+        );
+        assert_eq!(slot.stats(), (Some(3_112_960), None));
+        assert_eq!(
+            lines,
+            vec![
+                "big.bin".to_string(),
+                "sent 3,112,960 bytes  received 20 bytes  1.00MB/s".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn step_summary_replaces_live_bytes_without_double_counting() {
+        let slot = Arc::new(SlotState::default());
+        slot.set_live(TransferStats {
+            done: 900,
+            total: Some(1000),
+        });
+        assert_eq!(slot.stats(), (Some(900), Some(1000)));
+
+        slot.add_stats(TransferStats {
+            done: 1000,
+            total: Some(1000),
+        });
+        assert_eq!(slot.stats(), (Some(1000), Some(1000)));
+    }
+
+    #[test]
+    fn begin_step_clears_live_bytes_of_the_previous_step() {
+        let slot = Arc::new(SlotState::default());
+        slot.add_stats(TransferStats {
+            done: 400,
+            total: Some(400),
+        });
+        slot.set_live(TransferStats {
+            done: 100,
+            total: None,
+        });
+        assert_eq!(
+            slot.stats(),
+            (Some(500), None),
+            "без знаменателя текущего шага полоса остаётся неопределённой"
+        );
+
+        slot.begin_step();
+        assert_eq!(slot.stats(), (Some(400), Some(400)));
+    }
+
+    #[test]
+    fn split_tokens_separates_carriage_returns_and_drops_empty_pieces() {
+        let bytes = b"\r  45%  NewFile\r\n100%";
+        assert_eq!(
+            split_tokens(bytes),
+            vec![b"  45%  NewFile".as_slice(), b"100%".as_slice()]
         );
     }
 
