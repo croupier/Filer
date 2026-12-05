@@ -4,6 +4,7 @@ mod files;
 mod jobs;
 mod matcher;
 mod platform;
+mod progress;
 mod publish;
 mod remote;
 mod search;
