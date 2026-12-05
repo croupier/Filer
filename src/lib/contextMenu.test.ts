@@ -235,6 +235,7 @@ describe('контекстное меню вкладки', () => {
       'tab.rename',
       'tab.close',
       'tab.close-others',
+      'tab.close-duplicates',
       'entry.copy-path',
     ]);
   });
@@ -242,6 +243,14 @@ describe('контекстное меню вкладки', () => {
   it('активную вкладку закрыть нельзя: пункт отключён', () => {
     expect(build({ ...tab, activeTab: true }).find((item) => item.action === 'tab.close')?.disabled).toBe(true);
     expect(build({ ...tab, activeTab: false }).find((item) => item.action === 'tab.close')?.disabled).toBe(false);
+  });
+
+  it('«Закрыть дубликаты» гасится, когда повторов пути нет', () => {
+    const item = (duplicates: number) => build({ ...tab, duplicateTabs: duplicates }).find((node) => node.action === 'tab.close-duplicates');
+    expect(item(0)?.disabled).toBe(true);
+    expect(item(2)?.disabled).toBe(false);
+    // Пункт остаётся на месте и при SSH-вкладке: дубликаты считает панель.
+    expect(item(1)?.label).toBe('Закрыть дубликаты');
   });
 
   it('для SSH-вкладки нет подменю «Система»', () => {

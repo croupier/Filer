@@ -1637,6 +1637,48 @@ export function FilePanel({
     enterTab(keep);
     onLog(`${panelName}: закрыты остальные вкладки`);
   };
+  /// Дубликаты пути в полосе вкладок — донорский «Close Duplicate Tabs» (TC 2.7, #229).
+  /// Сравнение по пути, а не по заголовку: переименованная вкладка того же
+  /// каталога остаётся дубликатом. Регистр не приводим — вкладки создаёт сама
+  /// панель (`addTabAt`, история, закладки), а для ssh `/Tmp` и `/tmp` разные.
+  const doomedDuplicateTabs = () => {
+    const seen = new Set<string>();
+    const doomed: string[] = [];
+    for (const tab of tabs) {
+      if (seen.has(tab.path)) doomed.push(tab.id);
+      else seen.add(tab.path);
+    }
+    return doomed;
+  };
+
+  /// Одна замена списка, как в `closeOtherTabs`: на каждую снятую вкладку
+  /// пришлась бы перечитка каталога. Если активной была именно копия, путь
+  /// переходит к первому вхождению — оно всегда остаётся в списке.
+  const closeDuplicateTabs = () => {
+    const doomed = new Set(doomedDuplicateTabs());
+    if (doomed.size === 0) {
+      onLog(`${panelName}: дубликатов вкладок нет`);
+      return;
+    }
+    const active = tabs.find((tab) => tab.id === activeTabId);
+    const activeDoomedPath = active && doomed.has(active.id) ? active.path : '';
+    const keepActive = activeDoomedPath
+      ? tabs.find((tab) => !doomed.has(tab.id) && tab.path === activeDoomedPath)
+      : undefined;
+    tabs.forEach((tab) => {
+      if (!doomed.has(tab.id)) return;
+      tabCachesRef.current.delete(tab.id);
+      tabSessionsRef.current.delete(tab.id);
+      navigationHistoryRef.current.delete(tab.id);
+      tabViewsRef.current.delete(tab.id);
+    });
+    // Поле правки не имеет права остаться на закрытой вкладке: переключение
+    // на соседа делает это через `enterTab`, а здесь перехода может и не быть.
+    if (renamingTabId && doomed.has(renamingTabId)) setRenamingTabId('');
+    setTabs(tabs.filter((tab) => !doomed.has(tab.id)));
+    if (keepActive) enterTab(keepActive);
+    onLog(`${panelName}: закрыто дубликатов вкладок: ${doomed.size}`);
+  };
 
   const goUp = useCallback(async () => {
     if (parentPath) await loadDirectory(parentPath);
@@ -2214,6 +2256,7 @@ export function FilePanel({
         localPanel,
         clipboardFilled,
         activeTab: isActiveTab,
+        duplicateTabs: doomedDuplicateTabs().length,
       }),
       x: event.clientX,
       y: event.clientY,
@@ -2272,6 +2315,9 @@ export function FilePanel({
         break;
       case 'tab.close-others':
         if (tab) closeOtherTabs(tab.id);
+        break;
+      case 'tab.close-duplicates':
+        closeDuplicateTabs();
         break;
       default: {
         // Пресеты фильтра (TC 1.4) живёт в панели: маска — состояние списка, а не

@@ -1555,6 +1555,88 @@ describe('FilePanel', () => {
       expect(screen.queryByRole('textbox', { name: /Имя вкладки/ })).toBeNull();
       expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
     });
+
+  describe('дубликаты вкладок (TC 2.7)', () => {
+    // Пункт зовётся из меню любой вкладки: количество дубликатов считается по
+    // всему списку, а не по той, по которой кликнули.
+    const duplicatesItem = async () => {
+      rightClick(document.querySelectorAll('[data-tab-id]')[0]);
+      return screen.findByRole('menuitem', { name: /Закрыть дубликаты/ });
+    };
+    const tabCount = () => document.querySelectorAll('[data-tab-id]').length;
+
+    it('пункт меню убирает повторы, оставляя первые вхождения', async () => {
+      const onTabsChange = vi.fn();
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b', '/tmp/a'], initialActiveIndex: 0, onTabsChange });
+      await screen.findByRole('button', { name: 'a (2)' });
+
+      fireEvent.click(await duplicatesItem());
+
+      expect(screen.queryByRole('button', { name: 'a (2)' })).toBeNull();
+      expect(tabCount()).toBe(2);
+      await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [
+        { path: '/tmp/a', active: true },
+        { path: '/tmp/b', active: false },
+      ]));
+    });
+
+    it('переименованная копия того же пути считается дубликатом, и поле правки снимается', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/a'], initialActiveIndex: 0 });
+      await screen.findByRole('button', { name: 'a (2)' });
+
+      fireEvent.doubleClick(screen.getByRole('button', { name: 'a (2)' }));
+      fireEvent.change(screen.getByRole('textbox', { name: /Имя вкладки/ }), { target: { value: 'Логи' } });
+      // Без Enter: черновик ещё не имя, а поле открыто на вкладке, которую сейчас закроют.
+      fireEvent.click(await duplicatesItem());
+
+      expect(screen.queryByRole('textbox', { name: /Имя вкладки/ })).toBeNull();
+      expect(tabCount()).toBe(1);
+      expect(screen.getAllByRole('button', { name: 'a' })).toHaveLength(1);
+    });
+
+    it('активная копия отдаёт путь первому вхождению вместе с его состоянием', async () => {
+      const onTabsChange = vi.fn();
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/a'], initialActiveIndex: 0, onTabsChange });
+      await screen.findByRole('button', { name: 'a (2)' });
+
+      const filter = () => screen.getByRole('textbox', { name: 'Поиск в панели' });
+      fireEvent.change(filter(), { target: { value: '*.log' } });
+      await waitFor(() => expect(mocks.listDirectory).toHaveBeenLastCalledWith(
+        '/tmp/a',
+        expect.objectContaining({ query: '*.log' }),
+        expect.any(String),
+      ));
+
+      // Копия своей истории не имеет: маска её вкладки пустая.
+      fireEvent.click(screen.getByRole('button', { name: 'a (2)' }));
+      await waitFor(() => expect(mocks.listDirectory).toHaveBeenLastCalledWith(
+        '/tmp/a',
+        expect.objectContaining({ query: '' }),
+        expect.any(String),
+      ));
+
+      rightClick(document.querySelectorAll('[data-tab-id]')[1]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Закрыть дубликаты/ }));
+
+      // Возврат именно через enterTab: иначе маска первого вхождения не вернулась бы.
+      await waitFor(() => expect(filter()).toHaveValue('*.log'));
+      expect(document.querySelector('[data-tab-id]')?.getAttribute('data-active')).toBe('true');
+      await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [{ path: '/tmp/a', active: true }]));
+    });
+
+    it('без повторов пункт отключён, и список вкладок не меняется', async () => {
+      const onTabsChange = vi.fn();
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 0, onTabsChange });
+      await screen.findByRole('button', { name: 'b' });
+
+      const item = await duplicatesItem();
+      expect((item as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.click(item);
+
+      expect(tabCount()).toBe(2);
+      expect(onTabsChange).toHaveBeenCalledTimes(1);
+    });
+  });
   });
 
   it('сообщает о недоступном родительском каталоге вместо молчаливого «Наверх»', async () => {

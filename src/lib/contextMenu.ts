@@ -3,6 +3,7 @@ import {
   ClipboardPaste,
   Check,
   Copy,
+  CopyX,
   ExternalLink,
   File,
   Filter,
@@ -60,6 +61,9 @@ export interface ContextMenuInput {
   clipboardFilled: boolean;
   /// Правый клик по активной вкладке: её закрытие отключается, а не скрывается.
   activeTab: boolean;
+  /// Сколько вкладок повторяют путь другой вкладки: без них «Закрыть
+  /// дубликаты» отключён, а не скрыт, чтобы меню не меняло ширину.
+  duplicateTabs?: number;
 }
 
 /// Один вызов на панель: `FilePanel` знает контекст клика, а `App` получает уже
@@ -330,6 +334,7 @@ function tabMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     // Активную вкладку закрыть нельзя: пункт отключён, чтобы меню не меняло ширину.
     { label: 'Закрыть вкладку', action: 'tab.close', icon: X, disabled: input.activeTab },
     { label: 'Закрыть другие', action: 'tab.close-others', icon: PanelTop },
+    { label: 'Закрыть дубликаты', action: 'tab.close-duplicates', icon: CopyX, disabled: (input.duplicateTabs ?? 0) === 0 },
     DIVIDER,
     { label: 'Скопировать путь', action: 'entry.copy-path', icon: ClipboardCopy },
     ...(flags.local ? [systemGroup(flags)] : []),
