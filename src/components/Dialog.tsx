@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import type { FileEntry, SyncPlan } from '../types';
-import type { RenamePlatform, RenameRow } from '../lib/multiRename';
+import type { RenamePlatform, RenameRow, RenameRule } from '../lib/multiRename';
+import type { RenameTemplate } from '../lib/renameTemplates';
 import { MultiRenamePanel } from './MultiRenameDialog';
 import { formatBytes } from '../lib/format';
 
@@ -53,6 +54,11 @@ export type DialogRequest =
       title: string;
       entries: FileEntry[];
       platform: RenamePlatform | 'unknown';
+      /// Список оживает на каждое открытие: сам объект запроса создаётся один раз
+      /// и после сохранения шаблона был бы устаревшим.
+      templates: () => RenameTemplate[];
+      onSaveTemplate: (name: string, rule: RenameRule) => void;
+      onDeleteTemplate: (id: string) => void;
       onApply: (rows: RenameRow[]) => void;
     };
 
@@ -156,6 +162,9 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
           <MultiRenamePanel
             entries={request.entries}
             platform={request.platform}
+            templates={request.templates()}
+            onSaveTemplate={request.onSaveTemplate}
+            onDeleteTemplate={request.onDeleteTemplate}
             onApply={request.onApply}
             onClose={onClose}
           />

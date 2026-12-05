@@ -10,6 +10,7 @@ import {
   type RenameRow,
   type RenameRule,
 } from '../lib/multiRename';
+import { matchTemplate, type RenameTemplate } from '../lib/renameTemplates';
 
 /// Панель «Групповое переименование» (TC 2.1). Само правило и порядок шагов
 /// считаются в `lib/multiRename.ts`, здесь только поля и предпросмотр: план
@@ -51,17 +52,26 @@ function normalizePlatform(platform: RenamePlatform | 'unknown'): RenamePlatform
 export function MultiRenamePanel({
   entries,
   platform,
+  templates = [],
+  onSaveTemplate,
+  onDeleteTemplate,
   onApply,
   onClose,
 }: {
   entries: FileEntry[];
   platform: RenamePlatform | 'unknown';
+  /// Сохранённые правила (аналог списка «Entry names» в TC). Список держит
+  /// вызывающая сторона: он переживает закрытие диалога и перезапуск.
+  templates?: RenameTemplate[];
+  onSaveTemplate?: (name: string, rule: RenameRule) => void;
+  onDeleteTemplate?: (id: string) => void;
   /// Строки плана в порядке исполнения. `to` — имя, а не путь: каталог знает
   /// вызывающая сторона, там же живёт `joinPath` и `directoryOf`.
   onApply: (rows: RenameRow[]) => void;
   onClose: () => void;
 }) {
   const [rule, setRule] = useState<RenameRule>({ ...DEFAULT_RULE, search: '', template: '[name]' });
+  const [templateName, setTemplateName] = useState('');
   const patch = (part: Partial<RenameRule>) => setRule((current) => ({ ...current, ...part }));
 
   const plan = useMemo(
@@ -76,6 +86,14 @@ export function MultiRenamePanel({
 
   const blocked = plan.blocked > 0 || plan.patternError !== null;
   const canApply = plan.rows.length > 0 && !blocked;
+
+  // Сохранение возможно только под свободным именем: два одинаковых чипа в
+  // списке не различимы, а молча перезаписать прошлый шаблон — значит потерять
+  // правило, которое пользователь мог править в другой сессии.
+  const activeTemplate = matchTemplate(templates, rule);
+  const trimmedTemplateName = templateName.trim();
+  const nameTaken = templates.some((template) => template.name.toLowerCase() === trimmedTemplateName.toLowerCase());
+  const canSaveTemplate = Boolean(trimmedTemplateName) && !nameTaken;
 
   const number = (raw: string, fallback: number) => {
     const parsed = Number(raw);
@@ -150,6 +168,72 @@ export function MultiRenamePanel({
         <NumberField field="start" label="Старт" value={rule.start} onChange={(start) => patch({ start })} onNumber={number} />
         <NumberField field="step" label="Шаг" value={rule.step} onChange={(step) => patch({ step })} onNumber={number} />
         <NumberField field="digits" label="Цифр" value={rule.digits} onChange={(digits) => patch({ digits })} onNumber={number} />
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1 rounded-md border border-white/8 bg-[#0e1219] px-2 py-1.5">
+        <span className="text-[11px] text-slate-500">шаблоны:</span>
+        {templates.length === 0 && (
+          <span data-rename-tpl-empty className="text-[11px] text-slate-500">
+            пока нет — соберите правило и сохраните его под именем
+          </span>
+        )}
+        {templates.map((template) => (
+          <span
+            key={template.id}
+            className={`flex items-center gap-0.5 rounded-md border text-[11px] ${
+              activeTemplate?.id === template.id
+                ? 'border-blue-400/50 bg-blue-500/20 text-slate-100'
+                : 'border-white/10 text-slate-300'
+            }`}
+          >
+            <button
+              type="button"
+              data-rename-tpl={template.id}
+              title={`${template.rule.template}${template.rule.search ? ` · поиск: ${template.rule.search}` : ''}`}
+              onClick={() => setRule(template.rule)}
+              className="px-1.5 py-0.5 transition-colors hover:bg-white/5"
+            >
+              {template.name}
+            </button>
+            <button
+              type="button"
+              data-rename-tpl-remove={template.id}
+              aria-label={`Удалить шаблон ${template.name}`}
+              onClick={() => onDeleteTemplate?.(template.id)}
+              className="px-1 py-0.5 text-slate-500 transition-colors hover:text-red-300"
+            >
+              ×
+            </button>
+          </span>
+        ))}
+        <input
+          data-rename-tpl-name
+          value={templateName}
+          placeholder="имя нового шаблона"
+          onChange={(event) => setTemplateName(event.target.value)}
+          className="min-w-32 flex-1 rounded-md border border-white/10 bg-[#0e1219] px-2 py-0.5 text-[11px] text-slate-100 outline-none focus:border-blue-400/50"
+        />
+        <button
+          type="button"
+          data-rename-tpl-save
+          disabled={!canSaveTemplate}
+          onClick={() => {
+            onSaveTemplate?.(trimmedTemplateName, rule);
+            setTemplateName('');
+          }}
+          className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+            canSaveTemplate
+              ? 'border-white/10 text-slate-200 hover:bg-white/5'
+              : 'cursor-not-allowed border-white/5 text-slate-600'
+          }`}
+        >
+          Сохранить правило
+        </button>
+        {activeTemplate && (
+          <span data-rename-tpl-active className="text-[11px] text-slate-500">
+            применён: {activeTemplate.name}
+          </span>
+        )}
       </div>
 
       <div className="flex flex-wrap gap-x-4 gap-y-1 rounded-md border border-white/8 bg-[#0e1219] px-2 py-1.5">

@@ -2,12 +2,13 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import type { FileEntry } from '../types';
+import { DEFAULT_RULE } from '../lib/multiRename';
 import { Dialog } from './Dialog';
 import { MultiRenamePanel } from './MultiRenameDialog';
 
 /// Планировщик проверен в `lib/multiRename.test.ts`; здесь — что панель показывает
-/// план до применения, блокирует спорные строки и отдаёт вызывающей стороне
-/// именно порядок исполнения.
+/// план до применения, блокирует спорные строки, отдаёт вызывающей стороне
+/// именно порядок исполнения и работает со списком сохранённых правил.
 
 const entry = (name: string): FileEntry => ({
   name,
@@ -23,9 +24,19 @@ const entry = (name: string): FileEntry => ({
 
 const FILES = [entry('a.txt'), entry('b.txt'), entry('c.txt')];
 
-const renderPanel = (entries: FileEntry[] = FILES, platform: 'linux' | 'windows' = 'linux') => {
+const template = (id: string, name: string, templateText: string) => ({
+  id,
+  name,
+  rule: { ...DEFAULT_RULE, template: templateText },
+});
+
+const renderPanel = (
+  entries: FileEntry[] = FILES,
+  platform: 'linux' | 'windows' = 'linux',
+  extra: Partial<ComponentProps<typeof MultiRenamePanel>> = {},
+) => {
   const onApply = vi.fn();
-  render(<MultiRenamePanel entries={entries} platform={platform} onApply={onApply} onClose={vi.fn()} />);
+  render(<MultiRenamePanel entries={entries} platform={platform} onApply={onApply} onClose={vi.fn()} {...extra} />);
   return onApply;
 };
 
@@ -96,6 +107,44 @@ describe('панель группового переименования', () =>
     expect(screen.getByText('Выделите файлы в панели.')).toBeInTheDocument();
   });
 
+  it('клик по чипу подставляет сохранённое правило и пересчитывает план', () => {
+    renderPanel(FILES, 'linux', { templates: [template('t1', 'отпуск', 'фото-[n].[ext]')] });
+    expect(document.querySelector('[data-rename-template]')).toHaveValue('[name]');
+    fireEvent.click(document.querySelector('[data-rename-tpl="t1"]') as HTMLButtonElement);
+    expect(document.querySelector('[data-rename-template]')).toHaveValue('фото-[n].[ext]');
+    expect(preview()).toContain('фото-1.txt');
+    expect(document.querySelector('[data-rename-tpl-active]')?.textContent).toContain('отпуск');
+  });
+
+  it('сохранение отдаёт наружу имя и текущее правило, поле очищается', () => {
+    const onSaveTemplate = vi.fn();
+    renderPanel(FILES, 'linux', { onSaveTemplate });
+    type('[data-rename-template]', '[n]-копия.[ext]');
+    type('[data-rename-tpl-name]', '  копия  ');
+    fireEvent.click(document.querySelector('[data-rename-tpl-save]') as HTMLButtonElement);
+    expect(onSaveTemplate).toHaveBeenCalledWith('копия', expect.objectContaining({ template: '[n]-копия.[ext]' }));
+    expect(document.querySelector('[data-rename-tpl-name]')).toHaveValue('');
+  });
+
+  it('пустое и занятое имя не дают сохранить: кнопка заблокирована', () => {
+    renderPanel(FILES, 'linux', { templates: [template('t1', 'копия', '[n].txt')] });
+    expect(document.querySelector('[data-rename-tpl-save]')).toBeDisabled();
+    type('[data-rename-tpl-name]', 'КОПИЯ');
+    expect(document.querySelector('[data-rename-tpl-save]')).toBeDisabled();
+    type('[data-rename-tpl-name]', 'другое');
+    expect(document.querySelector('[data-rename-tpl-save]')).toBeEnabled();
+  });
+
+  it('крестик удаляет только свой шаблон', () => {
+    const onDeleteTemplate = vi.fn();
+    renderPanel(FILES, 'linux', {
+      templates: [template('t1', 'один', '[n].txt'), template('t2', 'два', '[n].md')],
+      onDeleteTemplate,
+    });
+    fireEvent.click(document.querySelector('[data-rename-tpl-remove="t1"]') as HTMLButtonElement);
+    expect(onDeleteTemplate).toHaveBeenCalledWith('t1');
+  });
+
   it('Dialog не дублирует кнопки: кнопки держит панель', () => {
     render(
       <Dialog
@@ -105,6 +154,9 @@ describe('панель группового переименования', () =>
             title: 'Групповое переименование',
             entries: FILES,
             platform: 'linux',
+            templates: () => [],
+            onSaveTemplate: vi.fn(),
+            onDeleteTemplate: vi.fn(),
             onApply: vi.fn(),
           } satisfies ComponentProps<typeof Dialog>['request']
         }

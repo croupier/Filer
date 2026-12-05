@@ -34,6 +34,20 @@ import {
   type WorkspaceTab,
 } from './lib/workspace';
 import type { Bookmark, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity } from './types';
+import type { RenameRule } from './lib/multiRename';
+import {
+  addTemplate,
+  loadRenameTemplates,
+  removeTemplate,
+  saveRenameTemplates,
+  type RenameTemplate,
+} from './lib/renameTemplates';
+
+const TEMPLATE_REFUSAL: Record<'duplicate' | 'empty' | 'full', string> = {
+  empty: 'нужно имя',
+  duplicate: 'такое имя уже занято',
+  full: 'список заполнен',
+};
 
 const emptySelection: PanelSelection = { path: '', entries: [] };
 
@@ -133,6 +147,7 @@ export default function App() {
   const [showHidden, setShowHidden] = useState(true);
   const [singlePanel, setSinglePanel] = useState(false);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
+  const [renameTemplates, setRenameTemplates] = useState<RenameTemplate[]>(loadRenameTemplates);
   const [workspace, setWorkspace] = useState<WorkspaceState>(loadWorkspaceState);
   const [fileClipboard, setFileClipboard] = useState<{ selection: PanelSelection; move: boolean } | null>(null);
   const [externalDropSide, setExternalDropSide] = useState<PanelSide | null>(null);
@@ -144,6 +159,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(BOOKMARK_KEY, JSON.stringify(bookmarks));
   }, [bookmarks]);
+
+  useEffect(() => {
+    saveRenameTemplates(renameTemplates);
+  }, [renameTemplates]);
 
   const addLog = useCallback((message: string, level: LogLevel = 'info') => {
     const entry: LogEntry = { id: logId.current++, time: currentTime(), level, message };
@@ -803,6 +822,23 @@ export default function App() {
     });
   }, [activePanel, addLog, resolveSelection, selections, startTask]);
 
+  const saveRenameTemplate = useCallback((name: string, rule: RenameRule) => {
+    const outcome = addTemplate(renameTemplates, name, rule);
+    if (outcome.kind !== 'ok') {
+      addLog(`Групповое переименование: шаблон не сохранён — ${TEMPLATE_REFUSAL[outcome.kind]}`, 'warning');
+      return;
+    }
+    setRenameTemplates(outcome.list);
+    addLog(`Групповое переименование: шаблон «${outcome.template.name}» сохранён`, 'success');
+  }, [addLog, renameTemplates]);
+
+  const deleteRenameTemplate = useCallback((id: string) => {
+    const victim = renameTemplates.find((template) => template.id === id);
+    if (!victim) return;
+    setRenameTemplates(removeTemplate(renameTemplates, id));
+    addLog(`Групповое переименование: шаблон «${victim.name}» удалён`, 'info');
+  }, [addLog, renameTemplates]);
+
   /// Групповое переименование (TC 2.1, `Ctrl+M`). План строк и порядок шагов
   /// считает `lib/multiRename`; здесь — только выбор панели и запуск задачи.
   const askMultiRename = useCallback(async () => {
@@ -823,6 +859,9 @@ export default function App() {
       title: `Групповое переименование · ${formatCount(entries.length)}`,
       entries,
       platform: currentPlatform(),
+      templates: () => renameTemplates,
+      onSaveTemplate: saveRenameTemplate,
+      onDeleteTemplate: deleteRenameTemplate,
       onApply: (rows) => {
         const base = directoryOf(rows[0].path);
         const pairs = rows.map((row) => ({
@@ -834,7 +873,7 @@ export default function App() {
         void startTask({ kind: 'rename_many', pairs }, `Групповое переименование: ${shortList(entries)}`);
       },
     });
-  }, [activePanel, addLog, resolveSelection, selections, startTask]);
+  }, [activePanel, addLog, deleteRenameTemplate, renameTemplates, resolveSelection, saveRenameTemplate, selections, startTask]);
 
   /// Создание объекта. `target` — в панели-приёмнике (`Shift+F7`, как в TC), а не
   /// в активной; `name` — готовое имя для `Shift+F4`, где TC создаёт текстовый
