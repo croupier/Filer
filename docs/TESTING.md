@@ -55,6 +55,25 @@ rsync -rlpc --exclude node_modules -e ssh src macmini-files:.filer-src/
 ssh macmini-files 'cd .filer-src && export PATH=$HOME/.nvm/versions/node/v22.20.0/bin:$PATH && npx tsc --noEmit && npx vitest run'
 ```
 
+### Контур Linux
+
+Linux нужен ради GNU-рантайма, которого нет на двух других машинах: `tar` — GNU tar 1.35 (на зеркале bsdtar), `stat` — GNU coreutils 9.4, есть `sha512sum`, `mkfifo` и живая корзина `gio trash` в пользовательском сеансе. Слой `win.rs` (21 тест с `#[cfg(windows)]`) и Windows-GUI этим контуром не покрываются.
+
+Исполнитель — виртуальная машина `filer-linux` (Ubuntu 24.04 arm64 + Xfce) под tart 2.42 на Mac mini: Windows занята работой, а графический сеанс нужен сам по себе — `gio trash` и AT-SPI работают только внутри пользовательской сессии с сессионной D-Bus-шиной. Гостевой адрес `192.168.64.2` живёт во внутренней сети tart и с Windows недостижим, поэтому дерево идёт двумя прыжками: Windows → зеркало Mac → гость. Прогон одной командой:
+
+```bash
+bash scripts/check-linux.sh        # all (по умолчанию) | rust | ts
+```
+
+Замер 05.12.2026 на дереве `72f0f2a`: `cargo test --lib` — 231 passed / 0 failed / 17 ignored, `npx tsc --noEmit` — чисто, `npx vitest run` — 23 файла / 192 теста за 3.18 с. Первый полный прогон собрал 255 пакетов crate. Подготовка гостя — `scripts/provision-linux-vm.sh` (исполняется внутри гостя от root): Xfce, lightdm с автологином, тулчейн Tauri, Node 22.20.0, pnpm 10.13.1, rustup, своп 6 ГиБ и ATK-мост в `/etc/environment`.
+
+Правила контура — каждое стоит потерянного прогона:
+
+- **Образ ВМ держим на внутреннем томе Mac mini.** 05.12.2026 внешний USB-том `Ext Data`, где лежал `disk.img`, отвалился посреди записи. После обратного монтирования в госте остались первые 8 388 608 Б `node`, `rustup`, `cargo` и `rustdoc`, пропал `/etc/lightdm/lightdm.conf.d/50-filer-autologin.conf`, а `rustc` падал по SIGBUS. Чистая `systemctl reboot` внутри гостя при этом сохранила и тулчейн 505 МБ, и контрольный файл 200 МиБ (sha256 совпал). Отсюда же запрет останавливать работающий гость со стороны хоста: перезагрузка — только изнутри.
+- **`tart exec` не годится для передачи скриптов**: он не читает stdin и склеивает argv без кавычек, а исполняется от непривилегированного пользователя гостя. Команды либо уходят файлом по `scp`, либо пишутся одним токеном внутрь `bash -c`.
+- **GUI-наблюдение требует сеанса**: `DISPLAY=:0`, `XAUTHORITY=/home/admin/.Xauthority`, `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus` и `GTK_MODULES=gail:atk-bridge`. Замер: `xdotool getdisplaygeometry` → 1024×768, `scrot` пишет кадр 407 069 Б, `Atspi.get_desktop(0)` отдаёт 19 приложений (xfwm4, xfce4-panel, Thunar, xfdesktop) — дерево доступности для живых кликов есть.
+- **Живая корзина проверена**: `gio trash` из `~/.sandbox/filer-x-check` вернул код 0, файл появился в `~/.local/share/Trash/files` — на macOS-зеркале это непроверяемо, там корзина идёт через `NSFileManager`.
+
 ### Замеры масштабирования удалённого листинга
 
 Регрессия скорости закреплена живым тестом `remote_large_page_is_bounded`: страница и фильтр по 1003 объектам ограничены 1.5 с (замерено 0.22 с), а форма скрипта — юнит-тестом `listing_script_collects_metadata_in_batches`. Потолок проверяют отдельным shell-прогоном на копии скрипта, потому что seed из 20 000 файлов добавляет к живому набору минуту:
@@ -155,14 +174,14 @@ pnpm build
 
 ## Матрица окружений
 
-| Проверка | Windows | macOS |
-|---|---|---|
-| Frontend tests | разрешены | разрешены |
-| Rust tests | разрешены в песочнице | разрешены |
-| Production build | разрешён | разрешён |
-| Bundle | MSI после стабилизации | app/DMG |
-| GUI | разрешён, desktop не блокировать | AX/TCC helper |
-| Сеть | тестовый SSH/Mac | `localhost`, `/tmp/filer-x-check` |
+| Проверка | Windows | macOS | Linux |
+|---|---|---|---|
+| Frontend tests | разрешены | разрешены | разрешены (гость `filer-linux`) |
+| Rust tests | разрешены в песочнице | разрешены | разрешены (гость `filer-linux`) |
+| Production build | разрешён | разрешён | разрешён (`tauri build --no-bundle`) |
+| Bundle | MSI после стабилизации | app/DMG | deb/rpm/AppImage не собраны (#218) |
+| GUI | разрешён, desktop не блокировать | AX/TCC helper | AT-SPI2 + xdotool/scrot в сеансе Xfce (#217) |
+| Сеть | тестовый SSH/Mac | `localhost`, `/tmp/filer-x-check` | `localhost`, `~/.sandbox/filer-x-check` |
 
 ## Правила
 
