@@ -1184,8 +1184,12 @@ describe('FilePanel', () => {
         expect.objectContaining({ sort: 'size', direction: 'desc', query: '*.log' }),
         expect.any(String),
       ));
-      fireEvent.click(row('/tmp/a/a-1.log')!, { ctrlKey: true });
+      // Курсор оставляем на строке с индексом 1 (страница отсортирована по
+      // убыванию размера, оба `.log` равны → [a-3, a-1]): на b курсор будет на
+      // нулевом, и возврат отличит восстановление по пути от совпавшего номера.
       fireEvent.click(row('/tmp/a/a-3.log')!, { ctrlKey: true });
+      fireEvent.click(row('/tmp/a/a-1.log')!, { ctrlKey: true });
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/a/a-1.log'));
       await waitFor(() => expect(lastPayload().entries?.map((entry) => entry.name).sort())
         .toEqual(['a-1.log', 'a-3.log']));
 
@@ -1202,10 +1206,9 @@ describe('FilePanel', () => {
         expect.objectContaining({ query: '', sort: 'size', direction: 'desc' }),
         expect.any(String),
       );
-      // Курсор на b ставим подальше от индекса, который сохранён на a: иначе
-      // проверка «курсор вернулся» совпала бы с номером строки другой вкладки.
-      fireEvent.click(row('/tmp/b/b-2.txt')!);
-      await waitFor(() => expect(cursorPath()).toBe('/tmp/b/b-2.txt'));
+      // Курсор на b ставим на нулевую строку: на a сохранён индекс 1.
+      fireEvent.click(row('/tmp/b/b-1.txt')!);
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/b/b-1.txt'));
 
       fireEvent.click(screen.getByRole('button', { name: 'a' }));
       await screen.findByText('a-1.log');
@@ -1217,8 +1220,8 @@ describe('FilePanel', () => {
         '/tmp/a',
         expect.objectContaining({ sort: 'size', direction: 'desc', query: '*.log' }),
       ), { timeout: 2000 });
-      // Курсор — по пути: на отсортированной странице он под другим индексом.
-      expect(cursorPath()).toBe('/tmp/a/a-3.log');
+      // Курсор — по пути: на a он сохранён под индексом 1, а на b стоял на 0.
+      expect(cursorPath()).toBe('/tmp/a/a-1.log');
     });
 
     it('возврат на вкладку остаётся на её странице', async () => {
@@ -1239,6 +1242,10 @@ describe('FilePanel', () => {
 
       fireEvent.click(screen.getByRole('button', { name: 'a' }));
       await screen.findByText('a-1.log');
+      // Курсор на a — нулевой строкой: возврат на c обязан поднять индекс 3, а не
+      // оставить номер строки чужой вкладки.
+      fireEvent.click(row('/tmp/a/a-1.log')!);
+      await waitFor(() => expect(cursorPath()).toBe('/tmp/a/a-1.log'));
       fireEvent.click(screen.getByRole('button', { name: 'c' }));
       // Смещение страницы — часть состояния вкладки: без него возврат показал бы
       // начало каталога, хотя пользователь был на второй странице.

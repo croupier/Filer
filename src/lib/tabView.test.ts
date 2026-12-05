@@ -68,7 +68,15 @@ describe('состояние на вкладку (TC 2.7)', () => {
   });
 
   it('новая вкладка наследует вид, но не выделение ушедшей', () => {
-    const view = freshTabView(captureTabView(live({ query: '*.log', offset: 400 })));
+    // Скоуп и курсор в исходном снимке ненулевые: иначе проверка того, что
+    // свежая вкладка их обнуляет, ничего не отличает.
+    const source = captureTabView(live({
+      query: '*.log',
+      offset: 400,
+      selectionScope: { query: '*.log', showHidden: true, total: 9 },
+    }));
+    expect(source.selectionScope).not.toBeNull();
+    const view = freshTabView(source);
     expect({ columnSet: view.columnSet, sort: view.sort, query: view.query }).toEqual({
       columnSet: 'detail',
       sort: { key: 'name', direction: 'asc' },
