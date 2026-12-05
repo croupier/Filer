@@ -59,8 +59,10 @@ import {
   subscribeToListingProgress,
   type ListingProgress,
   type SearchHit,
+  type SearchRequest,
   type SearchResult,
 } from '../lib/files';
+import { emptySearchFilter, filterChips, isFilterEmpty } from '../lib/searchFilter';
 import {
   buildContextMenu,
   columnsToClipboard,
@@ -152,6 +154,12 @@ interface FilePanelProps {
   onMenuAction?: (action: string, path: string[]) => void;
   /** Внутренний буфер заполнен: без него «Вставить» гасится, а не скрывается. */
   clipboardFilled?: boolean;
+  /** Команда «Расширенный поиск» (TC 2.5): условия собирает диалог в `App`, а
+   *  обход запускает панель — там живут результат и счётчики. */
+  searchCommand?: { side: PanelSide; request: SearchRequest; token: number };
+  /** Открыть диалог расширенного поиска с этими условиями — кнопка в заголовке
+   *  результата. Модалку рисует не панель, а общий слой `Dialog` в `App`. */
+  onAdvancedSearch?: (prefill: SearchRequest) => void;
 }
 
 /// Открытое контекстное меню панели. `targets` — цели на момент раскрытия: их
@@ -314,6 +322,8 @@ export function FilePanel({
   dropActive = false,
   onMenuAction,
   clipboardFilled = false,
+  searchCommand,
+  onAdvancedSearch,
 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
   const [activeTabId, setActiveTabId] = useState('');
@@ -375,6 +385,7 @@ export function FilePanel({
   const tabStripRef = useRef<HTMLDivElement>(null);
   const appliedCommandRef = useRef(0);
   const appliedPanelCommandRef = useRef(0);
+  const appliedSearchCommandRef = useRef(0);
   const pendingCursorRef = useRef<number | null>(null);
   const tabCachesRef = useRef(new Map<string, DirectorySessionCache>());
   const tabSessionsRef = useRef(new Map<string, string>());
@@ -671,30 +682,48 @@ export function FilePanel({
       });
   }, [onLog, panelName]);
 
-  const startRecursiveSearch = useCallback(() => {
-    const root = currentPathRef.current;
-    const needle = queryRef.current.trim();
-    if (!root) return;
-    if (!needle) {
-      setSearch(null);
-      return;
-    }
+  /// Один проход для двух входов: Enter в строке фильтра и диалог «Расширенный
+  /// поиск» (TC 2.5). Запрос хранится в результате целиком, поэтому чипы над
+  /// списком и повторное открытие диалога показывают ровно те условия, которыми
+  /// список был получен, а не «последний фильтр по умолчанию».
+  const runSearch = useCallback((request: SearchRequest) => {
+    const roots = request.roots.map((root) => root.trim()).filter((root) => root.length > 0);
+    if (roots.length === 0) return;
+    const remote = roots.filter(isRemotePath);
     // Рекурсия по SSH — отдельный этап: там обход идёт на сервере, и показывать
     // пустой список вместо честного «не подключено» нельзя.
-    if (isRemotePath(root)) {
+    if (remote.length === roots.length) {
       onLog(`${panelName}: рекурсивный поиск по SSH ещё не подключён — строка фильтрует текущий каталог`, 'info');
       return;
     }
+    if (remote.length > 0) {
+      onLog(`${panelName}: удалённый каталог пропущен в обходе: ${remote.join(', ')}`, 'warning');
+    }
+    const local = roots.filter((root) => !isRemotePath(root));
     const requestId = createId();
     searchAbortRef.current = false;
     // Новый запуск всегда с чистого списка: два обхода разными id дали бы одну
     // смесь пакетов, и счётчик «найдено» перестал бы описывать показанное.
-    setSearch({ requestId, root, query: needle, hits: [], scanned: 0, found: 0, running: true, note: null, listFile: null });
+    setSearch({
+      requestId,
+      root: local[0],
+      query: request.query,
+      hits: [],
+      scanned: 0,
+      found: 0,
+      running: true,
+      note: null,
+      listFile: null,
+      request: { ...request, roots: local },
+    });
     setSearchSelection(clearSearchSelection());
+    // Пустой фильтр на границу не уходит: обход без него и с пустым `SearchFilter`
+    // одинаков, а лишних полей в вызове меньше.
+    const filter = isFilterEmpty(request.filter) ? undefined : request.filter;
     void searchDirectory(
-      [root],
-      needle,
-      showHiddenRef.current,
+      local,
+      request.query,
+      request.showHidden,
       requestId,
       (batch) => setSearch((current) => current?.requestId !== requestId
         ? current
@@ -708,6 +737,7 @@ export function FilePanel({
             running: !batch.done,
           }),
       () => searchAbortRef.current,
+      ...(filter ? [filter] : []),
     )
       .then((outcome) => setSearch((current) => current?.requestId !== requestId
         ? current
@@ -720,6 +750,17 @@ export function FilePanel({
             note: reason instanceof Error ? reason.message : String(reason),
           }));
   }, [onLog, panelName]);
+
+  const startRecursiveSearch = useCallback(() => {
+    const root = currentPathRef.current;
+    const needle = queryRef.current.trim();
+    if (!root) return;
+    if (!needle) {
+      setSearch(null);
+      return;
+    }
+    runSearch({ roots: [root], query: needle, showHidden: showHiddenRef.current, filter: emptySearchFilter() });
+  }, [runSearch]);
 
   const cancelSearch = useCallback(() => {
     const state = searchRef.current;
@@ -1351,6 +1392,15 @@ export function FilePanel({
       void loadDirectory(command.path);
     }
   }, [goUp, loadDirectory, moveInHistory, panelCommand, side]);
+
+  // Диалог «Расширенный поиск» открыт из `App`: панель применяет условия как их
+  // задал пользователь, включая список каталогов.
+  useEffect(() => {
+    const command = searchCommand;
+    if (!command || command.side !== side || command.token === appliedSearchCommandRef.current) return;
+    appliedSearchCommandRef.current = command.token;
+    runSearch(command.request);
+  }, [runSearch, searchCommand, side]);
 
   const selectEntry = (event: MouseEvent, entry: FileEntry) => {
     listRef.current?.focus();
@@ -2026,6 +2076,14 @@ export function FilePanel({
           onSaveList={(file) => void saveSearchList(file)}
           onLoadList={(file) => void loadSearchList(file)}
           defaultListName={searchListDefault}
+          filterChips={search.request ? filterChips(search.request.filter) : []}
+          onEditFilter={
+            search.request && onAdvancedSearch
+              ? () => {
+                  if (search.request) onAdvancedSearch(search.request);
+                }
+              : undefined
+          }
         />
       ) : (
         <>

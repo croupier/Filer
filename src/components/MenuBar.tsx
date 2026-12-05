@@ -75,6 +75,7 @@ const menus: MenuDefinition[] = [
       { label: 'Снять выделение', icon: Settings2, action: 'selection.none' },
       { label: 'Обновить', icon: PanelsTopLeft, shortcut: 'Ctrl+R', action: 'panel.refresh' },
       { label: 'Поиск', icon: ListTree, shortcut: 'Ctrl+F', action: 'panel.search' },
+      { label: 'Расширенный поиск', icon: ListChecks, shortcut: 'Alt+F7', action: 'panel.searchAdvanced' },
       {
         label: 'Буфер обмена',
         icon: ClipboardPaste,

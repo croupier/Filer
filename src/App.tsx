@@ -17,7 +17,8 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { checkTransferCapacity, currentPlatform, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer } from './lib/files';
+import { checkTransferCapacity, currentPlatform, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer, type SearchRequest } from './lib/files';
+import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from './lib/format';
@@ -145,6 +146,14 @@ export default function App() {
     kind: 'refresh',
     token: 0,
   });
+  // Условия из диалога «Расширенный поиск» (TC 2.5): уходят активной панели тем же
+  // счётчиком токенов, что и остальные команды, — повторный запуск тех же условий
+  // обязан состояться, а не совпасть с уже применённым токеном.
+  const [searchCommand, setSearchCommand] = useState<{
+    side: PanelSide;
+    request: SearchRequest;
+    token: number;
+  } | null>(null);
   const [showHidden, setShowHidden] = useState(true);
   const [singlePanel, setSinglePanel] = useState(false);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
@@ -311,6 +320,42 @@ export default function App() {
     },
     [activePanel],
   );
+
+  /// Диалог «Расширенный поиск» (строка 2.5 плана TC, `Alt+F7`). Условия собирает
+  /// модалка, а обход запускает панель: только ей известны id запроса, пакеты и
+  /// отмена. `prefill` приходит из заголовка результата — «Изменить условия».
+  const askAdvancedSearch = useCallback((prefill?: SearchRequest) => {
+    const side = activePanel;
+    const neighbor = side === 'left' ? 'right' : 'left';
+    const current = selections[side].path;
+    const defaultRoots = current ? [current] : [];
+    const request: SearchRequest = prefill ?? {
+      roots: defaultRoots,
+      query: '',
+      showHidden,
+      filter: emptySearchFilter(),
+    };
+    const candidates = [
+      ...(selections[neighbor].path && selections[neighbor].path !== current
+        ? [{ label: 'соседняя панель', path: selections[neighbor].path }]
+        : []),
+      ...bookmarks.slice(0, 6).map((bookmark) => ({ label: bookmark.label, path: bookmark.path })),
+    ];
+    setDialog({
+      kind: 'search',
+      title: 'Расширенный поиск',
+      draft: requestToDraft(request, defaultRoots),
+      candidates,
+      onSubmit: (payload) => {
+        if (payload.roots.length === 0) {
+          addLog('Поиск: не задано ни одного каталога', 'warning');
+          return;
+        }
+        setSearchCommand((previous) => ({ side, request: payload, token: (previous?.token ?? 0) + 1 }));
+        addLog(`Поиск: ${payload.roots.join(' + ')}${payload.query ? ` · ${payload.query}` : ''}`);
+      },
+    });
+  }, [activePanel, addLog, bookmarks, selections, setDialog, showHidden]);
 
   const startTask = useCallback(
     async (task: Task, description: string) => {
@@ -1287,6 +1332,13 @@ export default function App() {
         void syncFlowRef.current(false);
         return;
       }
+      // Alt+F7 (TC): расширенный поиск. `isUnmodifiedFileHotkey` ниже его
+      // отбрасывает — сочетание с Alt там сознательно запрещены.
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'F7') {
+        event.preventDefault();
+        askAdvancedSearch();
+        return;
+      }
       if (!isUnmodifiedFileHotkey(event)) return;
       switch (event.key) {
         case 'Enter':
@@ -1324,7 +1376,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
-  }, [activePanel, activeJob, askAddBookmark, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, pasteClipboard, putSelectionOnClipboard, refreshPanels, transfer]);
+  }, [activePanel, activeJob, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, pasteClipboard, putSelectionOnClipboard, refreshPanels, transfer]);
 
   const handleMenuAction = useCallback(
     (action: string, path: string[]) => {
@@ -1417,6 +1469,9 @@ export default function App() {
         case 'panel.search':
           runPanelCommand('search');
           break;
+        case 'panel.searchAdvanced':
+          askAdvancedSearch();
+          break;
         case 'clipboard.copy':
           putSelectionOnClipboard(false);
           break;
@@ -1452,7 +1507,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, askAddBookmark, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, openKnownDirectory, openPanelTerminal, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, showHelp, transfer],
+    [activePanel, addLog, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, openKnownDirectory, openPanelTerminal, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, showHelp, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -1655,6 +1710,8 @@ export default function App() {
           panelCommand={panelCommand}
           onMenuAction={handleMenuAction}
           clipboardFilled={fileClipboard !== null}
+          searchCommand={searchCommand ?? undefined}
+          onAdvancedSearch={askAdvancedSearch}
         />
 
         <div className={`${singlePanel ? 'hidden' : 'flex'} flex-col items-center gap-1.5 pt-12`}>
@@ -1688,6 +1745,8 @@ export default function App() {
           panelCommand={panelCommand}
           onMenuAction={handleMenuAction}
           clipboardFilled={fileClipboard !== null}
+          searchCommand={searchCommand ?? undefined}
+          onAdvancedSearch={askAdvancedSearch}
         />
       </main>
 

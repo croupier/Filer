@@ -267,6 +267,16 @@ export interface SearchFilter {
   attributes: SearchAttributes;
 }
 
+/// Запуск обхода из диалога «Расширенный поиск» (строка 2.5): панель получает
+/// условия целиком, чтобы повторный запуск и чип в заголовке показывали ровно то,
+/// что пользователь оставил в диалоге, а не «последний запрос без фильтра».
+export interface SearchRequest {
+  roots: string[];
+  query: string;
+  showHidden: boolean;
+  filter: SearchFilter;
+}
+
 /// Пакет обхода: `hits` — только новые совпадения, `found` — счётчик всего
 /// найденного. `done` приходит последним и содержит пустой `hits`.
 export interface SearchBatch {

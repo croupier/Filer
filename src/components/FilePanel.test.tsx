@@ -1,6 +1,7 @@
 import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ListingProgress, SearchBatch, SearchHit } from '../lib/files';
+import type { ListingProgress, SearchBatch, SearchHit, SearchRequest } from '../lib/files';
+import { emptySearchFilter } from '../lib/searchFilter';
 import { FILTER_PRESETS } from '../lib/filterPresets';
 import { formatNumber } from '../lib/format';
 import type { DirectoryPage, FileEntry } from '../types';
@@ -91,6 +92,8 @@ function renderPanel(options: {
   onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean) => void;
   onMenuAction?: (action: string, path: string[]) => void;
   clipboardFilled?: boolean;
+  searchCommand?: { side: 'left' | 'right'; request: SearchRequest; token: number };
+  onAdvancedSearch?: (prefill: SearchRequest) => void;
 } = {}) {
   const props = {
     side: 'left' as const,
@@ -313,6 +316,84 @@ describe('FilePanel', () => {
     const note = await screen.findByText(/каталогов недоступно: 2/);
     expect(note.textContent).toContain('/Volumes/Отвалился');
     expect(note.textContent).toContain('/Volumes/И второй');
+  });
+
+  // Диалог «Расширенный поиск» живёт в `App`, панель получает условия командой:
+  // повторный запуск и чипы описывают ровно тот обход, что сейчас на экране.
+  it('команда расширенного поиска обходит все каталоги и подписывает условия', async () => {
+    const request: SearchRequest = {
+      roots: ['/tmp/left', '/tmp/right'],
+      query: '*.log',
+      showHidden: false,
+      filter: { ...emptySearchFilter(), kind: 'files', minSize: 2 * 1024 * 1024 * 1024 },
+    };
+    const panel = renderPanel();
+    // Команда приходит, когда каталог уже открыт: смена пути закрывает прежний
+    // результат, и запуск до загрузки не показал бы ничего.
+    await screen.findByText('file-0');
+    panel.rerender(<FilePanel {...panel.props} searchCommand={{ side: 'left', request, token: 7 }} />);
+
+    await waitFor(() =>
+      expect(mocks.searchDirectory).toHaveBeenCalledWith(
+        ['/tmp/left', '/tmp/right'],
+        '*.log',
+        false,
+        expect.any(String),
+        expect.any(Function),
+        expect.any(Function),
+        request.filter,
+      ),
+    );
+    expect(screen.getByText(/корней 2/)).toBeTruthy();
+    const chips = document.querySelector('[data-filter-chips]');
+    expect(chips?.textContent).toContain('только файлы');
+    expect(chips?.textContent).toContain('размер ≥ 2 ГиБ');
+  });
+
+  it('«Изменить условия» возвращает в диалог тот же запрос, а не пустую форму', async () => {
+    const request: SearchRequest = {
+      roots: ['/tmp/home'],
+      query: 'main',
+      showHidden: true,
+      filter: { ...emptySearchFilter(), emptyDirsOnly: true },
+    };
+    const onAdvancedSearch = vi.fn();
+    const panel = renderPanel({ onAdvancedSearch });
+    await screen.findByText('file-0');
+    panel.rerender(<FilePanel {...panel.props} searchCommand={{ side: 'left', request, token: 3 }} />);
+    await screen.findByText('main.rs');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Изменить условия' }));
+    expect(onAdvancedSearch).toHaveBeenCalledWith(request);
+  });
+
+  // Удалённый каталог в списке корней обход не должен молча обнулять весь
+  // запрос: локальные ветки идут, а пропущенная называется.
+  it('удалённый каталог в запросе пропускается, а локальные обходятся', async () => {
+    const request: SearchRequest = {
+      roots: ['macmini:/tmp/filer-x-check', '/tmp/left'],
+      query: '*.log',
+      showHidden: true,
+      filter: emptySearchFilter(),
+    };
+    const panel = renderPanel();
+    await screen.findByText('file-0');
+    panel.rerender(<FilePanel {...panel.props} searchCommand={{ side: 'left', request, token: 11 }} />);
+
+    await waitFor(() =>
+      expect(mocks.searchDirectory).toHaveBeenCalledWith(
+        ['/tmp/left'],
+        '*.log',
+        true,
+        expect.any(String),
+        expect.any(Function),
+        expect.any(Function),
+      ),
+    );
+    expect(panel.props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('удалённый каталог пропущен в обходе'),
+      'warning',
+    );
   });
 
   it('отмена обхода сохраняет показанные находки, а Escape возвращает каталог', async () => {

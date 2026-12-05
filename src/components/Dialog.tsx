@@ -5,6 +5,9 @@ import type { RenamePlatform, RenameRow, RenameRule } from '../lib/multiRename';
 import type { RenameTemplate } from '../lib/renameTemplates';
 import { MultiRenamePanel } from './MultiRenameDialog';
 import { ConflictPanel, type ConflictDecision } from './ConflictDialog';
+import { SearchPanel } from './SearchDialog';
+import type { SearchRequest } from '../lib/files';
+import type { SearchDraft } from '../lib/searchFilter';
 import { formatBytes } from '../lib/format';
 
 export type DialogRequest =
@@ -69,6 +72,14 @@ export type DialogRequest =
       destination: string;
       conflicts: Conflict[];
       onApply: (decisions: ConflictDecision[]) => void;
+    }
+  | {
+      /** Расширенный поиск (TC 2.5): условия собирает диалог, обход запускает панель. */
+      kind: 'search';
+      title: string;
+      draft: SearchDraft;
+      candidates: { label: string; path: string }[];
+      onSubmit: (request: SearchRequest) => void;
     };
 
 const ACTION_LABELS: Record<SyncPlan['entries'][number]['action'], { label: string; tone: string }> =
@@ -133,6 +144,10 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
     }
   };
 
+  /// Панели со своими кнопками: «Отмена» и действие рисует сама панель, общий ряд
+  /// внизу только дублировал бы их.
+  const panelOwnsActions = request.kind === 'rename_many' || request.kind === 'conflict' || request.kind === 'search';
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-32"
@@ -144,7 +159,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
         aria-modal="true"
         aria-labelledby={titleId.current}
         className={`menu-popover ${
-          request.kind === 'rename_many' || request.kind === 'conflict' ? 'w-[620px]' : 'w-[440px]'
+          panelOwnsActions ? 'w-[620px]' : 'w-[440px]'
         } rounded-lg border border-white/10 bg-[#151b24] p-4 shadow-2xl`}
         onMouseDown={(event) => event.stopPropagation()}
       >
@@ -182,6 +197,16 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
             conflicts={request.conflicts}
             destination={request.destination}
             onApply={request.onApply}
+            onClose={onClose}
+          />
+        ) : request.kind === 'search' ? (
+          <SearchPanel
+            draft={request.draft}
+            candidates={request.candidates}
+            onSubmit={(payload) => {
+              request.onSubmit(payload);
+              onClose();
+            }}
             onClose={onClose}
           />
         ) : request.kind === 'prompt' ? (
@@ -280,7 +305,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
         )}
 
         <div className="mt-4 flex flex-wrap justify-end gap-2">
-          {request.kind !== 'info' && request.kind !== 'rename_many' && request.kind !== 'conflict' && (
+          {!panelOwnsActions && request.kind !== 'info' && (
             <button
               type="button"
               onClick={onClose}
@@ -317,7 +342,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
                   {action.label}
                 </button>
               ))
-            : request.kind === 'info' || request.kind === 'rename_many' || request.kind === 'conflict'
+            : panelOwnsActions || request.kind === 'info'
               ? null
               : (
                 <button

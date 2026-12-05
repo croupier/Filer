@@ -1,0 +1,323 @@
+import { useMemo, useState, type ReactNode } from 'react';
+import { Plus, Search, Trash2 } from 'lucide-react';
+import type { SearchKind, SearchRequest } from '../lib/files';
+import {
+  SIZE_UNITS,
+  describeFilter,
+  draftToRequest,
+  type SearchDraft,
+  type SizeUnitId,
+  type TriState,
+} from '../lib/searchFilter';
+
+/// Диалог «Расширенный поиск» (строка 2.5 плана TC, `Alt+F7`). Условия считаются
+/// в `lib/searchFilter.ts`, здесь только поля: панель обязана показывать те же
+/// ограничения, которые уходят в обход, иначе чип результата врут.
+
+const KIND_LABELS: Record<SearchKind, string> = {
+  any: 'всё',
+  files: 'файлы',
+  dirs: 'каталоги',
+};
+
+const TRI_LABELS: Record<TriState, string> = { any: 'любой', yes: 'да', no: 'нет' };
+
+const inputClass =
+  'w-full rounded-md border border-white/10 bg-[#0e1219] px-2 py-1.5 text-[12px] text-slate-100 outline-none focus:border-blue-400/50';
+const smallInputClass =
+  'w-full rounded-md border border-white/10 bg-[#0e1219] px-2 py-1 text-[12px] text-slate-100 outline-none focus:border-blue-400/50';
+
+export function SearchPanel({
+  draft: initialDraft,
+  candidates,
+  onSubmit,
+  onClose,
+}: {
+  draft: SearchDraft;
+  /// Каталог, которые панель предлагает добавить одним нажатием: текущая папка
+  /// второй панели и закладки. Полный путь пользователь всегда впишет сам.
+  candidates: { label: string; path: string }[];
+  onSubmit: (request: SearchRequest) => void;
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState<SearchDraft>(initialDraft);
+  const request = useMemo(() => draftToRequest(draft), [draft]);
+  const summary = describeFilter(request.filter);
+  const patch = (changes: Partial<SearchDraft>) => setDraft((current) => ({ ...current, ...changes }));
+  const setRoot = (index: number, value: string) =>
+    setDraft((current) => ({
+      ...current,
+      roots: current.roots.map((root, position) => (position === index ? value : root)),
+    }));
+  const dropRoot = (index: number) =>
+    setDraft((current) => ({ ...current, roots: current.roots.filter((_, position) => position !== index) }));
+  const addRoot = (path: string) => {
+    const trimmed = path.trim();
+    if (!trimmed) return;
+    setDraft((current) => {
+      const kept = current.roots.filter((root) => root.trim());
+      if (kept.includes(trimmed)) return current;
+      return { ...current, roots: [...kept, trimmed] };
+    });
+  };
+  /// Пустая строка добавляется без проверки: пользователь впишет путь в ней, а
+  /// в обход уходят только заполненные строки.
+  const addBlankRoot = () => setDraft((current) => ({ ...current, roots: [...current.roots, ''] }));
+
+  return (
+    <div className="space-y-3 text-[12px] text-slate-200">
+      <Field
+        label="Искать в"
+        hint="Каталогов может быть несколько: обход идёт всеми ними за один запрос, а результаты группируются по своей точке старта."
+      >
+        <div className="space-y-1">
+          {draft.roots.length === 0 && (
+            <p className="text-[11px] text-amber-300">Ни одного каталога: добавьте хотя бы один.</p>
+          )}
+          {draft.roots.map((root, index) => (
+            <div key={`${index}:${root}`} className="flex items-center gap-1.5">
+              <input
+                value={root}
+                onChange={(event) => setRoot(index, event.target.value)}
+                spellCheck={false}
+                aria-label={`Каталог поиска ${index + 1}`}
+                className={smallInputClass}
+              />
+              <button
+                type="button"
+                aria-label={`Убрать каталог ${root}`}
+                onClick={() => dropRoot(index)}
+                className="shrink-0 rounded p-1 text-slate-500 transition-colors hover:bg-white/8 hover:text-red-300"
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
+          ))}
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            <button
+              type="button"
+              title="Добавить ещё одну строку каталога: путь впишете сами"
+              onClick={addBlankRoot}
+              className="flex items-center gap-1 rounded-md border border-white/10 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:bg-white/5 hover:text-white"
+            >
+              <Plus size={12} /> Другой путь
+            </button>
+            {candidates.map((candidate) => (
+              <button
+                key={candidate.path}
+                type="button"
+                title={candidate.path}
+                onClick={() => addRoot(candidate.path)}
+                className="max-w-[220px] truncate rounded-md border border-white/10 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:bg-white/5 hover:text-white"
+              >
+                + {candidate.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </Field>
+
+      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-3">
+        <Field label="Имя (маски)" hint="`* ? [ ]`, `;` — через точку с запятой несколько, `!` в начале — исключить. Пусто = любые имена.">
+          <input
+            autoFocus
+            value={draft.query}
+            onChange={(event) => patch({ query: event.target.value })}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && request.roots.length > 0) {
+                event.preventDefault();
+                onSubmit(request);
+              }
+            }}
+            spellCheck={false}
+            placeholder="*.rs; !target"
+            aria-label="Маски имени"
+            className={inputClass}
+          />
+        </Field>
+        <Field label="Исключить каталоги" hint="Маски имён папок: исключённый каталог не обходится целиком, а не просто скрывается из списка.">
+          <input
+            value={draft.excludeDirs}
+            onChange={(event) => patch({ excludeDirs: event.target.value })}
+            spellCheck={false}
+            placeholder="node_modules; .git; target"
+            aria-label="Исключаемые каталоги"
+            className={inputClass}
+          />
+        </Field>
+      </div>
+
+      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-3">
+        <Field label="Тип объекта" hint="Каталоги и файлы ищутся вместе: «только каталоги» оставит в списке папки, обход при этом спускается дальше.">
+          <div className="flex gap-1">
+            {(Object.keys(KIND_LABELS) as SearchKind[]).map((kind) => (
+              <button
+                key={kind}
+                type="button"
+                aria-pressed={draft.kind === kind}
+                onClick={() => patch({ kind })}
+                className={`flex-1 rounded-md border px-2 py-1 text-[11px] transition-colors ${
+                  draft.kind === kind
+                    ? 'border-blue-400/50 bg-blue-500/20 text-blue-100'
+                    : 'border-white/10 text-slate-400 hover:bg-white/5 hover:text-slate-200'
+                }`}
+              >
+                {KIND_LABELS[kind]}
+              </button>
+            ))}
+          </div>
+        </Field>
+        <Field label="Размер, от — до" hint="Только для файлов: у каталога размера нет, и он проходит это условие всегда.">
+          <div className="flex items-center gap-1.5">
+            <input
+              value={draft.minSize}
+              onChange={(event) => patch({ minSize: event.target.value })}
+              inputMode="decimal"
+              placeholder="от"
+              aria-label="Минимальный размер"
+              className={smallInputClass}
+            />
+            <span className="shrink-0 text-slate-500">—</span>
+            <input
+              value={draft.maxSize}
+              onChange={(event) => patch({ maxSize: event.target.value })}
+              inputMode="decimal"
+              placeholder="до"
+              aria-label="Максимальный размер"
+              className={smallInputClass}
+            />
+            <select
+              value={draft.sizeUnit}
+              onChange={(event) => patch({ sizeUnit: event.target.value as SizeUnitId })}
+              aria-label="Единица размера"
+              className="shrink-0 rounded-md border border-white/10 bg-[#0e1219] px-1.5 py-1 text-[11px] text-slate-200 outline-none focus:border-blue-400/50"
+            >
+              {SIZE_UNITS.map((unit) => (
+                <option key={unit.id} value={unit.id}>{unit.label}</option>
+              ))}
+            </select>
+          </div>
+        </Field>
+      </div>
+
+      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-3">
+        <Field label="Изменён не раньше" hint="Граница включается и считается по местному времени: «с 1 января» — весь этот день.">
+          <input
+            type="date"
+            value={draft.modifiedAfter}
+            onChange={(event) => patch({ modifiedAfter: event.target.value })}
+            aria-label="Дата изменения не раньше"
+            className={smallInputClass}
+          />
+        </Field>
+        <Field label="Изменён не позже" hint="Поле «до» включает сутки целиком, иначе последний день диапазона терялся бы в первый час.">
+          <input
+            type="date"
+            value={draft.modifiedBefore}
+            onChange={(event) => patch({ modifiedBefore: event.target.value })}
+            aria-label="Дата изменения не позже"
+            className={smallInputClass}
+          />
+        </Field>
+      </div>
+
+      <Field label="Атрибуты" hint="«Системный» существует только в Windows: на macOS и Linux это условие не находит ничего.">
+        <div className="grid grid-cols-3 gap-2">
+          <AttributeSelect label="Скрытый" value={draft.hidden} onChange={(hidden) => patch({ hidden })} />
+          <AttributeSelect label="Системный" value={draft.system} onChange={(system) => patch({ system })} />
+          <AttributeSelect label="Только для чтения" value={draft.readOnly} onChange={(readOnly) => patch({ readOnly })} />
+        </div>
+      </Field>
+
+      <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-300">
+        <label className="flex items-center gap-1.5">
+          <input
+            type="checkbox"
+            checked={draft.emptyDirsOnly}
+            onChange={(event) => patch({ emptyDirsOnly: event.target.checked })}
+            className="accent-blue-500"
+          />
+          <span title="Остальные условия к таким каталогам не применяются: у пустой папки нет ни размера, ни даты, ни атрибутов — только имя.">
+            Только пустые каталоги
+          </span>
+        </label>
+        <label className="flex items-center gap-1.5">
+          <input
+            type="checkbox"
+            checked={draft.showHidden}
+            onChange={(event) => patch({ showHidden: event.target.checked })}
+            className="accent-blue-500"
+          />
+          <span title="Тот же переключатель «Показывать скрытые», что в настройках вида панели.">
+            Искать скрытые объекты
+          </span>
+        </label>
+      </div>
+
+      <p data-search-summary className="text-[11px] text-slate-500">
+        {summary ? `Условия: ${summary}` : 'Ограничения кроме имени не заданы — обход найдёт все подходящие по маске.'}
+      </p>
+
+      <div className="mt-1 flex items-center justify-between gap-2">
+        <span className="text-[11px] text-slate-500">
+          {`каталогов в обходе: ${request.roots.length}`}
+        </span>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md border border-white/10 px-3 py-1 text-[11px] text-slate-400 transition-colors hover:bg-white/5 hover:text-slate-200"
+          >
+            Отмена
+          </button>
+          <button
+            type="button"
+            data-search-run
+            disabled={request.roots.length === 0}
+            onClick={() => onSubmit(request)}
+            className={`flex items-center gap-1.5 rounded-md px-3 py-1 text-[11px] font-medium transition-colors ${
+              request.roots.length > 0 ? 'bg-blue-500/85 text-white hover:bg-blue-500' : 'cursor-not-allowed bg-white/5 text-slate-500'
+            }`}
+          >
+            <Search size={12} /> Найти
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AttributeSelect({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: TriState;
+  onChange: (next: TriState) => void;
+}) {
+  return (
+    <label className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+      <span className="truncate">{label}</span>
+      <select
+        value={value}
+        onChange={(event) => onChange(event.target.value as TriState)}
+        aria-label={`Атрибут: ${label}`}
+        className="shrink-0 rounded-md border border-white/10 bg-[#0e1219] px-1.5 py-1 text-[11px] text-slate-200 outline-none focus:border-blue-400/50"
+      >
+        {(Object.keys(TRI_LABELS) as TriState[]).map((option) => (
+          <option key={option} value={option}>{TRI_LABELS[option]}</option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+function Field({ label, hint, children }: { label: string; hint: string; children: ReactNode }) {
+  return (
+    <label className="block text-[11px] text-slate-400" title={hint}>
+      <span className="mb-1 block">{label}</span>
+      {children}
+    </label>
+  );
+}

@@ -21,7 +21,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import type { SearchHit } from '../lib/files';
+import type { SearchHit, SearchRequest } from '../lib/files';
 import { formatBytes, formatDateTime, formatNumber } from '../lib/format';
 import {
   clearSearchSelection,
@@ -58,6 +58,9 @@ export interface SearchState {
   /// обязан сказать, откуда список, иначе его принимают за результат обхода.
   /// `null` — результат обхода, `''` — список ещё только ждут.
   listFile: string | null;
+  /// Условия, которыми список получен (TC 2.5): по ним рисуются чипы фильтра и
+  /// повторно открывается диалог. У загруженного списка их нет.
+  request?: SearchRequest;
 }
 
 interface SearchResultsProps {
@@ -79,6 +82,10 @@ interface SearchResultsProps {
   onLoadList: (path: string) => void;
   /// Каталог, который панель подставляет в поле пути при сохранении.
   defaultListName: string;
+  /// Подписи применённых ограничений (TC 2.5): пустой массив — фильтр не задан.
+  filterChips: string[];
+  /// Открыть диалог условий с текущими значениями: без панели модалка живёт в `App`.
+  onEditFilter?: () => void;
 }
 
 type ResultRow =
@@ -166,6 +173,8 @@ export function SearchResults({
   onSaveList,
   onLoadList,
   defaultListName,
+  filterChips,
+  onEditFilter,
 }: SearchResultsProps) {
   const [cursor, setCursor] = useState(0);
   // Поле пути для `SAVELIST`/`LOADLIST` открывается по кнопке и живёт локально:
@@ -349,11 +358,14 @@ export function SearchResults({
   };
 
   const fromList = state.listFile !== null;
+  // Пустая маска в диалоге означает «любые имена», а не «пользователь забыл ввести»:
+  // поиск по размеру или атрибутам запускают именно так.
+  const maskLabel = state.query ? `«${state.query}»` : 'любые имена';
   const heading = state.listFile === ''
     ? 'Список ждёт файл с путями'
     : state.listFile
       ? `Список из ${state.listFile}`
-      : `Рекурсивно в ${state.root} · «${state.query}»`;
+      : `Рекурсивно в ${state.root} · ${maskLabel}`;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[#11161e]">
@@ -370,6 +382,25 @@ export function SearchResults({
         {unfilteredCount !== state.hits.length && (
           <span className="shrink-0 tabular-nums text-slate-500">
             в списке {formatNumber(state.hits.length)} из {formatNumber(unfilteredCount)}
+          </span>
+        )}
+        {state.request && state.request.roots.length > 1 && (
+          <span
+            className="shrink-0 tabular-nums text-slate-500"
+            title={state.request.roots.join('\n')}
+          >
+            корней {formatNumber(state.request.roots.length)}
+          </span>
+        )}
+        {/* Ограничения кроме имени видны постоянно: без них список сужен выглядит
+            как «поиск ничего не нашёл». */}
+        {filterChips.length > 0 && (
+          <span
+            data-filter-chips
+            title={`Применены ограничения: ${filterChips.join(' · ')}`}
+            className="min-w-0 shrink truncate text-amber-200/85"
+          >
+            {filterChips.join(' · ')}
           </span>
         )}
         {selection.paths.length > 0 && (
@@ -441,6 +472,17 @@ export function SearchResults({
         >
           Загрузить список
         </button>
+        {onEditFilter && (
+          <button
+            type="button"
+            data-edit-filter
+            title="Открыть диалог с этими же условиями: Alt+F7"
+            onClick={onEditFilter}
+            className="shrink-0 rounded px-1.5 py-0.5 text-slate-300 hover:bg-white/10 hover:text-white"
+          >
+            Изменить условия
+          </button>
+        )}
         {listMode !== 'none' ? (
           <form className="flex min-w-0 flex-1 items-center gap-1.5" onSubmit={submitListPath}>
             <input
