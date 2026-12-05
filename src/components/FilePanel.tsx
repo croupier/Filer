@@ -70,6 +70,7 @@ import {
   defaultTabView,
   freshTabView,
   type LivePanelView,
+  restoredCursorIndex,
   type TabView,
 } from '../lib/tabView';
 import { parseQuery } from '../lib/matcher';
@@ -537,11 +538,11 @@ export function FilePanel({
     }
     setEntries(nextEntries);
     if (cursorPath !== null) {
-      // Возврат на вкладку (TC 2.7): курсор ищем по пути на этой странице.
-      // Индекс из прошлого состояния после вставки строки указал бы на чужой
+      // Возврат на вкладку (TC 2.7): курсор ищем по пути на этой странице —
+      // индекс из прошлого состояния после вставки строки указал бы на чужой
       // файл, а исчезнувший путь не должен двигать список впустую.
-      const index = nextEntries.findIndex((entry) => entry.path === cursorPath);
-      const next = index >= 0 ? index : 0;
+      const index = restoredCursorIndex(cursorPath, nextEntries.map((entry) => entry.path));
+      const next = index ?? 0;
       setCursor(next);
       anchorRef.current = next;
     } else if (requestedCursor !== null) {

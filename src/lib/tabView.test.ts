@@ -91,14 +91,14 @@ describe('состояние на вкладку (TC 2.7)', () => {
 
   it('курсор возвращается по индексу найденного пути, включая смещение', () => {
     const view = captureTabView(live());
-    expect(restoredCursorIndex(view, ['a.txt', 'b.txt', 'c.txt'])).toBe(1);
+    expect(restoredCursorIndex(view.cursorPath, ['a.txt', 'b.txt', 'c.txt'])).toBe(1);
     // В каталог вставили строку выше — тот же путь теперь под другим индексом.
-    expect(restoredCursorIndex(view, ['new.txt', 'a.txt', 'b.txt', 'c.txt'])).toBe(2);
+    expect(restoredCursorIndex(view.cursorPath, ['new.txt', 'a.txt', 'b.txt', 'c.txt'])).toBe(2);
   });
 
   it('исчезнувший курсор и снятый курсор не двигают список', () => {
     const view = captureTabView(live());
-    expect(restoredCursorIndex(view, ['a.txt', 'c.txt'])).toBeNull();
-    expect(restoredCursorIndex(freshTabView(view), ['a.txt', 'b.txt'])).toBeNull();
+    expect(restoredCursorIndex(view.cursorPath, ['a.txt', 'c.txt'])).toBeNull();
+    expect(restoredCursorIndex(freshTabView(view).cursorPath, ['a.txt', 'b.txt'])).toBeNull();
   });
 });

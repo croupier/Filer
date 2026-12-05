@@ -76,8 +76,8 @@ export function defaultTabView(sort: TabView['sort'], columnSet: ColumnSetId): T
 /// Индекс курсора на свежепришедшей странице. `null` — курсора на странице нет:
 /// вне страницы строка не загружена, а «прыжок» к ней — это уже другая
 /// страница, а не состояние вкладки.
-export function restoredCursorIndex(view: TabView, entries: string[]): number | null {
-  if (view.cursorPath === null) return null;
-  const index = entries.indexOf(view.cursorPath);
+export function restoredCursorIndex(cursorPath: string | null, paths: string[]): number | null {
+  if (cursorPath === null) return null;
+  const index = paths.indexOf(cursorPath);
   return index >= 0 ? index : null;
 }
