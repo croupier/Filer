@@ -2672,6 +2672,104 @@ mod tests {
         }
     }
 
+    /// Живая отмена сетевой копии — содержательная часть группы отмены `G7`,
+    /// которую на Windows кликами собрать не удалось (#216).
+    ///
+    /// 6 МиБ через `rsync --bwlimit=256` идут ~24 с, отмена приходит на восьмой
+    /// секунде. Проверяется контракт: после SIGTERM шага «Скопировать» на другой
+    /// стороне нет ни итогового объекта, ни метки `.filer-stage-*` рядом с
+    /// приёмником, а источник цел. Состояние читаем ssh-запросом, а не списком
+    /// панели: убитый локальный `ssh` не гарантирует мёртвого удалённого `rsync`,
+    /// и осадок от живущего наследника виден только на диске той стороны.
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "нужен ssh-доступ к тестовой машине macOS"]
+    fn cancelled_remote_copy_leaves_no_remote_staging() {
+        let Some(target) = std::env::var("FILER_SYNC_REMOTE")
+            .ok()
+            .filter(|value| value.contains(':'))
+        else {
+            panic!("не задан FILER_SYNC_REMOTE в виде host:/path");
+        };
+        let crate::sync::Endpoint::Remote { host, path } = crate::sync::Endpoint::parse(&target)
+        else {
+            panic!("в FILER_SYNC_REMOTE нужен адрес вида host:/path");
+        };
+        let probe = Arc::new(SlotState::default());
+        let remote = |script: &str| -> Vec<String> {
+            let command = crate::remote::ssh_command("Проверка", &host, script);
+            run_one(&command, &probe).map(|out| out.lines).unwrap_or_default()
+        };
+        assert_eq!(
+            remote("echo ok"),
+            vec!["ok".to_string()],
+            "ssh к {host} не проходит"
+        );
+
+        let sandbox = FaultSandbox::new("remote-cancel");
+        let name = "six-mib.bin";
+        let source = sandbox.join(name);
+        write_blob(&source, 6 * 1024 * 1024);
+        // Приёмник пересоздаётся: осадок прежнего прогона сделал бы проверку
+        // «меток staging нет» верной без всякого участия кода.
+        let quoted_path = crate::sync::sh_quote(&path);
+        remote(&format!("rm -rf {quoted_path} && mkdir -p {quoted_path}"));
+        let parent = crate::platform::parent(&path);
+
+        let task = crate::platform::Task::Copy {
+            sources: vec![source.to_string_lossy().into_owned()],
+            destination: target,
+            overwrite: false,
+        };
+        let mut commands = crate::sync::remote_copy_commands_with(&task, true)
+            .expect("локальный источник и удалённый приёмник дают сетевой план");
+        assert_eq!(commands.len(), 4, "сетевой план не из четырёх шагов");
+        let throttled = commands
+            .iter_mut()
+            .find(|command| command.program == "rsync")
+            .expect("в сетевом плане нет rsync-шага");
+        throttled
+            .args
+            .splice(1..1, ["--bwlimit=256".to_string()]);
+
+        let slot = Arc::new(SlotState::default());
+        let worker = slot.clone();
+        let plan = commands.clone();
+        let handle = std::thread::spawn(move || run_fault_plan(&plan, &worker));
+        std::thread::sleep(Duration::from_secs(8));
+        let pid = slot.cancel().expect("передача завершилась раньше отмены");
+        terminate(pid);
+        let run = handle.join().expect("поток задачи не паниковал");
+        assert!(run.cancelled, "отмена не увидена циклом: {:?}", run.errors);
+
+        // Пауза перед сверкой: сколько нужно осиротевшему удалённому rsync, чтобы
+        // дописать объект или оставить метку после нашего TERM.
+        std::thread::sleep(Duration::from_secs(5));
+        let final_path = crate::remote::join_remote(&path, name);
+        let landed = remote(&format!(
+            "test -e {} && echo есть || echo нет",
+            crate::sync::sh_quote(&final_path)
+        ));
+        assert_eq!(
+            landed.first().map(String::as_str),
+            Some("нет"),
+            "отменённая копия опубликовала итоговый объект: {landed:?}"
+        );
+        let stray = remote(&format!(
+            "ls -a {} | grep '^\\.filer-stage-' || true",
+            crate::sync::sh_quote(&parent)
+        ));
+        assert!(
+            stray.is_empty(),
+            "после отмены рядом с приёмником остались метки staging: {stray:?}"
+        );
+        let source_size = std::fs::metadata(&source)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        assert_eq!(source_size, 6 * 1024 * 1024, "копия изменила источник");
+        remote(&format!("rm -rf {quoted_path}"));
+    }
+
     /// 8-мегабайтный том и 20-мегабайтный источник: копия упирается в ENOSPC.
     /// Проверено 30.11.2026 на hdiutil 8 и macOS 27: `cp` падает с «No space
     /// left on device», а staged-перенос не оставляет в приёмнике ни записи, ни
