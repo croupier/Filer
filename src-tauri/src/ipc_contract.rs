@@ -28,6 +28,7 @@ mod tests {
                 crate::capacity::local_transfer_capacity,
                 crate::remote::remote_parent_directory,
                 crate::sync::sync_plan,
+                crate::tree::tree_children,
             ])
             .build(mock_context(noop_assets()))
             .expect("мок-приложение не собралось")
@@ -406,6 +407,74 @@ mod tests {
             }),
         );
         assert!(remote.is_err(), "удалённый каталог принят за локальный: {remote:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Дерево уходит панели как `TreeLevel`: узел, дети и счётчики в
+    /// camelCase. Без `hiddenSkipped` плашка «+ N скрытых» молча исчезает, а без
+    /// имени аргумента `showHidden` галка панели не долетает до чтения.
+    #[test]
+    fn tree_children_answers_with_the_panel_shape() {
+        let root = crate::test_sandbox("ipc-tree");
+        fs::create_dir_all(root.join("видимый")).unwrap();
+        fs::create_dir_all(root.join(".скрытый")).unwrap();
+        fs::write(root.join("файл.txt"), b"x").unwrap();
+
+        let level = invoke(
+            "tree_children",
+            json!({ "path": root.to_string_lossy(), "showHidden": false }),
+        )
+        .expect("tree_children должен ответить по локальному каталогу");
+        assert_eq!(level["path"], json!(root.to_string_lossy()));
+        assert_eq!(level["dirs"].as_array().unwrap().len(), 1, "файл прошёл в дерево");
+        assert_eq!(level["dirs"][0]["name"], json!("видимый"));
+        assert_eq!(level["dirs"][0]["hidden"], json!(false));
+        assert!(
+            level["dirs"][0]["path"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("видимый"),
+            "путь узла не на месте: {level}"
+        );
+        assert_eq!(level["total"], json!(1));
+        assert_eq!(level["truncated"], json!(false));
+        assert_eq!(level["hiddenSkipped"], json!(1), "ключ счётчика не в camelCase: {level}");
+        assert!(level.get("hidden_skipped").is_none(), "snake_case ушёл на провод");
+
+        let with_hidden = invoke(
+            "tree_children",
+            json!({ "path": root.to_string_lossy(), "showHidden": true }),
+        )
+        .expect("tree_children со скрытыми должен ответить");
+        assert_eq!(with_hidden["total"], json!(2), "галка не долетела до чтения");
+        assert_eq!(with_hidden["hiddenSkipped"], json!(0));
+
+        // Имя аргумента — часть контракта: snake_case должен отвергаться, а не
+        // читаться как «галка выключена».
+        let snake_case = invoke(
+            "tree_children",
+            json!({ "path": root.to_string_lossy(), "show_hidden": true }),
+        );
+        assert!(
+            snake_case.is_err(),
+            "snake_case-имя аргумента принято молча: {snake_case:?}"
+        );
+
+        let file = invoke(
+            "tree_children",
+            json!({ "path": root.join("файл.txt").to_string_lossy(), "showHidden": false }),
+        );
+        assert!(file.is_err(), "файл принят за узел дерева: {file:?}");
+        let message = file
+            .err()
+            .unwrap_or_else(|| json!(null))
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            message.contains("файл.txt"),
+            "отказ дерева не называет узел: {message}"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 

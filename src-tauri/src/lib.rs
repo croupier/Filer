@@ -12,6 +12,7 @@ mod remote;
 mod search;
 mod shell_menu;
 mod sync;
+mod tree;
 
 #[cfg(test)]
 mod ipc_contract;
@@ -106,6 +107,7 @@ pub fn run() {
             search::cancel_local_search,
             content::search_in_content,
             content::cancel_content_search,
+            tree::tree_children,
             shell_menu::shell_context_menu,
             shell_menu::shell_open_with,
             jobs::run_task,

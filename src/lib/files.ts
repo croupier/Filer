@@ -532,6 +532,32 @@ export async function cancelContentSearch(requestId: string): Promise<boolean> {
   return invoke<boolean>('cancel_content_search', { requestId });
 }
 
+/// Узел дерева каталогов: имя, полный путь и признак скрытости. `hidden` приходит
+/// и при включённой галке — панель по нему рисует метку, а не решает, показывать ли.
+export interface TreeDir {
+  name: string;
+  path: string;
+  hidden: boolean;
+}
+
+/// Один уровень дерева. `total` считает все каталоги узла, `dirs` умещается в
+/// потолок `MAX_TREE_CHILDREN`, поэтому `truncated` — часть ответа, а не исключения.
+export interface TreeLevel {
+  path: string;
+  dirs: TreeDir[];
+  total: number;
+  truncated: boolean;
+  hiddenSkipped: number;
+}
+
+/// Дети одного каталога для дерева (`Ctrl+F8`, `Ctrl+Shift+F8`). Уровень читает
+/// Rust, а не внешняя команда: запуск процесса на раскрытие стоил бы ~1.5 мс, а
+/// сам спуск идёт по клику, поэтому симлинк-петля не опасна.
+export async function treeChildren(path: string, showHidden: boolean): Promise<TreeLevel> {
+  if (!isTauri()) throw new Error('В демо-режиме дерево каталогов недоступно');
+  return invoke<TreeLevel>('tree_children', { path, showHidden });
+}
+
 /// Осиротевшие временные объекты прежних запусков (`.filer-stage-*`,
 /// `.filer-sync-*`, `.filer-merge-*`) в перечисленных локальных каталогах.
 /// Операция только читает: удаление остаётся за штатным диалогом подтверждения,
