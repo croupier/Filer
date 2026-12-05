@@ -2,6 +2,7 @@ mod capacity;
 mod compare;
 mod files;
 mod jobs;
+mod limits;
 mod matcher;
 mod platform;
 mod progress;
@@ -110,6 +111,7 @@ pub fn run() {
             jobs::resume_job,
             jobs::cancel_job,
             jobs::finish_current_file,
+            jobs::set_transfer_limits,
             platform::open_system_terminal,
         ])
         .run(tauri::generate_context!())

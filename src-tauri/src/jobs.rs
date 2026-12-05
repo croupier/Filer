@@ -5,6 +5,7 @@
 //! всего выделения.
 
 use crate::capacity::explain_os_error;
+use crate::limits::{apply_limits, apply_priority, Limits, Priority};
 use crate::platform::{explain_exit_code, is_error_line, plan, ExternalCommand, Task};
 use crate::progress::{tracker_for, Feed, RsyncProgress};
 use serde::Serialize;
@@ -135,6 +136,11 @@ struct Slot {
     /// нулевым прогрессом до последней секунды (TC 2.8).
     live: Option<u64>,
     pid: Option<u32>,
+    /// Лимиты этой задачи, снятые при постановке в очередь (TC 2.8).
+    limits: Limits,
+    /// Строки, узнаваемые уже после запуска шага: отказ `renice`. Иначе
+    /// неисполненное обещание осталось бы тихим.
+    notes: Vec<String>,
 }
 
 #[derive(Default)]
@@ -231,7 +237,19 @@ impl SlotState {
 
     /// Начало шага: живой счёт относится к нему, а не к задаче целиком.
     fn begin_step(&self) {
-        self.lock().live = None;
+        let mut slot = self.lock();
+        slot.live = None;
+        slot.notes.clear();
+    }
+
+    fn push_note(&self, line: String) {
+        let mut slot = self.lock();
+        slot.notes.push(line);
+        cap_lines(&mut slot.notes);
+    }
+
+    fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().notes)
     }
 
     fn set_live(&self, done: u64) {
@@ -282,6 +300,8 @@ struct QueueState {
     worker_active: bool,
     slots: HashMap<String, SharedSlot>,
     records: VecDeque<JobEvent>,
+    /// Лимит скорости и приоритет для новых задач (TC 2.8).
+    limits: Limits,
 }
 
 /// Единый реестр очереди, активного исполнителя и истории задач.
@@ -295,6 +315,12 @@ impl Jobs {
         field
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Настройки для всех новых задач (TC 2.8). Уже стоящие в очереди держат
+    /// свои: обещание, данное шагу при запуске, на лету не меняется.
+    fn set_limits(&self, limits: Limits) {
+        self.lock(&self.state).limits = limits.sanitized();
     }
 
     fn enqueue(&self, task: Task, title: String) -> (String, bool) {
@@ -311,6 +337,9 @@ impl Jobs {
             title
         };
         let slot = Arc::new(SlotState::default());
+        // Лимит снимается здесь же: смена настройки посреди передачи не должна
+        // менять поведение шагов, которые уже обещаны (TC 2.8).
+        slot.lock().limits = state.limits;
         state.slots.insert(id.clone(), slot);
         let revision = state.revision;
         state.records.push_back(JobEvent {
@@ -577,6 +606,13 @@ pub fn cancel_job(app: AppHandle, id: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Ограничение скорости и приоритет процессов для новых задач (TC 2.8).
+#[tauri::command]
+pub fn set_transfer_limits(app: AppHandle, limits: Limits) -> Result<(), String> {
+    app.state::<Jobs>().set_limits(limits);
+    Ok(())
+}
+
 /// Запрос «завершить текущий файл»: процесс шага не прерывается, план
 /// останавливается на следующей границе (TC 2.8).
 #[tauri::command]
@@ -617,7 +653,7 @@ fn worker_loop(app: AppHandle) {
             event.label = commands[0].label.clone();
             event.total = commands.len();
         });
-        execute(&app, &id, &commands, &slot);
+        execute(&app, &id, commands, &slot);
         jobs.finish_active(&id);
     }
 }
@@ -910,8 +946,9 @@ impl StepSink for RunJournal {
     }
 }
 
-fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &SharedSlot) {
+fn execute(app: &AppHandle, id: &str, mut commands: Vec<ExternalCommand>, slot: &SharedSlot) {
     let mut journal = RunJournal::default();
+    apply_slot_limits(slot, &mut commands, &mut journal);
     let mut previous_failed = false;
     let mut changes = VisibleChanges::default();
     let jobs = app.state::<Jobs>();
@@ -921,8 +958,8 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
         // выполненным, а дальше задача идёт путём обычной отмены.
         stop_after_step(slot, index, &mut journal.warnings);
         if is_cancelled(slot) {
-            drain_cleanup(commands, index, slot, &mut journal.warnings);
-            push_state_note(commands, changes, &mut journal.warnings);
+            drain_cleanup(&commands, index, slot, &mut journal.warnings);
+            push_state_note(&commands, changes, &mut journal.warnings);
             jobs.publish(app, id, |event| {
                 journal.write_into(JobStatus::Cancelled, &command.label, index, event)
             });
@@ -935,8 +972,8 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 journal.write_into(JobStatus::Paused, &command.label, index, event)
             });
             if !slot.wait_while_paused() {
-                drain_cleanup(commands, index, slot, &mut journal.warnings);
-                push_state_note(commands, changes, &mut journal.warnings);
+                drain_cleanup(&commands, index, slot, &mut journal.warnings);
+                push_state_note(&commands, changes, &mut journal.warnings);
                 jobs.publish(app, id, |event| {
                     journal.write_into(JobStatus::Cancelled, &command.label, index, event)
                 });
@@ -1003,9 +1040,13 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 }
             }
         }
+        // Заметка шага (отказ понизить приоритет) попадает в журнал этого же шага,
+        // до проверки отмены: у длинной задачи предупреждение в самом конце
+        // читалось бы как «всё прошло», пока пользователь не доскроллит.
+        journal.extend_warnings(slot.take_notes());
         if is_cancelled(slot) {
-            drain_cleanup(commands, index + 1, slot, &mut journal.warnings);
-            push_state_note(commands, changes, &mut journal.warnings);
+            drain_cleanup(&commands, index + 1, slot, &mut journal.warnings);
+            push_state_note(&commands, changes, &mut journal.warnings);
             jobs.publish(app, id, |event| {
                 journal.write_into(JobStatus::Cancelled, &command.label, index + 1, event)
             });
@@ -1018,8 +1059,8 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
                 journal.write_into(JobStatus::Paused, &command.label, index + 1, event)
             });
             if !slot.wait_while_paused() {
-                drain_cleanup(commands, index + 1, slot, &mut journal.warnings);
-                push_state_note(commands, changes, &mut journal.warnings);
+                drain_cleanup(&commands, index + 1, slot, &mut journal.warnings);
+                push_state_note(&commands, changes, &mut journal.warnings);
                 jobs.publish(app, id, |event| {
                     journal.write_into(JobStatus::Cancelled, &command.label, index + 1, event)
                 });
@@ -1039,12 +1080,34 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
     // Успех ничего не должен объяснять: фразы ниже описывают только незавершённую
     // задачу, иначе в журнале появлялось бы «изменён частично» там, где всё дошло.
     if !matches!(status, JobStatus::Done) {
-        push_state_note(commands, changes, &mut journal.warnings);
+        push_state_note(&commands, changes, &mut journal.warnings);
     }
     jobs.publish(app, id, |event| {
         let step = journal.reported_step;
         journal.write_into(status, &label, step, event)
     });
+}
+
+/// Приоритет понижается сразу после запуска процесса шага: позже этот
+/// идентификатор мог достаться чужому процессу, а ждать план не должен (TC 2.8).
+/// Отказ не срывает передачу, но остаётся в заметках слота — иначе неисполненное
+/// обещание было бы тихим.
+fn apply_slot_priority(slot: &SharedSlot, pid: u32) {
+    let Some(level) = slot.lock().limits.priority else {
+        return;
+    };
+    if let Err(error) = apply_priority(pid, level) {
+        slot.push_note(format!("Приоритет процесса не понижен: {error}"));
+    }
+}
+
+/// Лимиты задачи (TC 2.8): аргументы ограничителя уходят в план шагов, а строки
+/// о том, где ограничитель есть и где его нет, — в журнал. Вынесено из
+/// `execute`, чтобы вызов проверялся не только чтением кода.
+fn apply_slot_limits(slot: &SharedSlot, commands: &mut [ExternalCommand], journal: &mut RunJournal) {
+    let notes = apply_limits(commands, &slot.lock().limits);
+    journal.extend_output(notes.info);
+    journal.extend_warnings(notes.warnings);
 }
 
 /// Запуск одного шага без журнала прогресса — им пользуются только тесты:
@@ -1109,6 +1172,7 @@ fn run_one_inner(
         slot.pid = Some(pid);
     }
 
+    apply_slot_priority(slot, pid);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let started = Instant::now();
@@ -2219,6 +2283,131 @@ mod tests {
     }
 
     #[test]
+    fn limits_reach_the_plan_and_the_journal_of_a_job() {
+        let slot = Arc::new(SlotState::default());
+        slot.lock().limits = Limits {
+            kib_per_sec: Some(2048),
+            priority: Some(Priority::Low),
+        };
+        let mut commands = vec![
+            ExternalCommand::new("Синхронизировать", "rsync", &["-a", "src/", "dst/"]),
+            ExternalCommand::new("Скопировать", "cp", &["-a", "--", "src", "dst"]),
+        ];
+        let mut journal = RunJournal::default();
+
+        apply_slot_limits(&slot, &mut commands, &mut journal);
+
+        assert_eq!(commands[0].args[0], "--bwlimit=2048");
+        assert_eq!(
+            commands[1].args,
+            ["-a", "--", "src", "dst"],
+            "у cp родного ограничителя нет, и шаг остаётся как был"
+        );
+        assert_eq!(
+            journal.output,
+            [
+                "Приоритет процесса: ниже обычного".to_string(),
+                "Ограничение скорости 2 МБ/с: rsync".to_string(),
+            ]
+        );
+        assert_eq!(journal.warnings.len(), 1, "про cp журнал предупреждает");
+        assert!(journal.warnings[0].contains("у cp нет родного ограничителя"));
+    }
+
+    #[test]
+    fn limits_are_captured_when_a_job_is_queued() {
+        let jobs = Jobs::default();
+        jobs.set_limits(Limits {
+            kib_per_sec: Some(9_000_000_000),
+            priority: Some(Priority::Idle),
+        });
+        let (id, _) = jobs.enqueue(Task::Mkdir { path: "a".into() }, "Создать каталог".into());
+        let slot = jobs.slot(&id).expect("задача в реестре");
+
+        // Потолок применяется к настройке, а не к каждому шагу.
+        assert_eq!(slot.lock().limits.kib_per_sec, Some(crate::limits::MAX_KIB_PER_SEC));
+        assert_eq!(slot.lock().limits.priority, Some(Priority::Idle));
+
+        // Смена настройки позже не переписывает то, что задаче уже обещано.
+        jobs.set_limits(Limits::default());
+        assert_eq!(slot.lock().limits.priority, Some(Priority::Idle));
+        let (fresh, _) = jobs.enqueue(Task::Mkdir { path: "b".into() }, "Создать".into());
+        assert_eq!(jobs.slot(&fresh).unwrap().lock().limits, Limits::default());
+    }
+
+    /// Понижение приоритета — отдельное решение пользователя: при пустых лимитах
+    /// шаг не должен ни трогать процесс, ни жаловаться. Мёртвый идентификатор
+    /// выбран намеренно: полез бы код понижать без запроса — отказ службы дал бы
+    /// заметку.
+    #[test]
+    fn priority_without_a_request_touches_nothing() {
+        let slot = Arc::new(SlotState::default());
+
+        apply_slot_priority(&slot, u32::MAX);
+
+        assert!(
+            slot.take_notes().is_empty(),
+            "приоритет не просили — жалобы в журнале быть не должно"
+        );
+    }
+
+    #[test]
+    fn a_failed_priority_change_leaves_a_warning() {
+        let slot = Arc::new(SlotState::default());
+        slot.lock().limits = Limits {
+            kib_per_sec: None,
+            priority: Some(Priority::Low),
+        };
+
+        apply_slot_priority(&slot, u32::MAX);
+        let notes = slot.take_notes();
+
+        assert_eq!(notes.len(), 1, "отказ понизить приоритет обязан быть виден");
+        assert!(notes[0].starts_with("Приоритет процесса не понижен"), "{notes:?}");
+        slot.push_note("ещё одна".to_string());
+        slot.begin_step();
+        assert!(slot.take_notes().is_empty(), "заметки шага не переезжают в следующий");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_step_runs_the_utility_with_the_lowered_priority() {
+        let dir = crate::test_sandbox("limits-priority-step");
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = dir.join("nice.txt");
+        let slot = Arc::new(SlotState::default());
+        slot.lock().limits = Limits {
+            kib_per_sec: None,
+            priority: Some(Priority::Low),
+        };
+        let command = ExternalCommand::new(
+            "Шаг",
+            "/bin/sh",
+            &[
+                "-c",
+                &format!(
+                    "sleep 1; ps -o nice= -g $$ > '{}'",
+                    report.display()
+                ),
+            ],
+        );
+
+        let result = run_one(&command, &slot);
+        let text = std::fs::read_to_string(&report).unwrap_or_default();
+        let notes = slot.take_notes();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(result.is_ok(), "шаг упал: {result:?} заметки: {notes:?}");
+        let values: Vec<&str> = text.split_whitespace().collect();
+        assert!(!values.is_empty(), "шаг не оставил отчёт: {text:?} заметки: {notes:?}");
+        assert!(
+            values.iter().all(|value| *value == "10"),
+            "надбавка легла не на все процессы шага: {text:?} заметки: {notes:?}"
+        );
+        assert!(notes.is_empty(), "renice не должен жаловаться, когда он прошёл: {notes:?}");
+    }
+
+    #[test]
     fn cancel_of_a_queued_job_drops_it_from_the_queue_and_keeps_history() {
         let jobs = Jobs::default();
         let first = touch_job(&jobs, "/tmp/first.txt");
@@ -2863,6 +3052,7 @@ mod tests {
                     }
                 }
             }
+            run.warnings.extend(slot.take_notes());
             if is_cancelled(slot) {
                 run.cancelled = true;
                 drain_cleanup(commands, index + 1, slot, &mut run.warnings);
