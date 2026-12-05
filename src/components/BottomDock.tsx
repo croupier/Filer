@@ -11,9 +11,11 @@ interface BottomDockProps {
   onPause: (id: string) => void;
   onResume: (id: string) => void;
   onCancel: (id: string) => void;
+  /// «Завершить текущий файл» (TC 2.8) — уходит в панель задач.
+  onFinishFile: (id: string) => void;
 }
 
-export function BottomDock({ logs, jobs, onClearLogs, onPause, onResume, onCancel }: BottomDockProps) {
+export function BottomDock({ logs, jobs, onClearLogs, onPause, onResume, onCancel, onFinishFile }: BottomDockProps) {
   const [tab, setTab] = useState<'log' | 'tasks'>('log');
   const logEndRef = useRef<HTMLDivElement>(null);
   const activeCount = jobs.filter((job) =>
@@ -68,7 +70,7 @@ export function BottomDock({ logs, jobs, onClearLogs, onPause, onResume, onCance
           <div ref={logEndRef} />
         </div>
       ) : (
-        <TasksPanel jobs={jobs} onPause={onPause} onResume={onResume} onCancel={onCancel} />
+        <TasksPanel jobs={jobs} onPause={onPause} onResume={onResume} onCancel={onCancel} onFinishFile={onFinishFile} />
       )}
     </section>
   );

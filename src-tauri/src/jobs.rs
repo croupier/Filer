@@ -49,6 +49,10 @@ const IDLE_WARNING: Duration = Duration::from_secs(60);
 const IDLE_REPEAT: Duration = Duration::from_secs(300);
 const MAX_JOB_HISTORY: usize = 100;
 
+/// Строка журнала для запроса «завершить текущий файл»: без неё остановка
+/// выглядела бы обычной отменой, хотя начатый файл дописан.
+const FINISH_NOTE: &str = "Завершение по запросу: текущий файл дописан, следующие шаги не выполнялись";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
@@ -87,6 +91,11 @@ pub struct JobEvent {
     pub created_at: u64,
     pub started_at: Option<u64>,
     pub finished_at: Option<u64>,
+    /// Запрос «завершить текущий файл» (TC 2.8): шаг доделывается до конца,
+    /// следующие шаги не запускаются. Поле, а не статус: задача всё это время
+    /// честно выполняется, и остановка на границе — намерение пользователя, а не
+    /// состояние процесса.
+    pub finishing: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -113,6 +122,8 @@ struct TransferStats {
 struct Slot {
     cancelled: bool,
     pause_requested: bool,
+    /// «Завершить текущий файл»: остановка на следующей границе шага.
+    finish_requested: bool,
     paused: bool,
     pause_started: Option<Instant>,
     paused_ms: u64,
@@ -169,8 +180,23 @@ impl SlotState {
         Self::finish_pause(&mut slot);
         slot.cancelled = true;
         slot.pause_requested = false;
+        // Отмена сильнее запроса «завершить текущий файл»: файл уже не дописывается.
+        slot.finish_requested = false;
         self.changed.notify_all();
         slot.pid
+    }
+
+    /// Запрос «завершить текущий файл» (TC 2.8). Живёт до границы шага, где его
+    /// снимает `apply_finish_boundary`; у уже отменённой задачи не появляется.
+    fn request_finish(&self) {
+        let mut slot = self.lock();
+        if !slot.cancelled {
+            slot.finish_requested = true;
+        }
+    }
+
+    fn finishing(&self) -> bool {
+        self.lock().finish_requested
     }
 
     fn finish_pause(slot: &mut Slot) {
@@ -307,6 +333,7 @@ impl Jobs {
             created_at: now_millis(),
             started_at: None,
             finished_at: None,
+            finishing: false,
         });
         trim_history(&mut state.records);
         state.queue.push_back((id.clone(), task));
@@ -343,14 +370,19 @@ impl Jobs {
         let mut state = self.lock(&self.state);
         state.revision += 1;
         let revision = state.revision;
-        let (paused_ms, bytes_done, bytes_total) = state
+        let (paused_ms, bytes_done, bytes_total, finishing) = state
             .slots
             .get(id)
             .map(|slot| {
                 let (bytes_done, bytes_total) = slot.stats();
-                (slot.paused_millis(), bytes_done, bytes_total)
+                (
+                    slot.paused_millis(),
+                    bytes_done,
+                    bytes_total,
+                    slot.finishing(),
+                )
             })
-            .unwrap_or((0, None, None));
+            .unwrap_or((0, None, None, false));
         let Some(event) = state.records.iter_mut().find(|event| event.id == id) else {
             return None;
         };
@@ -362,6 +394,7 @@ impl Jobs {
         event.paused_ms = paused_ms;
         event.bytes_done = bytes_done;
         event.bytes_total = bytes_total;
+        event.finishing = finishing;
         if let Some(started_at) = event.started_at {
             event.active_ms = now.saturating_sub(started_at).saturating_sub(paused_ms);
         }
@@ -444,6 +477,31 @@ impl Jobs {
         Ok((event, pid))
     }
 
+    /// «Завершить текущий файл» без AppHandle. У задачи в очереди и у завершённой
+    /// текущего файла нет, поэтому им отказ. Паузу запрос снимает: пользователь
+    /// просит доделать начатый файл, а значит передача должна продолжиться.
+    fn request_finish(&self, id: &str) -> Option<JobEvent> {
+        let status = self.status(id)?;
+        if is_terminal(status) || status == JobStatus::Queued {
+            return None;
+        }
+        let slot = self.slot(id)?;
+        slot.request_finish();
+        let resumed = matches!(status, JobStatus::Pausing | JobStatus::Paused);
+        if resumed {
+            slot.resume();
+        }
+        self.apply(id, |event| {
+            if resumed {
+                event.status = if event.step == 0 {
+                    JobStatus::Started
+                } else {
+                    JobStatus::Running
+                };
+            }
+        })
+    }
+
     /// Следующая задача без AppHandle: воркер берёт голову очереди, помечает её
     /// активной и снимает флаг исполнителя, когда очередь опустела.
     fn take_next(&self) -> Option<(String, Task)> {
@@ -514,6 +572,16 @@ pub fn cancel_job(app: AppHandle, id: String) -> Result<(), String> {
         terminate(pid);
     }
     if let Some(event) = event {
+        emit_event(&app, &event);
+    }
+    Ok(())
+}
+
+/// Запрос «завершить текущий файл»: процесс шага не прерывается, план
+/// останавливается на следующей границе (TC 2.8).
+#[tauri::command]
+pub fn finish_current_file(app: AppHandle, id: String) -> Result<(), String> {
+    if let Some(event) = app.state::<Jobs>().request_finish(&id) {
         emit_event(&app, &event);
     }
     Ok(())
@@ -849,6 +917,9 @@ fn execute(app: &AppHandle, id: &str, commands: &[ExternalCommand], slot: &Share
     let jobs = app.state::<Jobs>();
 
     for (index, command) in commands.iter().enumerate() {
+        // Граница «завершить текущий файл» (TC 2.8): дописанный шаг остаётся
+        // выполненным, а дальше задача идёт путём обычной отмены.
+        stop_after_step(slot, index, &mut journal.warnings);
         if is_cancelled(slot) {
             drain_cleanup(commands, index, slot, &mut journal.warnings);
             push_state_note(commands, changes, &mut journal.warnings);
@@ -1378,6 +1449,32 @@ impl LiveFeed {
 
 fn is_cancelled(slot: &SharedSlot) -> bool {
     slot.lock().cancelled
+}
+
+/// Исполняет запрос «завершить текущий файл» на границе шага. Посреди процесса
+/// файл не дописать, поэтому остановка возможна только здесь, а до первого шага
+/// останавливать нечего: запрос, пришедший до старта процесса, исполнится на
+/// первой же границе. Возвращает `true`, когда запрос исполнен, — вызывающий цикл
+/// уходит по обычной ветке отмены: очистка временных путей, состояние данных и
+/// терминальное событие.
+fn apply_finish_boundary(slot: &SharedSlot, index: usize) -> bool {
+    if index == 0 || !slot.finishing() {
+        return false;
+    }
+    slot.cancel();
+    true
+}
+
+/// Голова цикла шага для запроса «завершить текущий файл» (TC 2.8): граница
+/// превращает запрос в отмену, а журнал получает пояснение — без него остановка
+/// неотличима от нажатия «Отмена». Циклы `execute` и тестового прогона зовут эту
+/// функцию, иначе порядок останавливающих проверок проверялся бы по двум копиям.
+fn stop_after_step(slot: &SharedSlot, index: usize, warnings: &mut Vec<String>) {
+    if !apply_finish_boundary(slot, index) {
+        return;
+    }
+    warnings.push(FINISH_NOTE.to_string());
+    cap_lines(warnings);
 }
 
 /// Убиваем всё дерево процессов: `cmd` и PowerShell оставляют живых детей, а
@@ -1984,6 +2081,143 @@ mod tests {
         );
     }
 
+    /// «Завершить текущий файл» (TC 2.8) — намерение пользователя, а не состояние
+    /// процесса: запись остаётся выполняющейся, флаг живёт в слоте и уходит в событие
+    /// отдельным полем.
+    #[test]
+    fn finish_keeps_the_status_and_marks_the_slot() {
+        let jobs = Jobs::default();
+        let id = touch_job(&jobs, "/tmp/first.txt");
+        jobs.apply(&id, |event| {
+            event.status = JobStatus::Running;
+            event.step = 1;
+        });
+
+        let event = jobs
+            .request_finish(&id)
+            .expect("у выполняющейся задачи есть текущий файл");
+        assert_eq!(event.status, JobStatus::Running, "запрос не меняет статус");
+        assert!(event.finishing, "событие не сообщило о запросе");
+        assert!(jobs.slot(&id).unwrap().finishing());
+    }
+
+    /// Задача, стоящая на паузе, до границы не дойдёт, а пользователь просил доделать
+    /// начатый файл. Значит запрос снимает паузу, а не отказывает.
+    #[test]
+    fn finish_resumes_a_paused_job_to_finish_the_current_step() {
+        let jobs = Jobs::default();
+        let id = touch_job(&jobs, "/tmp/first.txt");
+        jobs.apply(&id, |event| {
+            event.status = JobStatus::Paused;
+            event.step = 2;
+        });
+        let slot = jobs.slot(&id).unwrap();
+        slot.begin_pause();
+
+        let event = jobs.request_finish(&id).expect("пауза не отказ");
+        assert_eq!(event.status, JobStatus::Running);
+        assert!(event.finishing);
+        let flags = {
+            let guard = slot.lock();
+            (guard.paused, guard.pause_requested, guard.finish_requested)
+        };
+        assert!(
+            !flags.0 && !flags.1 && flags.2,
+            "пауза осталась: пауза={}, запрос паузы={}, запрос завершения={}",
+            flags.0,
+            flags.1,
+            flags.2
+        );
+        assert!(
+            slot.wait_while_paused(),
+            "воркер так и ждёт возобновления"
+        );
+    }
+
+    #[test]
+    fn finish_refuses_a_job_without_a_current_file() {
+        let jobs = Jobs::default();
+        let queued = touch_job(&jobs, "/tmp/first.txt");
+        assert!(
+            jobs.request_finish(&queued).is_none(),
+            "в очереди текущего файла нет"
+        );
+        assert!(
+            jobs.request_finish("job-missing").is_none(),
+            "нет записи — нет запроса"
+        );
+
+        let id = touch_job(&jobs, "/tmp/second.txt");
+        jobs.apply(&id, |event| {
+            event.status = JobStatus::Running;
+            event.step = 1;
+        });
+        jobs.apply(&id, |event| event.status = JobStatus::Done);
+        assert!(
+            jobs.request_finish(&id).is_none(),
+            "завершённой задаче нечего дописывать"
+        );
+        assert!(
+            !jobs.slot(&id).unwrap().finishing(),
+            "отказ всё равно пометил слот"
+        );
+
+        let lost = touch_job(&jobs, "/tmp/third.txt");
+        jobs.apply(&lost, |event| {
+            event.status = JobStatus::Running;
+            event.step = 1;
+        });
+        jobs.lock(&jobs.state).slots.remove(&lost);
+        assert!(
+            jobs.request_finish(&lost).is_none(),
+            "слот потерян — запрос исполнять некому"
+        );
+        // Снимок без слота не имеет права выдумывать ни прогресс, ни запрос.
+        let snapshot = jobs
+            .apply(&lost, |event| event.step = 7)
+            .expect("запись очереди жива");
+        assert!(!snapshot.finishing, "событие без слота выдумало запрос");
+    }
+
+    /// Отмена сильнее запроса: после неё задача не должна выглядеть дописывающей
+    /// файл — ни в слоте, ни в событии, ни в панели.
+    #[test]
+    fn cancel_clears_the_finish_request() {
+        let slot = Arc::new(SlotState::default());
+        slot.request_finish();
+        assert!(slot.finishing());
+        assert!(slot.cancel().is_none());
+        assert!(!slot.finishing(), "отменённая задача всё ещё «завершает» файл");
+        slot.request_finish();
+        assert!(
+            !slot.finishing(),
+            "запрос после отмены возродил остановку"
+        );
+    }
+
+    /// Граница живёт между шагами: до первого дописывать нечего, запрос обязан
+    /// дожить до первой границы и исполниться ровно один раз.
+    #[test]
+    fn finish_boundary_fires_only_on_a_step_boundary() {
+        let slot = Arc::new(SlotState::default());
+        assert!(!apply_finish_boundary(&slot, 1), "без запроса граница молчит");
+
+        slot.request_finish();
+        assert!(
+            !apply_finish_boundary(&slot, 0),
+            "до первого шага останавливать нечего"
+        );
+        assert!(slot.finishing(), "граница до первого шага съела запрос");
+
+        assert!(apply_finish_boundary(&slot, 1));
+        assert!(slot.lock().cancelled, "остановка не ушла в путь отмены");
+        assert!(
+            !slot.finishing(),
+            "исполненный запрос повторился бы на каждом шаге"
+        );
+        assert!(!apply_finish_boundary(&slot, 2), "повторный вызов не останавливает");
+    }
+
     #[test]
     fn cancel_of_a_queued_job_drops_it_from_the_queue_and_keeps_history() {
         let jobs = Jobs::default();
@@ -2150,6 +2384,7 @@ mod tests {
             created_at: 0,
             started_at: None,
             finished_at: None,
+            finishing: false,
         };
         let mut records = VecDeque::from([record(0, JobStatus::Queued)]);
         records.extend((1..=MAX_JOB_HISTORY + 5).map(|index| record(index, JobStatus::Done)));
@@ -2591,6 +2826,7 @@ mod tests {
         };
         let mut previous_failed = false;
         for (index, command) in commands.iter().enumerate() {
+            stop_after_step(slot, index, &mut run.warnings);
             if is_cancelled(slot) {
                 run.cancelled = true;
                 drain_cleanup(commands, index, slot, &mut run.warnings);
@@ -3137,6 +3373,48 @@ mod tests {
         assert!(!staged.exists());
         assert!(published.exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Запрос «завершить текущий файл» (TC 2.8) на живом плане: начатый шаг
+    /// доделывается, следующий не начинается, а очистка временного пути проходит —
+    /// иначе остановка оставляла бы мусор в приёмнике.
+    #[test]
+    #[cfg(unix)]
+    fn finish_request_stops_the_plan_after_the_first_step() {
+        let root = crate::test_sandbox("jobs-finish-boundary");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let first = root.join("first.txt");
+        let second = root.join("second.txt");
+        let staged = root.join("filer-stage-leftover");
+        std::fs::write(&staged, b"temp").unwrap();
+        let first_text = first.to_string_lossy().into_owned();
+        let second_text = second.to_string_lossy().into_owned();
+
+        let slot = Arc::new(SlotState::default());
+        slot.request_finish();
+        let commands = vec![
+            ExternalCommand::new("Первый файл", "sh", &["-c", "echo a > \"$1\"", "sh", &first_text]),
+            ExternalCommand::new("Второй файл", "sh", &["-c", "echo b > \"$1\"", "sh", &second_text]),
+            remove_command(&staged).always(),
+        ];
+        let run = run_fault_plan(&commands, &slot);
+
+        assert!(run.cancelled, "остановка по запросу закрывает задачу");
+        assert!(first.exists(), "текущий файл обязан быть дописан");
+        assert!(!second.exists(), "следующий шаг начинаться не должен");
+        assert!(
+            !staged.exists(),
+            "очистка временного пути проходит и при остановке"
+        );
+        assert!(
+            run.warnings
+                .iter()
+                .any(|line| line.starts_with("Завершение по запросу")),
+            "журнал не объясняет причину остановки: {:?}",
+            run.warnings
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Разбор flags-правила: служебный шаг обязан быть именно тем, который не

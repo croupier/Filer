@@ -35,6 +35,7 @@ function job(overrides: Partial<JobEvent> = {}): JobEvent {
     createdAt: 1,
     startedAt: 1,
     finishedAt: null,
+    finishing: false,
     ...overrides,
   };
 }

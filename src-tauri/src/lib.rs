@@ -109,6 +109,7 @@ pub fn run() {
             jobs::pause_job,
             jobs::resume_job,
             jobs::cancel_job,
+            jobs::finish_current_file,
             platform::open_system_terminal,
         ])
         .run(tauri::generate_context!())

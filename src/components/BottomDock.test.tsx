@@ -28,6 +28,7 @@ const jobs: JobEvent[] = [{
   createdAt: 1,
   startedAt: null,
   finishedAt: null,
+  finishing: false,
 }];
 
 describe('BottomDock', () => {
@@ -39,6 +40,7 @@ describe('BottomDock', () => {
       onPause={vi.fn()}
       onResume={vi.fn()}
       onCancel={vi.fn()}
+      onFinishFile={vi.fn()}
     />);
 
     expect(screen.getByText('Журнал работает')).toBeInTheDocument();
@@ -58,6 +60,7 @@ describe('BottomDock', () => {
       onPause={vi.fn()}
       onResume={vi.fn()}
       onCancel={vi.fn()}
+      onFinishFile={vi.fn()}
     />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Очистить' }));

@@ -365,7 +365,7 @@ export default function App() {
     addLog(`Задачи: ${error instanceof Error ? error.message : String(error)}`, 'error');
   }, [addLog]);
 
-  const { jobs, activeJob, pause, resume, cancel } = useJobs(handleJobEvent, handleJobIdle, handleJobError);
+  const { jobs, activeJob, pause, resume, cancel, finishFile } = useJobs(handleJobEvent, handleJobIdle, handleJobError);
 
   const runPanelCommand = useCallback(
     (kind: PanelCommand['kind'], path?: string) => {
@@ -1974,6 +1974,7 @@ export default function App() {
         onPause={pause}
         onResume={resume}
         onCancel={cancel}
+        onFinishFile={finishFile}
       />
 
       <footer className="flex h-7 shrink-0 items-center gap-3 border-t border-white/8 bg-[#111720] px-3 text-[10px] text-slate-500">

@@ -1,4 +1,4 @@
-import { Clock3, ListTodo, Pause, Play, X } from 'lucide-react';
+import { CheckCheck, Clock3, ListTodo, Pause, Play, X } from 'lucide-react';
 import { useRef } from 'react';
 import { formatBytes, formatDuration } from '../lib/format';
 import type { JobEvent, JobStatus } from '../lib/jobs';
@@ -9,6 +9,9 @@ interface TasksPanelProps {
   onPause: (id: string) => void;
   onResume: (id: string) => void;
   onCancel: (id: string) => void;
+  /// «Завершить текущий файл» (TC 2.8): начатый шаг доделывается, следующие не
+  /// запускаются — в отличие от отмены, которая обрывает процесс.
+  onFinishFile: (id: string) => void;
 }
 
 const statusLabels: Record<JobStatus, string> = {
@@ -39,7 +42,7 @@ function isActive(status: JobStatus) {
 
 // Окно образцов живёт в ref, а не в состоянии: события прогресса приходят часто, и
 // пересборка React-состояния на каждое из них перерисовывала бы весь список.
-export function TasksPanel({ jobs, onPause, onResume, onCancel }: TasksPanelProps) {
+export function TasksPanel({ jobs, onPause, onResume, onCancel, onFinishFile }: TasksPanelProps) {
   const rates = useRef(new JobRates()).current;
 
   if (jobs.length === 0) {
@@ -89,6 +92,11 @@ export function TasksPanel({ jobs, onPause, onResume, onCancel }: TasksPanelProp
                     <span className={`h-1.5 w-1.5 rounded-full ${isActive(job.status) ? 'animate-pulse bg-current' : 'bg-current opacity-60'}`} />
                     {statusLabels[job.status]}
                   </span>
+                  {job.finishing && (
+                    <div className="mt-0.5 font-mono text-[9px] text-sky-300/80">
+                      остановка после текущего файла
+                    </div>
+                  )}
                 </td>
                 <td className="px-2 py-2">
                   <div className="flex items-center gap-2">
@@ -149,6 +157,17 @@ export function TasksPanel({ jobs, onPause, onResume, onCancel }: TasksPanelProp
                         <Pause size={12} />
                       </button>
                     ) : null}
+                    {isActive(job.status) && !job.finishing && (
+                      <button
+                        type="button"
+                        onClick={() => onFinishFile(job.id)}
+                        className="panel-icon-button !h-6 !w-6 text-sky-300"
+                        title="Завершить текущий файл и остановиться"
+                        aria-label="Завершить текущий файл"
+                      >
+                        <CheckCheck size={12} />
+                      </button>
+                    )}
                     {isActive(job.status) && (
                       <button
                         type="button"

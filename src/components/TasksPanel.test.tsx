@@ -24,6 +24,7 @@ function job(id: string, status: JobEvent['status'], overrides: Partial<JobEvent
     createdAt: 1,
     startedAt: 1,
     finishedAt: null,
+    finishing: false,
     ...overrides,
   };
 }
@@ -35,6 +36,7 @@ describe('TasksPanel', () => {
       onPause={vi.fn()}
       onResume={vi.fn()}
       onCancel={vi.fn()}
+      onFinishFile={vi.fn()}
     />);
 
     expect(screen.getByText('Выполняется')).toBeInTheDocument();
@@ -52,6 +54,7 @@ describe('TasksPanel', () => {
       onPause={onPause}
       onResume={onResume}
       onCancel={onCancel}
+      onFinishFile={vi.fn()}
     />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Поставить задачу на паузу' }));
@@ -63,6 +66,26 @@ describe('TasksPanel', () => {
     expect(onCancel).toHaveBeenCalledWith('job-3');
   });
 
+  /// Этап 134 (TC 2.8): «завершить текущий файл» — намерение пользователя, а не
+  /// состояние процесса. Кнопка живёт у активной задачи, после запроса исчезает,
+  /// чтобы запрос нельзя было поставить дважды, и остаётся пояснение в статусе.
+  it('просит завершить текущий файл один раз и поясняет запрос в статусе', () => {
+    const onFinishFile = vi.fn();
+    const props = { onPause: vi.fn(), onResume: vi.fn(), onCancel: vi.fn(), onFinishFile };
+    const { rerender } = render(<TasksPanel {...props} jobs={[job('job-1', 'running')]} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Завершить текущий файл' }));
+    expect(onFinishFile).toHaveBeenCalledTimes(1);
+    expect(onFinishFile).toHaveBeenCalledWith('job-1');
+
+    rerender(<TasksPanel
+      {...props}
+      jobs={[job('job-1', 'running', { finishing: true }), job('job-2', 'done')]}
+    />);
+    expect(screen.queryAllByRole('button', { name: 'Завершить текущий файл' })).toHaveLength(0);
+    expect(screen.getByText('остановка после текущего файла')).toBeInTheDocument();
+    expect(onFinishFile).toHaveBeenCalledTimes(1);
+  });
+
   /// Название передаваемого объекта не должно уезжать из вида при смене шага (#213):
   /// первой строкой — заголовок задачи, второй — метка текущего шага.
   it('первой строкой показывает заголовок задачи, метку шага — второй', () => {
@@ -71,6 +94,7 @@ describe('TasksPanel', () => {
       onPause={vi.fn()}
       onResume={vi.fn()}
       onCancel={vi.fn()}
+      onFinishFile={vi.fn()}
     />);
 
     expect(screen.getByText('Скопировать: a.txt → /tmp/dst')).toBeInTheDocument();
@@ -83,6 +107,7 @@ describe('TasksPanel', () => {
       onPause={vi.fn()}
       onResume={vi.fn()}
       onCancel={vi.fn()}
+      onFinishFile={vi.fn()}
     />);
 
     expect(screen.getByText('нет данных')).toBeInTheDocument();
@@ -92,7 +117,7 @@ describe('TasksPanel', () => {
   /// Этап 134 (TC 2.8): скорость берётся из окна наблюдений — средняя за всю задачу
   /// не показывает, что канал разогнался или встал.
   it('показывает скорость по окну наблюдений, а не среднюю за время работы', () => {
-    const props = { onPause: vi.fn(), onResume: vi.fn(), onCancel: vi.fn() };
+    const props = { onPause: vi.fn(), onResume: vi.fn(), onCancel: vi.fn(), onFinishFile: vi.fn() };
     const { rerender } = render(<TasksPanel
       {...props}
       jobs={[job('job-1', 'running', { revision: 1, activeMs: 100_000, bytesDone: 10_000_000, bytesTotal: 20_000_000 })]}

@@ -5,6 +5,7 @@ import { useJobs } from './useJobs';
 
 const mocks = vi.hoisted(() => ({
   cancelJob: vi.fn(),
+  finishCurrentFile: vi.fn(),
   listJobs: vi.fn(),
   pauseJob: vi.fn(),
   resumeJob: vi.fn(),
@@ -34,6 +35,7 @@ function job(id: string, revision: number, status: JobEvent['status'], createdAt
     createdAt,
     startedAt: null,
     finishedAt: null,
+    finishing: false,
   };
 }
 
@@ -46,6 +48,7 @@ beforeEach(() => {
   idleHandler = null;
   unsubscribe = vi.fn();
   mocks.cancelJob.mockReset().mockResolvedValue(undefined);
+  mocks.finishCurrentFile.mockReset().mockResolvedValue(undefined);
   mocks.listJobs.mockReset().mockResolvedValue([]);
   mocks.pauseJob.mockReset().mockResolvedValue(undefined);
   mocks.resumeJob.mockReset().mockResolvedValue(undefined);
@@ -111,18 +114,20 @@ describe('useJobs', () => {
     expect(result.current.jobs[1]?.step).toBe(0);
   });
 
-  it('передаёт паузу, возобновление и отмену в backend', async () => {
+  it('передаёт паузу, возобновление, отмену и завершение файла в backend', async () => {
     const { result } = renderHook(() => useJobs());
     await waitFor(() => expect(mocks.listJobs).toHaveBeenCalledOnce());
 
     await act(async () => {
       await result.current.pause('job-1');
       await result.current.resume('job-1');
+      await result.current.finishFile('job-1');
       await result.current.cancel('job-1');
     });
 
     expect(mocks.pauseJob).toHaveBeenCalledWith('job-1');
     expect(mocks.resumeJob).toHaveBeenCalledWith('job-1');
+    expect(mocks.finishCurrentFile).toHaveBeenCalledWith('job-1');
     expect(mocks.cancelJob).toHaveBeenCalledWith('job-1');
   });
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   cancelJob,
+  finishCurrentFile,
   listJobs,
   pauseJob,
   resumeJob,
@@ -81,9 +82,10 @@ export function useJobs(
   const pause = useCallback((id: string) => control(pauseJob, id), [control]);
   const resume = useCallback((id: string) => control(resumeJob, id), [control]);
   const cancel = useCallback((id: string) => control(cancelJob, id), [control]);
+  const finishFile = useCallback((id: string) => control(finishCurrentFile, id), [control]);
   // Footer и Esc управляют первой активной задачей, а не последним событием:
   // история может содержать много завершённых операций после текущей.
   const activeJob = jobs.find((job) => !terminalStatuses.has(job.status)) ?? null;
 
-  return { jobs, activeJob, pause, resume, cancel };
+  return { jobs, activeJob, pause, resume, cancel, finishFile };
 }

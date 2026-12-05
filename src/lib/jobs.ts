@@ -28,6 +28,9 @@ export interface JobEvent {
   createdAt: number;
   startedAt: number | null;
   finishedAt: number | null;
+  /// Запрос «завершить текущий файл» (TC 2.8): шаг доделывается, следующие не
+  /// запускаются. Флаг намеренно не статус — задача всё это время выполняется.
+  finishing: boolean;
 }
 
 export interface JobIdleEvent {
@@ -59,6 +62,13 @@ export async function resumeJob(id: string) {
 export async function cancelJob(id: string) {
   if (!isTauri()) return;
   await invoke('cancel_job', { id });
+}
+
+/// «Завершить текущий файл» (TC 2.8): процесс начатого шага не прерывается,
+/// план останавливается на следующей границе.
+export async function finishCurrentFile(id: string) {
+  if (!isTauri()) return;
+  await invoke('finish_current_file', { id });
 }
 
 /// План синхронизации считается в Rust: dry-run rsync или обход двух деревьев,
