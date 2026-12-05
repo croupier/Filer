@@ -41,7 +41,7 @@ const CASE_LABELS: Record<RenameCase, string> = {
 };
 
 const FIELDS_HINT =
-  'поля: [A] [N] [E] с срезами ([N2-5]) · [C] счётчик ([C10+5:3], [C:a]) · [S] размер · [c] число файлов · регистр [U] [L] [F] [f] [n] · наши [name] [base] [ext] [date] [time] · группы $1 · счётчик %n, %3n';
+  'поля: [A] [N] [E] со срезами (например, [N2-5]) · [C] счётчик ([C10+5:3], [C:a]) · [S] размер · [c] число файлов · путь [P] [G] [B0] [B+0] · дата [T1] [T2] [T3] и буквы [Y] [M] [D] [h] [m] [s] · регистр [U] [L] [F] [f] [n] · короткие: [name] [base] [ext] [date] [time] · группы $1 · счётчик %n, %3n';
 const SETS_HINT = 'операции: * исходное имя · ** до C · C снять хвостовые цифры · Rтекст добавить · Nрасш задать расширение';
 
 /// В демо-режиме браузера площадка неизвестна. Берём терпимую проверку: лишние
@@ -73,7 +73,18 @@ export function MultiRenamePanel({
 }) {
   const [rule, setRule] = useState<RenameRule>({ ...DEFAULT_RULE, search: '', template: '[name]' });
   const [templateName, setTemplateName] = useState('');
-  const patch = (part: Partial<RenameRule>) => setRule((current) => ({ ...current, ...part }));
+  // `[T2]` и `[T3]` из окна TC: дата открытия диалога и дата последней правки
+  // правила. Без них поле молча показывало бы время файла.
+  const openedAt = useMemo(() => Date.now(), []);
+  const [optionsAt, setOptionsAt] = useState(() => Date.now());
+  const patch = (part: Partial<RenameRule>) => {
+    setOptionsAt(Date.now());
+    setRule((current) => ({ ...current, ...part }));
+  };
+  const applyRule = (next: RenameRule) => {
+    setOptionsAt(Date.now());
+    setRule(next);
+  };
 
   const plan = useMemo(
     () =>
@@ -85,11 +96,13 @@ export function MultiRenamePanel({
           // [S] в шаблоне обязан совпадать с колонкой размера панели, иначе поле
           // «размер» в имени будет расходиться с тем, что видит пользователь.
           size: entry.size ?? null,
+          isDir: entry.isDir,
         })),
         rule,
         normalizePlatform(platform),
+        { opened: openedAt, optionsChanged: optionsAt },
       ),
-    [entries, platform, rule],
+    [entries, platform, rule, openedAt, optionsAt],
   );
 
   const blocked = plan.blocked > 0 || plan.patternError !== null;
@@ -198,7 +211,7 @@ export function MultiRenamePanel({
               type="button"
               data-rename-tpl={template.id}
               title={`${template.rule.template}${template.rule.search ? ` · поиск: ${template.rule.search}` : ''}`}
-              onClick={() => setRule(template.rule)}
+              onClick={() => applyRule(template.rule)}
               className="px-1.5 py-0.5 transition-colors hover:bg-white/5"
             >
               {template.name}

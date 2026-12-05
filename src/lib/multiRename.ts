@@ -36,6 +36,7 @@ export interface RenameInput {
   name: string;
   modified: number | null;
   size?: number | null;
+  isDir?: boolean;
 }
 
 export type RenameIssue =
@@ -93,20 +94,44 @@ export const DEFAULT_RULE: RenameRule = {
 /// TC: `[N]` — имя без расширения, а `[n]` — снять переключатель регистра.
 /// Многословные алиасы `[name] [base] [ext] [counter] [date] [time]` совпадают с
 /// именами колонок панели (TC 1.9) и с TC-буквами не спорят.
-const ALIAS_FIELDS: Record<string, (ctx: TemplateContext) => string> = {
+const ALIAS_FIELDS: Record<string, (ctx: TemplateContext, st: FieldState) => string> = {
   name: (ctx) => ctx.name,
-  base: (ctx) => ctx.base,
-  ext: (ctx) => ctx.ext,
+  base: (ctx, st) => nameParts(ctx, st).base,
+  ext: (ctx, st) => nameParts(ctx, st).ext,
   counter: (ctx) => ctx.counter,
-  date: (ctx) => ctx.date,
-  time: (ctx) => ctx.time,
+  // Формат колонок панели, но от выбранного источником времени поля: `[T2][date]`
+  // печатает дату открытия диалога, а не дату файла.
+  date: (ctx, st) => dateText(st.stamp),
+  time: (ctx, st) => timeText(st.stamp),
 };
 
-/// Буквенные поля TC, к которым применим срез символа: `[N2-5]`, `[E1]`, `[A2-]`.
-const LETTER_FIELDS: Record<string, (ctx: TemplateContext) => string> = {
+/// Буквенные поля TC, к которым применим срез символа: `[N2-5]`, `[E1]`, `[A2-]`,
+/// `[P2-5]`, `[G2-]`. Поля пути берутся из `dirs`/`root`, которые считает
+/// `splitPath`. Значения — функция, потому что `[N]` и `[E]` зависят от
+/// переключателя `[I]`, а дата — от выбранного источника времени.
+const LETTER_FIELDS: Record<string, (ctx: TemplateContext, st: FieldState) => string> = {
   A: (ctx) => ctx.name,
-  N: (ctx) => ctx.base,
-  E: (ctx) => ctx.ext,
+  N: (ctx, st) => nameParts(ctx, st).base,
+  E: (ctx, st) => nameParts(ctx, st).ext,
+  P: (ctx) => ctx.dirs[ctx.dirs.length - 1] ?? '',
+  G: (ctx) => ctx.dirs[ctx.dirs.length - 2] ?? '',
+};
+
+/// Дата и время по буквам TC: `[Y] [y] [M] [D] [h] [H] [i] [m] [s]`. `[d]` и `[t]`
+/// — формат текущей локали, как в окне TC (`/` и `:` в имя файла не попадают).
+const DATE_FIELDS: Record<string, (d: Date) => string> = {
+  Y: (d) => String(d.getFullYear()),
+  y: (d) => pad(d.getFullYear() % 100, 2),
+  M: (d) => pad(d.getMonth() + 1, 2),
+  D: (d) => pad(d.getDate(), 2),
+  h: (d) => pad(d.getHours(), 2),
+  H: (d) => pad(d.getHours() % 12 || 12, 2),
+  m: (d) => pad(d.getMinutes(), 2),
+  s: (d) => pad(d.getSeconds(), 2),
+  i: (d) => (d.getHours() < 12 ? 'am' : 'pm'),
+  i1: (d) => (d.getHours() < 12 ? 'a' : 'p'),
+  d: (d) => d.toLocaleDateString().replace(/\//g, '-'),
+  t: (d) => d.toLocaleTimeString().replace(/:/g, '.'),
 };
 
 const CASE_SWITCHES: Record<string, CaseMode> = {
@@ -133,9 +158,9 @@ export interface TemplateContext {
   /// Путь целиком: на него ссылается срез без буквы поля (`[2-5]` в TC — символы
   /// имени вместе с путём и расширением).
   path: string;
+  /// Имя после набора операций: `[A]`, а `[N]`/`[E]` — его же разбор точкой, если
+  /// переключатель `[I]` не выключил его для папки.
   name: string;
-  base: string;
-  ext: string;
   /// Строка счётчика из диалога — уже нужной ширины.
   counter: string;
   /// Число счётчика для `%3n`: ширину задаёт сам шаблон, а не поле диалога.
@@ -147,10 +172,72 @@ export interface TemplateContext {
   fileCount: number;
   lastCounter: number;
   size: number | null;
-  date: string;
-  time: string;
+  /// Файл это или папка: поле `[I]` меняет разбор точки только для папок.
+  isDir: boolean;
+  /// Каталоги пути сверху вниз, без имени файла, и корень (`C:` или `/`) — для
+  /// `[P] [G] [B0..] [B+0..]`.
+  dirs: string[];
+  root: string;
+  /// Источники поля `[T1] [T2] [T3]`: время изменения файла, момент открытия
+  /// диалога и момент последней правки правила. `mtime` — null, когда даты нет.
+  stamps: { mtime: number | null; opened: number; options: number };
   groups: string[];
 }
+
+/// Состояние переключателей внутри одной маски: `[I]` меняет разбор точки, а
+/// `[T1..T3]` выбирает источник даты для всех полей времени после него.
+interface FieldState {
+  ignoreDots: boolean;
+  /// Время, выбранное последним `[T…]`; null — ни одного значения получить нельзя.
+  stamp: number | null;
+}
+
+/// Имя и расширение с учётом `[I]`: у папки точка перестаёт разделять поля, у
+/// файла поле `[E]` остаётся как есть (TC 9).
+function nameParts(ctx: TemplateContext, st: FieldState): { base: string; ext: string } {
+  if (ctx.isDir && st.ignoreDots) return { base: ctx.name, ext: '' };
+  return splitName(ctx.name);
+}
+
+/// Значение выбранного источника с прибавленным смещением `[T1+60m]`. Часы и
+/// календарь считаются раздельно: «+1M» — это следующий месяц, а не 30 суток.
+const OFFSET_MS: Record<string, number> = { s: 1000, m: 60_000, h: 3_600_000 };
+const OFFSET_UNIT: Record<string, 'FullYear' | 'Month' | 'Date'> = {
+  Y: 'FullYear',
+  M: 'Month',
+  D: 'Date',
+};
+
+/// Дата выбранного источника: поля времени без значения дают пустое поле, а не
+/// «1970» — пустое имя видно как проблему строки, дата из нуля была бы тихой
+/// подделкой.
+function stampDate(st: FieldState): Date | null {
+  return st.stamp === null ? null : new Date(st.stamp);
+}
+
+function shiftStamp(ms: number, raw: string | undefined): number {
+  if (!raw) return ms;
+  const amount = Number(raw.slice(0, -1));
+  const unit = raw.slice(-1);
+  const calendar = OFFSET_UNIT[unit];
+  if (!calendar) return ms + amount * (OFFSET_MS[unit.toLowerCase()] ?? 0);
+  const date = new Date(ms);
+  date[`set${calendar}`](date[`get${calendar}`]() + amount);
+  return date.getTime();
+}
+
+/// Корень и каталоги пути. Обратный слэш считается разделителем всегда: поле
+/// `[B+0]` пользователь пишет глядя на адрес панели, а там обе черты возможны.
+export function splitPath(path: string): { dirs: string[]; root: string } {
+  const unified = path.replace(/\\/g, '/');
+  const drive = /^([A-Za-z]:)\//.exec(unified);
+  const root = drive ? drive[1] : unified.startsWith('//') ? `//${unified.slice(2).split('/')[0]}` : unified.startsWith('/') ? '/' : '';
+  const body = unified.slice(root.length).replace(/^\/+/, '');
+  const parts = body.split('/').filter(Boolean);
+  // Последний элемент — имя объекта, каталоги берутся до него.
+  return { dirs: parts.slice(0, -1), root };
+}
+
 
 export function splitName(name: string): { base: string; ext: string } {
   const dot = name.lastIndexOf('.');
@@ -301,16 +388,35 @@ function applyCase(text: string, mode: CaseMode, prevChar: string): string {
 type Field =
   | { kind: 'value'; text: string }
   | { kind: 'mode'; mode: CaseMode }
+  /// Переключатели `[I]` и `[T1..T3]`: меняют состояние маски, в имя не попадают.
+  | { kind: 'dots' }
+  | { kind: 'stamp'; stamp: number | null }
   | { kind: 'bad' };
+
+const TIME_SOURCE_RE = /^T([123])([+-]\d+[smhdDMyY])?$/;
+const DIR_FIELD_RE = /^B(\+?)(\d)(?:_(.+))?$/;
 
 /// Разбор содержимого скобок: сначала алиасы и поля TC целиком, потом поля с
 /// диапазоном, потом счётчик с параметрами. Нечитаемое содержимое — `bad`:
 /// подставить его текстом значит молча испортить сотни имён.
-function resolveField(body: string, ctx: TemplateContext): Field {
+function resolveField(body: string, ctx: TemplateContext, st: FieldState): Field {
   const alias = ALIAS_FIELDS[body];
-  if (alias) return { kind: 'value', text: alias(ctx) };
+  if (alias) return { kind: 'value', text: alias(ctx, st) };
   const mode = CASE_SWITCHES[body];
   if (mode) return { kind: 'mode', mode };
+  if (body === 'I') return { kind: 'dots' };
+  const source = TIME_SOURCE_RE.exec(body);
+  if (source) {
+    const base = source[1] === '1' ? ctx.stamps.mtime : source[1] === '2' ? ctx.stamps.opened : ctx.stamps.options;
+    // `[T4]` — дата EXIF: слой метаданных отдельной задачей, поэтому четвёртый
+    // источник сюда не входит и остаётся неизвестным полем, а не датой файла.
+    return { kind: 'stamp', stamp: base === null ? null : shiftStamp(base, source[2]) };
+  }
+  const date = DATE_FIELDS[body];
+  if (date) {
+    const at = stampDate(st);
+    return { kind: 'value', text: at ? date(at) : '' };
+  }
   if (body === 'S') return { kind: 'value', text: ctx.size === null ? '' : String(ctx.size) };
   if (body === 'c' || body === 'c1') return { kind: 'value', text: String(ctx.fileCount) };
   // `[c2]` — то же число, но шириной из поля «Цифр» (в TC), а не по фактическому
@@ -319,6 +425,22 @@ function resolveField(body: string, ctx: TemplateContext): Field {
     return { kind: 'value', text: pad(ctx.fileCount, ctx.sequence.digits || ctx.counter.length) };
   }
   if (body === 'c3') return { kind: 'value', text: String(ctx.lastCounter) };
+  // `[B0]` — родитель, `[B1]` — папка выше него, `[B+0]` — корень, `[B+1]` —
+  // первый каталог после корня; диапазон задаётся через подчёркивание.
+  const dir = DIR_FIELD_RE.exec(body);
+  if (dir) {
+    const index = Number(dir[2]);
+    // `[B+0]` — корень (диск или `/`), `[B+1]` — первая папка; без плюса счёт
+    // идёт от файла: `[B0]` — родитель, `[B1]` — папка выше.
+    const value = dir[1]
+      ? index === 0
+        ? ctx.root
+        : ctx.dirs[index - 1] ?? ''
+      : ctx.dirs[ctx.dirs.length - 1 - index] ?? '';
+    const slice = parseSlice(dir[3] ?? '');
+    if (slice === 'bad') return { kind: 'bad' };
+    return { kind: 'value', text: slice ? takeSlice(value, slice) : value };
+  }
   const letter = LETTER_FIELDS[body[0]];
   if (letter) {
     const rest = body.slice(1);
@@ -326,7 +448,7 @@ function resolveField(body: string, ctx: TemplateContext): Field {
     if (rest && !/[0-9\- ,]/.test(rest[0])) return { kind: 'bad' };
     const slice = parseSlice(rest);
     if (slice === 'bad') return { kind: 'bad' };
-    const value = letter(ctx);
+    const value = letter(ctx, st);
     return { kind: 'value', text: slice ? takeSlice(value, slice) : value };
   }
   if (body[0] === 'C') {
@@ -363,6 +485,9 @@ export function renderTemplate(
   let raw = '';
   const unknown: string[] = [];
   let mode: CaseMode = 'keep';
+  /// Переключатели маски: источник даты по умолчанию `[T1]` (время изменения),
+  /// точки в имени папки разделяют расширение, как без `[I]`.
+  const st: FieldState = { ignoreDots: false, stamp: ctx.stamps.mtime };
   const dropLast = (value: string) => [...value].slice(0, -1).join('');
 
   const literal = (value: string) => {
@@ -405,7 +530,7 @@ export function renderTemplate(
       }
       const raw = template.slice(i + 1, close);
       const body = raw.replace(/\?$/, '');
-      const field = resolveField(body, ctx);
+      const field = resolveField(body, ctx, st);
       if (field.kind === 'value') {
         emit(field.text, body, body !== raw);
         i = close;
@@ -413,6 +538,16 @@ export function renderTemplate(
       }
       if (field.kind === 'mode') {
         mode = field.mode;
+        i = close;
+        continue;
+      }
+      if (field.kind === 'dots') {
+        st.ignoreDots = !st.ignoreDots;
+        i = close;
+        continue;
+      }
+      if (field.kind === 'stamp') {
+        st.stamp = field.stamp;
         i = close;
         continue;
       }
@@ -457,7 +592,7 @@ export function renderTemplate(
       }
       const named = /^\$(name|base|ext|counter|date|time)/.exec(template.slice(i));
       if (named) {
-        emit(ALIAS_FIELDS[named[1]](ctx), named[1]);
+        emit(ALIAS_FIELDS[named[1]](ctx, st), named[1]);
         i += named[0].length - 1;
         continue;
       }
@@ -607,7 +742,13 @@ export function planRenames(
   inputs: RenameInput[],
   rule: RenameRule,
   platform: RenamePlatform,
+  /// Времена для `[T2]` и `[T3]`: открытие диалога и последняя правка правила. Без
+  /// них поля берут текущий момент — план перестал бы быть чистой функцией только
+  /// в тех шаблонах, где пользователь их не просил.
+  stamps?: { opened?: number; optionsChanged?: number },
 ): RenamePlan {
+  const opened = stamps?.opened ?? Date.now();
+  const options = stamps?.optionsChanged ?? Date.now();
   const caseInsensitive = platform !== 'linux';
   const key = (name: string) => (caseInsensitive ? name.toLowerCase() : name);
 
@@ -641,12 +782,10 @@ export function planRenames(
     const set = applySets(rule.ops, input.name, counterNumber);
     // Поля и маска смотрят на имя после операций: `C` снимает цифры, и шаблон
     // обязан собрать имя без них, а не по исходной строке.
-    const { base, ext } = splitName(set.text);
+    const { dirs, root } = splitPath(input.path);
     const ctx: TemplateContext = {
       path: input.path,
       name: set.text,
-      base,
-      ext,
       counter: pad(counterNumber, width),
       counterNumber,
       sequence: { start: rule.start, step: rule.step, digits: rule.digits },
@@ -654,8 +793,10 @@ export function planRenames(
       fileCount: inputs.length,
       lastCounter,
       size: input.size ?? null,
-      date: dateText(input.modified),
-      time: timeText(input.modified),
+      isDir: input.isDir ?? false,
+      dirs,
+      root,
+      stamps: { mtime: input.modified, opened, options },
       groups: [],
     };
     if (set.error) {

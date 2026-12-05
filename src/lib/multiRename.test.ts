@@ -6,6 +6,7 @@ import {
   planRenames,
   renderTemplate,
   splitName,
+  splitPath,
   type RenameInput,
   type RenameRule,
   type TemplateContext,
@@ -29,8 +30,6 @@ const STAMP = new Date(2026, 11, 5, 13, 7).getTime();
 const CTX: TemplateContext = {
   path: '/tmp/Отчёт.TXT',
   name: 'Отчёт.TXT',
-  base: 'Отчёт',
-  ext: 'TXT',
   counter: '007',
   counterNumber: 7,
   sequence: { start: 7, step: 1, digits: 3 },
@@ -38,10 +37,15 @@ const CTX: TemplateContext = {
   fileCount: 9,
   lastCounter: 15,
   size: 4096,
-  date: '2026-12-05',
-  time: '13-07',
+  isDir: false,
+  dirs: ['tmp'],
+  root: '/',
+  stamps: { mtime: STAMP, opened: STAMP, options: STAMP },
   groups: ['one', 'two'],
 };
+
+/// Без времени источника: `[date]` и буквы дают пустое поле, а не «1970».
+const NO_DATE: TemplateContext = { ...CTX, stamps: { mtime: null, opened: STAMP, options: STAMP } };
 
 describe('разбор имени и маска', () => {
   it('точка в начале — часть имени, а не расширение', () => {
@@ -77,11 +81,11 @@ describe('шаблон полями', () => {
   });
 
   it('пустое поле не оставляет висячий разделитель', () => {
-    const bare = { ...ctx, base: 'README', ext: '' };
+    const bare = { ...ctx, name: 'README' };
     expect(renderTemplate('[base].[ext]', bare).text).toBe('README');
     expect(renderTemplate('[base][.][ext]', bare).text).toBe('README');
-    expect(renderTemplate('[base]-[date?]', { ...ctx, date: '' }).text).toBe('Отчёт');
-    expect(renderTemplate('[base]-[date]', { ...ctx, date: '' }).text).toBe('Отчёт-');
+    expect(renderTemplate('[base]-[date?]', NO_DATE).text).toBe('Отчёт');
+    expect(renderTemplate('[base]-[date]', NO_DATE).text).toBe('Отчёт-');
   });
 
   it('двойные скобки — литеральные, одиночные вокруг поля остаются текстом', () => {
@@ -115,7 +119,7 @@ describe('поля TC: буква, срез, параметры', () => {
   });
 
   it('нуль или пробел перед позицией дополняет короткое имя до запрошенной ширины', () => {
-    const short = { ...ctx, base: 'abc' };
+    const short = { ...ctx, name: 'abc.txt' };
     // Буквально пример из окна TC: «abc» → «000000bc» для [N02-9].
     expect(renderTemplate('[N02-9]', short).text).toBe('000000bc');
     expect(renderTemplate('[N 2-9]', short).text).toBe('      bc');
@@ -146,9 +150,83 @@ describe('поля TC: буква, срез, параметры', () => {
     expect(renderTemplate('[f]the ring of the world', ctx).text).toBe('The Ring of the World');
   });
 
-  it('неизвестная буква и поле другого шага остаются проблемой строки', () => {
+  it('неизвестная буква и поле чужого слоя остаются проблемой строки', () => {
     expect(renderTemplate('[Z].txt', ctx).unknown).toEqual(['[Z]']);
-    expect(renderTemplate('[B0]', ctx).unknown).toEqual(['[B0]']);
+    // Буфер обмена, переменные окружения и поля плагинов TC в проект не переносятся.
+    expect(renderTemplate('[X]', ctx).unknown).toEqual(['[X]']);
+    expect(renderTemplate('[%WINDIR%]', ctx).unknown).toEqual(['[%WINDIR%]']);
+    expect(renderTemplate('[=plugin.field]', ctx).unknown).toEqual(['[=plugin.field]']);
+  });
+});
+
+describe('поля пути и времени TC', () => {
+  const ctx = CTX;
+  // mtime = 05.12.2026 13:07, диалог открыт двумя днями позже, правило правилось
+  // тремя часами позже: `[T2]` и `[T3]` обязаны показывать разные значения.
+  const timed: TemplateContext = {
+    ...ctx,
+    stamps: { mtime: STAMP, opened: STAMP + 2 * 86_400_000, options: STAMP + 3 * 3_600_000 },
+  };
+  const deep: TemplateContext = {
+    ...ctx,
+    path: 'C:\\Фото\\2026\\Отчёт.TXT',
+    dirs: ['Фото', '2026'],
+    root: 'C:',
+  };
+
+  it('путь делится на корень и каталоги', () => {
+    expect(splitPath('/tmp/Отчёт.TXT')).toEqual({ dirs: ['tmp'], root: '/' });
+    expect(splitPath('C:\\Фото\\2026\\Отчёт.TXT')).toEqual({ dirs: ['Фото', '2026'], root: 'C:' });
+    expect(splitPath('Отчёт.TXT')).toEqual({ dirs: [], root: '' });
+    expect(splitPath('\\\\server\\share\\a.txt')).toEqual({ dirs: ['share'], root: '//server' });
+  });
+
+  it('[P] [G] [B0] [B+0] берут каталоги пути, срез — по подчёркиванию', () => {
+    expect(renderTemplate('[P]', deep).text).toBe('2026');
+    expect(renderTemplate('[G]', deep).text).toBe('Фото');
+    expect(renderTemplate('[B0]-[B1]', deep).text).toBe('2026-Фото');
+    expect(renderTemplate('[B2]', deep).text).toBe('');
+    expect(renderTemplate('[B+0][B+1]', deep).text).toBe('C:Фото');
+    expect(renderTemplate('[P2-]', deep).text).toBe('026');
+    expect(renderTemplate('[B1_2-3]', deep).text).toBe('от');
+  });
+
+  it('[I] убирает точку из разбора только у папки', () => {
+    const folder = { ...ctx, isDir: true, name: 'мой.каталог' };
+    expect(renderTemplate('[N]/[E]', folder).text).toBe('мой/каталог');
+    expect(renderTemplate('[I][N]/[E]', folder).text).toBe('мой.каталог/');
+    expect(renderTemplate('[I][N]', { ...ctx, name: 'мой.каталог' }).text).toBe('мой');
+  });
+
+  it('источник даты переключается полем и сдвигается', () => {
+    expect(renderTemplate('[Y]-[M]-[D] [h][m]', timed).text).toBe('2026-12-05 1307');
+    expect(renderTemplate('[H] [i] [i1]', timed).text).toBe('01 pm p');
+    expect(renderTemplate('[T2][D]', timed).text).toBe('07');
+    expect(renderTemplate('[T3][h]', timed).text).toBe('16');
+    expect(renderTemplate('[T1+90m][h]', timed).text).toBe('14');
+    // Календарные единицы — месяцы и годы, а не «30 суток».
+    expect(renderTemplate('[T1+1M][M]', timed).text).toBe('01');
+    expect(renderTemplate('[T1-1Y][Y]', timed).text).toBe('2025');
+    expect(renderTemplate('[d]', timed).text).toBe(new Date(STAMP).toLocaleDateString().replace(/\//g, '-'));
+  });
+
+  it('без времени поля дают пусто, а не дату из нуля', () => {
+    expect(renderTemplate('[Y][M][D]', NO_DATE).text).toBe('');
+    expect(renderTemplate('[date]-[time]', NO_DATE).text).toBe('-');
+  });
+
+  it('[T4] остаётся неизвестным полем: EXIF — отдельный слой метаданных', () => {
+    expect(renderTemplate('[T4][Y]', ctx).unknown).toEqual(['[T4]']);
+  });
+
+  it('план подставляет каталог и дату файла', () => {
+    const plan = planRenames(
+      [{ path: '/tmp/Отпуск/IMG_1.jpg', name: 'IMG_1.jpg', modified: STAMP, size: 10 }],
+      rule({ search: '', template: '[P]-[Y][M][D]-[N].[ext]' }),
+      'linux',
+    );
+    expect(plan.rows[0].to).toBe('Отпуск-20261205-IMG_1.jpg');
+    expect(plan.rows[0].issues).toEqual([]);
   });
 });
 
