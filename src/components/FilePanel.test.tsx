@@ -513,6 +513,30 @@ describe('FilePanel', () => {
       );
     });
 
+    it('список из файла правится без плашки: перезапускать обход нечего', async () => {
+      mocks.importFileList.mockResolvedValue([
+        { ...entry('note.txt'), path: '/tmp/other/note.txt' },
+        { ...entry('log.txt'), path: '/tmp/other/log.txt' },
+      ]);
+      const panel = renderPanel();
+      await screen.findByText('file-0');
+      fireEvent.click(screen.getByRole('button', { name: 'Список файлов' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Загрузить список' }));
+      fireEvent.change(screen.getByRole('textbox', { name: 'Файл со списком путей' }), {
+        target: { value: '/tmp/home/find-list.txt' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Загрузить' }));
+      await screen.findByRole('listbox', { name: 'Список файлов из /tmp/home/find-list.txt' });
+      panel.rerender(<FilePanel {...panel.props}
+        searchPatch={{ token: 7, patch: patch({ removed: ['/tmp/other/note.txt'], touched: ['/tmp/other'], incomplete: true }) }} />);
+      await waitFor(() => expect(shownPaths()).toEqual(['/tmp/other/log.txt']));
+      expect(screen.queryByRole('button', { name: 'Перезапустить обход' })).toBeNull();
+      expect(panel.props.onLog).not.toHaveBeenCalledWith(
+        expect.stringContaining('может быть неполным'),
+        expect.anything(),
+      );
+    });
+
     it('правка ждёт конца обхода и применяется после', async () => {
       let emit: ((batch: SearchBatch) => void) | null = null;
       let finish: (() => void) | null = null;

@@ -1433,6 +1433,7 @@ export function FilePanel({
     const roots = state.request?.roots ?? [state.root];
     if (!patchAffectsList(command.patch, state.hits, roots)) return;
     const outcome = applyPatch(state.hits, command.patch, parseQuery(state.query));
+    const walk = state.request !== undefined;
     setSearch((current) => (current?.requestId !== state.requestId
       ? current
       : {
@@ -1441,14 +1442,16 @@ export function FilePanel({
           // Счётчик обязан описывать показанное, иначе «найдено 12» над десятью
           // строками читается как сбой фильтра.
           found: Math.max(0, current.found - outcome.dropped),
-          stale: current.stale === true || command.patch.incomplete,
+          // Плашка означает «перезапусти обход»: у списка, загруженного из файла,
+          // обхода нет, поэтому строки правятся, а предложение — нет.
+          stale: walk && (current.stale === true || command.patch.incomplete),
         }));
     const changes = [
       outcome.dropped > 0 ? `снято ${formatNumber(outcome.dropped)}` : '',
       outcome.renamed > 0 ? `переименовано ${formatNumber(outcome.renamed)}` : '',
     ].filter(Boolean).join(', ');
     if (changes) onLog(`${panelName}: список поиска уточнён после задачи — ${changes}`, 'info');
-    if (command.patch.incomplete) {
+    if (walk && command.patch.incomplete) {
       onLog(`${panelName}: список поиска может быть неполным — перезапустите обход`, 'warning');
     }
   }, [onLog, panelName, search, searchPatch]);
