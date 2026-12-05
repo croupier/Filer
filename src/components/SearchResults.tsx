@@ -3,6 +3,8 @@ import {
   useMemo,
   useRef,
   useState,
+  type DragEvent,
+  type FormEvent,
   type KeyboardEvent,
 } from 'react';
 import {
@@ -48,6 +50,10 @@ export interface SearchState {
   found: number;
   running: boolean;
   note: string | null;
+  /// Строки пришли не с диска, а из файла списка (TC 2.4 `LOADLIST`): заголовок
+  /// обязан сказать, откуда список, иначе его принимают за результат обхода.
+  /// `null` — результат обхода, `''` — список ещё только ждут.
+  listFile: string | null;
 }
 
 interface SearchResultsProps {
@@ -59,6 +65,16 @@ interface SearchResultsProps {
   onCancel: () => void;
   onClose: () => void;
   onOpen: (hit: SearchHit) => void;
+  /// Внутренний drag строки: панель собирает из него тот же контракт, что и для
+  /// строк каталога, поэтому приёмник работает без отдельного кода (TC 2.4).
+  onDragHit: (event: DragEvent<HTMLDivElement>, hit: SearchHit) => void;
+  /// Сколько строк было до фильтра строки запроса: без этой цифры «поиск в
+  /// результатах» читается как «найдено меньше» (TC 2.4).
+  unfilteredCount: number;
+  onSaveList: (path: string) => void;
+  onLoadList: (path: string) => void;
+  /// Каталог, который панель подставляет в поле пути при сохранении.
+  defaultListName: string;
 }
 
 type ResultRow =
@@ -115,8 +131,17 @@ export function SearchResults({
   onCancel,
   onClose,
   onOpen,
+  onDragHit,
+  unfilteredCount,
+  onSaveList,
+  onLoadList,
+  defaultListName,
 }: SearchResultsProps) {
   const [cursor, setCursor] = useState(0);
+  // Поле пути для `SAVELIST`/`LOADLIST` открывается по кнопке и живёт локально:
+  // список — не файловая операция, тащить его в общий диалог `App` незачем.
+  const [listMode, setListMode] = useState<'none' | 'save' | 'load'>('none');
+  const [listPath, setListPath] = useState('');
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(300);
   const listRef = useRef<HTMLDivElement>(null);
@@ -280,16 +305,38 @@ export function SearchResults({
     }
   };
 
+  const submitListPath = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const path = listPath.trim();
+    if (!path) return;
+    if (listMode === 'save') onSaveList(path);
+    else if (listMode === 'load') onLoadList(path);
+  };
+
+  const fromList = state.listFile !== null;
+  const heading = state.listFile === ''
+    ? 'Список ждёт файл с путями'
+    : state.listFile
+      ? `Список из ${state.listFile}`
+      : `Рекурсивно в ${state.root} · «${state.query}»`;
+
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[#11161e]">
       <div className="flex h-8 shrink-0 items-center gap-2 border-b border-white/7 bg-[#151a23] px-3 text-[11px] text-slate-400">
         <Search size={12} className="shrink-0 text-blue-300/80" />
-        <span className="truncate" title={state.root}>
-          Рекурсивно в {state.root} · «{state.query}»
+        <span className="truncate" title={fromList ? state.listFile || 'файл ещё не выбран' : state.root}>
+          {heading}
         </span>
         <span className="shrink-0 tabular-nums text-slate-500">
-          найдено {formatNumber(state.found)} · просмотрено {formatNumber(state.scanned)}
+          {fromList
+            ? `строк ${formatNumber(state.hits.length)}`
+            : `найдено ${formatNumber(state.found)} · просмотрено ${formatNumber(state.scanned)}`}
         </span>
+        {unfilteredCount !== state.hits.length && (
+          <span className="shrink-0 tabular-nums text-slate-500">
+            в списке {formatNumber(state.hits.length)} из {formatNumber(unfilteredCount)}
+          </span>
+        )}
         {selection.paths.length > 0 && (
           <span
             className="shrink-0 tabular-nums text-blue-300"
@@ -334,6 +381,62 @@ export function SearchResults({
         </button>
       </div>
 
+      <div className="flex h-7 shrink-0 items-center gap-2 border-b border-white/7 bg-[#121822] px-3 text-[11px] text-slate-500">
+        <button
+          type="button"
+          title="Сохранить показанные строки текстовым файлом: по пути на строку. Сохраняет выделение, а если ничего не выделено — весь список."
+          onClick={() => {
+            const next = listMode === 'save' ? 'none' : 'save';
+            setListMode(next);
+            setListPath(next === 'save' ? defaultListName : '');
+          }}
+          className="shrink-0 rounded px-1.5 py-0.5 text-slate-300 hover:bg-white/10 hover:text-white"
+        >
+          Сохранить список
+        </button>
+        <button
+          type="button"
+          title="Показать в панели содержимое текстового файла со списком путей — как LOADLIST в Total Commander."
+          onClick={() => {
+            const next = listMode === 'load' ? 'none' : 'load';
+            setListMode(next);
+            setListPath(next === 'load' ? '' : defaultListName);
+          }}
+          className="shrink-0 rounded px-1.5 py-0.5 text-slate-300 hover:bg-white/10 hover:text-white"
+        >
+          Загрузить список
+        </button>
+        {listMode !== 'none' ? (
+          <form className="flex min-w-0 flex-1 items-center gap-1.5" onSubmit={submitListPath}>
+            <input
+              value={listPath}
+              onChange={(event) => setListPath(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  event.stopPropagation();
+                  setListMode('none');
+                }
+              }}
+              spellCheck={false}
+              aria-label={listMode === 'save' ? 'Файл для списка' : 'Файл со списком путей'}
+              placeholder={listMode === 'save' ? 'куда записать список' : 'путь к файлу со списком'}
+              className="min-w-0 flex-1 rounded border border-white/8 bg-[#0d1118] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-blue-400/45"
+            />
+            <button
+              type="submit"
+              disabled={!listPath.trim()}
+              className="shrink-0 rounded bg-blue-500/20 px-2 py-0.5 text-blue-100 hover:bg-blue-500/30 disabled:cursor-default disabled:opacity-40"
+            >
+              {listMode === 'save' ? 'Записать' : 'Загрузить'}
+            </button>
+          </form>
+        ) : (
+          <span title="Строка запроса над списком сужает уже найденное без чтения диска; Enter запускает новый обход.">
+            фильтр строки запроса сужает этот список
+          </span>
+        )}
+      </div>
+
       {state.note && (
         <div className="flex shrink-0 items-start gap-2 border-b border-amber-400/15 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
           <AlertCircle size={13} className="mt-0.5 shrink-0" />
@@ -346,7 +449,11 @@ export function SearchResults({
         tabIndex={0}
         role="listbox"
         aria-multiselectable
-        aria-label={`Результаты поиска «${state.query}» в ${state.root}`}
+        aria-label={
+          fromList
+            ? `Список файлов${state.listFile ? ` из ${state.listFile}` : ''}`
+            : `Результаты поиска «${state.query}» в ${state.root}`
+        }
         onKeyDown={onKeyDown}
         onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
         className="relative min-h-0 flex-1 overflow-auto outline-none"
@@ -354,7 +461,13 @@ export function SearchResults({
         {rows.length === 0 && !state.running ? (
           <div className="flex h-full min-h-32 flex-col items-center justify-center gap-2 text-slate-600">
             <Search size={28} strokeWidth={1.3} />
-            <span className="text-[13px]">Ничего не найдено во всей папке</span>
+            <span className="text-[13px]">
+              {state.listFile === ''
+                ? 'Задайте путь текстовому файлу: по одному пути на строку'
+                : fromList
+                  ? 'В файле списка нет строк'
+                  : 'Ничего не найдено во всей папке'}
+            </span>
           </div>
         ) : (
           <div className="relative py-1" style={{ height: totalHeight }}>
@@ -403,6 +516,8 @@ export function SearchResults({
                     }));
                   }}
                   onDoubleClick={() => onOpen(row.hit)}
+                  draggable
+                  onDragStart={(event) => onDragHit(event, row.hit)}
                   style={{ position: 'absolute', top, height: HIT_ROW_HEIGHT }}
                   className={`grid w-full cursor-default grid-cols-[minmax(0,1fr)_92px_138px] items-center px-3 text-[12px] transition-colors ${
                     selected ? 'bg-blue-500/22 text-blue-50' : 'text-slate-300 hover:bg-white/4'

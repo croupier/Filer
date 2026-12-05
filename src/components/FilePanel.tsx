@@ -30,6 +30,7 @@ import {
   HardDrive,
   Image as ImageIcon,
   LoaderCircle,
+  List,
   LockKeyhole,
   Music2,
   Plus,
@@ -42,10 +43,13 @@ import {
   cancelRemoteListing,
   currentPlatform,
   DIRECTORY_PAGE_SIZE,
+  exportFileList,
   homeDirectory,
   hostOnlyEntry,
+  importFileList,
   isRemotePath,
   isTauri,
+  joinPath,
   listDirectory,
   openShellContextMenu,
   openShellOpenWith,
@@ -80,7 +84,13 @@ import {
   type DirectorySessionCache,
 } from '../lib/directoryCache';
 import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from '../lib/format';
-import { clearSearchSelection, selectAllSearchRows, type SearchSelection } from '../lib/searchSelect';
+import {
+  clearSearchSelection,
+  filterSearchHits,
+  pruneSearchSelection,
+  selectAllSearchRows,
+  type SearchSelection,
+} from '../lib/searchSelect';
 import { pathCrumbs } from '../lib/breadcrumb';
 import {
   cellText,
@@ -204,6 +214,25 @@ function hitAsEntry(hit: SearchHit): FileEntry {
     hidden: hit.hidden,
     extension: hit.name.includes('.') ? hit.name.split('.').pop()?.toLowerCase() ?? null : null,
     unavailable: false,
+  };
+}
+
+/// Строка загруженного списка (TC 2.4) наоборот: запись становится находкой.
+/// Родителем становится абсолютный каталог пути, поэтому группы показывают, откуда
+/// именно взята строка, а не относительный префикс одного обхода.
+function hitFromListEntry(entry: FileEntry): SearchHit {
+  const separator = entry.path.includes('\\') ? '\\' : '/';
+  const cut = entry.path.lastIndexOf(separator);
+  const parent = cut > 0 ? entry.path.slice(0, cut) : '';
+  return {
+    name: entry.name,
+    path: entry.path,
+    isDir: entry.isDir,
+    size: entry.size,
+    modified: entry.modified,
+    hidden: entry.hidden,
+    depth: parent ? parent.split(separator).filter((part) => part.length > 0).length : 0,
+    parent,
   };
 }
 
@@ -649,7 +678,7 @@ export function FilePanel({
     searchAbortRef.current = false;
     // Новый запуск всегда с чистого списка: два обхода разными id дали бы одну
     // смесь пакетов, и счётчик «найдено» перестал бы описывать показанное.
-    setSearch({ requestId, root, query: needle, hits: [], scanned: 0, found: 0, running: true, note: null });
+    setSearch({ requestId, root, query: needle, hits: [], scanned: 0, found: 0, running: true, note: null, listFile: null });
     setSearchSelection(clearSearchSelection());
     void searchDirectory(
       root,
@@ -702,6 +731,23 @@ export function FilePanel({
     const state = searchRef.current;
     if (state?.running) void cancelLocalSearch(state.requestId).catch(() => {});
     setSearch(null);
+    setSearchSelection(clearSearchSelection());
+  }, []);
+
+  /// TC 2.4 `LOADLIST` без предварительного обхода: панель сразу открывает вид
+  /// списка, где остаётся задать путь файлу.
+  const openFileList = useCallback(() => {
+    setSearch({
+      requestId: 'list:new',
+      root: currentPathRef.current,
+      query: '',
+      hits: [],
+      scanned: 0,
+      found: 0,
+      running: false,
+      note: null,
+      listFile: '',
+    });
     setSearchSelection(clearSearchSelection());
   }, []);
 
@@ -825,14 +871,107 @@ export function FilePanel({
     return selected;
   }, [entries, selectedPaths]);
 
+  /// «Поиск в результатах» (TC 2.4): строка запроса после запуска обхода сужает уже
+  /// найденное, не читая диск. Диалект масок тот же, что у фильтра каталога, но
+  /// фильтр включается только когда строка ушла от маски обхода: расхождение двух
+  /// реализаций сопоставления иначе спрятало бы законные находки.
+  const searchVisibleHits = useMemo(() => {
+    if (!search) return [];
+    const needle = query.trim();
+    return filterSearchHits(search.hits, needle === search.query ? '' : needle);
+  }, [query, search]);
+  const searchVisiblePaths = useMemo(
+    () => searchVisibleHits.map((hit) => hit.path),
+    [searchVisibleHits],
+  );
+  const searchView = useMemo(
+    () => (search ? { ...search, hits: searchVisibleHits } : null),
+    [search, searchVisibleHits],
+  );
+  /// Каталог обхода — обычное место для списка; у удалённого корня поля пути
+  /// остаются пустыми, чтобы относительный путь не уехал в рабочую папку процесса.
+  const searchListDefault = useMemo(
+    () => (search && !isRemotePath(search.root) ? joinPath(search.root, 'find-list.txt') : ''),
+    [search],
+  );
+
+  // Строка уехала под фильтр — она не должна остаться в зеркале операций: команда
+  // иначе действует на невидимые файлы.
+  useEffect(() => {
+    setSearchSelection((current) => pruneSearchSelection(searchVisiblePaths, current));
+  }, [searchVisiblePaths]);
+
   /// Найденные объекты в порядке списка: зеркало отдаёт операции ровно то, что
   /// видит пользователь, а не порядок кликов.
   const searchSelectionEntries = useMemo(() => {
-    if (!search) return [];
     const picked = new Set(searchSelection.paths);
-    return search.hits.filter((hit) => picked.has(hit.path)).map(hitAsEntry);
-  }, [search, searchSelection.paths]);
+    return searchVisibleHits.filter((hit) => picked.has(hit.path)).map(hitAsEntry);
+  }, [searchSelection.paths, searchVisibleHits]);
   const searchSelectionSize = searchSelectionEntries.reduce((total, entry) => total + (entry.size ?? 0), 0);
+
+  /// TC 2.4 `SAVELIST`: список живёт текстовым файлом — по пути на строку. Пишем
+  /// выделение, а без него весь видимый список: как в TC, где `SAVELIST` сохраняет
+  /// помеченные файлы, а без пометок — все.
+  const saveSearchList = useCallback(
+    async (file: string) => {
+      const picked = searchSelectionEntries.length > 0
+        ? searchSelectionEntries
+        : searchVisibleHits.map((hit) => hitAsEntry(hit));
+      if (picked.length === 0) {
+        onLog('Список: сохранять нечего — список пуст', 'warning');
+        return;
+      }
+      try {
+        const written = await exportFileList(file, picked.map((entry) => entry.path));
+        onLog(`Список сохранён: ${file} (${formatNumber(written)})`, 'success');
+      } catch (error) {
+        onLog(`Список: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      }
+    },
+    [onLog, searchSelectionEntries, searchVisibleHits],
+  );
+
+  /// TC 2.4 `LOADLIST`: строки файла становятся содержимым списка. Удалённые пути
+  /// пропускаем: команды над `host:/file` идут через другой слой, и молча принять
+  /// их в локальную панель нельзя.
+  const loadSearchList = useCallback(
+    async (file: string) => {
+      try {
+        const listed = await importFileList(file);
+        const local = listed.filter((entry) => !isRemotePath(entry.path));
+        const skipped = listed.length - local.length;
+        const missing = local.filter((entry) => entry.unavailable).length;
+        if (local.length === 0) {
+          onLog(
+            skipped > 0
+              ? 'Список: в файле только удалённые пути — панель показывает локальный диск'
+              : 'Список: в файле нет ни одного пути',
+            'warning',
+          );
+          return;
+        }
+        const reasons: string[] = [];
+        if (skipped > 0) reasons.push(`удалённых строк пропущено: ${formatNumber(skipped)}`);
+        if (missing > 0) reasons.push(`исчезло с диска: ${formatNumber(missing)}`);
+        setSearch({
+          requestId: `list:${file}`,
+          root: currentPathRef.current,
+          query: '',
+          hits: local.map(hitFromListEntry),
+          scanned: local.length,
+          found: listed.length,
+          running: false,
+          listFile: file,
+          note: reasons.length > 0 ? `Загружено из ${file}: ${reasons.join('; ')}.` : null,
+        });
+        setSearchSelection(clearSearchSelection());
+        onLog(`Список загружен: ${file} (${formatNumber(local.length)})`, 'success');
+      } catch (error) {
+        onLog(`Список: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      }
+    },
+    [onLog],
+  );
 
   const visibleEntries = entries;
 
@@ -895,8 +1034,9 @@ export function FilePanel({
   /// порядок берётся из всех найденных объектов, а не из нарисованных.
   const selectAllSearchRowsOfHits = useCallback(() => {
     if (!search) return;
-    setSearchSelection(selectAllSearchRows(search.hits.map((hit) => hit.path), searchSelection.anchor));
-  }, [search, searchSelection.anchor]);
+    // `Ctrl`+`A` берёт видимую часть: под фильтр строки запроса попадают не все находки.
+    setSearchSelection(selectAllSearchRows(searchVisiblePaths, searchSelection.anchor));
+  }, [search, searchSelection.anchor, searchVisiblePaths]);
 
   /// Зеркало выделения для `App` — единый источник целей операций (правило 2 из
   /// docs/CONTEXT_MENU.md): меню и горячие клавиши передают только команду, а
@@ -1237,11 +1377,29 @@ export function FilePanel({
     event.dataTransfer.effectAllowed = 'copyMove';
   };
 
+  const startSearchHitDrag = (event: DragEvent<HTMLDivElement>, hit: SearchHit) => {
+    // Тот же контракт, что у строк каталога: выделенная строка тянет всё выделение
+    // находок, иначе — только себя (TC 2.4).
+    const dragged = searchSelection.paths.includes(hit.path) && searchSelectionEntries.length > 1
+      ? searchSelectionEntries
+      : [hitAsEntry(hit)];
+    const payload: FileDragPayload = { sourceSide: side, entries: dragged };
+    event.dataTransfer.setData(FILER_DRAG_MIME, JSON.stringify(payload));
+    event.dataTransfer.setData('text/plain', dragged.map((item) => item.path).join('\n'));
+    event.dataTransfer.effectAllowed = 'copyMove';
+  };
+
   const dropEntries = (event: DragEvent<HTMLElement>) => {
     event.preventDefault();
     setDragOver(false);
     const destination = currentPathRef.current;
     if (!destination || !onTransferEntries) return;
+    if (search) {
+      // Виден список находок, а не содержимое каталога: молча положить файлы в
+      // скрытый каталог нельзя — приём только после закрытия списка.
+      onLog('Перетаскивание: панель показывает результаты поиска, закройте список (Esc) и повторите', 'warning');
+      return;
+    }
     try {
       const payload: unknown = JSON.parse(event.dataTransfer.getData(FILER_DRAG_MIME));
       if (typeof payload !== 'object' || payload === null) return;
@@ -1764,6 +1922,9 @@ export function FilePanel({
         <button type="button" title="Обновить" aria-label="Обновить" onClick={() => void loadDirectory(currentPath, undefined, { keepSelection: true, force: true })} className="panel-icon-button">
           <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
         </button>
+        <button type="button" title="Список файлов из текстового файла (LOADLIST): строки становятся содержимым панели" aria-label="Список файлов" onClick={openFileList} className="panel-icon-button">
+          <List size={14} />
+        </button>
         <div className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md border border-white/8 bg-[#0d1118] px-2 focus-within:border-blue-400/45">
           <HardDrive size={14} className="shrink-0 text-slate-500" />
           <input
@@ -1798,7 +1959,7 @@ export function FilePanel({
               }
             }}
             placeholder="Фильтр · Enter — рекурсивно"
-            title="Строка фильтрует текущий каталог (маски `*`, `?`, `;`, `!` — исключение); Enter ищет во всей папке и показывает результаты группами по подкаталогам. Ctrl+F10/F11/F12 — готовые маски."
+            title="Строка фильтрует текущий каталог (маски `*`, `?`, `;`, `!` — исключение); Enter ищет во всей папке и показывает результаты группами по подкаталогам. Пока открыт список находок, та же строка сужает его без чтения диска. Ctrl+F10/F11/F12 — готовые маски."
             aria-label="Поиск в панели"
             data-search-input={side}
             className="min-w-0 flex-1 bg-transparent text-[12px] text-slate-300 outline-none placeholder:text-slate-600"
@@ -1841,14 +2002,19 @@ export function FilePanel({
         </div>
       )}
 
-      {search ? (
+      {search && searchView ? (
         <SearchResults
-          state={search}
+          state={searchView}
           selection={searchSelection}
           onSelectionChange={setSearchSelection}
           onCancel={cancelSearch}
           onClose={closeSearch}
           onOpen={openSearchHit}
+          onDragHit={startSearchHitDrag}
+          unfilteredCount={search.hits.length}
+          onSaveList={(file) => void saveSearchList(file)}
+          onLoadList={(file) => void loadSearchList(file)}
+          defaultListName={searchListDefault}
         />
       ) : (
         <>
@@ -2069,7 +2235,7 @@ export function FilePanel({
         </span>
         <span className="ml-3 shrink-0 tabular-nums">
           {search
-            ? `${formatNumber(searchSelectionEntries.length)} / ${formatNumber(search.hits.length)}`
+            ? `${formatNumber(searchSelectionEntries.length)} / ${formatNumber(searchVisibleHits.length)}`
             : `${selectionScope ? formatCount(selectionScope.total) : selectedEntries.length} / ${formatCount(totalEntries)}`}
         </span>
       </div>

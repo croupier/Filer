@@ -3,6 +3,8 @@
 /// Порядок задаёт вызывающий код: в результатах это порядок обхода, и перемешивать
 /// его нельзя. Возвращаются тоже пути в этом порядке, чтобы зеркало выделения в
 /// `FilePanel` отдавало операции ровно тот список, который видит пользователь.
+import { matchesName, parseQuery } from './matcher';
+
 export interface SearchPickOptions {
   ctrl: boolean;
   shift: boolean;
@@ -77,3 +79,24 @@ export function edgeSearchRow(order: string[], end: boolean): string | null {
   if (order.length === 0) return null;
   return end ? order[order.length - 1] : order[0];
 }
+
+/// «Поиск в результатах» (TC 2.4): тот же диалект масок, что у фильтра каталога,
+/// но применяется к уже найденным строкам — диск при этом не читается.
+export function filterSearchHits<T extends { name: string }>(hits: T[], query: string): T[] {
+  const patterns = parseQuery(query);
+  if (patterns.length === 0) return hits;
+  return hits.filter((hit) => matchesName(hit.name, patterns));
+}
+
+/// Сузил список фильтром — строки вне вида не должны остаться в выделении:
+/// зеркало операций отдаёт ровно то, что пользователь видит. Объект возвращается
+/// тот же, если обрезать нечего, чтобы эффект в панели не зациклился.
+export function pruneSearchSelection(order: string[], current: SearchSelection): SearchSelection {
+  const visible = new Set(order);
+  if (current.paths.every((path) => visible.has(path))) return current;
+  return {
+    paths: current.paths.filter((path) => visible.has(path)),
+    anchor: current.anchor && visible.has(current.anchor) ? current.anchor : null,
+  };
+}
+

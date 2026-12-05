@@ -16,6 +16,8 @@ const mocks = vi.hoisted(() => ({
   subscribeToListingProgress: vi.fn(),
   searchDirectory: vi.fn(),
   cancelLocalSearch: vi.fn(),
+  exportFileList: vi.fn(),
+  importFileList: vi.fn(),
   openShellContextMenu: vi.fn(),
   openShellOpenWith: vi.fn(),
   currentPlatform: vi.fn(),
@@ -34,6 +36,8 @@ vi.mock('../lib/files', async (importOriginal) => {
     subscribeToListingProgress: mocks.subscribeToListingProgress,
     searchDirectory: mocks.searchDirectory,
     cancelLocalSearch: mocks.cancelLocalSearch,
+    exportFileList: mocks.exportFileList,
+    importFileList: mocks.importFileList,
     openShellContextMenu: mocks.openShellContextMenu,
     openShellOpenWith: mocks.openShellOpenWith,
     currentPlatform: mocks.currentPlatform,
@@ -122,6 +126,10 @@ beforeEach(() => {
     },
   );
   mocks.cancelLocalSearch.mockReset().mockResolvedValue(true);
+  // Список файлов (TC 2.4): по умолчанию пусто и ноль записанных строк — тесты
+  // подменяют результат, когда им важно содержимое.
+  mocks.exportFileList.mockReset().mockResolvedValue(0);
+  mocks.importFileList.mockReset().mockResolvedValue([]);
   // Нативное меню оболочки: по умолчанию «закрыто без выбора» — тест на глагол
   // подставляет свой ответ явно.
   mocks.openShellContextMenu.mockReset().mockResolvedValue(null);
@@ -334,6 +342,162 @@ describe('FilePanel', () => {
     expect(
       screen.getByText((_content, node) => node?.tagName === 'SPAN' && node.textContent === '1 / 2'),
     ).toBeTruthy();
+  });
+
+  // TC 2.4: находки уезжают в соседнюю панель тем же внутренним перетаскиванием,
+  // что и строки каталога, — отдельного контракта для списка результатов нет.
+  it('перетаскивание строки находок тянет всё выделение списка', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+    fireEvent.change(input, { target: { value: 'main' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByText('main.rs');
+
+    fireEvent.click(document.querySelector('[data-search-hit-path="/tmp/home/readme.txt"]')!);
+    fireEvent.click(document.querySelector('[data-search-hit-path="/tmp/home/src/main.rs"]')!, { ctrlKey: true });
+
+    const stored: Record<string, string> = {};
+    const dataTransfer = {
+      setData: vi.fn((type: string, value: string) => { stored[type] = value; }),
+      getData: vi.fn((type: string) => stored[type] ?? ''),
+      effectAllowed: 'copyMove',
+      dropEffect: 'copy',
+    };
+    fireEvent.dragStart(document.querySelector('[data-search-hit-path="/tmp/home/src/main.rs"]')!, { dataTransfer });
+
+    const payload = JSON.parse(stored['application/x-filer-paths']) as {
+      sourceSide: string;
+      entries: { path: string; isDir: boolean }[];
+    };
+    expect(payload.sourceSide).toBe('left');
+    expect(payload.entries.map((item) => item.path)).toEqual(['/tmp/home/readme.txt', '/tmp/home/src/main.rs']);
+    // Запасной формат для чужих обработчиков: обычные пути построчно.
+    expect(stored['text/plain']).toBe('/tmp/home/readme.txt\n/tmp/home/src/main.rs');
+  });
+
+  it('панель со списком находок не принимает перетаскивание вместо скрытого каталога', async () => {
+    const onTransferEntries = vi.fn();
+    const { props } = renderPanel({ onTransferEntries });
+    await screen.findByText('file-0');
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+    fireEvent.change(input, { target: { value: 'main' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByText('main.rs');
+
+    const dataTransfer = {
+      setData: vi.fn(),
+      getData: vi.fn(() => JSON.stringify({ sourceSide: 'right', entries: [entry('foreign.txt')] })),
+      effectAllowed: 'copyMove',
+      dropEffect: 'copy',
+    };
+    fireEvent.drop(screen.getByRole('region', { name: 'Левая панель' }), { dataTransfer });
+
+    expect(onTransferEntries).not.toHaveBeenCalled();
+    expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('результаты поиска'), 'warning');
+  });
+
+  // TC 2.4 «поиск в результатах»: вторая маска не читает диск, а сжимает список.
+  it('строка запроса после обхода сужает список и снимает выделение с невидимых строк', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+    fireEvent.change(input, { target: { value: 'main' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByText('main.rs');
+
+    fireEvent.click(document.querySelector('[data-search-hit-path="/tmp/home/readme.txt"]')!);
+    fireEvent.click(document.querySelector('[data-search-hit-path="/tmp/home/src/main.rs"]')!, { ctrlKey: true });
+    await waitFor(() => expect(lastSelection(props.onSelectionChange)).toHaveLength(2));
+    const list = screen.getByRole('listbox', { name: /Результаты поиска/ });
+    expect(list).toBeTruthy();
+
+    // Та же маска, что уже применил обход, ничего не убирает: список полный.
+    fireEvent.change(input, { target: { value: 'main.rs' } });
+    expect(await screen.findByText('main.rs')).toBeTruthy();
+    expect(screen.queryByText('readme.txt')).toBeNull();
+    expect(screen.getByText('в списке 1 из 2')).toBeTruthy();
+    // Строка под фильтр не должна остаться целью операций.
+    await waitFor(() =>
+      expect(lastSelection(props.onSelectionChange).map((item) => item.path)).toEqual([
+        '/tmp/home/src/main.rs',
+      ]),
+    );
+    // `Ctrl`+`A` берёт видимую часть, а не весь результат обхода.
+    fireEvent.keyDown(list, { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(lastSelection(props.onSelectionChange).map((item) => item.path)).toEqual([
+        '/tmp/home/src/main.rs',
+      ]),
+    );
+  });
+
+  it('сохраняет выделение находок списком в файл (TC 2.4 `SAVELIST`)', async () => {
+    mocks.exportFileList.mockResolvedValue(2);
+    renderPanel();
+    await screen.findByText('file-0');
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+    fireEvent.change(input, { target: { value: 'main' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByText('main.rs');
+    fireEvent.click(document.querySelector('[data-search-hit-path="/tmp/home/readme.txt"]')!);
+    fireEvent.click(document.querySelector('[data-search-hit-path="/tmp/home/src/main.rs"]')!, { ctrlKey: true });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить список' }));
+    const field = await screen.findByRole('textbox', { name: 'Файл для списка' });
+    // Предложение пути — каталог обхода: относительный путь иначе уехал бы в
+    // рабочую папку процесса, а не туда, где пользователь искал.
+    expect((field as HTMLInputElement).value).toBe('/tmp/home/find-list.txt');
+    fireEvent.click(screen.getByRole('button', { name: 'Записать' }));
+
+    await waitFor(() =>
+      expect(mocks.exportFileList).toHaveBeenCalledWith('/tmp/home/find-list.txt', [
+        '/tmp/home/readme.txt',
+        '/tmp/home/src/main.rs',
+      ]),
+    );
+  });
+
+  it('кнопка «Список файлов» открывает загрузку без предварительного поиска (TC 2.4 `LOADLIST`)', async () => {
+    mocks.importFileList.mockResolvedValue([
+      { ...entry('note.txt'), path: '/tmp/other/note.txt' },
+      { ...entry('gone.txt'), path: '/tmp/other/gone.txt', unavailable: true },
+      { ...entry('remote.bin'), path: 'macmini:/srv/remote.bin' },
+    ]);
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Список файлов' }));
+    expect(screen.getByText('Задайте путь текстовому файлу: по одному пути на строку')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Загрузить список' }));
+    const field = screen.getByRole('textbox', { name: 'Файл со списком путей' });
+    fireEvent.change(field, { target: { value: '/tmp/home/find-list.txt' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Загрузить' }));
+
+    const list = await screen.findByRole('listbox', { name: 'Список файлов из /tmp/home/find-list.txt' });
+    expect(list).toBeTruthy();
+    expect(screen.getByText('note.txt')).toBeTruthy();
+    expect(screen.getByText('gone.txt')).toBeTruthy();
+    // Удалённая строка в локальную панель не попадает — и это сказано в шапке.
+    expect(screen.queryByText('remote.bin')).toBeNull();
+    expect(screen.getByText('строк 2')).toBeTruthy();
+    expect(screen.getByText(/удалённых строк пропущено: 1/)).toBeTruthy();
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        expect.stringContaining('Список загружен: /tmp/home/find-list.txt'),
+        'success',
+      ),
+    );
+
+    // Зеркало отдаёт пути загруженного списка, поэтому команды панели работают по нему.
+    fireEvent.keyDown(list, { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(lastSelection(props.onSelectionChange).map((item) => item.path)).toEqual([
+        '/tmp/other/note.txt',
+        '/tmp/other/gone.txt',
+      ]),
+    );
   });
 
   it('на SSH-панели Enter не запускает обход, а называет границу', async () => {

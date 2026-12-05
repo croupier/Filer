@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   clearSearchSelection,
   edgeSearchRow,
+  filterSearchHits,
   pickSearchRow,
+  pruneSearchSelection,
   selectAllSearchRows,
   toggleSearchRow,
   type SearchSelection,
@@ -66,5 +68,27 @@ describe('выделение в результатах поиска', () => {
     expect(edgeSearchRow(ORDER, false)).toBe('a/x.txt');
     expect(edgeSearchRow(ORDER, true)).toBe('c/w.txt');
     expect(edgeSearchRow([], true)).toBeNull();
+  });
+
+  it('фильтр сужает находки тем же диалектом масок', () => {
+    const hits = [{ name: 'main.rs' }, { name: 'readme.md' }, { name: 'server.log' }];
+    expect(filterSearchHits(hits, '').length).toBe(3);
+    expect(filterSearchHits(hits, 'main').map((item) => item.name)).toEqual(['main.rs']);
+    expect(filterSearchHits(hits, '*.log').map((item) => item.name)).toEqual(['server.log']);
+    // `!` исключает: маска без включающей части оставляет всё остальное.
+    expect(filterSearchHits(hits, '!*.md').map((item) => item.name)).toEqual(['main.rs', 'server.log']);
+    expect(filterSearchHits(hits, ';').length).toBe(3);
+  });
+
+  it('фильтр не оставляет в выделении невидимые строки', () => {
+    const visible = ['a/x.txt', 'b/z.txt'];
+    expect(pruneSearchSelection(visible, at(ORDER, 'a/x.txt'))).toEqual({
+      paths: ['a/x.txt', 'b/z.txt'],
+      anchor: 'a/x.txt',
+    });
+    // Якорь исчез из вида — его нет смысла держать: `Shift` от него всё равно не работает.
+    expect(pruneSearchSelection(visible, at(['c/w.txt'], 'c/w.txt'))).toEqual({ paths: [], anchor: null });
+    const untouched = at(['a/x.txt'], 'a/x.txt');
+    expect(pruneSearchSelection(visible, untouched)).toBe(untouched);
   });
 });
