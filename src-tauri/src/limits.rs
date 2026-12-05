@@ -637,21 +637,55 @@ mod tests {
     fn apply_priority_lowers_the_whole_process_group() {
         use std::os::unix::process::CommandExt;
 
-        fn group_nice(pid: u32) -> Vec<i32> {
+        fn group_rows(pid: u32) -> Vec<(i32, String)> {
             let text = Command::new("ps")
-                .args(["-o", "nice=", "-g", &pid.to_string()])
+                .args(["-o", "nice=,args=", "-g", &pid.to_string()])
                 .output()
                 .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
                 .unwrap_or_default();
-            text.split_whitespace()
-                .filter_map(|value| value.parse().ok())
+            text.lines()
+                .filter_map(|line| {
+                    let line = line.trim();
+                    let (nice, args) = line.split_once(char::is_whitespace)?;
+                    Some((nice.parse().ok()?, args.trim().to_string()))
+                })
                 .collect()
+        }
+
+        fn group_nice(pid: u32) -> Vec<i32> {
+            group_rows(pid).into_iter().map(|(nice, _)| nice).collect()
+        }
+
+        // Считаем именно фоновые `sleep 30`: foreground `sleep 1` тоже член
+        // группы, и по одному числу процессов он засчитывался вместо ребёнка,
+        // рождённого после понижения (замер 06.12.2026 — тест проходил за
+        // 0.12 с, то есть третьего `sleep 30` в выборке не было).
+        fn group_wakes(pid: u32) -> usize {
+            group_rows(pid)
+                .into_iter()
+                .filter(|(_, args)| args == "sleep 30")
+                .count()
+        }
+
+        // Ожидание по условию, а не по часам. Фиксированный сон не дожидался
+        // третьего ребёнка под параллельными прогонами (рядом идут vitest и cargo),
+        // и проверка падала на скорости планировщика, а не на надбавке (#243).
+        // Бюджет заведомо короче времени жизни детей, поэтому недосбор группы
+        // остаётся падением, а не зелёным пропуском.
+        fn wait_group(pid: u32, want: usize, budget: usize) -> Vec<i32> {
+            for _ in 0..budget {
+                if group_wakes(pid) >= want {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            group_nice(pid)
         }
 
         // Третий `sleep` рождается уже после понижения: он обязан унаследовать nice
         // оболочки, иначе «приоритет процесса шага» значил бы меньше обещанного.
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "sleep 9 & sleep 9 & sleep 1; sleep 9 & wait"])
+            .args(["-c", "sleep 30 & sleep 30 & sleep 1; sleep 30 & wait"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -661,18 +695,12 @@ mod tests {
         let pid = child.id();
         // Дети оболочки появляются не мгновенно: ждём группу целиком, иначе
         // проверка зависела бы от скорости планировщика, а не от надбавки.
-        let mut before = Vec::new();
-        for _ in 0..40 {
-            before = group_nice(pid);
-            if before.len() >= 3 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        let before = wait_group(pid, 2, 100);
         let result = apply_priority(pid, Priority::Low);
-        std::thread::sleep(std::time::Duration::from_millis(1_400));
-        let after = group_nice(pid);
-        let _ = child.kill();
+        let after = wait_group(pid, 3, 200);
+        // Сигнал уходит группе, а не только оболочке: `child.kill()` оставил бы
+        // фоновые `sleep` досчитывать свои 30 с после конца проверки.
+        let _ = Command::new("/bin/kill").args(["-TERM", &format!("-{pid}")]).status();
         let _ = child.wait();
 
         assert!(
