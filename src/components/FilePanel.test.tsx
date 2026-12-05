@@ -1461,6 +1461,102 @@ describe('FilePanel', () => {
     });
   });
 
+  describe('имя вкладки (TC 2.7)', () => {
+    // Проверки идут на стандартном списке: содержимое каталога на имя вкладки
+    // не влияет, а поле переименования ищется по служебному aria-label.
+    const tabField = () => screen.getByRole('textbox', { name: /Имя вкладки/ });
+
+    it('двойной клик даёт своё имя, и оно переживает переход', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'], initialActiveIndex: 0 });
+      await screen.findByRole('button', { name: 'a' });
+
+      fireEvent.doubleClick(screen.getByRole('button', { name: 'a' }));
+      fireEvent.change(tabField(), { target: { value: 'Черновик' } });
+      fireEvent.keyDown(tabField(), { key: 'Enter' });
+
+      expect(screen.getByRole('button', { name: 'Черновик' })).toBeTruthy();
+      expect(screen.queryByRole('textbox', { name: /Имя вкладки/ })).toBeNull();
+
+      // Переход в другой каталог той же вкладки: без своего имени ярлык
+      // переписался бы на «b».
+      fireEvent.change(screen.getByRole('textbox', { name: 'Путь' }), { target: { value: '/tmp/b' } });
+      fireEvent.keyDown(screen.getByRole('textbox', { name: 'Путь' }), { key: 'Enter' });
+
+      await screen.findByRole('button', { name: 'Черновик' });
+      expect(screen.queryByRole('button', { name: 'b' })).toBeNull();
+    });
+
+    it('пустое имя возвращает вкладку к названию каталога', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+
+      fireEvent.doubleClick(screen.getByRole('button', { name: 'a' }));
+      fireEvent.change(tabField(), { target: { value: 'Проект' } });
+      fireEvent.keyDown(tabField(), { key: 'Enter' });
+
+      fireEvent.doubleClick(screen.getByRole('button', { name: 'Проект' }));
+      fireEvent.change(tabField(), { target: { value: '   ' } });
+      fireEvent.keyDown(tabField(), { key: 'Enter' });
+
+      expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
+    });
+
+    it('Esc оставляет прежнее имя', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+
+      fireEvent.doubleClick(screen.getByRole('button', { name: 'a' }));
+      fireEvent.change(tabField(), { target: { value: 'Не надо' } });
+      fireEvent.keyDown(tabField(), { key: 'Escape' });
+
+      expect(screen.queryByRole('textbox', { name: /Имя вкладки/ })).toBeNull();
+      expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
+    });
+
+    it('уход фокуса из поля сохраняет имя', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+
+      fireEvent.doubleClick(screen.getByRole('button', { name: 'a' }));
+      fireEvent.change(tabField(), { target: { value: 'Архив' } });
+      fireEvent.blur(tabField());
+
+      expect(screen.getByRole('button', { name: 'Архив' })).toBeTruthy();
+    });
+
+    it('переименование не трогает соседнюю вкладку и не делает перехода', async () => {
+      const onTabsChange = vi.fn();
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 0, onTabsChange });
+      await screen.findByRole('button', { name: 'b' });
+
+      fireEvent.doubleClick(screen.getByRole('button', { name: 'b' }));
+      fireEvent.change(tabField(), { target: { value: 'Логи' } });
+      fireEvent.keyDown(tabField(), { key: 'Enter' });
+
+      expect(screen.getByRole('button', { name: 'Логи' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
+      // Соседняя вкладка осталась активной, состав вкладок не изменился.
+      expect(onTabsChange).toHaveBeenLastCalledWith('left', [
+        { path: '/tmp/a', active: true },
+        { path: '/tmp/b', active: false },
+      ]);
+    });
+
+    it('переключение вкладки закрывает поле без сохранения черновика', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 0 });
+      await screen.findByRole('button', { name: 'b' });
+
+      fireEvent.doubleClick(screen.getByRole('button', { name: 'a' }));
+      fireEvent.change(tabField(), { target: { value: 'Черновик' } });
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+
+      // Черновик не становится именем: сохранение — только по Enter или уходу
+      // фокуса, а переход во вкладку обязан снять режим правки.
+      expect(screen.queryByRole('textbox', { name: /Имя вкладки/ })).toBeNull();
+      expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
+    });
+  });
+
   it('сообщает о недоступном родительском каталоге вместо молчаливого «Наверх»', async () => {
     mocks.parentDirectory.mockRejectedValue(new Error('ssh: connection closed'));
     const { props } = renderPanel();
@@ -1944,6 +2040,21 @@ describe('контекстное меню панели', () => {
     rightClick(document.querySelectorAll('[data-tab-id]')[0]);
     fireEvent.click(await screen.findByRole('menuitem', { name: /Закрыть другие/ }));
     await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [{ path: '/tmp/a', active: true }]));
+  });
+
+  it('меню вкладки переименовывает неактивную вкладку', async () => {
+    renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 0 });
+    await screen.findByRole('button', { name: 'b' });
+
+    rightClick(document.querySelectorAll('[data-tab-id]')[1]);
+    fireEvent.click(await screen.findByRole('menuitem', { name: /Переименовать вкладку/ }));
+
+    const field = await screen.findByRole('textbox', { name: 'Имя вкладки /tmp/b' });
+    fireEvent.change(field, { target: { value: 'Логи' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+
+    expect(screen.getByRole('button', { name: 'Логи' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
   });
 
   it('смена каталога закрывает открытое меню', async () => {

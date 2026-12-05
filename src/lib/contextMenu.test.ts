@@ -229,7 +229,14 @@ describe('контекстное меню вкладки', () => {
   const tab = { context: 'tab' as const, entries: [{ path: 'C:\\tmp\\in', isDir: true }] };
 
   it('закрывающие команды не зависят от заполненности буфера', () => {
-    expect(actions(build(tab))).toEqual(['tab.refresh', 'tab.new-here', 'tab.close', 'tab.close-others', 'entry.copy-path']);
+    expect(actions(build(tab))).toEqual([
+      'tab.refresh',
+      'tab.new-here',
+      'tab.rename',
+      'tab.close',
+      'tab.close-others',
+      'entry.copy-path',
+    ]);
   });
 
   it('активную вкладку закрыть нельзя: пункт отключён', () => {

@@ -212,6 +212,9 @@ interface PanelTab {
   id: string;
   label: string;
   path: string;
+  /// Своё имя вкладки (TC 2.7): переживает переходы по каталогам и не участвует
+  /// в авто-счётчике имён — пустое поле в диалоге возврата к авто-метке.
+  custom?: string;
 }
 
 type SortDirection = DirectorySortDirection;
@@ -375,6 +378,10 @@ export function FilePanel({
   onAdvancedSearch,
 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
+  // Переименование живёт на одном ярлыке: id вкладки и её черновик. Esc обязан
+  // вернуть прежнее имя, поэтому черновик отдельно от состояния вкладки.
+  const [renamingTabId, setRenamingTabId] = useState('');
+  const [renameDraft, setRenameDraft] = useState('');
   const [activeTabId, setActiveTabId] = useState('');
   const [currentPath, setCurrentPath] = useState('');
   const [parentPath, setParentPath] = useState<string | null>(null);
@@ -1515,6 +1522,7 @@ export function FilePanel({
   /// выделения, курсора и страницы. Запись вкладается в реестр до вызова — там
   /// единственный источник правды.
   const enterTab = (tab: PanelTab) => {
+    setRenamingTabId('');
     const saved = tabViewsRef.current.get(tab.id) ?? null;
     const nextSort = saved?.sort ?? sort;
     const nextQuery = saved?.query ?? '';
@@ -1573,6 +1581,28 @@ export function FilePanel({
   };
 
   const addTab = () => addTabAt(currentPath);
+
+  /// Показываемое имя: своё слово пользователя важнее авто-метки (TC 2.7).
+  const shownTabLabel = (tab: PanelTab) => tab.custom ?? tab.label;
+
+  const startTabRename = (tabId: string) => {
+    const tab = tabs.find((item) => item.id === tabId);
+    if (!tab) return;
+    setRenameDraft(shownTabLabel(tab));
+    setRenamingTabId(tabId);
+  };
+
+  /// Пустое значение — возврат к авто-метке: донор так же снимает своё имя,
+  /// если оставить поле пустым, а не рисует вкладку без заголовка.
+  const commitTabRename = () => {
+    const tabId = renamingTabId;
+    setRenamingTabId('');
+    if (!tabId) return;
+    const value = renameDraft.trim();
+    setTabs((current) =>
+      current.map((tab) => (tab.id === tabId ? { ...tab, custom: value || undefined } : tab)),
+    );
+  };
 
   const closeTab = (tabId: string) => {
     if (tabs.length === 1) return;
@@ -2234,6 +2264,9 @@ export function FilePanel({
       case 'tab.new-here':
         if (tab) addTabAt(tab.path);
         break;
+      case 'tab.rename':
+        if (tab) startTabRename(tab.id);
+        break;
       case 'tab.close':
         if (tab) closeTab(tab.id);
         break;
@@ -2301,14 +2334,39 @@ export function FilePanel({
                   : 'border-transparent bg-transparent text-slate-500 hover:bg-white/4 hover:text-slate-300'
               }`}
             >
-              <button type="button" onClick={() => activateTab(tab)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
-                <Folder size={14} className={`shrink-0 ${tab.id === activeTabId ? 'text-amber-300' : 'text-slate-500'}`} />
-                <span className="truncate">{tab.label}</span>
-              </button>
+              {renamingTabId === tab.id ? (
+                <input
+                  autoFocus
+                  data-tab-rename={tab.id}
+                  aria-label={`Имя вкладки ${tab.path}`}
+                  value={renameDraft}
+                  onChange={(event) => setRenameDraft(event.target.value)}
+                  onBlur={commitTabRename}
+                  onKeyDown={(event) => {
+                    // Enter и Esc принадлежат полю: иначе Esc уехал бы в общий
+                    // обработщик панели и свернул бы не то окно.
+                    event.stopPropagation();
+                    if (event.key === 'Enter') commitTabRename();
+                    if (event.key === 'Escape') setRenamingTabId('');
+                  }}
+                  className="min-w-0 flex-1 rounded bg-[#0c1017] px-1 text-[12px] text-slate-100 outline outline-1 outline-blue-400/60"
+                />
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => activateTab(tab)}
+                  onDoubleClick={() => startTabRename(tab.id)}
+                  title={tab.custom ? `${tab.custom} — ${tab.path}` : undefined}
+                  className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                >
+                  <Folder size={14} className={`shrink-0 ${tab.id === activeTabId ? 'text-amber-300' : 'text-slate-500'}`} />
+                  <span className="truncate">{shownTabLabel(tab)}</span>
+                </button>
+              )}
               {tabs.length > 1 && (
                 <button
                   type="button"
-                  aria-label={`Закрыть вкладку ${tab.label}`}
+                  aria-label={`Закрыть вкладку ${shownTabLabel(tab)}`}
                   onClick={() => closeTab(tab.id)}
                   className="ml-1 shrink-0 rounded p-0.5 text-slate-600 opacity-0 transition-opacity hover:bg-white/8 hover:text-slate-200 group-hover:opacity-100"
                 >

@@ -13,6 +13,7 @@ import {
   Info,
   ListChecks,
   MonitorCog,
+  Pencil,
   PanelTop,
   RefreshCw,
   Scissors,
@@ -324,6 +325,7 @@ function tabMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
   return [
     { label: 'Обновить', action: 'tab.refresh', icon: RefreshCw },
     { label: 'Открыть в новой вкладке', action: 'tab.new-here', icon: Folder },
+    { label: 'Переименовать вкладку', action: 'tab.rename', icon: Pencil },
     DIVIDER,
     // Активную вкладку закрыть нельзя: пункт отключён, чтобы меню не меняло ширину.
     { label: 'Закрыть вкладку', action: 'tab.close', icon: X, disabled: input.activeTab },
