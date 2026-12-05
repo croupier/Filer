@@ -68,11 +68,13 @@ function page(offset = 0, total = 401): DirectoryPage {
 }
 
 /// Строка рекурсивного поиска: `parent` — префикс относительно точки обхода,
-/// пустая строка означает саму эту точку.
-function hit(name: string, parent: string): SearchHit {
+/// пустая строка означает саму эту точку. `root` совпадает с каталогом панели,
+/// когда тест не проверяет несколько точек обхода (TC 2.5).
+function hit(name: string, parent: string, root = '/tmp/home'): SearchHit {
   return {
     name,
-    path: `/tmp/home${parent ? `/${parent}` : ''}/${name}`,
+    path: `${root}${parent ? `/${parent}` : ''}/${name}`,
+    root,
     isDir: false,
     size: 12,
     modified: 1,
@@ -118,11 +120,11 @@ beforeEach(() => {
   // Обход по умолчанию сразу отдаёт пакет и завершается: панель в режиме
   // результатов обязана показывать группы без ожидания живого бэкенда.
   mocks.searchDirectory.mockReset().mockImplementation(
-    async (_path: string, _query: string, _hidden: boolean, requestId: string, onBatch: (batch: SearchBatch) => void) => {
+    async (_roots: string[], _query: string, _hidden: boolean, requestId: string, onBatch: (batch: SearchBatch) => void) => {
       const hits = [hit('readme.txt', ''), hit('main.rs', 'src')];
       onBatch({ requestId, root: '/tmp/home', hits, scanned: 12, found: 2, done: false });
       onBatch({ requestId, root: '/tmp/home', hits: [], scanned: 12, found: 2, done: true });
-      return { hits, scanned: 12, truncated: false, cancelled: false, skipped: 0 };
+      return { hits, scanned: 12, truncated: false, cancelled: false, skipped: 0, unreachable: [] };
     },
   );
   mocks.cancelLocalSearch.mockReset().mockResolvedValue(true);
@@ -234,7 +236,9 @@ describe('FilePanel', () => {
     fireEvent.keyDown(input, { key: 'Enter' });
 
     expect(mocks.searchDirectory).toHaveBeenCalledWith(
-      '/tmp/home',
+      // Обход запрашивается списком каталогов: у поиска их может быть несколько
+      // (TC 2.5), и панель всегда отдаёт массив, даже когда корень один.
+      ['/tmp/home'],
       'main',
       true,
       expect.any(String),
@@ -251,10 +255,70 @@ describe('FilePanel', () => {
     expect(screen.queryByText('file-0')).toBeNull();
   });
 
+  // TC 2.5: у обхода может быть несколько точек. Одинаковый относительный
+  // префикс из разных корней обязан остаться двумя группами, иначе файл одной
+  // папки показывается под заголовком другой.
+  it('находки из разных корней не сливаются в одну группу', async () => {
+    const hits = [
+      hit('note.txt', '', '/tmp/left'),
+      hit('memo.txt', '', '/tmp/right'),
+      hit('left.rs', 'src', '/tmp/left'),
+      hit('right.rs', 'src', '/tmp/right'),
+    ];
+    mocks.searchDirectory.mockImplementation(
+      async (_roots: string[], _query: string, _hidden: boolean, requestId: string, onBatch: (batch: SearchBatch) => void) => {
+        onBatch({ requestId, root: '/tmp/left', hits, scanned: 4, found: 4, done: false });
+        onBatch({ requestId, root: '/tmp/left', hits: [], scanned: 4, found: 4, done: true });
+        return { hits, scanned: 4, truncated: false, cancelled: false, skipped: 0, unreachable: [] };
+      },
+    );
+    renderPanel();
+    await screen.findByText('file-0');
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+    fireEvent.change(input, { target: { value: 'note' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(await screen.findByText('right.rs')).toBeTruthy();
+    expect(screen.getAllByText('/src')).toHaveLength(2);
+    expect(screen.getByTitle('/tmp/left/src')).toBeTruthy();
+    expect(screen.getByTitle('/tmp/right/src')).toBeTruthy();
+    // Верхний уровень при нескольких корнях подписывается именем своего корня:
+    // две точки «.» рядом не объясняют, где какая находка.
+    expect(screen.getByText('left/')).toBeTruthy();
+    expect(screen.getByText('right/')).toBeTruthy();
+  });
+
+  // Недоступный корень — не «ноль находок»: без подписи пользователь винит в
+  // пустом списке фильтр вместо отвалившегося диска.
+  it('недоступный корень попадает в подпись результата', async () => {
+    mocks.searchDirectory.mockImplementation(
+      async (_roots: string[], _query: string, _hidden: boolean, requestId: string, onBatch: (batch: SearchBatch) => void) => {
+        onBatch({ requestId, root: '/tmp/home', hits: [], scanned: 0, found: 0, done: true });
+        return {
+          hits: [],
+          scanned: 0,
+          truncated: false,
+          cancelled: false,
+          skipped: 0,
+          unreachable: ['/Volumes/Отвалился', '/Volumes/И второй'],
+        };
+      },
+    );
+    renderPanel();
+    await screen.findByText('file-0');
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+    fireEvent.change(input, { target: { value: 'note' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    const note = await screen.findByText(/каталогов недоступно: 2/);
+    expect(note.textContent).toContain('/Volumes/Отвалился');
+    expect(note.textContent).toContain('/Volumes/И второй');
+  });
+
   it('отмена обхода сохраняет показанные находки, а Escape возвращает каталог', async () => {
     let emit: ((batch: SearchBatch) => void) | null = null;
     mocks.searchDirectory.mockImplementation(
-      async (_path: string, _query: string, _hidden: boolean, _requestId: string, onBatch: (batch: SearchBatch) => void) => {
+      async (_roots: string[], _query: string, _hidden: boolean, _requestId: string, onBatch: (batch: SearchBatch) => void) => {
         emit = onBatch;
         // Обход «висит»: результат приходит пакетами, команда ещё не вернулась.
         return new Promise<never>(() => {});

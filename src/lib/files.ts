@@ -227,10 +227,12 @@ export async function subscribeToListingProgress(
 
 /// Одна строка рекурсивного поиска. В отличие от `FileEntry`, здесь есть `depth`
 /// и `parent` относительно точки обхода: панель группирует строки по каталогу,
-/// а имя остаётся главным.
+/// а имя остаётся главным. Точек обхода может быть несколько (TC 2.5), поэтому
+/// строка хранит и свой `root`: два `src` из разных корней — разные группы.
 export interface SearchHit {
   name: string;
   path: string;
+  root: string;
   isDir: boolean;
   size: number | null;
   modified: number | null;
@@ -239,10 +241,37 @@ export interface SearchHit {
   parent: string;
 }
 
+/// Тип искомого объекта — зеркало `search::SearchKind`.
+export type SearchKind = 'any' | 'files' | 'dirs';
+
+/// Проверка атрибута: `null` — не проверять, `true` — требуется, `false` —
+/// запрещён. Зеркало `search::SearchAttributes`: системный атрибут есть только
+/// в Windows, на POSIX «только системные» не находит ничего.
+export interface SearchAttributes {
+  hidden: boolean | null;
+  system: boolean | null;
+  readOnly: boolean | null;
+}
+
+/// Ограничения поиска кроме имени — зеркало `search::SearchFilter` (строка 2.5).
+/// Размер в байтах, время в миллисекундах от эпохи: те же единицы, что в
+/// `SearchHit`, поэтому конвертация на границе IPC не нужна.
+export interface SearchFilter {
+  minSize: number | null;
+  maxSize: number | null;
+  modifiedAfter: number | null;
+  modifiedBefore: number | null;
+  kind: SearchKind;
+  emptyDirsOnly: boolean;
+  excludeDirs: string[];
+  attributes: SearchAttributes;
+}
+
 /// Пакет обхода: `hits` — только новые совпадения, `found` — счётчик всего
 /// найденного. `done` приходит последним и содержит пустой `hits`.
 export interface SearchBatch {
   requestId: string;
+  /// Первый корень запроса — только для заголовка; строки несут свой `root`.
   root: string;
   hits: SearchHit[];
   scanned: number;
@@ -256,19 +285,24 @@ export interface SearchResult {
   truncated: boolean;
   cancelled: boolean;
   skipped: number;
+  /// Корни, оказавшиеся недоступны как каталоги: без них «ничего не найдено»
+  /// читалось бы ответом там, где обход одной ветки вообще не начинался.
+  unreachable: string[];
 }
 
-/// Рекурсивный поиск по локальному дереву. Пакеты приходят событием во время
-/// обхода, поэтому `onBatch` обязана быть идемпотентной к переключению панели:
-/// компоненты отписываются размонтированием. `requestId` делает обход
-/// отменяемым — тот же механизм, что у удалённого листинга.
+/// Рекурсивный поиск по локальному дереву (одному или нескольким каталогам).
+/// Пакеты приходят событием во время обхода, поэтому `onBatch` обязана быть
+/// идемпотентной к переключению панели: компоненты отписываются размонтированием.
+/// `requestId` делает обход отменяемым — тот же механизм, что у удалённого
+/// листинга. `filter` — ограничения строки 2.5; без него обход прежний.
 export async function searchDirectory(
-  path: string,
+  roots: string[],
   query: string,
   showHidden: boolean,
   requestId: string,
   onBatch: (batch: SearchBatch) => void,
   isCancelled: () => boolean = () => false,
+  filter?: SearchFilter,
 ): Promise<SearchResult> {
   if (isTauri()) {
     const unlisten = await listen<SearchBatch>('search://results', ({ payload }) => {
@@ -276,10 +310,11 @@ export async function searchDirectory(
     });
     try {
       const outcome = await invoke<SearchResult>('search_local_directory', {
-        path,
+        roots,
         query,
         showHidden,
         requestId,
+        ...(filter ? { filter } : {}),
       });
       return outcome;
     } finally {
@@ -291,12 +326,22 @@ export async function searchDirectory(
   // группировку и счётчик без отдельной мок-иерархии.
   await new Promise((resolve) => window.setTimeout(resolve, 90));
   const patterns = parseQuery(query);
-  const separator = path.includes('\\') ? '\\' : '/';
   const hits: SearchHit[] = [];
+  const unreachable: string[] = [];
+  const alive: string[] = [];
+  // Пустой путь — тот же недоступный корень, что и в Rust: `Path::new("")` там
+  // не каталог, и демо не должно вести себя иначе.
+  for (const root of roots) (root.trim() ? alive : unreachable).push(root);
   let scanned = 0;
   let truncated = false;
   let cancelled = false;
-  let queue: { path: string; parent: string; depth: number }[] = [{ path, parent: '', depth: 0 }];
+  let queue: { path: string; root: string; parent: string; depth: number }[] = alive.map((root) => ({
+    path: root,
+    root,
+    parent: '',
+    depth: 0,
+  }));
+  const separatorOf = (path: string) => (path.includes('\\') ? '\\' : '/');
   while (queue.length > 0) {
     if (isCancelled()) {
       cancelled = true;
@@ -305,6 +350,7 @@ export async function searchDirectory(
     const next: typeof queue = [];
     const fresh: SearchHit[] = [];
     for (const branch of queue) {
+      const separator = separatorOf(branch.root);
       for (const entry of demoEntries(branch.path)) {
         if (!showHidden && entry.hidden) continue;
         scanned += 1;
@@ -312,6 +358,7 @@ export async function searchDirectory(
           const hit: SearchHit = {
             name: entry.name,
             path: entry.path,
+            root: branch.root,
             isDir: entry.isDir,
             size: entry.size,
             modified: entry.modified,
@@ -325,6 +372,7 @@ export async function searchDirectory(
         if (entry.isDir && branch.depth + 1 < DEMO_SEARCH_DEPTH) {
           next.push({
             path: entry.path,
+            root: branch.root,
             parent: branch.parent ? `${branch.parent}${separator}${entry.name}` : entry.name,
             depth: branch.depth + 1,
           });
@@ -336,12 +384,12 @@ export async function searchDirectory(
       }
     }
     if (fresh.length > 0) {
-      onBatch({ requestId, root: path, hits: fresh, scanned, found: hits.length, done: false });
+      onBatch({ requestId, root: alive[0] ?? '', hits: fresh, scanned, found: hits.length, done: false });
     }
     queue = next;
   }
-  onBatch({ requestId, root: path, hits: [], scanned, found: hits.length, done: true });
-  return { hits, scanned, truncated, cancelled, skipped: 0 };
+  onBatch({ requestId, root: alive[0] ?? '', hits: [], scanned, found: hits.length, done: true });
+  return { hits, scanned, truncated, cancelled, skipped: 0, unreachable };
 }
 
 /// Останавливает обход по id запроса. `false` — поиск уже завершился, и это не

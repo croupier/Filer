@@ -99,6 +99,9 @@ pub struct SearchFilter {
 pub struct SearchHit {
     pub name: String,
     pub path: String,
+    /// Каталог, с которого началась ветка: у запроса может быть несколько корней
+    /// (TC 2.5), и `parent` относительно каждого свой.
+    pub root: String,
     pub is_dir: bool,
     pub size: Option<u64>,
     pub modified: Option<u64>,
@@ -116,6 +119,8 @@ pub struct SearchHit {
 #[serde(rename_all = "camelCase")]
 pub struct SearchBatch {
     pub request_id: String,
+    /// Первый корень запроса — только для заголовка: строки несут собственный
+    /// `root`, потому что корней может быть несколько.
     pub root: String,
     pub hits: Vec<SearchHit>,
     pub scanned: usize,
@@ -136,6 +141,10 @@ pub struct SearchOutcome {
     /// Пропущено имён вне UTF-8. Локальный listing на таком имени роняет всю
     /// страницу, но в дереве одна запись не должна обнулять весь результат.
     pub skipped: usize,
+    /// Корни, которые оказались недоступны как каталоги (смонтированный диск
+    /// отвалился, путь устарел). Молча обойти их — значит показать «ничего не
+    /// найдено» там, где поиск вообще не начинался.
+    pub unreachable: Vec<String>,
 }
 
 /// Ключ реестра — id запроса, поэтому отдельной копии ключа в записи нет: она
@@ -217,6 +226,9 @@ struct Pending {
     /// `src-tauri/src`.
     components: Vec<String>,
     depth: usize,
+    /// Корень запроса, из которого выросла ветка: у поиска их может быть
+    /// несколько (TC 2.5), и `parent` относительно каждого свой.
+    root: String,
 }
 
 /// Системный атрибут: в Windows — бит `0x4` (`FILE_ATTRIBUTE_SYSTEM`), на POSIX
@@ -336,20 +348,41 @@ fn passes_filter(
         && attribute_allows(attributes.read_only, metadata.permissions().readonly())
 }
 
-/// Обход по уровням. `on_batch` получает свежие совпадения и текущие счётчики:
-/// команда превращает их в события, тест — проверяет по возврату.
+/// Обход по уровням сразу от нескольких корней. `on_batch` получает свежие
+/// совпадения и текущие счётчики: команда превращает их в события, тест —
+/// проверяет по возврату. Очередь стартует всеми корнями, поэтому уровень 0 —
+/// это содержимое каждого из них, а не только первого.
 pub(crate) fn walk(
-    root: &Path,
+    roots: &[PathBuf],
     query: &str,
     show_hidden: bool,
     filter: &SearchFilter,
     is_cancelled: &dyn Fn() -> bool,
     on_batch: &mut dyn FnMut(&[SearchHit], &SearchOutcome),
 ) -> Result<SearchOutcome, String> {
-    if !root.is_dir() {
+    if roots.is_empty() {
+        return Err("каталог не выбран: искать негде".to_string());
+    }
+    let mut outcome = SearchOutcome::default();
+    let mut queue: VecDeque<Pending> = VecDeque::new();
+    for root in roots {
+        if root.is_dir() {
+            queue.push_back(Pending {
+                directory: root.to_path_buf(),
+                components: Vec::new(),
+                depth: 0,
+                root: root.display().to_string(),
+            });
+        } else {
+            outcome.unreachable.push(root.display().to_string());
+        }
+    }
+    if queue.is_empty() {
+        // Один недоступный корень — та же ошибка, что и раньше: панель обязана
+        // услышать «каталог недоступен», а не показывать пустой список.
         return Err(format!(
             "{}: каталог недоступен для поиска",
-            root.display()
+            roots[0].display()
         ));
     }
     let patterns = crate::matcher::parse_query(query);
@@ -358,14 +391,8 @@ pub(crate) fn walk(
         .iter()
         .map(|mask| crate::matcher::parse_query(mask))
         .collect();
-    let mut outcome = SearchOutcome::default();
     let mut fresh: Vec<SearchHit> = Vec::new();
     let mut since_batch = 0usize;
-    let mut queue: VecDeque<Pending> = VecDeque::from([Pending {
-        directory: root.to_path_buf(),
-        components: Vec::new(),
-        depth: 0,
-    }]);
 
     while let Some(pending) = queue.pop_front() {
         if is_cancelled() {
@@ -419,7 +446,15 @@ pub(crate) fn walk(
                 && crate::matcher::matches_name(&name, &patterns)
                 && passes_filter(filter, &name, &entry_path, is_dir, metadata.as_ref())
             {
-                if let Some(hit) = build_hit(&name, &entry_path, metadata.as_ref(), is_dir, pending.depth, &parent) {
+                if let Some(hit) = build_hit(
+                    &name,
+                    &entry_path,
+                    metadata.as_ref(),
+                    is_dir,
+                    pending.depth,
+                    &parent,
+                    &pending.root,
+                ) {
                     outcome.hits.push(hit.clone());
                     fresh.push(hit);
                 }
@@ -431,6 +466,7 @@ pub(crate) fn walk(
                     directory: entry_path,
                     components,
                     depth: pending.depth + 1,
+                    root: pending.root.clone(),
                 });
             }
             if fresh.len() >= SEARCH_BATCH_HITS || since_batch >= SEARCH_BATCH_SCANNED {
@@ -468,11 +504,13 @@ fn build_hit(
     is_dir: bool,
     depth: usize,
     parent: &str,
+    root: &str,
 ) -> Option<SearchHit> {
     let path = path.to_str()?.to_string();
     let mut hit = SearchHit {
         name: name.to_string(),
         path,
+        root: root.to_string(),
         is_dir,
         size: None,
         modified: None,
@@ -494,11 +532,12 @@ fn build_hit(
 }
 
 /// Точка входа команды: обход в отдельном потоке, пакеты — событием, итог —
-/// значением команды.
+/// значением команды. `roots` — список каталогов (TC 2.5 позволяет несколько);
+/// `filter` необязателен, пустой значения достаточно для прежнего поведения.
 #[tauri::command]
 pub async fn search_local_directory(
     app: AppHandle,
-    path: String,
+    roots: Vec<String>,
     query: String,
     show_hidden: bool,
     request_id: String,
@@ -506,13 +545,15 @@ pub async fn search_local_directory(
 ) -> Result<SearchOutcome, String> {
     let filter = filter.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
+        let primary = roots.first().cloned().unwrap_or_default();
+        let paths: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
         let Some(guard) = SearchGuard::start(&request_id) else {
             return Err(format!(
-                "Поиск {path} уже выполняется: запрос {request_id} повторяется"
+                "Поиск {primary} уже выполняется: запрос {request_id} повторяется"
             ));
         };
-        let mut outcome = walk(
-            Path::new(&path),
+        let mut outcome = match walk(
+            &paths,
             &query,
             show_hidden,
             &filter,
@@ -522,7 +563,7 @@ pub async fn search_local_directory(
                     SEARCH_EVENT,
                     SearchBatch {
                         request_id: guard.key.clone(),
-                        root: path.clone(),
+                        root: primary.clone(),
                         hits: hits.to_vec(),
                         scanned: progress.scanned,
                         found: progress.hits.len(),
@@ -530,8 +571,25 @@ pub async fn search_local_directory(
                     },
                 );
             },
-        )
-        .unwrap_or_default();
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // Индикатор снимается и при отказе: панель ждёт `done` в любом
+                // случае, иначе вид списка остаётся «ищем…» навсегда.
+                let _ = app.emit(
+                    SEARCH_EVENT,
+                    SearchBatch {
+                        request_id: guard.key.clone(),
+                        root: primary.clone(),
+                        hits: Vec::new(),
+                        scanned: 0,
+                        found: 0,
+                        done: true,
+                    },
+                );
+                return Err(error);
+            }
+        };
         // Отменённый обход возвращает то, что успел найти: панель показывает
         // частичный список и говорит об остановке, а не теряет находки.
         outcome.hits.truncate(MAX_SEARCH_HITS);
@@ -539,7 +597,7 @@ pub async fn search_local_directory(
             SEARCH_EVENT,
             SearchBatch {
                 request_id: guard.key.clone(),
-                root: path.clone(),
+                root: primary.clone(),
                 hits: Vec::new(),
                 scanned: outcome.scanned,
                 found: outcome.hits.len(),
@@ -586,15 +644,16 @@ mod tests {
     }
 
     /// Тот же сбор имён, но с ограничениями 2.5: отдельная обёртка держит
-    /// старые проверки без лишнего аргумента.
-    fn names_with(
-        root: &Path,
-        query: &str,
-        show_hidden: bool,
-        filter: &SearchFilter,
-    ) -> Vec<(usize, String)> {
+    /// старые проверки без лишних аргументов.
+    fn names_with(root: &Path, query: &str, show_hidden: bool, filter: &SearchFilter) -> Vec<(usize, String)> {
+        names_all(&[root.to_path_buf()], query, show_hidden, filter)
+    }
+
+    /// Имена по нескольким корням — как их видит панель: только состав, потому
+    /// что порядок записей внутри уровня системный.
+    fn names_all(roots: &[PathBuf], query: &str, show_hidden: bool, filter: &SearchFilter) -> Vec<(usize, String)> {
         let outcome = walk(
-            root,
+            roots,
             query,
             show_hidden,
             filter,
@@ -637,7 +696,7 @@ mod tests {
     fn hit_carries_relative_parent_and_absolute_path() {
         let root = tree("search-prefix", &[rel(&["src", "lib", "matcher.rs"]).as_str()]);
         let outcome = walk(
-            &root,
+            std::slice::from_ref(&root),
             "matcher.rs",
             false,
             &SearchFilter::default(),
@@ -648,6 +707,9 @@ mod tests {
         let hit = &outcome.hits[0];
         assert_eq!(hit.parent, rel(&["src", "lib"]));
         assert_eq!(hit.depth, 2);
+        // Корень строки — тот же текст, что передал фронтенд: по нему панель
+        // различает одноимённые `parent` из разных точек поиска.
+        assert_eq!(hit.root, root.display().to_string());
         assert!(Path::new(&hit.path).is_file(), "{}", hit.path);
         fs::remove_dir_all(&root).unwrap();
     }
@@ -893,6 +955,75 @@ mod tests {
     }
 
     #[test]
+    fn several_roots_are_walked_as_one_request() {
+        let left = tree("search-roots-left", &["a.txt", rel(&["inner", "b.txt"]).as_str()]);
+        let right = tree("search-roots-right", &[rel(&["inner", "c.txt"]).as_str()]);
+        let outcome = walk(
+            &[left.clone(), right.clone()],
+            "*.txt",
+            false,
+            &SearchFilter::default(),
+            &|| false,
+            &mut |_hits, _progress| {},
+        )
+        .unwrap();
+        let mut found: Vec<String> = outcome.hits.iter().map(|hit| hit.name.clone()).collect();
+        found.sort();
+        assert_eq!(found, vec!["a.txt".to_string(), "b.txt".to_string(), "c.txt".to_string()]);
+        // Уровень 0 есть у каждого корня, поэтому обход даёт сначала все
+        // верхние находки, а уже потом вложенные: порядок «по расстоянию от
+        // точки поиска» сохраняется и для списка точек.
+        let depths: Vec<usize> = outcome.hits.iter().map(|hit| hit.depth).collect();
+        assert_eq!(depths.first(), Some(&0));
+        assert_eq!(depths.last(), Some(&1));
+        // `parent` считается от своего корня: два одинаковых `inner` обязаны
+        // остаться двумя группами, иначе панель показала бы файл из одной папки
+        // под заголовком другой.
+        let groups: Vec<String> = outcome
+            .hits
+            .iter()
+            .map(|hit| format!("{}|{}", hit.root, hit.parent))
+            .collect();
+        assert_eq!(groups.iter().filter(|key| key.ends_with("|inner")).count(), 2, "{groups:?}");
+        assert_eq!(groups.iter().filter(|key| key.ends_with('|')).count(), 1);
+        fs::remove_dir_all(&left).unwrap();
+        fs::remove_dir_all(&right).unwrap();
+    }
+
+    #[test]
+    fn unreachable_roots_are_reported_instead_of_skipped() {
+        let live = tree("search-roots-partial", &["a.txt"]);
+        let gone = crate::test_sandbox("search-roots-missing");
+        let outcome = walk(
+            &[live.clone(), gone.clone()],
+            "*",
+            false,
+            &SearchFilter::default(),
+            &|| false,
+            &mut |_hits, _progress| {},
+        )
+        .unwrap();
+        assert_eq!(outcome.hits.len(), 1);
+        // Второй корень не читался вовсе: без этого поля «0 находок» в ветке
+        // `gone` выглядело бы честным ответом.
+        assert_eq!(outcome.unreachable.len(), 1, "{:?}", outcome.unreachable);
+        assert!(
+            outcome.unreachable[0].contains("search-roots-missing"),
+            "{:?}",
+            outcome.unreachable
+        );
+        fs::remove_dir_all(&live).unwrap();
+    }
+
+    #[test]
+    fn empty_root_list_is_an_error() {
+        let error = walk(&[], "*", false, &SearchFilter::default(), &|| false, &mut |_, _| {})
+            .err()
+            .unwrap();
+        assert!(error.contains("не выбран"), "{error}");
+    }
+
+    #[test]
     fn default_filter_changes_nothing_in_the_walk() {
         let root = tree(
             "search-default",
@@ -917,7 +1048,7 @@ mod tests {
         let root = tree("search-batch", &files);
         let mut batches = Vec::new();
         walk(
-            &root,
+            std::slice::from_ref(&root),
             "*.log",
             false,
             &SearchFilter::default(),
@@ -945,7 +1076,7 @@ mod tests {
         // проверок, а не гонка с колбэком пакетов.
         let polls = std::cell::Cell::new(0usize);
         let outcome = walk(
-            &root,
+            std::slice::from_ref(&root),
             "*.log",
             false,
             &SearchFilter::default(),
@@ -974,7 +1105,7 @@ mod tests {
             .collect();
         let root = tree("search-cap", &files);
         let outcome = walk(
-            &root,
+            std::slice::from_ref(&root),
             "*.log",
             false,
             &SearchFilter::default(),
@@ -991,7 +1122,7 @@ mod tests {
     fn unreadable_root_is_an_error_not_an_empty_result() {
         let missing = crate::test_sandbox("search-missing");
         let error = walk(
-            &missing,
+            std::slice::from_ref(&missing),
             "*",
             false,
             &SearchFilter::default(),

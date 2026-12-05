@@ -36,6 +36,9 @@ import {
 /// Порядок групп — по мере обхода (сначала текущий каталог, затем уровни
 /// вложенности), поэтому префиксы читаются как оглавление найденного.
 interface SearchGroup {
+  /// Точка обхода этой ветки: у запроса их может быть несколько, и одинаковые
+  /// `parent` из разных корней — разные группы.
+  root: string;
   parent: string;
   depth: number;
   hits: SearchHit[];
@@ -43,6 +46,7 @@ interface SearchGroup {
 
 export interface SearchState {
   requestId: string;
+  /// Первый корень запроса: по нему выбирают разделитель и заголовок списка.
   root: string;
   query: string;
   hits: SearchHit[];
@@ -107,21 +111,47 @@ function HitGlyph({ hit }: { hit: SearchHit }) {
 /// Группировка по родительскому префиксу. `hits` уже идут в порядке обхода,
 /// поэтому группа — это непрерывный отрезок списка, а не пересортировка:
 /// перемешивать уровни нельзя, иначе «сначала текущая папка» теряется.
-function groupHits(hits: SearchHit[], separator: string): SearchGroup[] {
+function groupHits(hits: SearchHit[]): SearchGroup[] {
   const groups: SearchGroup[] = [];
   let current: SearchGroup | null = null;
   for (const hit of hits) {
-    if (!current || current.parent !== hit.parent) {
-      current = {
-        parent: hit.parent,
-        depth: hit.parent === '' ? 0 : hit.parent.split(separator).length,
-        hits: [],
-      };
+    // `root` в паре с `parent`: при нескольких корнях обхода префикс `src`
+    // встречается в каждом, и одна группа на них троих показывала бы файлы
+    // чужой папки.
+    if (!current || current.parent !== hit.parent || current.root !== hit.root) {
+      current = { root: hit.root, parent: hit.parent, depth: hit.depth, hits: [] };
       groups.push(current);
     }
     current.hits.push(hit);
   }
   return groups;
+}
+
+/// Каталог группы целиком: `parent` из обхода относительный, а из загруженного
+/// списка (TC 2.4) — уже абсолютный, и второй разделитель к нему не ставится.
+function groupDirectory(group: SearchGroup): string {
+  const separator = group.root.includes('\\') ? '\\' : '/';
+  if (!group.parent) return group.root;
+  if (group.parent.startsWith('/') || group.parent.startsWith('\\') || /^[a-zA-Z]:[\\/]/.test(group.parent)) {
+    return group.parent;
+  }
+  return `${group.root}${separator}${group.parent}`;
+}
+
+/// Подпись группы: точка обхода показывается своим именем только когда корней
+/// несколько, иначе список пестрит одинаковыми префиксами.
+function groupLabel(group: SearchGroup, multiRoot: boolean): string {
+  if (!group.parent) {
+    if (!multiRoot) return '.';
+    const separator = group.root.includes('\\') ? '\\' : '/';
+    const parts = group.root.split(/[\\/]+/).filter((part) => part.length > 0);
+    return `${parts.at(-1) ?? group.root}${separator}`;
+  }
+  if (group.parent.startsWith('/') || group.parent.startsWith('\\') || /^[a-zA-Z]:[\\/]/.test(group.parent)) {
+    return group.parent;
+  }
+  const separator = group.root.includes('\\') ? '\\' : '/';
+  return `${separator}${group.parent}`;
 }
 
 export function SearchResults({
@@ -146,12 +176,17 @@ export function SearchResults({
   const [viewportHeight, setViewportHeight] = useState(300);
   const listRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
-  const separator = state.root.includes('\\') ? '\\' : '/';
-  const groups = useMemo(() => groupHits(state.hits, separator), [separator, state.hits]);
+  // Сколько корней реально представлено в списке — а не сколько запросила
+  // панель: строки загруженного списка (TC 2.4) приходят из разных каталогов,
+  // и подпись группы обязана это показывать.
+  const multiRoot = useMemo(() => new Set(state.hits.map((item) => item.root)).size > 1, [state.hits]);
+  const groups = useMemo(() => groupHits(state.hits), [state.hits]);
   const rows = useMemo<ResultRow[]>(() => {
     const list: ResultRow[] = [];
     for (const group of groups) {
-      list.push({ kind: 'group', key: `g:${group.parent}`, group });
+      // Ключ группы — пара (корень, префикс): иначе два одинаковых `src` из
+      // разных точек поиска получили бы один и тот же ключ в списке.
+      list.push({ kind: 'group', key: `g:${group.root}\u0000${group.parent}`, group });
       for (const hit of group.hits) list.push({ kind: 'hit', key: hit.path, hit });
     }
     return list;
@@ -482,8 +517,8 @@ export function SearchResults({
                     className="flex w-full items-center gap-2 px-3 text-[11px] text-slate-500"
                   >
                     <Folder size={12} className="shrink-0 text-slate-600" />
-                    <span className="truncate font-medium" title={row.group.parent ? undefined : state.root}>
-                      {row.group.parent === '' ? '.' : `${separator}${row.group.parent}`}
+                    <span className="truncate font-medium" title={groupDirectory(row.group)}>
+                      {groupLabel(row.group, multiRoot)}
                     </span>
                     <span className="shrink-0 tabular-nums text-slate-600">
                       {formatNumber(row.group.hits.length)}

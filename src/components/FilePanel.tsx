@@ -198,6 +198,13 @@ function searchOutcomeNote(outcome: SearchResult) {
   if (outcome.cancelled) reasons.push('обход остановлен вручную');
   if (outcome.truncated) reasons.push('достигнут предел обхода — часть совпадений не показана');
   if (outcome.skipped > 0) reasons.push(`имён вне UTF-8 пропущено: ${formatNumber(outcome.skipped)}`);
+  // Недоступный корень — не «ноль находок»: без этой строки пользователь винит
+  // фильтр вместо отвалившегося диска.
+  if (outcome.unreachable.length > 0) {
+    const listed = outcome.unreachable.slice(0, 3).join(', ');
+    const more = outcome.unreachable.length > 3 ? ' …' : '';
+    reasons.push(`каталогов недоступно: ${formatNumber(outcome.unreachable.length)} (${listed}${more})`);
+  }
   return reasons.length > 0 ? `Результат неполный: ${reasons.join('; ')}.` : null;
 }
 
@@ -227,6 +234,10 @@ function hitFromListEntry(entry: FileEntry): SearchHit {
   return {
     name: entry.name,
     path: entry.path,
+    // У загруженного списка своей точки обхода нет: абсолютный каталог строки
+    // становится и её «корнем», поэтому одноимённые папки из разных мест не
+    // сливаются в одну группу.
+    root: parent,
     isDir: entry.isDir,
     size: entry.size,
     modified: entry.modified,
@@ -681,7 +692,7 @@ export function FilePanel({
     setSearch({ requestId, root, query: needle, hits: [], scanned: 0, found: 0, running: true, note: null, listFile: null });
     setSearchSelection(clearSearchSelection());
     void searchDirectory(
-      root,
+      [root],
       needle,
       showHiddenRef.current,
       requestId,
