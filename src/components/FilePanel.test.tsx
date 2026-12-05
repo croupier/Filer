@@ -1777,4 +1777,114 @@ describe('сравнение каталогов в панели (TC 2.11)', () =
       'info',
     );
   });
+
+  it('плашка ведёт курсор по отличиям и отдаёт режимы панели, а не App', async () => {
+    // Четыре строки, три из них отмечены: с двумя различиями шаг вперёд и шаг
+    // назад дают один и тот же ответ, и перепутанное направление осталось бы незамеченным.
+    const fourFiles = async (_path: string, query: { offset?: number }) => ({
+      entries: [entry('one.txt'), entry('two.txt'), entry('three.txt'), entry('four.txt')],
+      total: 4,
+      offset: query.offset ?? 0,
+      limit: 200,
+    });
+    mocks.listDirectory.mockImplementation(fourFiles);
+    const onCompareClear = vi.fn();
+    const onCompareHideSame = vi.fn();
+    const panel = renderPanel({ onCompareClear, onCompareHideSame });
+    await screen.findByText('four.txt');
+
+    const cursorPath = () => document.querySelector('[data-cursor]')?.getAttribute('data-entry-path');
+    expect(cursorPath()).toBe('/tmp/home/one.txt');
+
+    panel.rerender(
+      <FilePanel
+        {...panel.props}
+        compare={{
+          data: sideData([
+            compareRow('one.txt', 'same'),
+            compareRow('two.txt', 'newer'),
+            compareRow('three.txt', 'conflict'),
+            compareRow('four.txt', 'only_here'),
+          ]),
+          deep: false,
+          hideSame: false,
+          token: 11,
+        }}
+      />,
+    );
+    await waitFor(() => expect(screen.queryAllByText(/Сравнение каталогов/).length).toBeGreaterThan(0));
+
+    // Обход идёт по отмеченным строкам и не трогает выделение: у донора переход
+    // по отличиям переставляет курсор, а отметки остаются рабочей выборкой.
+    fireEvent.click(screen.getByRole('button', { name: 'К следующему отличию' }));
+    expect(cursorPath()).toBe('/tmp/home/two.txt');
+    fireEvent.click(screen.getByRole('button', { name: 'К следующему отличию' }));
+    expect(cursorPath()).toBe('/tmp/home/three.txt');
+    fireEvent.click(screen.getByRole('button', { name: 'К предыдущему отличию' }));
+    expect(cursorPath()).toBe('/tmp/home/two.txt');
+    // Назад от второй строки — не первая (она совпала), а последняя отмеченная:
+    // обход круговой, как у донора.
+    fireEvent.click(screen.getByRole('button', { name: 'К предыдущему отличию' }));
+    expect(cursorPath()).toBe('/tmp/home/four.txt');
+    expect(lastSelection(panel.props.onSelectionChange).map((item) => item.name)).toEqual([
+      'two.txt',
+      'three.txt',
+      'four.txt',
+    ]);
+
+    // Режимы скрытия и снятия живут в App: панель рисует ответ, но не решает,
+    // какой корень и какой токен в него придёт.
+    fireEvent.click(screen.getByRole('button', { name: 'Скрыть одинаковые' }));
+    expect(onCompareHideSame).toHaveBeenCalledWith(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Снять сравнение' }));
+    expect(onCompareClear).toHaveBeenCalledOnce();
+    expect(panel.props.onMenuAction).not.toHaveBeenCalled();
+  });
+
+  it('отметки сравнения снимают режим «выделен весь каталог», не трогая ручное выделение', async () => {
+    mocks.listDirectory.mockImplementation(threeFiles);
+    const panel = renderPanel();
+    await screen.findByText('three.txt');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(panel.props.onSelectionChange).toHaveBeenLastCalledWith(
+        'left',
+        // Скоуп «выделен весь каталог» — объект с маской и числом объектов, а не
+        // строка: по нему операция разворачивает пути за загруженной страницей.
+        expect.objectContaining({ scope: expect.objectContaining({ total: 3 }) }),
+      ),
+    );
+
+    panel.rerender(
+      <FilePanel
+        {...panel.props}
+        compare={{
+          data: sideData([
+            compareRow('one.txt', 'same'),
+            compareRow('two.txt', 'newer'),
+            compareRow('three.txt', 'conflict'),
+          ]),
+          deep: false,
+          hideSame: false,
+          token: 13,
+        }}
+      />,
+    );
+
+    // Ручное выделение остаётся, к нему добавляются различия: `one.txt` совпал, но
+    // пользователь отметил его сам до `Shift`+`F2`.
+    await waitFor(() =>
+      expect(lastSelection(panel.props.onSelectionChange).map((item) => item.name)).toEqual([
+        'one.txt',
+        'two.txt',
+        'three.txt',
+      ]),
+    );
+    // А вот скоуп снимается: иначе `F5` ушёл бы по всему каталогу, тогда как в
+    // журнале честное «отмечено 2», и число объектов не значилось бы ни в одном из наборов.
+    expect(panel.props.onSelectionChange).toHaveBeenLastCalledWith(
+      'left',
+      expect.objectContaining({ scope: undefined }),
+    );
+  });
 });

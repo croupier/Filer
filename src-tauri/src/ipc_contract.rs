@@ -392,6 +392,9 @@ mod tests {
             .expect("нет строки свежего файла на проводе");
         assert_eq!(fresh["size"], json!(3));
         assert_eq!(fresh["modified"], json!(1_900_000_000_000u64));
+        // Ключ именно `readOnly`: без camelCase панель читала бы `undefined` и
+        // собирала внестраничный объект без атрибута, молча теряя защиту записи.
+        assert_eq!(fresh["readOnly"], json!(false));
 
         let remote = invoke(
             "compare_directories",

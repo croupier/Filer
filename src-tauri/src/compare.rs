@@ -479,6 +479,12 @@ mod tests {
         let (left, right) = pair("compare-metadata");
         touch(&left, "fresh.txt", 7, 1_800_000_000);
         touch(&right, "fresh.txt", 4, 1_700_000_000);
+        // Флаг «только чтение» — такие же метаданные строки, как размер и время:
+        // вне загруженной страницы панель больше негде его возьмёт.
+        let fresh = left.join("fresh.txt");
+        let mut readonly = fs::metadata(&fresh).unwrap().permissions();
+        readonly.set_readonly(true);
+        fs::set_permissions(&fresh, readonly).unwrap();
         fs::create_dir_all(left.join("sub")).unwrap();
         fs::create_dir_all(right.join("sub")).unwrap();
 
@@ -494,6 +500,16 @@ mod tests {
         // в диалоге конфликта, где время показывается в человеческом виде.
         assert_eq!(file.modified, Some(1_800_000_000_000));
         assert_eq!(file.size, Some(7));
+        assert!(file.read_only);
+        // Другая сторона того же имени читается на запись: флаг приходит из её
+        // метаданных, а не переезжает по относительному пути.
+        let other = outcome
+            .right
+            .rows
+            .iter()
+            .find(|row| row.name == "fresh.txt")
+            .expect("нет строки свежего файла справа");
+        assert!(!other.read_only);
         // Каталог остаётся без размера — иначе выделенный вне страницы каталог
         // попал бы в операцию с нулём вместо прочерка.
         let dir = outcome
@@ -503,6 +519,11 @@ mod tests {
             .find(|row| row.name == "sub")
             .expect("нет строки каталога");
         assert_eq!(dir.size, None);
+        // Атрибут снимаем: `remove_dir_all` на Windows отказывается трогать
+        // файл только для чтения, а прогон на этом дереве ещё пригодится.
+        let mut writable = fs::metadata(&fresh).unwrap().permissions();
+        writable.set_readonly(false);
+        fs::set_permissions(&fresh, writable).unwrap();
         fs::remove_dir_all(left.parent().unwrap()).unwrap();
     }
 

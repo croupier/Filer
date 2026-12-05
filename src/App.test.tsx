@@ -49,11 +49,12 @@ vi.mock('./components/FilePanel', () => ({
   FilePanel: ({ side, onSelectionChange, compare }: {
     side: 'left' | 'right';
     onSelectionChange: (side: 'left' | 'right', selection: unknown) => void;
-    compare?: { data: { root: string }; token: number };
+    compare?: { data: { root: string }; token: number; deep: boolean; hideSame: boolean };
   }) => (
     <div
       data-panel={side}
       data-compare={compare ? `${compare.token}:${compare.data.root}` : undefined}
+      data-compare-mode={compare ? `${compare.deep ? 'deep' : 'flat'}:${compare.hideSame ? 'hidden' : 'shown'}` : undefined}
     >
       <button
         type="button"
@@ -131,7 +132,30 @@ vi.mock('./components/FilePanel', () => ({
 
 vi.mock('./components/Toolbar', () => ({ Toolbar: () => null }));
 
-vi.mock('./components/MenuBar', () => ({ MenuBar: () => null }));
+// Меню замокано «в пустоту» было до этой строки: ветки `handleMenuAction` оставались
+// недостижимыми для проверок. Кнопки ниже зовут тот же `onAction`, что и настоящий
+// `MenuSurface`, и показывают состояние, которое App передаёт в меню.
+vi.mock('./components/MenuBar', () => ({
+  MenuBar: ({
+    onAction,
+    compareActive,
+    compareHideSame,
+  }: {
+    onAction: (action: string, path: string[]) => void;
+    compareActive?: boolean;
+    compareHideSame?: boolean;
+  }) => (
+    <div data-menu={compareActive ? 'active' : 'idle'} data-menu-hide={compareHideSame ? 'hidden' : 'shown'}>
+      {['panel.compare', 'panel.compareDeep', 'panel.compareHideSame', 'panel.compareClear', 'view.single'].map(
+        (action) => (
+          <button key={action} type="button" onClick={() => onAction(action, ['Меню', action])}>
+            {action}
+          </button>
+        ),
+      )}
+    </div>
+  ),
+}));
 vi.mock('./components/BottomDock', () => ({ BottomDock: () => null }));
 
 beforeEach(() => {
@@ -785,5 +809,58 @@ describe('сравнение каталогов панелей (TC 2.11)', () =>
 
     await screen.findByRole('dialog', { name: 'Переименовать' });
     expect(mocks.compareDirectories).not.toHaveBeenCalled();
+  });
+
+  it('пункт меню считает то же, что горячая клавиша, и включает активный режим', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'panel.compare' }));
+    await waitFor(() => expect(mocks.compareDirectories).toHaveBeenCalledWith('/tmp/src', '/tmp/dst', false, true));
+    // Пункты активного сравнения загораются только со сравнением: иначе меню
+    // предлагало бы «Снять сравнение», когда снимать нечего.
+    await waitFor(() => expect(document.querySelector('[data-menu]')?.getAttribute('data-menu')).toBe('active'));
+    expect(document.querySelector('[data-menu]')?.getAttribute('data-menu-hide')).toBe('shown');
+
+    fireEvent.click(screen.getByRole('button', { name: 'panel.compareDeep' }));
+    await waitFor(() =>
+      expect(mocks.compareDirectories).toHaveBeenLastCalledWith('/tmp/src', '/tmp/dst', true, true),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'panel.compareHideSame' }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-panel="left"]')?.getAttribute('data-compare-mode')).toBe('flat:hidden'),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'panel.compareClear' }));
+    await waitFor(() => expect(document.querySelector('[data-panel="left"]')?.getAttribute('data-compare')).toBeNull());
+    expect(document.querySelector('[data-menu]')?.getAttribute('data-menu')).toBe('idle');
+  });
+
+  it('в режиме одной панели сравнение отказывает и не зовёт IPC', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+    fireEvent.click(screen.getByRole('button', { name: 'view.single' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'panel.compare' }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Каталоги обеих панелей живут и в режиме одной панели, поэтому проверка идёт
+    // по факту команды: без отказа сравнение молча посчитало бы невидимый второй.
+    expect(mocks.compareDirectories).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-menu]')?.getAttribute('data-menu')).toBe('idle');
+  });
+
+  it('без открытого каталога во второй панели сравнение не начинается', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'panel.compare' }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(mocks.compareDirectories).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-panel="left"]')?.getAttribute('data-compare')).toBeNull();
   });
 });
