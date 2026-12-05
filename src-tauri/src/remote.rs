@@ -908,6 +908,40 @@ fn list_impl(
         .map_err(|error| error.message(&host))
 }
 
+/// Ключ натуральной сортировки для серверного `awk`.
+///
+/// Каждый числовой прогон имени заменяется на «длина + цифра» без ведущих нулей,
+/// поэтому `sort` видит 2 раньше 10, а «007» и «7» дают одинаковый ключ — ровно
+/// как локальный `natural_cmp` (`files.rs:343`). Порядок букв не трогается:
+/// регистр по-прежнему складывает `sort -f`, и кириллица на серверах без
+/// мультибайтового `mawk` не портится посимвольным понижением регистра.
+///
+/// Программа вставляется в shell одинарными кавычками, поэтому внутри неё нет
+/// апострофов; `$2` — имя в табычной строке листинга.
+const NATURAL_KEY_AWK: &str = r#"function natkey(s,   out, i, n, c, run) {
+  out = ""; n = length(s); i = 1
+  while (i <= n) {
+    c = substr(s, i, 1)
+    if (c >= "0" && c <= "9") {
+      run = ""
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c < "0" || c > "9") break
+        run = run c
+        i++
+      }
+      sub(/^0+/, "", run)
+      if (run == "") run = "0"
+      out = out sprintf("%03d", length(run)) run
+    } else {
+      out = out c
+      i++
+    }
+  }
+  return out
+}
+{ printf "%s\t%s\n", natkey($2), $0 }"#;
+
 /// Скрипт удалённого листинга собирается отдельно от запуска ssh: порядок
 /// строк, фильтр и лимиты должны проверяться тестом, а не наблюдением за живой
 /// сетью. Отдельная функция держит и нормализацию `sort`/`direction`, которые
@@ -1013,8 +1047,8 @@ fi
 # по номеру записи приняло бы второй файл за первый и выдало пустой список.
 awk -F'\t' -v metafile="$meta" 'FILENAME==metafile {{ meta[$2]=$0; next }} {{ if ($0 in meta) print meta[$0]; else printf "1\t%s\t0\t0\tf\n", $0 }}' "$meta" "$matches" > "$rows"
 case "{sort}:{direction}" in
-  name:asc) sort -f -t "$tab" -k2,2 "$rows" ;;
-  name:desc) sort -f -r -t "$tab" -k2,2 "$rows" ;;
+  name:asc) awk -F'\t' '{nat}' "$rows" | sort -f -t "$tab" -k1,1 | cut -f2- ;;
+  name:desc) awk -F'\t' '{nat}' "$rows" | sort -f -r -t "$tab" -k1,1 | cut -f2- ;;
   size:asc) sort -n -t "$tab" -k3,3 "$rows" ;;
   size:desc) sort -n -r -t "$tab" -k3,3 "$rows" ;;
   modified:asc) sort -n -t "$tab" -k4,4 "$rows" ;;
@@ -1031,6 +1065,7 @@ awk -v offset={offset} '{page_filter}' "$grouped"
         not = crate::sync::sh_quote(&filter_not),
         sort = sort,
         direction = direction,
+        nat = NATURAL_KEY_AWK,
         offset = offset,
         selection_guard = selection_guard,
         page_filter = page_filter,
@@ -1651,6 +1686,97 @@ mod tests {
         );
     }
 
+    /// Порядок по имени обязан строиться на сервере по тому же правилу, что и в
+    /// локальной панели: `sort -f -k2,2` ставит `file-10` сразу после `file-1`, и
+    /// удалённая панель расходится с локальной на тех же файлах (1.2b).
+    #[test]
+    fn listing_script_sorts_names_by_natural_key() {
+        let asc = listing_script("/srv", 0, Some(10), "name", "asc", "", false);
+        assert!(asc.contains("function natkey(s,"), "ключа нет в скрипте: {asc}");
+        assert!(
+            asc.contains("sort -f -t \"$tab\" -k1,1 | cut -f2-"),
+            "сортировка по имени не идёт через натуральный ключ: {asc}"
+        );
+        let desc = listing_script("/srv", 0, Some(10), "name", "desc", "", false);
+        assert!(
+            desc.contains("sort -f -r -t \"$tab\" -k1,1 | cut -f2-"),
+            "обратный порядок по имени потерял ключ: {desc}"
+        );
+        // Программа awk вставляется одинарными кавычками: апостроф внутри разрезал
+        // бы аргумент, и листинг упал бы на синтаксисе awk.
+        assert!(
+            !NATURAL_KEY_AWK.contains('\''),
+            "в awk-программе нельзя использовать одинарные кавычки"
+        );
+        assert!(
+            !asc.contains("-k2,2"),
+            "лексикографическая ветка по имени осталась живой: {asc}"
+        );
+    }
+
+    /// Тот же порядок, что даёт `natural_cmp`, но собранный ключом: проверка
+    /// разложения чисел в строке, ведущих нулей и равных по значению прогонов.
+    /// Прогоняется только там, где есть `awk` и `sort` с `TAB`-разделителем.
+    #[test]
+    #[cfg(unix)]
+    fn natural_key_matches_the_rust_comparator() {
+        use std::process::Command;
+
+        let names = [
+            "file-1.txt",
+            "file-2.txt",
+            "file-10.txt",
+            "file-007.txt",
+            "file-7.txt",
+            "Chapter 2",
+            "chapter 10",
+            "img100",
+            "img99",
+            "x000",
+            "x1",
+            "z9zz",
+            "z10zz",
+            "файл9.txt",
+            "файл10.txt",
+            "alpha",
+            "Beta",
+            "file",
+        ];
+        let rows: String = names
+            .iter()
+            .map(|name| format!("1\t{name}\t0\t0\tf\n"))
+            .collect();
+        let script = format!(
+            "tab=$(printf '\\t'); cat | awk -F'\\t' '{NAT}' | sort -f -t \"$tab\" -k1,1 | cut -f2-",
+            NAT = NATURAL_KEY_AWK
+        );
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                child.stdin.take().expect("канал stdin открыт").write_all(rows.as_bytes())?;
+                child.wait_with_output()
+            })
+            .expect("`sh` с awk и sort доступен");
+        assert!(
+            output.status.success(),
+            "скрипт ключа упал: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let got: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split('\t').nth(1).map(str::to_string))
+            .collect();
+        let mut expected: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        expected.sort_by(|a, b| crate::files::natural_cmp(a, b).then_with(|| a.cmp(b)));
+        assert_eq!(got, expected, "ключ расходится с natural_cmp");
+    }
+
     #[test]
     fn listing_script_sends_masks_as_anchored_expressions() {
         let script = listing_script("/srv", 0, Some(10), "name", "asc", "*.log;part[0-9]*", true);
@@ -2229,6 +2355,17 @@ mod tests {
         let all = list_all(&target, "", true).unwrap();
         assert_eq!(all.len(), 30);
         assert!(all.iter().any(|entry| entry.name == OUTPUT_MARKER));
+        // 1.2b на живом сервере: имена `file-1…file-25` обязаны идти по числу,
+        // а не по байту. Лексикографический порядок ставит `file-10` вторым, и
+        // только фактический прогон через `sort` это ловит — на зеркале скрипт
+        // не исполняется.
+        let numbered: Vec<String> = all
+            .iter()
+            .filter(|entry| entry.name.starts_with("file-"))
+            .map(|entry| entry.name.clone())
+            .collect();
+        let expected: Vec<String> = (1..=25).map(|i| format!("file-{i}.txt")).collect();
+        assert_eq!(numbered, expected, "серверная сортировка имён не натуральная");
         let capacity = find_remote_capacity(&[target.clone()], &target, false).unwrap();
         assert!(capacity.required_bytes.unwrap() > 0);
         assert!(capacity.available_bytes.is_some());
