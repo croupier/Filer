@@ -3095,14 +3095,24 @@ describe('панель в режиме поиска по содержимому 
   it('правка не теряется, если список подменён в том же рендере', async () => {
     const panel = await startWith(contentRequest({ roots: ['/tmp/left'] }));
     await screen.findByText('совпадений 1 · файлов 1');
-    // Новый объект команды при том же токене поднимает второй обход в той же
-    // порции эффектов: правка обязана дождаться его списка, а не уйти в отменённый.
+    // Новый токен команды поднимает второй обход в той же порции эффектов, где
+    // приходит правка списка: правка обязана дождаться его результата — иначе она
+    // уходит в отменённый обход, а свежий список показывается не помеченным.
+    let round = 0;
+    mocks.searchContent.mockImplementation(
+      async (query: ContentQuery, requestId: string, onBatch: (batch: ContentBatch) => void) => {
+        round += 1;
+        const hits: ContentHit[] = [{ path: `${query.root}/второй-${round}.log`, line: 9, text: 'закат' }];
+        onBatch({ requestId, root: query.root, hits, found: hits.length, done: false });
+        return contentOutcome({ hits });
+      },
+    );
     panel.rerender(<FilePanel {...panel.props}
-      searchCommand={{ side: 'left', request: contentRequest({ roots: ['/tmp/left'] }), token: 5 }}
+      searchCommand={{ side: 'left', request: contentRequest({ roots: ['/tmp/left'] }), token: 6 }}
       searchPatch={{ token: 2, patch: { removed: [], renamed: [], touched: ['/tmp/left'], incomplete: true } }} />);
-    expect(await screen.findByText(/мог разойтись с диском/)).toBeTruthy();
+    await waitFor(() => expect(pathsShown()).toEqual(['/tmp/left/второй-1.log']));
+    expect(await screen.findByText(/мог разойтись с диском/), 'правка догнала новый список').toBeTruthy();
     expect(screen.getByRole('button', { name: 'Перезапустить обход' })).toBeTruthy();
-    expect(await screen.findByText('совпадений 1 · файлов 1')).toBeTruthy();
     panel.unmount();
   });
 
