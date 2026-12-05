@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import type { FileEntry } from '../types';
-import { DEFAULT_RULE } from '../lib/multiRename';
+import { DEFAULT_RULE, type RenamePlatform } from '../lib/multiRename';
 import { Dialog } from './Dialog';
 import { MultiRenamePanel } from './MultiRenameDialog';
 
@@ -32,7 +32,7 @@ const template = (id: string, name: string, templateText: string) => ({
 
 const renderPanel = (
   entries: FileEntry[] = FILES,
-  platform: 'linux' | 'windows' = 'linux',
+  platform: RenamePlatform | 'unknown' = 'linux',
   extra: Partial<ComponentProps<typeof MultiRenamePanel>> = {},
 ) => {
   const onApply = vi.fn();
@@ -100,6 +100,17 @@ describe('панель группового переименования', () =>
     type('[data-rename-template]', 'readme.txt');
     expect(preview()).toContain('только регистр');
     expect(applyButton()).toBeEnabled();
+  });
+
+  it('SSH-панель: регистровая строка помечается, POSIX-символы не блокируются', () => {
+    const remote = (name: string): FileEntry => ({ ...entry(name), path: `macmini:/srv/Отпуск/${name}` });
+    renderPanel([remote('README.txt')], 'remote');
+    type('[data-rename-template]', 'readme.txt');
+    expect(preview()).toContain('только регистр');
+    expect(applyButton()).toBeEnabled();
+    type('[data-rename-template]', 'voпрос? 1:2.txt');
+    expect(screen.getByText('меняется: 1')).toBeInTheDocument();
+    expect(screen.queryByText('заблокировано: 1')).toBeNull();
   });
 
   it('пустой набор просит выделить файлы', () => {

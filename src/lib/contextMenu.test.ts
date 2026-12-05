@@ -129,10 +129,10 @@ describe('контекстное меню SSH-панели', () => {
     const many = actions(build({ ...remote, context: 'entry-remote', entries: [{ path: 'host:/a', isDir: true }, { path: 'host:/b', isDir: false }] }));
     expect(many).not.toContain('file.rename');
     expect(many).not.toContain('file.open');
-    // План группового переименования строится для локального каталога: в SSH-меню
-    // пункта нет, иначе приёмник уехал бы в локальный путь.
-    expect(actions(build({ ...remote, entries: [{ path: 'host:/var/x', isDir: false }] }))).not.toContain('file.renameMany');
-    expect(many).not.toContain('file.renameMany');
+    // План группового переименования строится локально, но приёмник — имя в том же
+    // каталоге, поэтому на SSH каждая строка исполняется удалённым `mv` (TC 2.1).
+    expect(actions(build({ ...remote, entries: [{ path: 'host:/var/x', isDir: false }] }))).toContain('file.renameMany');
+    expect(many).toContain('file.renameMany');
   });
 
   it('удаление названо безвозвратным, вход есть только у каталога', () => {

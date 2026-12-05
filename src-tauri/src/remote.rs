@@ -76,19 +76,44 @@ pub fn plan_task(task: &Task) -> Option<Vec<ExternalCommand>> {
             )])
         }
         Task::RenameMany { pairs } => {
-            // Групповое переименование в удалённой панели интерфейс этого шага не
-            // предлагает: план строк строится локально и не знает, где лежит
-            // приёмник. Локальная пара обязана уйти в платформу, иначе `plan`
-            // вернёт пустой список («задача без команд»).
+            // Полностью локальная группа обязана уйти платформе: возврат Some(пусто)
+            // превратил бы обычный Ctrl+M в «задачу без ни одной команды».
             let remote = pairs.iter().any(|pair| {
                 matches!(Endpoint::parse(&pair.from), Endpoint::Remote { .. })
                     || matches!(Endpoint::parse(&pair.to), Endpoint::Remote { .. })
             });
-            if remote {
-                Some(Vec::new())
-            } else {
-                None
+            if !remote {
+                return None;
             }
+            // Регистровые строки разводим через промежуточное имя безусловно:
+            // различает ли та файловая система регистр, локальная панель не знает,
+            // а прямой `mv` на случай-нечувствительной системе — запись сама в себя.
+            let mut host: Option<String> = None;
+            let mut commands = Vec::new();
+            for (from, to, _) in crate::platform::rename_many_steps(pairs, true) {
+                let (from_ep, to_ep) = (Endpoint::parse(&from), Endpoint::parse(&to));
+                let (
+                    Endpoint::Remote {
+                        host: from_host,
+                        path: from_path,
+                    },
+                    Endpoint::Remote {
+                        host: to_host,
+                        path: to_path,
+                    },
+                ) = (&from_ep, &to_ep)
+                else {
+                    return Some(Vec::new());
+                };
+                if from_host != to_host || host.as_deref().is_some_and(|known| known != from_host) {
+                    // Другая машина или смена машины внутри набора — это перенос по
+                    // сети, а не переименование. Исполнять его `mv` нельзя.
+                    return Some(Vec::new());
+                }
+                host = Some(from_host.clone());
+                commands.push(remote_rename(from_host, from_path, to_path));
+            }
+            Some(commands)
         }
         Task::Mkdir { path } => {
             let Endpoint::Remote { host, path } = Endpoint::parse(path) else {
@@ -142,6 +167,26 @@ pub fn plan_task(task: &Task) -> Option<Vec<ExternalCommand>> {
         }
         _ => None,
     }
+}
+
+/// Один шаг группового переименования на той стороне. Проверка занятости входит в
+/// скрипт, а не отдана `mv`: на POSIX `mv a b` при каталоге `b` кладёт `a` внутрь
+/// и выходит с кодом 0 — имя «пропало» без ошибки. `ln`-публикация, как в
+/// `Task::Rename`, здесь не нужна: строка плана всегда остаётся в одном каталоге
+/// (приёмник — имя, а не путь), поэтому `mv` = `rename(2)` = атомарно, а `ln` для
+/// каталогов недоступен вовсе и на SMB-монтированиях той же машины падает.
+fn remote_rename(host: &str, from: &str, to: &str) -> ExternalCommand {
+    let script = format!(
+        r#"set -e
+from={from}
+to={to}
+if [ ! -e "$from" ] && [ ! -L "$from" ]; then echo "error: нет источника: $from" >&2; exit 1; fi
+if [ -e "$to" ] || [ -L "$to" ]; then echo "error: приёмник занят: $to" >&2; exit 1; fi
+mv -- "$from" "$to""#,
+        from = crate::sync::sh_quote(from),
+        to = crate::sync::sh_quote(to),
+    );
+    ssh_command("Переименовать", host, &script).writes_receiver()
 }
 
 /// Локальные каталоги, которых нет в PATH неинтерактивного shell, поднимаемого
@@ -1544,6 +1589,16 @@ fn parse_listing_page(
 mod tests {
     use super::*;
 
+    /// Строка плана группового переименования: пути приходят с площадки, поэтому
+    /// хост входит в `from` и `to`, а не в отдельное поле.
+    fn pair(from: &str, to: &str, case_only: bool) -> crate::platform::RenamePair {
+        crate::platform::RenamePair {
+            from: from.into(),
+            to: to.into(),
+            case_only,
+        }
+    }
+
     fn run_commands(commands: Vec<crate::platform::ExternalCommand>) -> bool {
         let mut previous_ok = true;
         let mut all_ok = true;
@@ -1678,10 +1733,9 @@ mod tests {
     }
 
     /// Группа строк: локальная обязана дойти до планировщика платформы
-    /// (`plan_task` отвечает `None`), удалённая — запланироваться как
-    /// неподдерживаемая, а не исполниться локальными `mv`.
+    /// (`plan_task` отвечает `None`), удалённая — запланироваться `ssh`-шагами.
     #[test]
-    fn rename_many_stays_local_and_refuses_remote_rows() {
+    fn rename_many_local_group_still_reaches_the_platform_planner() {
         let local = plan_task(&Task::RenameMany {
             pairs: vec![crate::platform::RenamePair {
                 from: "/tmp/1.txt".into(),
@@ -1690,15 +1744,78 @@ mod tests {
             }],
         });
         assert!(local.is_none(), "локальная группа ушла в удалённый планировщик");
-        let remote = plan_task(&Task::RenameMany {
-            pairs: vec![crate::platform::RenamePair {
-                from: "macmini:/tmp/1.txt".into(),
-                to: "macmini:/tmp/2.txt".into(),
-                case_only: false,
-            }],
+    }
+
+    #[test]
+    fn remote_rename_many_uses_one_ssh_step_per_row() {
+        let commands = plan_task(&Task::RenameMany {
+            pairs: vec![
+                pair("macmini:/tmp/3.txt", "macmini:/tmp/4.txt", false),
+                pair("macmini:/tmp/2.txt", "macmini:/tmp/3.txt", false),
+            ],
         })
-        .expect("удалённая группа обязана запланироваться как неподдерживаемая");
-        assert!(remote.is_empty());
+        .expect("удалённая группа обязана запланироваться");
+        // Порядок строк = порядок исполнения: план зависимостей построил фронтенд.
+        assert_eq!(commands.len(), 2);
+        assert!(commands.iter().all(|c| c.program == "ssh" && c.label == "Переименовать"));
+        let script = commands[0].args.last().unwrap();
+        assert!(script.contains("from='/tmp/3.txt'"), "{script}");
+        assert!(script.contains("to='/tmp/4.txt'"), "{script}");
+        // Молчаливая ловушка POSIX: `mv a b` при каталоге `b` прячет источник
+        // внутрь и выходит с кодом 0.
+        assert!(script.contains(r#"if [ -e "$to" ] || [ -L "$to" ]; then"#), "{script}");
+        assert!(script.contains("echo \"error: приёмник занят: $to\" >&2"), "{script}");
+        assert!(script.contains("mv -- \"$from\" \"$to\""), "{script}");
+        // Удалённый скрипт не должен содержать разделитель Windows.
+        assert!(!script.contains('\\'), "{script}");
+    }
+
+    /// Регистровая строка на SSH-панели разводится через промежуточное имя
+    /// безусловно: различает ли та ФС регистр — неизвестно, а прямой `mv` на
+    /// случай-нечувствительной системе означает запись файла самому себе.
+    #[test]
+    fn remote_rename_many_expands_case_row_through_staging_name() {
+        let commands = plan_task(&Task::RenameMany {
+            pairs: vec![pair(
+                "macmini:/tmp/Отчёт README.txt",
+                "macmini:/tmp/отчёт readme.txt",
+                true,
+            )],
+        })
+        .expect("регистровая строка обязана исполниться");
+        assert_eq!(commands.len(), 2);
+        let first = commands[0].args.last().unwrap();
+        let second = commands[1].args.last().unwrap();
+        assert!(first.contains(".filer-case'"), "{first}");
+        // Оба шага остаются в кавычках: пробел в имени — частый случай, а
+        // неэкранированный путь распался бы на несколько аргументов `mv`.
+        assert!(first.contains("from='/tmp/Отчёт README.txt'"), "{first}");
+        assert!(second.contains("from='/tmp/Отчёт README.txt.filer-case'"), "{second}");
+        assert!(second.contains("to='/tmp/отчёт readme.txt'"), "{second}");
+    }
+
+    /// Границы группы: между двумя машинами и через локальный путь
+    /// переименование не исполняется — пустой план вместо тихой порчи данных.
+    #[test]
+    fn remote_rename_many_refuses_cross_host_and_mixed_rows() {
+        let cross = plan_task(&Task::RenameMany {
+            pairs: vec![pair("macmini:/tmp/a.txt", "other:/tmp/b.txt", false)],
+        })
+        .expect("межхостовая строка обязана остаться запланированной");
+        assert!(cross.is_empty());
+        let mixed = plan_task(&Task::RenameMany {
+            pairs: vec![
+                pair("macmini:/tmp/a.txt", "macmini:/tmp/b.txt", false),
+                pair("/tmp/c.txt", "/tmp/d.txt", false),
+            ],
+        })
+        .expect("смешанная группа обязана остаться запланированной");
+        assert!(mixed.is_empty());
+        let same_host_other_dir = plan_task(&Task::RenameMany {
+            pairs: vec![pair("macmini:/tmp/a.txt", "macmini:/srv/b.txt", false)],
+        })
+        .expect("переход между каталогами одной машины — обычный mv");
+        assert_eq!(same_host_other_dir.len(), 1);
     }
 
     #[test]
@@ -3186,6 +3303,78 @@ mod tests {
         .unwrap()
         .trim()
         .is_empty());
+
+        // Групповое переименование (TC 2.1): порядок шагов пришёл из фронтенда, на
+        // той стороне каждый шаг — отдельный `mv` с проверкой занятого приёмника.
+        let group = |rel: &str| crate::sync::sh_quote(&format!("{path}/grp/{rel}"));
+        shell(&format!(
+            "rm -rf {grp} && mkdir -p {grp} && for n in 1 2 3; do printf \"$n\" > {grp}/$n.txt; done \
+             && printf readme > {grp}/README.txt && printf md > {grp}/keep.md",
+            grp = group(""),
+        ));
+        let row = |from: &str, to: &str, case_only: bool| crate::platform::RenamePair {
+            from: format!("{host}:{path}/grp/{from}"),
+            to: format!("{host}:{path}/grp/{to}"),
+            case_only,
+        };
+        assert!(run(Task::RenameMany {
+            pairs: vec![
+                row("3.txt", "4.txt", false),
+                row("2.txt", "3.txt", false),
+                row("1.txt", "2.txt", false),
+                // Регистровая строка: на случай-нечувствительной FS прямой `mv` —
+                // запись файла самому себе, планировщик разводит её через
+                // промежуточное имя и здесь.
+                row("README.txt", "readme.txt", true),
+            ],
+        }));
+        for (name, content) in [("2.txt", "1"), ("3.txt", "2"), ("4.txt", "3")] {
+            assert_eq!(
+                ssh_output(&host, &format!("cat {}", group(name))).unwrap().trim(),
+                content,
+                "цепочка шагов перепутала содержимое: {name}"
+            );
+        }
+        assert_eq!(
+            ssh_output(&host, &format!("cat {}", group("readme.txt")))
+                .unwrap()
+                .trim(),
+            "readme"
+        );
+        assert!(ssh_output(
+            &host,
+            &format!("if [ -e {} ]; then echo yes; fi", group("README.txt.filer-case")),
+        )
+        .unwrap()
+        .trim()
+        .is_empty());
+
+        // Спорная строка не исполняется и не трогает ни источник, ни приёмник;
+        // следующий за ней шаг до неё не доходит.
+        shell(&format!("printf taken > {}", group("taken.txt")));
+        assert!(!run(Task::RenameMany {
+            pairs: vec![row("keep.md", "taken.txt", false), row("missing.txt", "x.txt", false)],
+        }));
+        assert_eq!(
+            ssh_output(&host, &format!("cat {}", group("taken.txt")))
+                .unwrap()
+                .trim(),
+            "taken"
+        );
+        assert_eq!(
+            ssh_output(&host, &format!("cat {}", group("keep.md")))
+                .unwrap()
+                .trim(),
+            "md"
+        );
+        assert!(ssh_output(
+            &host,
+            &format!("if [ -e {} ]; then echo yes; fi", group("x.txt")),
+        )
+        .unwrap()
+        .trim()
+        .is_empty());
+        shell(&format!("rm -rf {}", group("")));
 
         shell(&format!("rm -rf {quoted}"));
     }

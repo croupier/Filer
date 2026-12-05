@@ -10,7 +10,13 @@
 
 export type RenameMode = 'glob' | 'contains' | 'regex';
 export type RenameCase = 'keep' | 'lower' | 'upper';
-export type RenamePlatform = 'windows' | 'macos' | 'linux';
+/// `'remote'` — SSH-панель: файловая система другой машины нам неизвестна,
+/// поэтому имя проверяется по POSIX-набору (Windows-запреты чужому каталогу не
+/// относятся), а коллизии и регистровые строки считаются как на случай-
+/// нечувствительной системе. Такой выбор строже нужного на Linux и мягче на
+/// macOS: он может блокировать законную смену регистра, но не может silently
+/// записать один файл другим.
+export type RenamePlatform = 'windows' | 'macos' | 'linux' | 'remote';
 
 export interface RenameRule {
   mode: RenameMode;
@@ -229,7 +235,11 @@ function shiftStamp(ms: number, raw: string | undefined): number {
 /// Корень и каталоги пути. Обратный слэш считается разделителем всегда: поле
 /// `[B+0]` пользователь пишет глядя на адрес панели, а там обе черты возможны.
 export function splitPath(path: string): { dirs: string[]; root: string } {
-  const unified = path.replace(/\\/g, '/');
+  // SSH-адрес панели — `хост:/каталог`. Хост обязан отделиться до разбора: `[P]`
+  // и `[G]` описывают каталог на той машине, а двоеточие на POSIX — легальный
+  // символ имени, поэтому «macmini:» уехало бы в новое имя тихой подстановкой.
+  // Форму диска (`C:/`) и UNC (`//server/share`) регулярка не трогает.
+  const unified = path.replace(/\\/g, '/').replace(/^([^/]{2,}?):(?=\/)/, '');
   const drive = /^([A-Za-z]:)\//.exec(unified);
   const root = drive ? drive[1] : unified.startsWith('//') ? `//${unified.slice(2).split('/')[0]}` : unified.startsWith('/') ? '/' : '';
   const body = unified.slice(root.length).replace(/^\/+/, '');

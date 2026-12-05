@@ -46,8 +46,9 @@ const SETS_HINT = 'операции: * исходное имя · ** до C · C
 
 /// В демо-режиме браузера площадка неизвестна. Берём терпимую проверку: лишние
 /// запреты Windows пользователь увидел бы как отказ править нормальные имена.
+/// `'remote'` остаётся как есть: у SSH-панели свои правила коллизий (см. тип).
 function normalizePlatform(platform: RenamePlatform | 'unknown'): RenamePlatform {
-  return platform === 'windows' || platform === 'macos' ? platform : 'linux';
+  return platform === 'windows' || platform === 'macos' || platform === 'remote' ? platform : 'linux';
 }
 
 export function MultiRenamePanel({

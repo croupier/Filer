@@ -848,17 +848,17 @@ export default function App() {
       addLog('Групповое переименование: сначала выделите файлы', 'warning');
       return;
     }
-    // Исполнение — локальные `mv`/`rename`, а приёмник плана — имя в том же
-    // каталоге: для SSH-панели такой план означал бы запись в локальный путь.
-    if (entries.some((entry) => isRemotePath(entry.path))) {
-      addLog('Групповое переименование: доступно только в локальной панели', 'warning');
-      return;
-    }
+    // Площадка плана: у SSH-панели своя семантика (`remote`) — POSIX-наборы
+    // символов и коллизии, посчитанные без учёта регистра. Другая машина может
+    // быть как на случай-чувствительном ext4, так и на APFS без различения
+    // регистра, поэтому исполнитель разводит регистровые строки через
+    // промежуточное имя всегда (см. `remote::plan_task`).
+    const remote = entries.length > 0 && entries.every((entry) => isRemotePath(entry.path));
     setDialog({
       kind: 'rename_many',
       title: `Групповое переименование · ${formatCount(entries.length)}`,
       entries,
-      platform: currentPlatform(),
+      platform: remote ? 'remote' : currentPlatform(),
       templates: () => renameTemplates,
       onSaveTemplate: saveRenameTemplate,
       onDeleteTemplate: deleteRenameTemplate,
@@ -1056,7 +1056,7 @@ export default function App() {
             { label: 'Ctrl+C', value: 'Копировать в буфер' },
             { label: 'Ctrl+X', value: 'Переместить в буфер' },
             { label: 'Ctrl+V', value: 'Вставить из буфера' },
-            { label: 'Ctrl+M', value: 'Групповое переименование (только локальная панель)' },
+            { label: 'Ctrl+M', value: 'Групповое переименование (локальная и SSH-панель)' },
             { label: 'Alt+S', value: 'Синхронизация' },
             { label: 'Esc', value: 'Отменить задачу' },
           ]

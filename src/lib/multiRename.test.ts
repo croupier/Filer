@@ -179,6 +179,10 @@ describe('поля пути и времени TC', () => {
     expect(splitPath('C:\\Фото\\2026\\Отчёт.TXT')).toEqual({ dirs: ['Фото', '2026'], root: 'C:' });
     expect(splitPath('Отчёт.TXT')).toEqual({ dirs: [], root: '' });
     expect(splitPath('\\\\server\\share\\a.txt')).toEqual({ dirs: ['share'], root: '//server' });
+    // SSH-адрес панели: хост — не каталог. Иначе «macmini:» уехало бы в новое имя,
+    // а на POSIX двоеточие легально, и план не поймал бы подстановку.
+    expect(splitPath('macmini:/srv/Отпуск/Отчёт.TXT')).toEqual({ dirs: ['srv', 'Отпуск'], root: '/' });
+    expect(splitPath('user@macmini:/tmp/a.txt')).toEqual({ dirs: ['tmp'], root: '/' });
   });
 
   it('[P] [G] [B0] [B+0] берут каталоги пути, срез — по подчёркиванию', () => {
@@ -227,6 +231,40 @@ describe('поля пути и времени TC', () => {
     );
     expect(plan.rows[0].to).toBe('Отпуск-20261205-IMG_1.jpg');
     expect(plan.rows[0].issues).toEqual([]);
+  });
+});
+
+describe('план для SSH-панели', () => {
+  const remote = (name: string) => ({ path: `macmini:/srv/Отпуск/${name}`, name, modified: STAMP, size: 10 });
+
+  it('поля берут каталоги той машины, а не адрес хоста', () => {
+    const plan = planRenames([remote('IMG_1.jpg')], rule({ search: '', template: '[P]-[B+1]-[N].[ext]' }), 'remote');
+    expect(plan.rows[0].to).toBe('Отпуск-srv-IMG_1.jpg');
+    expect(plan.rows[0].issues).toEqual([]);
+  });
+
+  it('имя проверяется по POSIX: то, что запрещено Windows, на той стороне законно', () => {
+    const template = 'вопрос? 1:2.txt';
+    expect(planRenames([remote('a.txt')], rule({ search: '', template }), 'windows').rows[0].issues).toContain(
+      'forbidden',
+    );
+    const plan = planRenames([remote('a.txt')], rule({ search: '', template }), 'remote');
+    expect(plan.rows[0].issues).toEqual([]);
+  });
+
+  it('коллизия без учёта регистра блокируется: регистр чужой ФС нам неизвестен', () => {
+    const inputs = [remote('x.txt'), remote('X.txt')];
+    const template = '[N]-копия.txt';
+    expect(planRenames(inputs, rule({ search: '', template }), 'linux').blocked).toBe(0);
+    const plan = planRenames(inputs, rule({ search: '', template }), 'remote');
+    expect(plan.rows[1].issues).toContain('collision');
+    expect(plan.blocked).toBe(1);
+  });
+
+  it('смена регистра помечается как caseOnly: исполнитель разведёт шаг через промежуточное имя', () => {
+    const plan = planRenames([remote('README.txt')], rule({ search: '', template: 'readme.txt' }), 'remote');
+    expect(plan.rows[0].caseOnly).toBe(true);
+    expect(plan.blocked).toBe(0);
   });
 });
 

@@ -242,6 +242,9 @@ function remoteMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     items.push({ label: 'Переименовать', shortcut: 'F2', action: 'file.rename', icon: Settings2 });
   }
   items.push(
+    // Групповое переименование доступно и здесь: каждая строка плана — удалённый
+    // `mv` в том же каталоге, приёмник плана — имя, а не путь (Task::RenameMany).
+    { label: 'Групповое переименование', shortcut: 'Ctrl+M', action: 'file.renameMany', icon: ListChecks },
     { label: 'Копировать в локальную панель', shortcut: 'F5', action: 'file.copy', icon: Copy },
     { label: 'Переместить', shortcut: 'F6', action: 'file.move', icon: Upload },
     // У SSH-сервера нет корзины: удаление сразу безвозвратное, askDelete(true).
