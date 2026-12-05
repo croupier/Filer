@@ -1111,6 +1111,177 @@ describe('FilePanel', () => {
     ]));
   });
 
+  describe('состояние на вкладку (TC 2.7)', () => {
+    // Каталог отдаёт строки с учётом присланной сортировки и фильтра: иначе
+    // проверка «вернулись ли настройки» свелась бы к чтению состояния панели
+    // вместо настоящего запроса списка.
+    const dirs: Record<string, string[]> = {
+      '/tmp/a': ['a-1.log', 'a-2.txt', 'a-3.log', 'a-4.txt'],
+      '/tmp/b': ['b-1.txt', 'b-2.txt'],
+    };
+    const rowOf = (path: string, name: string): FileEntry => ({
+      name,
+      path: `${path}/${name}`,
+      isDir: false,
+      size: name.endsWith('.log') ? 5 : 1,
+      modified: name.endsWith('.log') ? 200 : 100,
+      readOnly: false,
+      hidden: false,
+      extension: name.slice(name.lastIndexOf('.') + 1),
+      unavailable: false,
+    });
+    const listing = async (
+      path: string,
+      query: { offset?: number; sort?: string; direction?: string; query?: string },
+    ) => {
+      const mask = query.query ?? '';
+      let names = (dirs[path] ?? []).slice();
+      if (mask) {
+        const re = new RegExp(`^${mask.replace(/\./g, '\\.').replace(/\*/g, '.*')}$`);
+        names = names.filter((name) => re.test(name));
+      }
+      if (query.sort === 'size') {
+        // `size` у строки списка бывает null (каталог на SSH): сравнение
+        // считаем от нуля, порядок при этом остаётся детерминированным.
+        const size = (name: string) => rowOf(path, name).size ?? 0;
+        names.sort((x, y) => size(x) - size(y));
+      }
+      if (query.direction === 'desc') names.reverse();
+      const offset = query.offset ?? 0;
+      return {
+        entries: names.slice(offset, offset + 200).map((name) => rowOf(path, name)),
+        total: names.length,
+        offset,
+        limit: 200,
+      };
+    };
+
+    const row = (path: string) => document.querySelector<HTMLElement>(`[data-entry-path="${path}"]`);
+    const filterInput = () => screen.getByRole('textbox', { name: 'Поиск в панели' });
+    const cursorPath = () => document.querySelector('[data-cursor]')?.getAttribute('data-entry-path') ?? null;
+    const lastPayload = () => (props.onSelectionChange.mock.calls.at(-1)?.[1] ?? {}) as {
+      entries?: FileEntry[];
+      scope?: { query: string; showHidden: boolean; total: number } | null;
+    };
+    let props: ReturnType<typeof renderPanel>['props'];
+
+    it('возврат на вкладку приносит её фильтр, сортировку, выделение и курсор', async () => {
+      mocks.listDirectory.mockImplementation(listing);
+      props = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 0 }).props;
+      await screen.findByText('a-1.log');
+
+      fireEvent.change(filterInput(), { target: { value: '*.log' } });
+      await screen.findByText('a-3.log');
+      // Первый клик по новому столбцу — по возрастанию (правило панели),
+      // убывание получается вторым кликом.
+      fireEvent.click(screen.getByRole('button', { name: /^Размер/ }));
+      fireEvent.click(screen.getByRole('button', { name: /^Размер/ }));
+      await waitFor(() => expect(mocks.listDirectory).toHaveBeenLastCalledWith(
+        '/tmp/a',
+        expect.objectContaining({ sort: 'size', direction: 'desc', query: '*.log' }),
+        expect.any(String),
+      ));
+      fireEvent.click(row('/tmp/a/a-1.log')!, { ctrlKey: true });
+      fireEvent.click(row('/tmp/a/a-3.log')!, { ctrlKey: true });
+      await waitFor(() => expect(lastPayload().entries?.map((entry) => entry.name).sort())
+        .toEqual(['a-1.log', 'a-3.log']));
+
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await screen.findByText('b-1.txt');
+      // У вкладки b своей истории нет: пустой фильтр и пустое выделение, а не
+      // чужие отметки. Сортировка наследована от панели, маска — нет: фильтр
+      // прячет строки, и чужая маска в незнакомой вкладке выглядела бы пустым
+      // каталогом без причины.
+      expect(filterInput()).toHaveValue('');
+      expect(lastPayload().entries).toEqual([]);
+      expect(mocks.listDirectory).toHaveBeenLastCalledWith(
+        '/tmp/b',
+        expect.objectContaining({ query: '', sort: 'size', direction: 'desc' }),
+        expect.any(String),
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'a' }));
+      await screen.findByText('a-1.log');
+      expect(filterInput()).toHaveValue('*.log');
+      expect(lastPayload().entries?.map((entry) => entry.name).sort()).toEqual(['a-1.log', 'a-3.log']);
+      // Страница взята из кэша вкладки, поэтому запрос появляется только на
+      // фоновой сверке — и он обязан нести восстановленные настройки.
+      await waitFor(() => expect(mocks.listDirectory).toHaveBeenLastCalledWith(
+        '/tmp/a',
+        expect.objectContaining({ sort: 'size', direction: 'desc', query: '*.log' }),
+      ), { timeout: 2000 });
+      // Курсор — по пути: на отсортированной странице он под другим индексом.
+      expect(cursorPath()).toBe('/tmp/a/a-3.log');
+    });
+
+    it('«выделен весь каталог» переживает уход с вкладки и возврат', async () => {
+      mocks.listDirectory.mockImplementation(listing);
+      props = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 0 }).props;
+      await screen.findByText('a-1.log');
+
+      fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+      await waitFor(() => expect(lastPayload().scope).toMatchObject({ total: 4 }));
+
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await screen.findByText('b-1.txt');
+      expect(lastPayload().scope ?? null).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: 'a' }));
+      await waitFor(() => expect(lastPayload().entries?.length).toBe(4));
+      // Без пропуска эффекта сброса счётчик обнулился бы на том же рендере, и
+      // операция пошла бы по четырём видимым строкам вместо всего каталога.
+      expect(lastPayload().scope).toMatchObject({ total: 4, query: '' });
+    });
+
+    it('новый фильтр после возврата всё же снимает «выделен весь каталог»', async () => {
+      mocks.listDirectory.mockImplementation(listing);
+      props = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 0 }).props;
+      await screen.findByText('a-1.log');
+
+      fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+      await waitFor(() => expect(lastPayload().scope).toMatchObject({ total: 4 }));
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await screen.findByText('b-1.txt');
+      fireEvent.click(screen.getByRole('button', { name: 'a' }));
+      await waitFor(() => expect(lastPayload().scope).toMatchObject({ total: 4 }));
+
+      fireEvent.change(filterInput(), { target: { value: '*.log' } });
+      await waitFor(() => expect(lastPayload().scope ?? null).toBeNull());
+    });
+
+    it('новая вкладка наследует вид, но начинает без выделения', async () => {
+      mocks.listDirectory.mockImplementation(listing);
+      props = renderPanel({ initialPaths: ['/tmp/a'], initialActiveIndex: 0 }).props;
+      await screen.findByText('a-1.log');
+
+      fireEvent.change(filterInput(), { target: { value: '*.log' } });
+      await screen.findByText('a-3.log');
+      fireEvent.click(row('/tmp/a/a-1.log')!, { ctrlKey: true });
+      await waitFor(() => expect(lastPayload().entries?.map((entry) => entry.name)).toEqual(['a-1.log']));
+
+      fireEvent.click(screen.getByRole('button', { name: 'Новая вкладка' }));
+      // Донорский `Ctrl+T`: та же папка во второй вкладке, имя с суффиксом.
+      await waitFor(() => expect(screen.getByRole('button', { name: 'a (2)' })).toBeTruthy());
+      expect(filterInput()).toHaveValue('*.log');
+      expect(lastPayload().entries).toEqual([]);
+      expect(lastPayload().scope ?? null).toBeNull();
+    });
+
+    it('закрытие активной вкладки не переносит её выделение в соседнюю', async () => {
+      mocks.listDirectory.mockImplementation(listing);
+      props = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 0 }).props;
+      await screen.findByText('a-1.log');
+
+      fireEvent.click(row('/tmp/a/a-2.txt')!, { ctrlKey: true });
+      await waitFor(() => expect(lastPayload().entries?.map((entry) => entry.name)).toEqual(['a-2.txt']));
+
+      fireEvent.click(screen.getByRole('button', { name: 'Закрыть вкладку a' }));
+      await screen.findByText('b-1.txt');
+      expect(lastPayload().entries).toEqual([]);
+      expect(cursorPath()).toBe('/tmp/b/b-1.txt');
+    });
+  });
+
   it('сообщает о недоступном родительском каталоге вместо молчаливого «Наверх»', async () => {
     mocks.parentDirectory.mockRejectedValue(new Error('ssh: connection closed'));
     const { props } = renderPanel();

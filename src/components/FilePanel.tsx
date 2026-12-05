@@ -65,6 +65,13 @@ import {
 } from '../lib/files';
 import { emptySearchFilter, filterChips, isFilterEmpty } from '../lib/searchFilter';
 import { applyPatch, patchAffectsList, type SearchPatch } from '../lib/searchPatch';
+import {
+  captureTabView,
+  defaultTabView,
+  freshTabView,
+  type LivePanelView,
+  type TabView,
+} from '../lib/tabView';
 import { parseQuery } from '../lib/matcher';
 import {
   buildContextMenu,
@@ -333,6 +340,11 @@ interface LoadOptions {
   offset?: number;
   force?: boolean;
   navigation?: 'push' | 'back' | 'forward' | 'none';
+  /**
+   * Курсор по пути (TC 2.7): возврат на вкладку ищет строку на пришедшей
+   * странице, а не доверяет индексу из прошлого состояния.
+   */
+  cursorPath?: string | null;
 }
 
 export function FilePanel({
@@ -428,6 +440,16 @@ export function FilePanel({
   const pendingCursorRef = useRef<number | null>(null);
   const tabCachesRef = useRef(new Map<string, DirectorySessionCache>());
   const tabSessionsRef = useRef(new Map<string, string>());
+  // Состояние списка на вкладку (TC 2.7): донор сохраняет сортировку, режим
+  // колонок и выделение, мы добавили курсор и страницу. Живёт в памяти панели,
+  // не в рабочем пространстве: пути выделения после перезапуска устарели бы,
+  // а донор в файл таба пишет адрес и имя, не отметки.
+  const tabViewsRef = useRef(new Map<string, TabView>());
+  // Эффекты сброса (курсор при смене пути/фильтра/сортировки, снятие «выделен
+  // весь каталог», отложенная перечитка при смене фильтра) срабатывают ровно на
+  // тот рендер, который устроил сам возврат, и съели бы только что
+  // восстановленное. Имена пропусков живут до конца флаша эффектов.
+  const restoreGuardsRef = useRef<Set<string>>(new Set());
   const navigationHistoryRef = useRef(new Map<string, NavigationHistory>());
   const revalidateTimerRef = useRef<number | null>(null);
   const revalidateTabIdRef = useRef<string | null>(null);
@@ -441,6 +463,17 @@ export function FilePanel({
   sortRef.current = sort;
   showHiddenRef.current = showHidden;
   selectedPathsRef.current = selectedPaths;
+
+  /// Пропуск одного сброса ради возврата на вкладку (TC 2.7): возврат меняет
+  /// путь, фильтр и сортировку разом, и эффекты сброса сработали бы на том же
+  /// рендере, съев только что восстановленные курсор, скоуп и страницу. Набор
+  /// живёт один флаш: эффект, чьи зависимости не изменились, не «съест» чужой
+  /// сброс позже, потому что к концу рендера набор пустеет.
+  const skipRestoreOnce = (name: string) => {
+    if (!restoreGuardsRef.current.has(name)) return false;
+    restoreGuardsRef.current.delete(name);
+    return true;
+  };
 
   const refreshNavigationAvailability = useCallback((tabId: string) => {
     const history = navigationHistoryRef.current.get(tabId);
@@ -468,6 +501,7 @@ export function FilePanel({
     parent: string | null,
     keepSelection: boolean,
     requestedCursor: number | null,
+    cursorPath: string | null = null,
   ) => {
     const nextEntries = page.entries;
     const previousOffset = pageOffsetRef.current;
@@ -502,7 +536,15 @@ export function FilePanel({
       }
     }
     setEntries(nextEntries);
-    if (requestedCursor !== null) {
+    if (cursorPath !== null) {
+      // Возврат на вкладку (TC 2.7): курсор ищем по пути на этой странице.
+      // Индекс из прошлого состояния после вставки строки указал бы на чужой
+      // файл, а исчезнувший путь не должен двигать список впустую.
+      const index = nextEntries.findIndex((entry) => entry.path === cursorPath);
+      const next = index >= 0 ? index : 0;
+      setCursor(next);
+      anchorRef.current = next;
+    } else if (requestedCursor !== null) {
       const index = Math.min(requestedCursor, Math.max(0, nextEntries.length - 1));
       setCursor(index);
       anchorRef.current = index;
@@ -606,7 +648,7 @@ export function FilePanel({
       setError(null);
       const cached = options.force ? null : readCachedDirectoryPage(cache, cacheKey, nextOffset);
       if (cached) {
-        applyDirectoryPage(path, targetTabId, cached.page, cached.parent, keepSelection, requestedCursor);
+        applyDirectoryPage(path, targetTabId, cached.page, cached.parent, keepSelection, requestedCursor, options.cursorPath ?? null);
         commitNavigation(path, targetTabId, options.navigation);
         setLoading(false);
         revalidateTabIdRef.current = targetTabId;
@@ -660,7 +702,7 @@ export function FilePanel({
         ]);
         if (seq !== requestSeqRef.current || targetTabId !== activeTabIdRef.current) return;
         writeCachedDirectoryPage(cache, cacheKey, page, parent);
-        applyDirectoryPage(path, targetTabId, page, parent, keepSelection, requestedCursor);
+        applyDirectoryPage(path, targetTabId, page, parent, keepSelection, requestedCursor, options.cursorPath ?? null);
         commitNavigation(path, targetTabId, options.navigation);
       } catch (reason) {
         if (seq !== requestSeqRef.current) return;
@@ -941,6 +983,7 @@ export function FilePanel({
     tabCachesRef.current.clear();
     tabSessionsRef.current.clear();
     navigationHistoryRef.current.clear();
+    tabViewsRef.current.clear();
   }, []);
 
   useEffect(() => {
@@ -1109,10 +1152,17 @@ export function FilePanel({
   }, [entries, showHidden]);
 
   useEffect(() => {
+    // Возврат на вкладку приносит и скоуп выделения (TC 2.7): он был посчитан
+    // для того же фильтра, поэтому этот сброс пропускаем.
+    if (skipRestoreOnce('scope')) return;
     setSelectionScope(null);
   }, [query, showHidden]);
 
   useEffect(() => {
+    // Возврат на вкладку уже загрузил свою страницу со своим фильтром и
+    // сортировкой (TC 2.7): отложенная перечитка с нулевого смещения вернула бы
+    // начало списка вместо сохранённой страницы.
+    if (skipRestoreOnce('reload')) return;
     if (!viewSettingsReadyRef.current) {
       viewSettingsReadyRef.current = true;
       return;
@@ -1285,6 +1335,7 @@ export function FilePanel({
   };
 
   useEffect(() => {
+    if (skipRestoreOnce('cursor')) return;
     setCursor(0);
     anchorRef.current = 0;
   }, [currentPath, query, sort]);
@@ -1369,11 +1420,61 @@ export function FilePanel({
     moveCursorKeepingSelection(index);
   };
 
-  const activateTab = (tab: PanelTab) => {
+  /// Снимок уходящей вкладки (TC 2.7): что запоминается — решает слой
+  /// `lib/tabView`, здесь только живые значения панели.
+  const stashActiveView = (): TabView | null => {
+    const id = activeTabIdRef.current;
+    if (!id) return null;
+    const live: LivePanelView = {
+      sort,
+      columnSet,
+      query,
+      selection: selectedPaths,
+      selectionScope,
+      cursorIndex: cursor,
+      entries: visibleEntries.map((entry) => entry.path),
+      offset: pageOffset,
+    };
+    const view = captureTabView(live);
+    tabViewsRef.current.set(id, view);
+    return view;
+  };
+
+  /// Вход во вкладку: применяем её сохранённый вид и грузим её страницу.
+  /// У вкладки без истории состояние начинается с настроек панели, но без
+  /// чужого выделения, курсора и страницы.
+  const enterTab = (tab: PanelTab, inherited?: TabView) => {
+    const saved = inherited ?? tabViewsRef.current.get(tab.id) ?? null;
+    const nextSort = saved?.sort ?? sort;
+    const nextQuery = saved?.query ?? '';
+    const nextOffset = saved?.offset ?? 0;
+    const nextSelection = new Set(saved ? saved.selection : []);
+    // Эффекты сброса читают refs на этом же рендере, поэтому обновляем их до
+    // загрузки: `loadDirectory` строит запрос именно по ним.
+    sortRef.current = nextSort;
+    queryRef.current = nextQuery;
+    pageOffsetRef.current = nextOffset;
+    selectedPathsRef.current = nextSelection;
+    restoreGuardsRef.current = new Set(['scope', 'reload', 'cursor']);
+    setSort(nextSort);
+    setColumnSet(saved?.columnSet ?? columnSet);
+    setQuery(nextQuery);
+    setSelectedPaths(nextSelection);
+    setSelectionScope(saved?.selectionScope ?? null);
     activeTabIdRef.current = tab.id;
     setActiveTabId(tab.id);
     refreshNavigationAvailability(tab.id);
-    void loadDirectory(tab.path, tab.id, { navigation: 'none' });
+    void loadDirectory(tab.path, tab.id, {
+      navigation: 'none',
+      keepSelection: true,
+      offset: nextOffset,
+      cursorPath: saved?.cursorPath ?? null,
+    });
+  };
+
+  const activateTab = (tab: PanelTab) => {
+    stashActiveView();
+    enterTab(tab);
   };
 
   /// Вкладка по любому пути: `addTab` открывает текущий каталог, контекстное
@@ -1386,11 +1487,12 @@ export function FilePanel({
       path,
       label: uniqueTabLabel(path, tabs, id, homeRef.current),
     };
+    // Донорский `Ctrl+T` наследует вид панели, но не выделение: новая вкладка —
+    // это чистый список в том же каталоге.
+    const inherited = freshTabView(stashActiveView() ?? defaultTabView(sort, columnSet));
     setTabs((current) => [...current, tab]);
-    activeTabIdRef.current = tab.id;
-    setActiveTabId(tab.id);
-    setNavigationAvailability({ back: false, forward: false });
-    void loadDirectory(tab.path, tab.id, { navigation: 'none' });
+    tabViewsRef.current.set(id, inherited);
+    enterTab(tab, inherited);
     onLog(`${panelName}: открыта новая вкладка`);
   };
 
@@ -1406,15 +1508,15 @@ export function FilePanel({
     tabCachesRef.current.delete(tabId);
     tabSessionsRef.current.delete(tabId);
     navigationHistoryRef.current.delete(tabId);
+    tabViewsRef.current.delete(tabId);
     const index = tabs.findIndex((tab) => tab.id === tabId);
     const nextTabs = tabs.filter((tab) => tab.id !== tabId);
     setTabs(nextTabs);
     if (activeTabId === tabId) {
       const nextTab = nextTabs[Math.min(index, nextTabs.length - 1)];
-      activeTabIdRef.current = nextTab.id;
-      setActiveTabId(nextTab.id);
-      refreshNavigationAvailability(nextTab.id);
-      void loadDirectory(nextTab.path, nextTab.id, { navigation: 'none' });
+      // `enterTab`, а не `activateTab`: активная вкладка умирает, и её живое
+      // состояние некуда сохранять — снимок вернул бы в реестр удалённый id.
+      enterTab(nextTab);
     }
   };
 
@@ -1428,6 +1530,7 @@ export function FilePanel({
       tabCachesRef.current.delete(tab.id);
       tabSessionsRef.current.delete(tab.id);
       navigationHistoryRef.current.delete(tab.id);
+      tabViewsRef.current.delete(tab.id);
     });
     if (revalidateTabIdRef.current !== tabId && revalidateTimerRef.current !== null) {
       window.clearTimeout(revalidateTimerRef.current);
@@ -1435,7 +1538,7 @@ export function FilePanel({
       revalidateTabIdRef.current = null;
     }
     setTabs([keep]);
-    activateTab(keep);
+    enterTab(keep);
     onLog(`${panelName}: закрыты остальные вкладки`);
   };
 
@@ -2086,6 +2189,13 @@ export function FilePanel({
     }
     if (current?.context === 'search-hit') publishSelection();
   };
+
+  // Объявлен последним намеренно: пассивные эффекты идут в порядке объявления,
+  // поэтому сброс набора пропусков должен случиться уже после эффектов сброса
+  // курсора, скоупа и отложенной перечитки (TC 2.7).
+  useEffect(() => {
+    if (restoreGuardsRef.current.size > 0) restoreGuardsRef.current = new Set();
+  });
 
   return (
     <section
