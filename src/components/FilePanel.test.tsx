@@ -5,7 +5,7 @@ import { emptySearchFilter } from '../lib/searchFilter';
 import type { SearchPatch } from '../lib/searchPatch';
 import { FILTER_PRESETS } from '../lib/filterPresets';
 import { formatNumber } from '../lib/format';
-import type { DirectoryPage, FileEntry } from '../types';
+import type { CompareRow, CompareSide, CompareVerdict, DirectoryPage, FileEntry } from '../types';
 import { FilePanel } from './FilePanel';
 
 const mocks = vi.hoisted(() => ({
@@ -95,6 +95,9 @@ function renderPanel(options: {
   clipboardFilled?: boolean;
   searchCommand?: { side: 'left' | 'right'; request: SearchRequest; token: number };
   onAdvancedSearch?: (prefill: SearchRequest) => void;
+  compare?: { data: CompareSide; deep: boolean; hideSame: boolean; token: number };
+  onCompareClear?: () => void;
+  onCompareHideSame?: (next: boolean) => void;
 } = {}) {
   const props = {
     side: 'left' as const,
@@ -1603,5 +1606,175 @@ describe('контекстное меню панели', () => {
     fireEvent.keyDown(screen.getByRole('textbox', { name: 'Путь' }), { key: 'Enter' });
 
     await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+  });
+});
+
+describe('сравнение каталогов в панели (TC 2.11)', () => {
+  function compareRow(name: string, verdict: CompareVerdict, over: Partial<CompareRow> = {}): CompareRow {
+    return {
+      path: `/tmp/home/${name}`,
+      name,
+      isDir: false,
+      size: 9,
+      modified: 2_000,
+      readOnly: false,
+      verdict,
+      ...over,
+    };
+  }
+
+  function sideData(rows: CompareRow[], over: Partial<CompareSide> = {}): CompareSide {
+    return {
+      root: '/tmp/home',
+      rows,
+      missing: [],
+      counts: {
+        same: rows.filter((item) => item.verdict === 'same').length,
+        onlyHere: rows.filter((item) => item.verdict === 'only_here').length,
+        newer: rows.filter((item) => item.verdict === 'newer').length,
+        older: rows.filter((item) => item.verdict === 'older').length,
+        sizeOnly: rows.filter((item) => item.verdict === 'size_only').length,
+        conflict: rows.filter((item) => item.verdict === 'conflict').length,
+        missingThere: 0,
+      },
+      truncated: false,
+      ...over,
+    };
+  }
+
+  /// Список панели и ответ сравнения намеренно расходятся: `four.txt` есть в
+  /// различиях, но не загружен на страницу — по нему и проверяется, что отметка
+  /// не зависит от прокрутки.
+  const threeFiles = async (_path: string, query: { offset?: number }) => ({
+    entries: [entry('one.txt'), entry('two.txt'), entry('three.txt')],
+    total: 3,
+    offset: query.offset ?? 0,
+    limit: 200,
+  });
+
+  const rows = () => [
+    compareRow('one.txt', 'same'),
+    compareRow('two.txt', 'newer'),
+    compareRow('three.txt', 'size_only'),
+    compareRow('four.txt', 'only_here'),
+  ];
+
+  const shownPaths = () =>
+    Array.from(document.querySelectorAll('[data-entry-path]'), (node) => node.getAttribute('data-entry-path'));
+
+  const marked = (name: string) =>
+    document.querySelector(`[data-entry-path="/tmp/home/${name}"]`)?.getAttribute('aria-selected');
+
+  it('отмечает различия всего каталога, а не загруженной страницы', async () => {
+    mocks.listDirectory.mockImplementation(threeFiles);
+    const panel = renderPanel();
+    await screen.findByText('three.txt');
+    panel.props.onSelectionChange.mockClear();
+
+    panel.rerender(
+      <FilePanel
+        {...panel.props}
+        compare={{ data: sideData(rows()), deep: false, hideSame: false, token: 5 }}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(lastSelection(panel.props.onSelectionChange).map((item) => item.path)).toEqual([
+        '/tmp/home/two.txt',
+        '/tmp/home/four.txt',
+      ]),
+    );
+    // Строка знает вердикт: по нему панель рисует отметку и подпись различия.
+    expect(document.querySelector('[data-entry-path="/tmp/home/two.txt"]')?.getAttribute('data-compare')).toBe('newer');
+    expect(marked('two.txt')).toBe('true');
+    // «совпадает» и «размер разный при том же времени» донор не отмечает.
+    expect(marked('one.txt')).toBe('false');
+    expect(marked('three.txt')).toBe('false');
+    expect(document.querySelector('[data-entry-path="/tmp/home/three.txt"]')?.textContent).toContain('размер ≠');
+    // Вне страницы объект собирается из строки сравнения: иначе `F5` перенёс бы
+    // только видимую часть различий.
+    expect(lastSelection(panel.props.onSelectionChange)[1]).toMatchObject({
+      name: 'four.txt',
+      size: 9,
+      modified: 2_000,
+      isDir: false,
+    });
+    // Различия не подменяют скоуп «выделен весь каталог»: операция берёт ровно
+    // помеченные объекты.
+    expect(panel.props.onSelectionChange).toHaveBeenLastCalledWith('left', expect.objectContaining({ scope: undefined }));
+    expect(panel.props.onLog).toHaveBeenCalledWith(expect.stringContaining('отмечено 2'), 'info');
+    expect(screen.getByRole('button', { name: 'К следующему отличию' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Снять сравнение' })).toBeTruthy();
+  });
+
+  it('«скрыть одинаковые» убирает из списка только совпавшие строки', async () => {
+    mocks.listDirectory.mockImplementation(threeFiles);
+    const panel = renderPanel();
+    await screen.findByText('three.txt');
+
+    panel.rerender(
+      <FilePanel {...panel.props} compare={{ data: sideData(rows()), deep: false, hideSame: false, token: 6 }} />,
+    );
+    await waitFor(() => expect(shownPaths()).toHaveLength(3));
+    expect(shownPaths()).toEqual(['/tmp/home/one.txt', '/tmp/home/two.txt', '/tmp/home/three.txt']);
+
+    panel.rerender(
+      <FilePanel {...panel.props} compare={{ data: sideData(rows()), deep: false, hideSame: true, token: 6 }} />,
+    );
+
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/two.txt', '/tmp/home/three.txt']));
+    // Тот же токен: режим меняет вид, а не отметку, и выделение остаётся.
+    expect(lastSelection(panel.props.onSelectionChange).map((item) => item.path)).toEqual([
+      '/tmp/home/two.txt',
+      '/tmp/home/four.txt',
+    ]);
+  });
+
+  it('снятие сравнения убирает свои отметки и оставляет ручное выделение', async () => {
+    mocks.listDirectory.mockImplementation(threeFiles);
+    const panel = renderPanel();
+    await screen.findByText('three.txt');
+    fireEvent.click(screen.getByRole('option', { name: /one\.txt/ }));
+
+    panel.rerender(
+      <FilePanel {...panel.props} compare={{ data: sideData(rows()), deep: false, hideSame: false, token: 8 }} />,
+    );
+    await waitFor(() =>
+      expect(lastSelection(panel.props.onSelectionChange).map((item) => item.name)).toEqual([
+        'one.txt',
+        'two.txt',
+        'four.txt',
+      ]),
+    );
+
+    panel.rerender(<FilePanel {...panel.props} compare={undefined} />);
+
+    await waitFor(() =>
+      expect(lastSelection(panel.props.onSelectionChange).map((item) => item.name)).toEqual(['one.txt']),
+    );
+    expect(shownPaths()).toEqual(['/tmp/home/one.txt', '/tmp/home/two.txt', '/tmp/home/three.txt']);
+    expect(screen.queryByText(/Сравнение каталогов/)).toBeNull();
+  });
+
+  it('ответ про другой каталог не трогает список и объясняет почему', async () => {
+    mocks.listDirectory.mockImplementation(threeFiles);
+    const panel = renderPanel();
+    await screen.findByText('three.txt');
+
+    panel.rerender(
+      <FilePanel
+        {...panel.props}
+        compare={{ data: sideData(rows(), { root: '/tmp/other' }), deep: true, hideSame: true, token: 9 }}
+      />,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(shownPaths()).toEqual(['/tmp/home/one.txt', '/tmp/home/two.txt', '/tmp/home/three.txt']);
+    expect(lastSelection(panel.props.onSelectionChange)).toHaveLength(0);
+    expect(screen.queryByText(/Сравнение каталогов/)).toBeNull();
+    expect(panel.props.onLog).toHaveBeenCalledWith(
+      'Левая панель: сравнение относится к «/tmp/other» — отметка встанет, когда этот каталог откроется',
+      'info',
+    );
   });
 });

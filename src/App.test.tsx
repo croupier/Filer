@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   expandSelection: vi.fn(),
   findLeftoverArtifacts: vi.fn(),
   checkTransferCapacity: vi.fn(),
+  compareDirectories: vi.fn(),
   prepareTransfer: vi.fn(),
   prepareRename: vi.fn(),
   prepareCreate: vi.fn(),
@@ -22,6 +23,7 @@ vi.mock('./lib/files', async (importOriginal) => {
     expandSelection: mocks.expandSelection,
     findLeftoverArtifacts: mocks.findLeftoverArtifacts,
     checkTransferCapacity: mocks.checkTransferCapacity,
+    compareDirectories: mocks.compareDirectories,
     prepareTransfer: mocks.prepareTransfer,
     prepareRename: mocks.prepareRename,
     prepareCreate: mocks.prepareCreate,
@@ -44,11 +46,15 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, onSelectionChange }: {
+  FilePanel: ({ side, onSelectionChange, compare }: {
     side: 'left' | 'right';
     onSelectionChange: (side: 'left' | 'right', selection: unknown) => void;
+    compare?: { data: { root: string }; token: number };
   }) => (
-    <div>
+    <div
+      data-panel={side}
+      data-compare={compare ? `${compare.token}:${compare.data.root}` : undefined}
+    >
       <button
         type="button"
         onClick={() => onSelectionChange(side, side === 'left'
@@ -164,6 +170,18 @@ beforeEach(() => {
     bytes: 3,
     warnings: [],
     canApply: true,
+  });
+  mocks.compareDirectories.mockReset().mockResolvedValue({
+    left: {
+      root: '/tmp/src', rows: [], missing: [], truncated: false,
+      counts: { same: 1, onlyHere: 1, newer: 1, older: 0, sizeOnly: 0, conflict: 0, missingThere: 1 },
+    },
+    right: {
+      root: '/tmp/dst', rows: [], missing: [], truncated: false,
+      counts: { same: 1, onlyHere: 0, newer: 0, older: 1, sizeOnly: 0, conflict: 0, missingThere: 1 },
+    },
+    deep: false,
+    warnings: ['/tmp/src/locked: отказано в доступе'],
   });
 });
 
@@ -722,5 +740,50 @@ describe('стартовый осмотр остатков прерванных 
     await new Promise((resolve) => { setTimeout(resolve, 0); });
 
     expect(mocks.findLeftoverArtifacts).not.toHaveBeenCalled();
+  });
+});
+
+describe('сравнение каталогов панелей (TC 2.11)', () => {
+  it('Shift+F2 сравнивает каталоги обеих панелей и отдаёт ответ им обеим', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+
+    fireEvent.keyDown(window, { key: 'F2', shiftKey: true });
+
+    await waitFor(() => expect(mocks.compareDirectories).toHaveBeenCalledWith('/tmp/src', '/tmp/dst', false, true));
+    // Левая сторона ответа — левой панели: вердикты `newer`/`older` читаются каждой
+    // стороной про себя, поэтому перепутать срезы нельзя.
+    await waitFor(() =>
+      expect(document.querySelector('[data-panel="left"]')?.getAttribute('data-compare')).toBe('1:/tmp/src'));
+    expect(document.querySelector('[data-panel="right"]')?.getAttribute('data-compare')).toBe('1:/tmp/dst');
+    // Переименование при этом не открывается: донор разводит `F2` и `Shift+F2`.
+    expect(screen.queryByRole('dialog', { name: 'Переименовать' })).toBeNull();
+  });
+
+  it('повторный запуск получает новый токен', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+
+    fireEvent.keyDown(window, { key: 'F2', shiftKey: true });
+    await waitFor(() => expect(mocks.compareDirectories).toHaveBeenCalledTimes(1));
+    fireEvent.keyDown(window, { key: 'F2', shiftKey: true });
+
+    await waitFor(() => expect(mocks.compareDirectories).toHaveBeenCalledTimes(2));
+    // Тот же каталог и тот же токен панель применила бы один раз: после задачи
+    // различия изменились, и второй запуск обязан переставить отметку.
+    await waitFor(() =>
+      expect(document.querySelector('[data-panel="left"]')?.getAttribute('data-compare')).toBe('2:/tmp/src'));
+  });
+
+  it('F2 без Shift остаётся переименованием', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+
+    fireEvent.keyDown(window, { key: 'F2' });
+
+    await screen.findByRole('dialog', { name: 'Переименовать' });
+    expect(mocks.compareDirectories).not.toHaveBeenCalled();
   });
 });

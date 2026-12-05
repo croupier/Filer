@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   CheckCircle2,
@@ -17,7 +17,7 @@ import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { checkTransferCapacity, currentPlatform, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer, type SearchRequest } from './lib/files';
+import { checkTransferCapacity, compareDirectories, currentPlatform, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer, type SearchRequest } from './lib/files';
 import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
 import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
@@ -36,7 +36,7 @@ import {
   type WorkspaceState,
   type WorkspaceTab,
 } from './lib/workspace';
-import type { Bookmark, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity, TransferName } from './types';
+import type { Bookmark, CompareOutcome, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity, TransferName } from './types';
 import type { RenameRule } from './lib/multiRename';
 import {
   addTemplate,
@@ -162,6 +162,15 @@ export default function App() {
   // BACKLOG #223: что сделать с открытым списком находок после задачи. Одна правка
   // уходит на обе панели — каждая решает сама, касается ли её обхода эта операция.
   const [searchPatch, setSearchPatch] = useState<{ patch: SearchPatch; token: number } | null>(null);
+  // TC 2.11: ответ сравнения каталогов. Живёт здесь, а не в панели: один запуск
+  // отмечает различия в обеих панелях, и режим «скрыть одинаковые» относится к
+  // сравнению целиком. Токен тот же счётчик, что у остальных команд: повторный
+  // запуск тех же каталогов обязан примениться заново.
+  const [compareState, setCompareState] = useState<{
+    outcome: CompareOutcome;
+    token: number;
+    hideSame: boolean;
+  } | null>(null);
   // Задача живёт по своему id, а правка строится из её контракта: событие `JobEvent`
   // несёт подписи и счётчики, но не пути, которые были в задании.
   const jobTasks = useRef(new Map<string, Task>());
@@ -1378,7 +1387,10 @@ export default function App() {
           break;
         case 'F2':
           event.preventDefault();
-          askRename();
+          // Shift+F2 (TC `cm_CompareDirs`): сравнение каталогов панелей. Без Shift
+          // остаётся переименование — донор разводит эти команды именно так.
+          if (event.shiftKey) void compareFlowRef.current(false);
+          else askRename();
           break;
         case 'F4':
           event.preventDefault();
@@ -1407,6 +1419,49 @@ export default function App() {
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
   }, [activePanel, activeJob, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, pasteClipboard, putSelectionOnClipboard, refreshPanels, transfer]);
+
+  /// Действия сводки сравнения в панели и пунктов меню. Объявлены до обработчика
+  /// меню: `handleMenuAction` берёт их в зависимости, а ссылка на позднюю константу
+  /// в массиве зависимостей — это `ReferenceError` на рендере.
+  const clearCompare = useCallback(() => {
+    if (!compareState) {
+      addLog('Сравнение: отметок различий нет');
+      return;
+    }
+    setCompareState(null);
+    addLog('Сравнение снято: отметки различий убраны');
+  }, [addLog, compareState]);
+
+  const toggleCompareHideSame = useCallback((next: boolean) => {
+    setCompareState((current) => (current ? { ...current, hideSame: next } : current));
+  }, []);
+  // Срезы ответа по панелям держатся в мемизации: панель строит из пропа карты
+  // вердиктов по всему списку, и новый объект-проп на каждый рендер пересчитывал
+  // их впустую. `newer` и `older` при этом читаются каждой стороной про себя.
+  const compareLeft = useMemo(
+    () =>
+      compareState
+        ? {
+            data: compareState.outcome.left,
+            deep: compareState.outcome.deep,
+            hideSame: compareState.hideSame,
+            token: compareState.token,
+          }
+        : undefined,
+    [compareState],
+  );
+  const compareRight = useMemo(
+    () =>
+      compareState
+        ? {
+            data: compareState.outcome.right,
+            deep: compareState.outcome.deep,
+            hideSame: compareState.hideSame,
+            token: compareState.token,
+          }
+        : undefined,
+    [compareState],
+  );
 
   const handleMenuAction = useCallback(
     (action: string, path: string[]) => {
@@ -1522,6 +1577,18 @@ export default function App() {
         case 'panel.sync':
           void syncFlowRef.current(false);
           break;
+        case 'panel.compare':
+          void compareFlowRef.current(false);
+          break;
+        case 'panel.compareDeep':
+          void compareFlowRef.current(true);
+          break;
+        case 'panel.compareHideSame':
+          toggleCompareHideSame(!(compareState?.hideSame ?? false));
+          break;
+        case 'panel.compareClear':
+          clearCompare();
+          break;
         case 'panel.terminal':
           void openPanelTerminal();
           break;
@@ -1537,7 +1604,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, openKnownDirectory, openPanelTerminal, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, showHelp, transfer],
+    [activePanel, addLog, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, compareState, openKnownDirectory, openPanelTerminal, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, showHelp, toggleCompareHideSame, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -1582,6 +1649,8 @@ export default function App() {
   /// Диалог плана открывается до применения, а «зеркалировать с удалением»
   /// пересчитывает тот же план в разрушающем режиме — отсюда ref вместо рекурсии.
   const syncFlowRef = useRef<(deleteFiles: boolean, checksum?: boolean) => Promise<void>>(async () => {});
+  // Тот же приём, что у `syncFlowRef`: горячая клавиша и меню объявлены выше потока.
+  const compareFlowRef = useRef<(deep: boolean) => Promise<void>>(async () => {});
 
   const syncFlow = useCallback(
     async (deleteFiles: boolean, checksum = false) => {
@@ -1656,6 +1725,49 @@ export default function App() {
     syncFlowRef.current = syncFlow;
   }, [syncFlow]);
 
+  /// Сравнение каталогов панелей (TC 2.11, `Shift`+`F2`). Считает `compare_directories`
+  /// в Rust, а здесь — запуск, журнал и состояние: панели получают одним токеном
+  /// свою половину ответа. Правила отметки («новее», а не «всё разное») в
+  /// `lib/compare.ts`; левая сторона — левая панель, поэтому вердикты `newer` и
+  /// `older` читаются каждой панелью про себя.
+  const compareFlow = useCallback(
+    async (deep: boolean) => {
+      if (singlePanel) {
+        addLog('Сравнение: включите две панели', 'warning');
+        return;
+      }
+      const left = selections.left.path;
+      const right = selections.right.path;
+      if (!left || !right) {
+        addLog('Сравнение: в обеих панелях должны быть открыты каталоги', 'warning');
+        return;
+      }
+      try {
+        const outcome = await compareDirectories(left, right, deep, showHidden);
+        setCompareState((previous) => ({
+          outcome,
+          token: (previous?.token ?? 0) + 1,
+          hideSame: previous?.hideSame ?? false,
+        }));
+        addLog(`Сравнение: ${left} ↔ ${right}${deep ? ' (с подкаталогами)' : ''}`);
+        // Ошибки чтения отдельных каталогов не отменяют сравнение: без этой строки
+        // неполный ответ выглядел бы как полный список различий.
+        outcome.warnings.slice(0, 3).forEach((warning) => addLog(`Сравнение: ${warning}`, 'warning'));
+        if (outcome.warnings.length > 3) {
+          addLog(`Сравнение: и ещё ${formatNumber(outcome.warnings.length - 3)} предупреждений`, 'warning');
+        }
+      } catch (error) {
+        addLog(`Сравнение: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      }
+    },
+    [addLog, selections, showHidden, singlePanel],
+  );
+
+  useEffect(() => {
+    compareFlowRef.current = compareFlow;
+  }, [compareFlow]);
+
+
   const runQuickAction = useCallback(
     (label: string) => {
       switch (label) {
@@ -1692,7 +1804,13 @@ export default function App() {
           </span>
           <span className="text-[12px] font-semibold tracking-wide text-slate-200">Filer</span>
         </div>
-        <MenuBar onAction={handleMenuAction} showHidden={showHidden} bookmarks={bookmarks} />
+        <MenuBar
+          onAction={handleMenuAction}
+          showHidden={showHidden}
+          bookmarks={bookmarks}
+          compareActive={compareState !== null}
+          compareHideSame={compareState?.hideSame ?? false}
+        />
         <div className="ml-auto flex items-center gap-3">
           <span className="rounded-full border border-blue-400/15 bg-blue-500/8 px-2 py-0.5 text-[10px] font-medium text-blue-300">
             Прототип UI
@@ -1742,6 +1860,9 @@ export default function App() {
           clipboardFilled={fileClipboard !== null}
           searchCommand={searchCommand ?? undefined}
           searchPatch={searchPatch ?? undefined}
+          compare={compareLeft}
+          onCompareClear={clearCompare}
+          onCompareHideSame={toggleCompareHideSame}
           onAdvancedSearch={askAdvancedSearch}
         />
 
@@ -1778,6 +1899,9 @@ export default function App() {
           clipboardFilled={fileClipboard !== null}
           searchCommand={searchCommand ?? undefined}
           searchPatch={searchPatch ?? undefined}
+          compare={compareRight}
+          onCompareClear={clearCompare}
+          onCompareHideSame={toggleCompareHideSame}
           onAdvancedSearch={askAdvancedSearch}
         />
       </main>

@@ -10,6 +10,7 @@ import {
 } from 'react';
 import {
   AlertCircle,
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
@@ -105,6 +106,13 @@ import {
   type ColumnSetId,
 } from '../lib/columns';
 import {
+  compareSummary,
+  hiddenSamePaths,
+  markedEntries,
+  nextDifferenceIndex,
+  verdictMap,
+} from '../lib/compare';
+import {
   filterPresetForKey,
   filterPresetForAction,
   type FilterPreset,
@@ -119,6 +127,8 @@ import {
   type NavigationHistory,
 } from '../lib/navigationHistory';
 import type {
+  CompareSide,
+  CompareVerdict,
   DirectoryPage,
   DirectorySortDirection,
   DirectorySortKey,
@@ -163,6 +173,16 @@ interface FilePanelProps {
    *  Правка приходит обеим панелям одним токеном: обход у каждой свой, и решает
    *  панель — касается ли её списка эта операция. */
   searchPatch?: { patch: SearchPatch; token: number };
+  /** Сравнение каталогов (TC 2.11): ответ `compare_directories` для своей стороны.
+   *  Отметка различий ставится один раз на токен, а «скрыть одинаковые» панель
+   *  применяет к списку на каждом рендере — это вид, а не событие. */
+  compare?: { data: CompareSide; deep: boolean; hideSame: boolean; token: number };
+  /** Кнопка сводки: снять сравнение. Состояние живёт в `App`, поэтому панели не
+   *  хватает собственного `setSelectedPaths` — иначе отметки вернулись бы при
+   *  первом же обновлении списка. */
+  onCompareClear?: () => void;
+  /** Кнопка сводки: включить/выключить режим «скрыть одинаковые». */
+  onCompareHideSame?: (next: boolean) => void;
   /** Открыть диалог расширенного поиска с этими условиями — кнопка в заголовке
    *  результата. Модалку рисует не панель, а общий слой `Dialog` в `App`. */
   onAdvancedSearch?: (prefill: SearchRequest) => void;
@@ -189,6 +209,12 @@ interface PanelTab {
 type SortDirection = DirectorySortDirection;
 
 const FILER_DRAG_MIME = 'application/x-filer-paths';
+
+/// Пустые производные сравнения нужны постоянной ссылкой: мемизация без неё
+/// каждый рендер выдавала бы новый `Map`/`Set`, и списки пересобирались бы
+/// впустую, когда сравнения нет.
+const NO_VERDICTS = new Map<string, CompareVerdict>();
+const NO_PATHS = new Set<string>();
 
 /// Подписи этапов удалённого обхода — те же имена, что печатает скрипт листинга
 /// в `FILER-PROGRESS`. Русские, потому что счётчик видит пользователь, а не лог.
@@ -330,6 +356,9 @@ export function FilePanel({
   clipboardFilled = false,
   searchCommand,
   searchPatch,
+  compare,
+  onCompareClear,
+  onCompareHideSame,
   onAdvancedSearch,
 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
@@ -394,6 +423,8 @@ export function FilePanel({
   const appliedPanelCommandRef = useRef(0);
   const appliedSearchCommandRef = useRef(0);
   const appliedSearchPatchRef = useRef(0);
+  const appliedCompareRef = useRef(0);
+  const compareMarksRef = useRef(new Set<string>());
   const pendingCursorRef = useRef<number | null>(null);
   const tabCachesRef = useRef(new Map<string, DirectorySessionCache>());
   const tabSessionsRef = useRef(new Map<string, string>());
@@ -1042,7 +1073,23 @@ export function FilePanel({
     [onLog],
   );
 
-  const visibleEntries = entries;
+  // Сравнение каталогов (TC 2.11) живо, только пока панель стоит на том же корне:
+  // ответ считает относительные пути своего каталога, и на другой странице метка
+  // означала бы различие несуществующей пары.
+  const compareLive = compare && compare.data.root === currentPath ? compare : null;
+  const compareVerdicts = useMemo(
+    () => (compareLive ? verdictMap(compareLive.data) : NO_VERDICTS),
+    [compareLive],
+  );
+  // «Скрыть одинаковые» — вид, а не событие: список пересобирается на каждый
+  // рендер, поэтому режим переключается без нового токена.
+  const compareHidden = useMemo(
+    () => (compareLive?.hideSame ? hiddenSamePaths(compareLive.data) : NO_PATHS),
+    [compareLive],
+  );
+  const visibleEntries = compareHidden.size > 0
+    ? entries.filter((entry) => !compareHidden.has(entry.path))
+    : entries;
 
   // Крошки пути для breadcrumb-бара: пересчитываются только при смене каталога.
   const crumbs = useMemo(() => pathCrumbs(currentPath), [currentPath]);
@@ -1305,6 +1352,23 @@ export function FilePanel({
     scrollRowIntoView(index);
   };
 
+  /// «К следующему отличию» (TC 2.11): обход загруженной страницы. Курсор ставим
+  /// без смены выделения — отметки различий должны остаться на месте.
+  const jumpToDifference = (forward: boolean) => {
+    if (!compareLive || visibleEntries.length === 0) return;
+    const index = nextDifferenceIndex(
+      visibleEntries.map((entry) => entry.path),
+      compareVerdicts,
+      cursorIndex,
+      forward,
+    );
+    if (index === null) {
+      onLog(`${panelName}: на загруженной странице отличий больше нет`, 'info');
+      return;
+    }
+    moveCursorKeepingSelection(index);
+  };
+
   const activateTab = (tab: PanelTab) => {
     activeTabIdRef.current = tab.id;
     setActiveTabId(tab.id);
@@ -1455,6 +1519,65 @@ export function FilePanel({
       onLog(`${panelName}: список поиска может быть неполным — перезапустите обход`, 'warning');
     }
   }, [onLog, panelName, search, searchPatch]);
+
+  // TC 2.11: отметка различий. Берём строки ответа, а не видимые файлы: различия
+  // считаются по всему каталогу, а на экране одна страница списка. Операция потом
+  // работает с выделением как с обычным — вне страницы объекты наполняются метаданными
+  // из строки сравнения, иначе `F5` перенёс бы только видимую часть различий.
+  // Токен расходуем только на совпавшем каталоге: переход в нужный корень ставит
+  // отметку, а повторный рендер её не сбрасывает и не множит строки журнала.
+  useEffect(() => {
+    // Отметки сравнения снимаем ровно те, что поставили сами: ручное выделение до
+    // запуска `Shift`+`F2` и после него остаётся нетронутым.
+    const dropMarks = () => {
+      const marks = compareMarksRef.current;
+      compareMarksRef.current = new Set();
+      if (marks.size === 0) return;
+      setSelectedPaths((current) => {
+        const next = new Set<string>();
+        current.forEach((path) => {
+          if (!marks.has(path)) next.add(path);
+        });
+        return next.size === current.size ? current : next;
+      });
+    };
+    if (!compare) {
+      dropMarks();
+      appliedCompareRef.current = 0;
+      return;
+    }
+    if (compare.token === appliedCompareRef.current) return;
+    if (compare.data.root !== currentPath) {
+      onLog(
+        `${panelName}: сравнение относится к «${compare.data.root}» — отметка встанет, когда этот каталог откроется`,
+        'info',
+      );
+      return;
+    }
+    appliedCompareRef.current = compare.token;
+    dropMarks();
+    const marked = markedEntries(compare.data);
+    compareMarksRef.current = new Set(marked.map((entry) => entry.path));
+    marked.forEach((entry) => selectedEntryCacheRef.current.set(entry.path, entry));
+    // Скоуп «выделен весь каталог» и отметка различий описывают разные наборы:
+    // вместе они дали бы операции число объектов, которого нет ни в одном из них.
+    setSelectionScope(null);
+    setSelectedPaths((current) => {
+      const next = new Set(current);
+      marked.forEach((entry) => next.add(entry.path));
+      return next;
+    });
+    onLog(`${panelName}: ${compareSummary(compare.data, compare.deep)}`, 'info');
+    const missing = compare.data.counts.missingThere;
+    if (missing > 0) {
+      const shown = compare.data.missing.slice(0, 3).map((row) => row.name).join(', ');
+      const rest = missing - Math.min(3, compare.data.missing.length);
+      onLog(
+        `${panelName}: здесь нет ${formatNumber(missing)}${shown ? `: ${shown}${rest > 0 ? `, и ещё ${formatNumber(rest)}` : ''}` : ''}`,
+        'info',
+      );
+    }
+  }, [compare, currentPath, onLog, panelName]);
 
   const selectEntry = (event: MouseEvent, entry: FileEntry) => {
     listRef.current?.focus();
@@ -2220,6 +2343,7 @@ export function FilePanel({
                 const index = virtualStart + renderedIndex;
                 const selected = selectedPaths.has(entry.path);
                 const isCursor = index === cursorIndex;
+                const verdict = compareVerdicts.get(entry.path);
                 return (
                   <div
                     key={entry.path}
@@ -2233,6 +2357,7 @@ export function FilePanel({
                     aria-setsize={totalEntries}
                     data-cursor={isCursor || undefined}
                     data-entry-path={entry.path}
+                    data-compare={verdict}
                     title={entry.unavailable ? `${entry.path} — метаданные недоступны` : entry.path}
                     draggable={!entry.unavailable}
                     onDragStart={(event) => startEntryDrag(event, entry)}
@@ -2254,6 +2379,25 @@ export function FilePanel({
                         {entry.name}
                       </span>
                       {entry.readOnly && <LockKeyhole size={11} className="shrink-0 text-slate-600" />}
+                      {/* Различия, которые донор не отмечает, подписываем текстом: без
+                          строки пользователь видит «отмечено 3» при десяти непохожих
+                          парах и считает остальное сбоем сравнения. */}
+                      {verdict === 'size_only' && (
+                        <span
+                          title="Время совпадает, а размер разный — донор такой объект не отмечает"
+                          className="shrink-0 rounded bg-amber-500/15 px-1 text-[9px] text-amber-300"
+                        >
+                          размер ≠
+                        </span>
+                      )}
+                      {verdict === 'conflict' && (
+                        <span
+                          title="По этому пути с одной стороны каталог, с другой — файл"
+                          className="shrink-0 rounded bg-rose-500/15 px-1 text-[9px] text-rose-300"
+                        >
+                          каталог/файл
+                        </span>
+                      )}
                     </div>
                     {columnSpecs(columnSet)
                       .filter((column) => column.key !== 'name')
@@ -2342,6 +2486,66 @@ export function FilePanel({
           <span className="shrink-0">поиск</span>
           <span className="shrink-0 text-slate-100">{quickSearch}</span>
           <span className="truncate">→ {cursorEntry.name} · совпадений {quickMatches}</span>
+        </div>
+      )}
+
+      {compareLive && (
+        // Сводка сравнения живёт в панели, а не только в журнале: отмечено сотни
+        // объектов, и пользователь должен видеть, чем именно они отличаются, не
+        // листая лог. Кнопки — тот же набор действий, что в меню «Каталоги».
+        <div className="flex h-7 shrink-0 items-center gap-2 border-t border-white/7 bg-[#121720] px-3 text-[10px] text-slate-400">
+          <span
+            data-compare-summary
+            className="truncate text-slate-300"
+            title={compareLive.data.truncated
+              ? 'Сравнение упёрлось в потолок записей или глубины: список неполный'
+              : 'Что отмечено, что совпало и чего не хватает с той стороны'}
+          >
+            {compareLive.deep ? 'Сравнение с подкаталогами' : 'Сравнение каталогов'} ·{' '}
+            {compareSummary(compareLive.data, compareLive.deep)}
+          </span>
+          <span className="ml-auto flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              aria-label="К предыдущему отличию"
+              title="К предыдущему отличию на этой странице"
+              onClick={() => jumpToDifference(false)}
+              className="flex h-5 w-6 items-center justify-center rounded text-slate-400 hover:bg-white/5 hover:text-white"
+            >
+              <ArrowUp size={11} />
+            </button>
+            <button
+              type="button"
+              aria-label="К следующему отличию"
+              title="К следующему отличию на этой странице"
+              onClick={() => jumpToDifference(true)}
+              className="flex h-5 w-6 items-center justify-center rounded text-slate-400 hover:bg-white/5 hover:text-white"
+            >
+              <ArrowDown size={11} />
+            </button>
+            <button
+              type="button"
+              aria-label={compareLive.hideSame ? 'Показать одинаковые' : 'Скрыть одинаковые'}
+              title="Скрыть или показать строки, совпавшие с той стороной"
+              onClick={() => onCompareHideSame?.(!compareLive.hideSame)}
+              className={`flex h-5 items-center gap-1 rounded px-1.5 hover:bg-white/5 ${
+                compareLive.hideSame ? 'text-sky-300' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              {compareLive.hideSame && <Check size={10} strokeWidth={2.5} />}
+              {compareLive.hideSame ? 'показать одинаковые' : 'скрыть одинаковые'}
+            </button>
+            <button
+              type="button"
+              aria-label="Снять сравнение"
+              title="Снять отметки различий и вернуть список"
+              onClick={() => onCompareClear?.()}
+              className="flex h-5 items-center gap-1 rounded px-1.5 text-slate-400 hover:bg-white/5 hover:text-white"
+            >
+              <X size={11} />
+              снять
+            </button>
+          </span>
         </div>
       )}
 

@@ -3,11 +3,13 @@ import type { Bookmark as BookmarkEntry } from '../types';
 import type { MenuNode } from './MenuSurface';
 import { MenuList } from './MenuSurface';
 import {
+  ArrowLeftRight,
   Bookmark,
   Check,
   CircleHelp,
   ClipboardPaste,
   Copy,
+  EyeOff,
   File,
   Folder,
   FolderPlus,
@@ -22,6 +24,7 @@ import {
   Settings2,
   SquareTerminal,
   Upload,
+  X,
   type LucideIcon,
 } from 'lucide-react';
 
@@ -87,6 +90,12 @@ const menus: MenuDefinition[] = [
       },
       { separator: true },
       { label: 'Синхронизировать', icon: Upload, action: 'panel.sync' },
+      // TC 2.11: сравнение каталогов панелей. Плоское — на горячей клавише, рекурсивное
+      // только в меню: у донора для `cm_CompareDirsWithSubdirs` сочетания по умолчанию нет.
+      { label: 'Сравнить каталоги', icon: ArrowLeftRight, shortcut: 'Shift+F2', action: 'panel.compare' },
+      { label: 'Сравнить с подкаталогами', icon: ListTree, action: 'panel.compareDeep' },
+      { label: 'Скрыть одинаковые', icon: EyeOff, action: 'panel.compareHideSame' },
+      { label: 'Снять сравнение', icon: X, action: 'panel.compareClear' },
       { label: 'Открыть терминал', icon: SquareTerminal, action: 'panel.terminal' },
       {
         label: 'Очередь передач',
@@ -161,9 +170,19 @@ interface MenuBarProps {
   onAction: (action: string, path: string[]) => void;
   showHidden: boolean;
   bookmarks: BookmarkEntry[];
+  /** TC 2.11: сравнение активно — иначе «скрыть одинаковые» и «снять» не о чём. */
+  compareActive?: boolean;
+  /** Флажок режима: список скрытых совпадений влияет на вид, а не на отметку. */
+  compareHideSame?: boolean;
 }
 
-export function MenuBar({ onAction, showHidden, bookmarks }: MenuBarProps) {
+export function MenuBar({
+  onAction,
+  showHidden,
+  bookmarks,
+  compareActive = false,
+  compareHideSame = false,
+}: MenuBarProps) {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const hoverOpenedRef = useRef<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -193,9 +212,14 @@ export function MenuBar({ onAction, showHidden, bookmarks }: MenuBarProps) {
       {menus.map((menu) => {
         const Icon = menu.icon;
         const isOpen = openMenu === menu.label;
-        const items = menu.items.map((item) =>
-          item.action === 'view.hidden' ? { ...item, checked: showHidden } : item,
-        );
+        const items = menu.items.map((item) => {
+          if (item.action === 'view.hidden') return { ...item, checked: showHidden };
+          if (item.action === 'panel.compareHideSame') {
+            return { ...item, checked: compareHideSame, disabled: !compareActive };
+          }
+          if (item.action === 'panel.compareClear') return { ...item, disabled: !compareActive };
+          return item;
+        });
         const bookmarkItems = menu.label === 'Закладки'
           ? [
               ...items.slice(0, 3),
