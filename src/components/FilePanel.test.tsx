@@ -9,9 +9,10 @@ import type {
   SearchBatch,
   SearchHit,
   SearchRequest,
+  TreeLevel,
 } from '../lib/files';
 import { emptySearchFilter } from '../lib/searchFilter';
-import type { SearchPatch } from '../lib/searchPatch';
+import { emptyPatch, type SearchPatch } from '../lib/searchPatch';
 import { FILTER_PRESETS } from '../lib/filterPresets';
 import { formatNumber } from '../lib/format';
 import type { CompareRow, CompareSide, CompareVerdict, DirectoryPage, FileEntry, PanelCommand } from '../types';
@@ -35,6 +36,7 @@ const mocks = vi.hoisted(() => ({
   openShellContextMenu: vi.fn(),
   openShellOpenWith: vi.fn(),
   currentPlatform: vi.fn(),
+  treeChildren: vi.fn(),
 }));
 
 vi.mock('../lib/files', async (importOriginal) => {
@@ -58,6 +60,7 @@ vi.mock('../lib/files', async (importOriginal) => {
     openShellContextMenu: mocks.openShellContextMenu,
     openShellOpenWith: mocks.openShellOpenWith,
     currentPlatform: mocks.currentPlatform,
+    treeChildren: mocks.treeChildren,
   };
 });
 
@@ -110,6 +113,8 @@ function renderPanel(options: {
   clipboardFilled?: boolean;
   searchCommand?: { side: 'left' | 'right'; request: SearchRequest; token: number };
   panelCommand?: PanelCommand;
+  showHidden?: boolean;
+  searchPatch?: { patch: SearchPatch; token: number };
   onAdvancedSearch?: (prefill: SearchRequest) => void;
   compare?: { data: CompareSide; deep: boolean; hideSame: boolean; token: number };
   onCompareClear?: () => void;
@@ -3158,5 +3163,100 @@ describe('панель в режиме поиска по содержимому 
       }} />);
     await waitFor(() => expect(pathsShown()).toEqual(['/tmp/left/а.log']));
     expect(linesShown()).toEqual(['1']);
+  });
+});
+
+describe('дерево каталогов в панели (TC 2.9, проводка `Ctrl+F8`)', () => {
+  const treeLevel = (path: string, names: string[]) => ({
+    path,
+    dirs: names.map((name) => ({ name, path: `${path}/${name}`, hidden: name.startsWith('.') })),
+    total: names.length,
+    truncated: false,
+    hiddenSkipped: 0,
+  });
+  const tree = () => document.querySelector('[data-tree-shell]');
+  const treeRows = () => Array.from(document.querySelectorAll('[data-tree-row]')).map((row) => row.getAttribute('data-tree-row'));
+  const command = (token: number): PanelCommand => ({ side: 'left', kind: 'tree', token });
+
+  beforeEach(() => {
+    mocks.treeChildren.mockReset().mockImplementation(
+      (path: string) => Promise.resolve(treeLevel(path, ['ветка', '.скрытая'])) as Promise<TreeLevel>,
+    );
+  });
+
+  it('команда tree вытесняет список и наследует галку скрытых', async () => {
+    const { props } = renderPanel({ panelCommand: command(1) });
+    await waitFor(() => expect(treeRows()).toEqual(['/tmp/home', '/tmp/home/ветка', '/tmp/home/.скрытая']));
+    expect(screen.queryByText('file-0'), 'дерево заняло место списка').toBeNull();
+    // Галка панели уходит в обходчик: дерево показывает те же ветки, что и список.
+    expect(mocks.treeChildren).toHaveBeenCalledWith('/tmp/home', true);
+    expect(props.onLog).toHaveBeenCalledWith('Левая панель: дерево каталогов', 'info');
+  });
+
+  it('повторная команда возвращает список файлов', async () => {
+    const { rerender, props } = renderPanel({ panelCommand: command(1) });
+    await waitFor(() => expect(tree()).not.toBeNull());
+    rerender(<FilePanel {...props} panelCommand={command(2)} />);
+    await waitFor(() => expect(tree()).toBeNull());
+    expect(await screen.findByText('file-0')).toBeInTheDocument();
+    expect(props.onLog).toHaveBeenLastCalledWith('Левая панель: список файлов', 'info');
+  });
+
+  it('Esc в дереве возвращает список', async () => {
+    renderPanel({ panelCommand: command(1) });
+    await waitFor(() => expect(tree()).not.toBeNull());
+    fireEvent.keyDown(tree()!, { key: 'Escape' });
+    await waitFor(() => expect(tree()).toBeNull());
+    expect(await screen.findByText('file-0')).toBeInTheDocument();
+  });
+
+  it('выбор узла открывает каталог и закрывает дерево', async () => {
+    renderPanel({ panelCommand: command(1) });
+    await waitFor(() => expect(treeRows()).toHaveLength(3));
+    fireEvent.doubleClick(document.querySelector('[data-tree-row="/tmp/home/ветка"]')!);
+    await waitFor(() => expect(tree()).toBeNull());
+    expect(mocks.listDirectory.mock.calls.map((call) => call[0])).toContain('/tmp/home/ветка');
+    expect(await screen.findByText('file-0')).toBeInTheDocument();
+  });
+
+  it('правка после задачи доходит до дерева', async () => {
+    const { rerender, props } = renderPanel({ panelCommand: command(1) });
+    await waitFor(() => expect(treeRows()).toHaveLength(3));
+    // Снимается узел: пока ветка не раскрыта, её нет в состоянии, и счётчик
+    // узлов не меняется — правка задевает только список детей корня.
+    fireEvent.click(document.querySelector('[data-tree-toggle="/tmp/home/ветка"]')!);
+    await waitFor(() => expect(treeRows()).toHaveLength(5));
+    rerender(
+      <FilePanel
+        {...props}
+        searchPatch={{ patch: { ...emptyPatch(), removed: ['/tmp/home/ветка'] }, token: 5 }}
+      />,
+    );
+    await waitFor(() => expect(treeRows()).toEqual(['/tmp/home', '/tmp/home/.скрытая']));
+    expect(props.onLog).toHaveBeenCalledWith('дерево каталогов: правка после задачи — снято узлов: 1', 'info');
+  });
+
+  it('смена галки скрытых в панели перечитывает дерево', async () => {
+    const { rerender, props } = renderPanel({ panelCommand: command(1), showHidden: false });
+    await waitFor(() => expect(mocks.treeChildren).toHaveBeenLastCalledWith('/tmp/home', false));
+    rerender(<FilePanel {...props} showHidden />);
+    await waitFor(() => expect(mocks.treeChildren).toHaveBeenLastCalledWith('/tmp/home', true));
+    expect(tree(), 'дерево остаётся открытым — перечитывание не закрывает режим').not.toBeNull();
+  });
+
+  it('на удалённой панели дерево не открывается', async () => {
+    const { rerender, props } = renderPanel({ initialPaths: ['macmini:/tmp/filer-x-check'] });
+    // Ждём, пока панель реально встанет на удалённый путь: гейт читает текущий путь.
+    await screen.findByText('file-0');
+    rerender(<FilePanel {...props} panelCommand={command(1)} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(tree(), 'рекурсия по SSH — отдельная задача (#205)').toBeNull();
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: дерево каталогов доступно только для локальных каталогов',
+      'warning',
+    );
+    expect(mocks.treeChildren).not.toHaveBeenCalled();
   });
 });

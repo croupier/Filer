@@ -1407,6 +1407,11 @@ export default function App() {
           // внутренняя команда cm_VerticalPanels без клавиши по умолчанию.
           event.preventDefault();
           applyOrientation(nextOrientation(orientation));
+        } else if (event.key.toLowerCase() === 'f8' && !event.shiftKey) {
+          // Ctrl+F8 (TC 2.9): дерево каталогов вместо списка активной панели. Сдвиг
+          // отсекается явно — `Ctrl+Shift+F8` (отдельная колонка) приходит шагом 4.
+          event.preventDefault();
+          runPanelCommand('tree');
         } else if (event.key.toLowerCase() === 'v') {
           event.preventDefault();
           void pasteClipboard();

@@ -98,6 +98,7 @@ import { ContextMenu } from './ContextMenu';
 import { TabListDialog } from './TabListDialog';
 import type { MenuNode } from './MenuSurface';
 import { SearchResults, type SearchState } from './SearchResults';
+import { DirTree } from './DirTree';
 import {
   DIRECTORY_REVALIDATE_DELAY,
   directoryPagesEqual,
@@ -417,6 +418,9 @@ export function FilePanel({
   const [renameDraft, setRenameDraft] = useState('');
   // Окно `Ctrl+Shift+A` и переключатель «путь вместо имени каталога» (TC 2.7).
   const [tabsDialog, setTabsDialog] = useState(false);
+  // Дерево каталогов вместо списка (`Ctrl+F8`, TC 2.9): режим просмотра панели.
+  // Само дерево и его узлы живут в `DirTree`, здесь только включение и выключение.
+  const [treeOn, setTreeOn] = useState(false);
   const [showTabPaths, setShowTabPaths] = useState(false);
   const [activeTabId, setActiveTabId] = useState('');
   const [currentPath, setCurrentPath] = useState('');
@@ -1965,8 +1969,18 @@ export function FilePanel({
       setTabsDialog(true);
     } else if (command.kind === 'lock-tab') {
       toggleTabLock();
+    } else if (command.kind === 'tree') {
+      // Обход по SSH — отдельная работа (#205): по удалённому пути дерево не
+      // открывается, иначе панель зависнет на рекурсии без статуса и отмены.
+      if (isRemotePath(currentPathRef.current)) {
+        onLog(`${panelName}: дерево каталогов доступно только для локальных каталогов`, 'warning');
+      } else {
+        const next = !treeOn;
+        setTreeOn(next);
+        onLog(`${panelName}: ${next ? 'дерево каталогов' : 'список файлов'}`, 'info');
+      }
     }
-  }, [goUp, loadDirectory, moveInHistory, panelCommand, side, toggleTabLock]);
+  }, [goUp, loadDirectory, moveInHistory, onLog, panelName, side, toggleTabLock, treeOn]);
 
   // Диалог «Расширенный поиск» открыт из `App`: панель применяет условия как их
   // задал пользователь, включая список каталогов.
@@ -2800,7 +2814,21 @@ export function FilePanel({
         </div>
       )}
 
-      {search && searchView ? (
+      {treeOn ? (
+        <DirTree
+          root={currentPath}
+          showHidden={showHidden}
+          patch={searchPatch}
+          onPick={(path) => {
+            // Выбор узла — та же команда панели, что и двойной клик в списке:
+            // каталог открывается, а дерево уступает место списку (так делает донор).
+            setTreeOn(false);
+            void loadDirectory(path);
+          }}
+          onClose={() => setTreeOn(false)}
+          onLog={onLog}
+        />
+      ) : search && searchView ? (
         <SearchResults
           state={searchView}
           selection={searchSelection}

@@ -50,7 +50,9 @@ export interface PanelSelection {
 
 /// `tabs` — окно списка вкладок активной панели (`Ctrl+Shift+A`, TC 2.7),
 /// `lock-tab` — закрепление активной вкладки (`Ctrl+Shift+L`, TC 2.7, #229 (а)).
-export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab';
+/// `tree` — дерево каталогов вместо списка активной панели (`Ctrl+F8`, TC 2.9).
+/// Отдельная колонка дерева (`Ctrl+Shift+F8`) — шаг 4 той же строки плана.
+export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab' | 'tree';
 
 export interface PanelCommand {
   side: PanelSide;
