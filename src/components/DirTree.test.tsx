@@ -322,6 +322,11 @@ describe('дерево каталогов в панели (TC 2.9, Ctrl+F8)', ()
     serve({ [ROOT]: ['ветка'] });
     renderTree();
     await waitFor(() => expect(names()).toEqual(['дерево', 'ветка']));
+    // Фокус уводим заранее: при монтировании дерево уже его получает, и сверка
+    // после клика на незаблокированном элементе прошла бы и без возврата фокуса
+    // (замер 06.12.2026 — так переживал мутант без `focus()` в `reloadAll`).
+    document.querySelector<HTMLElement>('[data-tree-close]')!.focus();
+    expect(document.activeElement, 'фокус не сошёл с дерева до клика').not.toBe(shell());
     fireEvent.click(document.querySelector('[data-tree-refresh]')!);
     await waitFor(() => expect(mocks.treeChildren).toHaveBeenCalledTimes(2));
     expect(document.activeElement, 'фокус возвращается на дерево').toBe(shell());
@@ -441,10 +446,17 @@ describe('дерево каталогов в панели (TC 2.9, Ctrl+F8)', ()
     // Прокрутка идёт по тому же ключу: по пути цель прокрутки совпала бы с предком.
     expect(scrollSpy.mock.instances.at(-1), 'прокрутка повела курсор к предку').toBe(rowsOf()[2]);
     // Раскрытие и сворачивание на петле гасятся: общий узел — сам предок.
-    for (const key of ['+', '=', '-', '_', 'ArrowRight']) fireEvent.keyDown(shell(), { key });
-    expect(names(), 'петля тронула детей предка').toEqual(['дерево', 'ветка', 'цикл']);
-    expect(rowsOf()[0]?.getAttribute('aria-expanded'), 'предок свернулся через петлю').toBe('true');
-    expect(mocks.treeChildren, 'петля заказала чтение общего узла').toHaveBeenCalledTimes(2);
+    // Клавиши проверяются по одной, а не «сначала все, потом сверка»: свернув
+    // корень, предыдущая клавиша снимает строку петли, курсор падает на предка,
+    // и следующая же клавиша восстановила бы список (замер 06.12.2026 — так
+    // пакетный цикл пропускал мутанта без гейта у `-`).
+    for (const key of ['+', '=', 'ArrowRight', '-', '_']) {
+      fireEvent.keyDown(shell(), { key });
+      expect(names(), `клавиша ${key} тронула детей предка`).toEqual(['дерево', 'ветка', 'цикл']);
+      expect(rowsOf()[0]?.getAttribute('aria-expanded'), `предок свернулся через петлю (${key})`).toBe('true');
+      expect(rowsOf().findIndex((row) => row.hasAttribute('data-cursor')), `курсор ушёл с петли (${key})`).toBe(2);
+      expect(mocks.treeChildren, `петля заказала чтение общего узла (${key})`).toHaveBeenCalledTimes(2);
+    }
     scrollSpy.mockRestore();
   });
 

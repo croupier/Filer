@@ -673,15 +673,22 @@ describe('App selection scope', () => {
     const left = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
     fireEvent.keyDown(window, { key: 'f8', ctrlKey: true });
     await waitFor(() => expect(left()).toContain('left:tree:'));
+    const token = Number(left()!.split(':')[2]);
     // `Ctrl+Shift+F8` у донора — «дерево в отдельной панели» (шаг 4). Пока строка
     // не сделана, клавиша не имеет права отдавать тот же глагол: дерево внутри
-    // панели и дерево колонкой — разные команды.
+    // панели и дерево колонкой — разные команды. Токен сверяется до и после:
+    // подстрока «left:tree:» скрыла бы лишнюю команду сдвига, и мутант без
+    // `!event.shiftKey` проходил тест (замер 06.12.2026).
     fireEvent.keyDown(window, { key: 'f8', ctrlKey: true, shiftKey: true });
-    expect(left(), 'сдвиг открыл то же дерево').toContain('left:tree:');
-    const token = Number(left()!.split(':')[2]);
+    expect(left(), 'сдвиг открыл то же дерево').toBe(`left:tree:${token}`);
     // Регистр клавиши не важен: `F8` и `f8` — один и тот же глагол донора.
     fireEvent.keyDown(window, { key: 'F8', ctrlKey: true });
     await waitFor(() => expect(left()).toBe(`left:tree:${token + 1}`));
+    // Клавиша гасится: без `preventDefault` браузер отдаёт F8 своей оболочке, и
+    // команда панели прошла бы вместе с системным действием.
+    const event = new KeyboardEvent('keydown', { key: 'f8', ctrlKey: true, bubbles: true, cancelable: true });
+    window.dispatchEvent(event);
+    expect(event.defaultPrevented, 'Ctrl+F8 не гасит стандартное действие клавиши').toBe(true);
   });
   it('Shift+F4 подставляет имя текстового файла без запроса', async () => {
     render(<App />);
