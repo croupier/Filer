@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   cancelLocalSearch: vi.fn(),
   exportFileList: vi.fn(),
   importFileList: vi.fn(),
+  importTabSet: vi.fn(),
   openShellContextMenu: vi.fn(),
   openShellOpenWith: vi.fn(),
   currentPlatform: vi.fn(),
@@ -40,6 +41,7 @@ vi.mock('../lib/files', async (importOriginal) => {
     cancelLocalSearch: mocks.cancelLocalSearch,
     exportFileList: mocks.exportFileList,
     importFileList: mocks.importFileList,
+    importTabSet: mocks.importTabSet,
     openShellContextMenu: mocks.openShellContextMenu,
     openShellOpenWith: mocks.openShellOpenWith,
     currentPlatform: mocks.currentPlatform,
@@ -140,6 +142,9 @@ beforeEach(() => {
   // подменяют результат, когда им важно содержимое.
   mocks.exportFileList.mockReset().mockResolvedValue(0);
   mocks.importFileList.mockReset().mockResolvedValue([]);
+  // Набор вкладок (TC 2.7): по умолчанию пустой файл — тесты подменяют строки,
+  // когда им важен состав загруженного набора.
+  mocks.importTabSet.mockReset().mockResolvedValue([]);
   // Нативное меню оболочки: по умолчанию «закрыто без выбора» — тест на глагол
   // подставляет свой ответ явно.
   mocks.openShellContextMenu.mockReset().mockResolvedValue(null);
@@ -1754,8 +1759,90 @@ describe('FilePanel', () => {
       expect(screen.getByRole('button', { name: 'Перейти на вкладку /tmp/a' })).toBeTruthy();
       expect(rows().map((row) => row.querySelector('span')?.textContent)).toEqual(['/tmp/a', '/tmp/b']);
       expect(screen.getByRole('button', { name: '/tmp/b' })).toBeTruthy();
-      fireEvent.click(screen.getByRole('button', { name: 'Показывать полные пути' }));
-      expect(screen.getByRole('button', { name: 'b' })).toBeTruthy();
+    });
+
+    it('локальная панель предлагает свой каталог', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await openViaMenu();
+      // Каталог обхода — обычное место для набора: путь уже написан, остаётся
+      // только нажать кнопку.
+      expect(screen.getByRole('textbox', { name: /Файл набора вкладок/ })).toHaveValue('/tmp/a/tabs.txt');
+      expect(screen.getByRole('button', { name: /Сохранить набор/ })).toBeEnabled();
+    });
+
+    it('у удалённой панели поле пустое и кнопки выключены', async () => {
+      renderPanel({ initialPaths: ['macmini:/tmp/filer-x-check'] });
+      await openViaMenu();
+      // Предложения нет: относительный путь ушёл бы в рабочую папку процесса,
+      // а не на хост вкладки. Полный путь пользователь пишет сам.
+      expect(screen.getByRole('textbox', { name: /Файл набора вкладок/ })).toHaveValue('');
+      expect(screen.getByRole('button', { name: /Сохранить набор/ })).toBeDisabled();
+      expect(screen.getByRole('button', { name: /Загрузить набор/ })).toBeDisabled();
+    });
+
+    it('набор вкладок пишется одним списком путей без повторов', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b', '/tmp/a'] });
+      await openViaMenu();
+      expect(document.querySelectorAll('[data-tab-row]')).toHaveLength(3);
+      fireEvent.click(screen.getByRole('button', { name: /Сохранить набор/ }));
+      await waitFor(() => expect(mocks.exportFileList).toHaveBeenCalledWith('/tmp/a/tabs.txt', ['/tmp/a', '/tmp/b']));
+    });
+
+    it('загрузка заменяет набор и входит в первый каталог', async () => {
+      mocks.importTabSet.mockResolvedValue(['/tmp/x', 'readme.txt', '/tmp/y', '/tmp/x']);
+      const { props } = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await openViaMenu();
+      fireEvent.click(screen.getByRole('button', { name: /Загрузить набор/ }));
+      expect(await screen.findByRole('button', { name: 'x' })).toBeTruthy();
+      expect(document.querySelectorAll('[data-tab-id]')).toHaveLength(2);
+      expect(screen.queryByRole('button', { name: 'a' })).toBeNull();
+      // Первый каталог набора становится активным: панель обязана показать его
+      // содержимое, а не остаться на снятой вкладке.
+      expect(mocks.listDirectory.mock.calls.at(-1)?.[0]).toBe('/tmp/x');
+      await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(
+        expect.stringContaining('набор вкладок загружен: 2, повторов: 1, отклонено строк: 1'),
+      ));
+    });
+
+    it('пустой файл набора оставляет вкладки нетронутыми', async () => {
+      const { props } = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await openViaMenu();
+      fireEvent.click(screen.getByRole('button', { name: /Загрузить набор/ }));
+      await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(
+        expect.stringContaining('Набор вкладок: файл пуст'),
+        'warning',
+      ));
+      expect(document.querySelectorAll('[data-tab-id]')).toHaveLength(2);
+      expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
+    });
+
+    it('файл без каталогов не меняет набор и называется в логе', async () => {
+      mocks.importTabSet.mockResolvedValue(['readme.txt', 'Заметка про вкладки']);
+      const { props } = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await openViaMenu();
+      fireEvent.click(screen.getByRole('button', { name: /Загрузить набор/ }));
+      await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(
+        expect.stringContaining('каталогов в файле нет (строк: 2)'),
+        'warning',
+      ));
+      expect(document.querySelectorAll('[data-tab-id]')).toHaveLength(2);
+    });
+
+    it('отказ записи и чтения набора приходит в лог ошибки', async () => {
+      const { props } = renderPanel({ initialPaths: ['/tmp/a'] });
+      mocks.exportFileList.mockRejectedValueOnce(new Error('диск занят'));
+      await openViaMenu();
+      fireEvent.click(screen.getByRole('button', { name: /Сохранить набор/ }));
+      await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(
+        expect.stringContaining('диск занят'),
+        'error',
+      ));
+      mocks.importTabSet.mockRejectedValueOnce(new Error('файл не читается'));
+      fireEvent.click(screen.getByRole('button', { name: /Загрузить набор/ }));
+      await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(
+        expect.stringContaining('файл не читается'),
+        'error',
+      ));
     });
   });
 

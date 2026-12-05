@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { Folder, ListChecks, X } from 'lucide-react';
+import { Download, Folder, ListChecks, Save, X } from 'lucide-react';
 
 /// Строка окна списка вкладок: показываемое имя, путь и признак активности.
 export interface TabListRow {
@@ -17,6 +17,14 @@ export interface TabListDialogProps {
   onCloseTab: (tabId: string) => void;
   onRename: (tabId: string) => void;
   onTogglePaths: (next: boolean) => void;
+  /// Донорские «Save tabs to file» / «Load tabs from file» (TC 2.7, #229 (д)).
+  /// Путь приходит из поля окна: файловый диалог в этом приложении не поднят, а
+  /// набор вкладок — обычный текст, который панель пишет и читает сама.
+  onSaveSet: (file: string) => void;
+  onLoadSet: (file: string) => void;
+  /// Стартовое содержимое поля: каталог панели, пустая строка для удалённой
+  /// панели — относительный путь иначе уехал бы в рабочую папку процесса.
+  suggestedSetFile: string;
   onClose: () => void;
 }
 
@@ -30,10 +38,14 @@ export function TabListDialog({
   onCloseTab,
   onRename,
   onTogglePaths,
+  onSaveSet,
+  onLoadSet,
+  suggestedSetFile,
   onClose,
 }: TabListDialogProps) {
   const shellRef = useRef<HTMLDivElement | null>(null);
   const [cursor, setCursor] = useState(() => Math.max(0, rows.findIndex((row) => row.active)));
+  const [setFile, setSetFile] = useState(suggestedSetFile);
 
   // Фокус на оболочку сразу: до первых стрелок он ещё у панели, и клавиши
   // ушли бы в список файлов.
@@ -120,6 +132,42 @@ export function TabListDialog({
           </button>
         </div>
 
+        <div className="flex shrink-0 items-center gap-2 border-b border-white/8 px-3 py-1.5">
+          <input
+            type="text"
+            value={setFile}
+            onChange={(event) => setSetFile(event.target.value)}
+            onKeyDown={(event) => {
+              // Enter в поле остаётся пустым намеренно: в окне у него уже есть
+              // смысл — переход на вкладку, а два действия на одну клавишу
+              // молча записывали бы или затирали файл.
+              event.stopPropagation();
+              if (event.key === 'Enter') event.preventDefault();
+            }}
+            placeholder="Файл набора вкладок: /tmp/tabs.txt или macmini:/tmp/tabs.txt"
+            aria-label="Файл набора вкладок"
+            className="min-w-0 flex-1 rounded border border-white/10 bg-black/25 px-2 py-1 text-[11px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-blue-400/50"
+          />
+          <button
+            type="button"
+            disabled={!setFile.trim()}
+            onClick={() => onSaveSet(setFile.trim())}
+            className="flex shrink-0 items-center gap-1 rounded-md border border-white/10 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:bg-white/6 disabled:opacity-40"
+          >
+            <Save size={12} />
+            Сохранить набор
+          </button>
+          <button
+            type="button"
+            disabled={!setFile.trim()}
+            onClick={() => onLoadSet(setFile.trim())}
+            className="flex shrink-0 items-center gap-1 rounded-md border border-white/10 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:bg-white/6 disabled:opacity-40"
+          >
+            <Download size={12} />
+            Загрузить набор
+          </button>
+        </div>
+
         <div className="min-h-0 flex-1 overflow-y-auto py-1">
           {rows.length === 0 && <p className="px-3 py-2 text-slate-500">Вкладок нет.</p>}
           {rows.map((item, index) => (
@@ -161,7 +209,8 @@ export function TabListDialog({
         </div>
 
         <p className="shrink-0 border-t border-white/8 px-3 py-1.5 text-[11px] text-slate-500">
-          ↑/↓ — выбор · Enter — перейти · Delete — закрыть · F2 — переименовать · Esc — закрыть окно
+          ↑/↓ — выбор · Enter — перейти · Delete — закрыть · F2 — переименовать · Esc — закрыть окно.
+          Строка с путём пишет и читает набор вкладок как текст.
         </p>
       </div>
     </div>

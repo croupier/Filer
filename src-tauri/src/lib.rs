@@ -78,6 +78,7 @@ pub fn run() {
             files::import_bookmarks,
             files::export_file_list,
             files::import_file_list,
+            files::import_tab_set,
             files::list_directory,
             files::find_leftover_artifacts,
             capacity::local_transfer_capacity,

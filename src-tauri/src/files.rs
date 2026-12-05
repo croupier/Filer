@@ -201,6 +201,49 @@ fn read_file_list(path: &str) -> Result<Vec<LocalEntry>, String> {
     Ok(entries)
 }
 
+/// Потолок строк файла набора вкладок: в панель обычно ходят десятками, а сотни
+/// строк означают, что вместо `tabs.txt` открыли дамп списка файлов.
+pub(crate) const MAX_TAB_SET: usize = 200;
+
+/// TC 2.7 «Load tabs from file»: строки файла как каталоги вкладок. В отличие от
+/// `import_file_list` строки не достраиваются от каталога файла и не проверяются
+/// `stat`-ом: набор обязан пережить перенос файла на другую машину, а удалённый
+/// каталог (`хост:/tmp`) с локального диска не проверить. Что из строк становится
+/// вкладкой, решает фронтенд (`src/lib/tabSet.ts`).
+#[tauri::command]
+pub async fn import_tab_set(path: String) -> Result<Vec<String>, String> {
+    spawn_blocking(move || read_tab_set(&path))
+        .await
+        .map_err(|error| format!("Загрузка набора вкладок прервана: {error}"))?
+}
+
+fn read_tab_set(path: &str) -> Result<Vec<String>, String> {
+    let data = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+    let mut text = std::str::from_utf8(&data)
+        .map_err(|_| format!("{path}: набор вкладок должен быть текстом в UTF-8"))?
+        .to_string();
+    // Notepad иногда ставит BOM: иначе первая строка читается как кривой путь.
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    // `trim()` снимает и `\r`, и поля, которые человек оставил вокруг пути.
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.iter().any(|line| line.contains('\0')) {
+        return Err(format!("{path}: в тексте есть нулевой символ"));
+    }
+    if lines.len() > MAX_TAB_SET {
+        return Err(format!(
+            "В файле {count} строк, а набор вкладок держит не больше {MAX_TAB_SET}: похоже, это список файлов, а не вкладки.",
+            count = lines.len()
+        ));
+    }
+    Ok(lines)
+}
+
 /// Размер и время объекта для панелей и диалога конфликта. Каталог остаётся без
 /// размера, как в списке панели; время `None`, если ОС его не отдаёт.
 pub(crate) fn size_and_time(metadata: &fs::Metadata) -> (Option<u64>, Option<u64>) {
@@ -1023,6 +1066,43 @@ mod tests {
         fs::write(directory.join("keep.txt"), b"keep")?;
         assert!(super::export_bookmarks(directory.to_string_lossy().into_owned(), vec![]).is_err());
         assert_eq!(fs::read(directory.join("keep.txt"))?, b"keep");
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn tab_set_file_keeps_lines_without_stat_and_relative_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let root = crate::test_sandbox("tab-set");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        let file = root.join("tabs.txt");
+        fs::write(
+            &file,
+            "\u{feff}macmini:/tmp\r\n  /srv/logs  \n\r\nC:\\work\r\nmacmini:/tmp\r\n",
+        )?;
+        // BOM, CRLF, поля вокруг пути и пустая строка — файл остаётся набором строк,
+        // а удалённая форма и Windows-путь не трогаются локальным `stat`.
+        assert_eq!(
+            super::read_tab_set(&file.to_string_lossy())?,
+            vec!["macmini:/tmp", "/srv/logs", "C:\\work", "macmini:/tmp"]
+        );
+
+        // Бинарный текст и нулевой символ внутри пути — ошибка, а не молчаливый набор.
+        let binary = root.join("binary.txt");
+        fs::write(&binary, [0xff_u8, 0xfe, 0x41])?;
+        assert!(super::read_tab_set(&binary.to_string_lossy()).is_err());
+        let nul = root.join("nul.txt");
+        fs::write(&nul, "/tmp/a\0b\n")?;
+        assert!(super::read_tab_set(&nul.to_string_lossy()).is_err());
+
+        // Каталог вместо файла и отсутствующий файл — тоже ошибка, а не пустой набор.
+        assert!(super::read_tab_set(&root.to_string_lossy()).is_err());
+        assert!(super::read_tab_set(&root.join("nope.txt").to_string_lossy()).is_err());
+
+        // Потолок ловит дамп списка файлов, открытый как вкладки.
+        let huge = root.join("huge.txt");
+        fs::write(&huge, "/tmp/x\n".repeat(super::MAX_TAB_SET + 1))?;
+        assert!(super::read_tab_set(&huge.to_string_lossy()).is_err());
         fs::remove_dir_all(&root)?;
         Ok(())
     }

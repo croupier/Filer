@@ -132,6 +132,13 @@ export async function importFileList(path: string): Promise<FileEntry[]> {
   return invoke<FileEntry[]>('import_file_list', { path });
 }
 
+/// TC 2.7 «Load tabs from file»: строки файла без проверки на диске — пути
+/// остаются как написаны, включая удалённую форму `хост:/каталог`.
+export async function importTabSet(path: string): Promise<string[]> {
+  if (!isTauri()) throw new Error('В демо-режиме загрузка набора вкладок отключена');
+  return invoke<string[]>('import_tab_set', { path });
+}
+
 export async function knownDirectory(kind: string) {
   if (isTauri()) return invoke<string | null>('known_directory', { kind });
   const paths: Record<string, string> = {

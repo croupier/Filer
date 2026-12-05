@@ -15,14 +15,19 @@ function renderDialog(over: Partial<ComponentProps<typeof TabListDialog>> = {}) 
     onCloseTab: vi.fn(),
     onRename: vi.fn(),
     onTogglePaths: vi.fn(),
+    onSaveSet: vi.fn(),
+    onLoadSet: vi.fn(),
     onClose: vi.fn(),
   };
-  const result = render(<TabListDialog rows={rows} showPaths={false} {...handlers} {...over} />);
+  const result = render(<TabListDialog rows={rows} showPaths={false} suggestedSetFile="" {...handlers} {...over} />);
   return { ...result, ...handlers };
 }
 
 const shell = () => screen.getByRole('dialog', { name: 'Вкладки панели' });
 const cursorTab = () => shell().getAttribute('data-cursor-tab');
+const setField = () => screen.getByRole('textbox', { name: /Файл набора вкладок/ });
+const saveBtn = () => screen.getByRole('button', { name: /Сохранить набор/ });
+const loadBtn = () => screen.getByRole('button', { name: /Загрузить набор/ });
 const rowIds = () => Array.from(document.querySelectorAll('[data-tab-row]')).map((node) => node.getAttribute('data-tab-row'));
 
 describe('окно «Вкладки панели»', () => {
@@ -125,6 +130,9 @@ describe('окно «Вкладки панели»', () => {
         onCloseTab={vi.fn()}
         onRename={vi.fn()}
         onTogglePaths={vi.fn()}
+        onSaveSet={vi.fn()}
+        onLoadSet={vi.fn()}
+        suggestedSetFile=""
         onClose={vi.fn()}
       />,
     );
@@ -151,5 +159,36 @@ describe('окно «Вкладки панели»', () => {
       document.removeEventListener('keydown', listener);
     }
     expect(seen).toEqual([]);
+  });
+
+  it('поле получает предложение панели, а пустое значение гасит обе кнопки', () => {
+    renderDialog({ suggestedSetFile: '/tmp/a/tabs.txt' });
+    expect(setField()).toHaveValue('/tmp/a/tabs.txt');
+    expect(saveBtn()).toBeEnabled();
+    expect(loadBtn()).toBeEnabled();
+    // Пробел вместо пути — не путь: кнопки молчат, а не пишут файл вслепую.
+    fireEvent.change(setField(), { target: { value: '   ' } });
+    expect(saveBtn()).toBeDisabled();
+    expect(loadBtn()).toBeDisabled();
+  });
+
+  it('кнопки отдают панели путь без полей вокруг', () => {
+    const { onSaveSet, onLoadSet } = renderDialog();
+    fireEvent.change(setField(), { target: { value: '  macmini:/tmp/tabs.txt ' } });
+    fireEvent.click(saveBtn());
+    expect(onSaveSet).toHaveBeenCalledWith('macmini:/tmp/tabs.txt');
+    fireEvent.click(loadBtn());
+    expect(onLoadSet).toHaveBeenLastCalledWith('macmini:/tmp/tabs.txt');
+  });
+
+  it('Enter в поле не переходит на вкладку и не трогает набор', () => {
+    const { onActivate, onRename, onSaveSet, onLoadSet, onClose } = renderDialog({ suggestedSetFile: '/tmp/a/tabs.txt' });
+    fireEvent.keyDown(setField(), { key: 'Enter' });
+    fireEvent.keyDown(setField(), { key: 'F2' });
+    expect(onActivate).not.toHaveBeenCalled();
+    expect(onRename).not.toHaveBeenCalled();
+    expect(onSaveSet).not.toHaveBeenCalled();
+    expect(onLoadSet).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

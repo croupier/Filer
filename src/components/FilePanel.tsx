@@ -48,6 +48,7 @@ import {
   homeDirectory,
   hostOnlyEntry,
   importFileList,
+  importTabSet,
   isRemotePath,
   isTauri,
   joinPath,
@@ -73,6 +74,7 @@ import {
   restoredCursorIndex,
   type TabView,
 } from '../lib/tabView';
+import { acceptTabSet, tabSetLines } from '../lib/tabSet';
 import { parseQuery } from '../lib/matcher';
 import {
   buildContextMenu,
@@ -1682,6 +1684,74 @@ export function FilePanel({
     onLog(`${panelName}: закрыто дубликатов вкладок: ${doomed.size}`);
   };
 
+  /// TC 2.7 «Save tabs to file»: набор вкладок — обычный текст, по каталогу на
+  /// строку. Формат общий с `SAVELIST`, поэтому и команда та же: файл читается
+  /// редактором, `Get-Content` и другой панелью без переноса между машинами.
+  const saveTabSet = useCallback(
+    async (file: string) => {
+      const lines = tabSetLines(tabs);
+      if (lines.length === 0) {
+        onLog('Набор вкладок: сохранять нечего — панель без вкладок', 'warning');
+        return;
+      }
+      try {
+        const written = await exportFileList(file, lines);
+        onLog(`Набор вкладок сохранён: ${file} (${formatNumber(written)})`, 'success');
+      } catch (error) {
+        onLog(`Набор вкладок: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      }
+    },
+    [onLog, tabs],
+  );
+
+  /// TC 2.7 «Load tabs from file»: строки файла становятся набором панели. Это
+  /// замена, а не добавление: старый набор снимается целиком вместе с кэшами,
+  /// сессиями, историей и видами, иначе на новых вкладках воскрес бы чужой фильтр.
+  const loadTabSet = useCallback(
+    async (file: string) => {
+      try {
+        const lines = await importTabSet(file);
+        const accepted = acceptTabSet(lines);
+        if (accepted.paths.length === 0) {
+          onLog(
+            lines.length === 0
+              ? `Набор вкладок: файл пуст (${file})`
+              : `Набор вкладок: каталогов в файле нет (строк: ${formatNumber(lines.length)})`,
+            'warning',
+          );
+          return;
+        }
+        // Снимок уходящей активной вкладки нужен только как источник сортировки и
+        // колонок для новых вкладок: сам id всё равно снимается с реестра ниже.
+        const base = stashActiveView() ?? defaultTabView(sort, columnSet);
+        const next: PanelTab[] = [];
+        for (const path of accepted.paths) {
+          const id = createId();
+          next.push({ id, path, label: uniqueTabLabel(path, next, id, homeRef.current) });
+          tabViewsRef.current.set(id, freshTabView(base));
+        }
+        tabs.forEach((tab) => {
+          tabCachesRef.current.delete(tab.id);
+          tabSessionsRef.current.delete(tab.id);
+          navigationHistoryRef.current.delete(tab.id);
+          tabViewsRef.current.delete(tab.id);
+        });
+        setTabs(next);
+        enterTab(next[0]);
+        const notes: string[] = [];
+        if (accepted.duplicates > 0) notes.push(`повторов: ${formatNumber(accepted.duplicates)}`);
+        if (accepted.invalid > 0) notes.push(`отклонено строк: ${formatNumber(accepted.invalid)}`);
+        onLog(
+          `${panelName}: набор вкладок загружен: ${formatNumber(next.length)}` +
+            (notes.length > 0 ? `, ${notes.join(', ')}` : ''),
+        );
+      } catch (error) {
+        onLog(`Набор вкладок: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      }
+    },
+    [columnSet, onLog, panelName, sort, tabs],
+  );
+
   const goUp = useCallback(async () => {
     if (parentPath) await loadDirectory(parentPath);
     else if (currentPath) onLog(`${panelName}: уже открыт корневой каталог`);
@@ -2890,6 +2960,9 @@ export function FilePanel({
             startTabRename(tabId);
           }}
           onTogglePaths={setShowTabPaths}
+          suggestedSetFile={currentPath && !isRemotePath(currentPath) ? joinPath(currentPath, 'tabs.txt') : ''}
+          onSaveSet={(file) => void saveTabSet(file)}
+          onLoadSet={(file) => void loadTabSet(file)}
           onClose={() => setTabsDialog(false)}
         />
       )}
