@@ -842,6 +842,61 @@ fn find_transfer(
     Ok(TransferPreflight { conflicts, blocked })
 }
 
+/// Вердикт побайтового сравнения (TC 2.2 «Compare»). Содержимое через IPC не
+/// едет: диалогу нужен факт совпадения и размеры, по которым факт объяснён.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareReport {
+    pub equal: bool,
+    pub left_size: u64,
+    pub right_size: u64,
+    /// Чем сравнивали. Вердикт даёт штатная утилита ОС, и пользователю важно
+    /// видеть именно её, а не нашу интерпретацию.
+    pub tool: String,
+}
+
+#[tauri::command]
+pub async fn compare_contents(left: String, right: String) -> Result<CompareReport, String> {
+    spawn_blocking(move || compare_two(&left, &right))
+        .await
+        .map_err(|error| format!("Сравнение прервано: {error}"))?
+}
+
+/// Читает два локальных файла и отвечает код возврата утилиты. Операция только
+/// читает, поэтому не встаёт в очередь файловых задач: диалог конфликта ждёт
+/// вердикт, пока слот очереди занят передачей.
+fn compare_two(left: &str, right: &str) -> Result<CompareReport, String> {
+    let mut sizes = Vec::with_capacity(2);
+    for path in [left, right] {
+        let metadata = fs::metadata(path).map_err(|error| format!("{path}: {error}"))?;
+        if !metadata.is_file() {
+            return Err(format!("{path}: сравнивать можно только файлы"));
+        }
+        sizes.push(metadata.len());
+    }
+    let command = crate::platform::compare_command(left, right);
+    let status = std::process::Command::new(&command.program)
+        .args(&command.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("{}: {error}", command.program))?;
+    let code = status.code();
+    if !matches!(code, Some(0) | Some(1)) {
+        return Err(format!(
+            "{}: сравнение не выполнено (код возврата {code:?})",
+            command.program
+        ));
+    }
+    Ok(CompareReport {
+        equal: code == Some(0),
+        left_size: sizes[0],
+        right_size: sizes[1],
+        tool: command.program,
+    })
+}
+
 pub(crate) fn is_hidden(name: &str, metadata: &fs::Metadata) -> bool {
     if name.starts_with('.') {
         return true;
@@ -1049,6 +1104,49 @@ mod tests {
         let home = super::known_directory("home".into()).unwrap().unwrap();
         assert!(fs::metadata(home).unwrap().is_dir());
         assert!(super::known_directory("unknown".into()).is_err());
+    }
+
+    /// Сравнение содержимого отдаёт вердикт утилиты ОС: совпадение, различие и
+    /// отказ на каталоге вместо файла. Различие при одинаковых размерах — тот
+    /// случай, который по метаданным пред-проверки выглядит как совпадение.
+    #[test]
+    fn compare_reports_equal_files_different_files_and_directories() {
+        let root = crate::test_sandbox("compare-contents");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("same-a.bin"), b"abcdef").unwrap();
+        fs::write(root.join("same-b.bin"), b"abcdef").unwrap();
+        fs::write(root.join("other.bin"), b"abcXYZ").unwrap();
+        fs::write(root.join("short.bin"), b"abc").unwrap();
+        fs::create_dir_all(root.join("folder")).unwrap();
+
+        let left = root.join("same-a.bin").to_string_lossy().into_owned();
+        let equal = super::compare_two(
+            &left,
+            &root.join("same-b.bin").to_string_lossy(),
+        )
+        .unwrap();
+        assert!(equal.equal, "одинаковые файлы названы разными: {equal:?}");
+        assert_eq!((equal.left_size, equal.right_size), (6, 6));
+
+        let differ = super::compare_two(&left, &root.join("other.bin").to_string_lossy()).unwrap();
+        assert!(
+            !differ.equal,
+            "разное содержимое при равных размерах названо совпадением"
+        );
+
+        let shorter = super::compare_two(&left, &root.join("short.bin").to_string_lossy()).unwrap();
+        assert!(!shorter.equal, "разный размер прочитан как совпадение");
+        assert_eq!((shorter.left_size, shorter.right_size), (6, 3));
+
+        assert!(
+            super::compare_two(&left, &root.join("folder").to_string_lossy()).is_err(),
+            "каталог сравнивается как файл"
+        );
+        assert!(
+            super::compare_two(&left, &root.join("absent.bin").to_string_lossy()).is_err(),
+            "несуществующий путь не должен выглядеть вердиктом"
+        );
     }
 
     #[test]

@@ -307,6 +307,22 @@ pub fn plan_sync(task: &Task) -> Option<Vec<ExternalCommand>> {
     }
 }
 
+/// Побайтовое сравнение двух локальных файлов штатной утилитой ОС — для
+/// диалога конфликта (TC 2.2). Вывод утилиты не разбирается: вердикт целиком
+/// описывает код возврата (0 — совпадают, 1 — различаются).
+pub fn compare_command(left: &str, right: &str) -> ExternalCommand {
+    match std::env::consts::OS {
+        "windows" => win::compare_command(left, right),
+        _ => posix_compare_command(left, right),
+    }
+}
+
+/// `cmp -s` ничего не печатает и отвечает кодом; `--` нужен, чтобы имя файла,
+/// начинающееся с `-`, не читалось как опция.
+pub fn posix_compare_command(left: &str, right: &str) -> ExternalCommand {
+    ExternalCommand::new("Сравнить", "cmp", &["-s", "--", left, right])
+}
+
 /// Принадлежит ли строка вывода ошибке, а не обычному прогрессу.
 pub fn is_error_line(line: &str) -> bool {
     match std::env::consts::OS {
@@ -844,6 +860,19 @@ mod tests {
         };
         assert_eq!(pairs[1].case_only, true);
         assert_eq!(pairs[0].case_only, false);
+    }
+
+    /// Формы обеих площадок проверяются всегда: тесты считаются на macOS, а
+    /// план Windows должен оставаться тем же вызовом утилиты.
+    #[test]
+    fn compare_commands_call_the_os_utility_without_shell() {
+        let posix = posix_compare_command("/tmp/a", "-n");
+        assert_eq!(posix.program, "cmp");
+        assert_eq!(posix.args, ["-s", "--", "/tmp/a", "-n"]);
+
+        let windows = win::compare_command("C:\\a.txt", "C:\\b.txt");
+        assert_eq!(windows.program, "fc.exe");
+        assert_eq!(windows.args, ["/b", "C:\\a.txt", "C:\\b.txt"]);
     }
 
     /// Регистровая строка на случай-нечувствительной ФС идёт через промежуточное

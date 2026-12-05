@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
   Bookmark,
+  CompareReport,
   CreatePreflight,
   DirectoryPage,
   DirectoryQuery,
@@ -432,6 +433,14 @@ export async function checkTransferCapacity(
     warnings: [],
     blockedReason: null,
   };
+}
+
+/// Побайтовое сравнение двух локальных файлов штатной утилитой ОС. Нужно диалогу
+/// конфликта, чтобы показать разницу там, где размер и дата совпадают. В демо-
+/// режиме файловой подсистемы нет, поэтому команда недоступна, а не врёт.
+export async function compareContents(left: string, right: string): Promise<CompareReport> {
+  if (!isTauri()) throw new Error('В демо-режиме сравнение содержимого недоступно');
+  return invoke<CompareReport>('compare_contents', { left, right });
 }
 
 export async function prepareRename(from: string, to: string): Promise<RenamePreflight> {

@@ -89,6 +89,16 @@ export interface TransferPreflight {
   blocked: TransferBlock[];
 }
 
+/// Вердикт побайтового сравнения двух локальных файлов (диалог конфликта, TC 2.2).
+/// `tool` — утилита ОС, которая его вынесла: вывод не пересказывается, поэтому
+/// пользователю важно видеть, чем именно сравнивали.
+export interface CompareReport {
+  equal: boolean;
+  leftSize: number;
+  rightSize: number;
+  tool: string;
+}
+
 export interface TransferCapacity {
   requiredBytes: number | null;
   availableBytes: number | null;

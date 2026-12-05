@@ -83,6 +83,7 @@ pub fn run() {
             files::resolve_local_selection,
             files::parent_directory,
             files::prepare_transfer,
+            files::compare_contents,
             files::prepare_rename,
             files::prepare_create,
             remote::remote_home,

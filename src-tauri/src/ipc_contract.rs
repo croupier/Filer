@@ -20,6 +20,7 @@ mod tests {
                 crate::files::parent_directory,
                 crate::files::list_directory,
                 crate::files::prepare_transfer,
+                crate::files::compare_contents,
                 crate::files::prepare_rename,
                 crate::files::prepare_create,
                 crate::files::find_leftover_artifacts,
@@ -191,6 +192,120 @@ mod tests {
     /// Имена вызовов фронтенда обязаны существовать в реестре Tauri: при расхождении
     /// панель падает только в живом GUI. Обратное направление — команды без вызова —
     /// держит список, чтобы мёртвый код не накапливался молча.
+    /// Диалог конфликта (TC 2.2) читает метаданные обеих сторон из ответа
+    /// пред-проверки, поэтому форма ключов проверяется на настоящем JSON: поле,
+    /// названное на стороне Rust `source_size`, фронтенд увидит как `sourceSize`.
+    #[test]
+    fn conflicts_carry_the_metadata_of_both_sides() {
+        let root = crate::test_sandbox("ipc-conflict-metadata");
+        let _ = fs::remove_dir_all(&root);
+        let source = root.join("src");
+        let destination = root.join("dst");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(source.join("a.txt"), b"abcdef").unwrap();
+        fs::write(destination.join("a.txt"), b"abc").unwrap();
+        fs::create_dir_all(source.join("folder")).unwrap();
+        fs::create_dir_all(destination.join("folder")).unwrap();
+
+        let preflight = invoke(
+            "prepare_transfer",
+            json!({
+                "sources": [
+                    source.join("a.txt").to_string_lossy(),
+                    source.join("folder").to_string_lossy(),
+                ],
+                "destination": destination.to_string_lossy(),
+                "moveFiles": false,
+                "base": "",
+            }),
+        )
+        .expect("prepare_transfer должен ответить");
+
+        let file = preflight["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|conflict| conflict["name"] == "a.txt")
+            .expect("конфликт файла не пришёл");
+        assert_eq!(file["sourceSize"], json!(6));
+        assert_eq!(file["targetSize"], json!(3));
+        assert!(file["sourceModified"].is_number(), "время источника не пришло");
+        assert!(file["targetModified"].is_number(), "время приёмника не пришло");
+        assert_eq!(file["sourceIsDir"], json!(false));
+        assert_eq!(file["targetIsDir"], json!(false));
+
+        // Каталог остаётся без размера — то же правило, что у списка панели.
+        let folder = preflight["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|conflict| conflict["name"] == "folder")
+            .expect("конфликт каталога не пришёл");
+        assert_eq!(folder["sourceSize"], Value::Null);
+        assert_eq!(folder["targetSize"], Value::Null);
+        assert_eq!(folder["sourceIsDir"], json!(true));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Вердикт сравнения доходит до фронтенда в форме `CompareReport`: без
+    /// `leftSize`/`rightSize` диалог не смог бы объяснить, почему файлы разные.
+    #[test]
+    fn compare_contents_answers_with_the_verdict_shape() {
+        let root = crate::test_sandbox("ipc-compare");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.bin"), b"abcdef").unwrap();
+        fs::write(root.join("b.bin"), b"abcXYZ").unwrap();
+        fs::write(root.join("c.bin"), b"abc").unwrap();
+
+        let equal = invoke(
+            "compare_contents",
+            json!({
+                "left": root.join("a.bin").to_string_lossy(),
+                "right": root.join("b.bin").to_string_lossy(),
+            }),
+        )
+        .expect("compare_contents должен ответить на равных по размеру файлах");
+        assert_eq!(equal["equal"], json!(false), "содержимое разное: {equal}");
+        assert_eq!(equal["leftSize"], json!(6));
+        assert_eq!(equal["rightSize"], json!(6));
+        assert!(equal["tool"].is_string(), "чем сравнивали — не названо");
+
+        let same = invoke(
+            "compare_contents",
+            json!({
+                "left": root.join("a.bin").to_string_lossy(),
+                "right": root.join("a.bin").to_string_lossy(),
+            }),
+        )
+        .expect("compare_contents должен ответить на одном файле");
+        assert_eq!(same["equal"], json!(true), "файл сравнился сам с собой: {same}");
+
+        let shorter = invoke(
+            "compare_contents",
+            json!({
+                "left": root.join("a.bin").to_string_lossy(),
+                "right": root.join("c.bin").to_string_lossy(),
+            }),
+        )
+        .expect("compare_contents должен ответить на файлах разного размера");
+        assert_eq!(shorter["equal"], json!(false));
+
+        let directory = invoke(
+            "compare_contents",
+            json!({
+                "left": root.join("a.bin").to_string_lossy(),
+                "right": root.to_string_lossy(),
+            }),
+        );
+        fs::remove_dir_all(&root).unwrap();
+        assert!(
+            directory.is_err(),
+            "каталог принят за файл: {directory:?}"
+        );
+    }
+
     #[test]
     fn frontend_only_calls_registered_commands() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
