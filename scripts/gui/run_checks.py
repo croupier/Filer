@@ -7,7 +7,8 @@
 Фикстуры синтетические и лежат в `.sandbox/filer-x-check/gui/`; результаты —
 `.sandbox/gui/report-*.md` со скриншотами и снимками дерева.
 
-Запуск: `python scripts/gui/run_checks.py [--only G2,G4] [--keep] [--exe путь]`
+Запуск (Windows, venv с pywinauto лежит в `.sandbox/gui-venv`):
+`.sandbox/gui-venv/Scripts/python.exe scripts/gui/run_checks.py [--only G2,G4] [--keep] [--exe путь]`
 """
 
 from __future__ import annotations

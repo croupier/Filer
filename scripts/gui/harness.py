@@ -593,7 +593,18 @@ class Surface:
         self.click(box)
         self.set_text(box, path)
         self.keys("{ENTER}")
-        self.wait(lambda: path.lower() in self.path_of(side).lower(), f"панель {side} = {path}", timeout)
+        try:
+            self.wait(lambda: path.lower() in self.path_of(side).lower(), f"панель {side} = {path}", timeout)
+        except TimeoutError as error:
+            # Без этих строк таймаут неотличим от трёх разных причин: Enter не
+            # дошёл до поля, значение поля не попало в состояние React, или
+            # панель ушла не туда. Замер 05.12.2026 05:07: G3 оборвался здесь,
+            # изолированно тот же сценарий прошёл 22/22.
+            field = self.find(type="Edit", name="Путь", inside=self.panel_rect(side))
+            raise TimeoutError(
+                f"{error} · поле: {self.value(field)!r} · панель: {self.path_of(side)!r} "
+                f"· {self.counter(side)}"
+            ) from error
 
     def fill(self, title: str, text: str) -> None:
         """Заполнить поле открытого диалога (строка может быть кириллицей)."""
