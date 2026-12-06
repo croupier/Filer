@@ -141,13 +141,16 @@ import {
 import { pathCrumbs } from '../lib/breadcrumb';
 import {
   cellText,
+  clampColumnWidth,
   columnSetForKey,
   columnSpecs,
+  columnWidthPx,
   DEFAULT_COLUMN_SET,
   gridColumnTemplate,
   isCustomColumnsKey,
   type ColumnKey,
   type ColumnSetId,
+  type ColumnWidths,
 } from '../lib/columns';
 import {
   compareSummary,
@@ -190,6 +193,11 @@ import type {
   SelectionScope,
 } from '../types';
 
+/// Дательный падеж стороны для доступных имён ручек ширины: обе панели рисуют
+/// одинаковые подписи, и без стороны проверка не отличила бы левую ручку от
+/// правой — переименование панели при этом осталось бы невидимым.
+const PANEL_DATIVE: Record<PanelSide, string> = { left: 'левой панели', right: 'правой панели' };
+
 interface FilePanelProps {
   side: PanelSide;
   active: boolean;
@@ -226,6 +234,15 @@ interface FilePanelProps {
    *  и панель остаётся на пресете `Ctrl+F1`/`Ctrl+F2`. Состав приходит из настроек
    *  `App`, как и программа правки: две панели не должны редактировать один ключ. */
   columnKeys?: ColumnKey[] | null;
+  /** Сохранённые ширины колонок этой панели (TC 3.6, #252 (б)). Как и состав,
+   *  приходят из настроек `App`: панель не читает хранилище сама. Ширины
+   *  независимы от набора, поэтому `Ctrl+F1`/`Ctrl+F2` их не меняют. */
+  columnWidths?: ColumnWidths | null;
+  /** Перетаскивание границы колонки: число пикселей либо `null` — вернуть
+   *  штатную ширину. Записывает значение `App`, потому что там живут и
+   *  хранилище, и журнал настроек. Сторона приходит аргументом, как у
+   *  `onSelectionChange`: обработчик у обеих панелей один. */
+  onColumnWidth?: (side: PanelSide, key: ColumnKey, px: number | null) => void;
   /** Команда «Расширенный поиск» (TC 2.5): условия собирает диалог в `App`, а
    *  обход запускает панель — там живут результат и счётчики. */
   searchCommand?: { side: PanelSide; request: SearchRequest; token: number };
@@ -477,6 +494,8 @@ export function FilePanel({
   clipboardFilled = false,
   editorProgram = '',
   columnKeys = null,
+  columnWidths = null,
+  onColumnWidth,
   searchCommand,
   searchPatch,
   compare,
@@ -574,6 +593,47 @@ export function FilePanel({
     }
     setColumnSet((current) => (current === 'custom' ? DEFAULT_COLUMN_SET : current));
   }, [columnKeys]);
+  // Перетаскивание границы колонки (TC 3.6, #252 (б)): startX и стартовая ширина
+  // нужны, чтобы дельта считалась от момента нажатия, а не от каждого следующего
+  // движения мыши. `px` — живое значение для сетки: пользователь видит результат
+  // во время движения, а в настройки и журнал уходит только отпускание кнопки.
+  const [widthDrag, setWidthDrag] = useState<{
+    key: ColumnKey;
+    startX: number;
+    startPx: number;
+    px: number;
+  } | null>(null);
+  const startWidthDrag = useCallback(
+    (key: ColumnKey, clientX: number) => {
+      const start = columnWidthPx(key, columnWidths);
+      // `null` — упругая колонка: у имени нет ширины, от которой можно отсчитать
+      // дельту, и граница между именем и следующей колонкой не двигается.
+      if (start === null) return;
+      setWidthDrag({ key, startX: clientX, startPx: start, px: start });
+    },
+    [columnWidths],
+  );
+  useEffect(() => {
+    if (widthDrag === null) return;
+    // `globalThis`: имя `MouseEvent` в этом модуле занято реактивным событием, а
+    // слушатель окна получает нативное.
+    const onMove = (event: globalThis.MouseEvent) => {
+      setWidthDrag({ ...widthDrag, px: clampColumnWidth(widthDrag.startPx + (event.clientX - widthDrag.startX)) });
+    };
+    const onUp = () => {
+      // Отпускание без движения — случайный клик по границе, а не правка
+      // ширины: запись в настройки добавила бы в журнал строку «Настройки: …»
+      // без всякого изменения.
+      if (widthDrag.px !== widthDrag.startPx) onColumnWidth?.(side, widthDrag.key, widthDrag.px);
+      setWidthDrag(null);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [onColumnWidth, side, widthDrag]);
   const [cursor, setCursor] = useState(0);
   // Быстрый переход по буквам (TC QuickSearchMatchBeginning): буфер набранных
   // символов и таймер сброса. Живёт только пока пользователь печатает подряд.
@@ -3342,9 +3402,13 @@ export function FilePanel({
 
   // Шапка, строка родителя и строки списка рисуются одним набором: локальные
   // значения держат их в согласии, иначе шапка и строки могли бы разойтись
-  // составом при смене набора на пользовательский.
+  // составом при смене набора на пользовательский. Ширины идут тем же путём:
+  // живое значение перетаскивания подмешивается к сохранённым, поэтому сетка
+  // меняется под курсором мыши, а `App` получает результат только на отпускании.
   const panelColumns = columnSpecs(columnSet, columnKeys);
-  const panelTemplate = gridColumnTemplate(columnSet, columnKeys);
+  const panelWidths: ColumnWidths =
+    widthDrag === null ? (columnWidths ?? {}) : { ...columnWidths, [widthDrag.key]: widthDrag.px };
+  const panelTemplate = gridColumnTemplate(columnSet, columnKeys, panelWidths);
 
   return (
     <section
@@ -3578,22 +3642,45 @@ export function FilePanel({
         style={{ gridTemplateColumns: panelTemplate }}
         data-column-set={columnSet}
       >
-        {panelColumns.map((column) =>
-          column.sortable ? (
-            <SortButton
-              key={column.key}
-              label={column.label}
-              sortKey={column.key as DirectorySortKey}
-              sort={sort}
-              onSort={changeSort}
-              align={column.align}
-            />
-          ) : (
-            <span key={column.key} className={column.align === 'right' ? 'text-right' : undefined}>
-              {column.label}
-            </span>
-          ),
-        )}
+        {panelColumns.map((column) => (
+          <div
+            key={column.key}
+            data-column-cell={column.key}
+            className={`relative flex h-full min-w-0 items-center ${
+              column.align === 'right' ? 'justify-end' : 'justify-start'
+            }`}
+          >
+            {column.sortable ? (
+              <SortButton
+                label={column.label}
+                sortKey={column.key as DirectorySortKey}
+                sort={sort}
+                onSort={changeSort}
+                align={column.align}
+              />
+            ) : (
+              <span>{column.label}</span>
+            )}
+            {column.key !== 'name' && (
+              <span
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={`Ширина колонки ${column.label} в ${PANEL_DATIVE[side]}`}
+                title="Потяните, чтобы задать ширину. Двойной щелчок возвращает штатную."
+                data-column-resize={column.key}
+                onMouseDown={(event) => {
+                  // Без preventDefault текст заголовка выделяется движением мыши,
+                  // и выделение утаскивается за пределы колонки.
+                  event.preventDefault();
+                  event.stopPropagation();
+                  startWidthDrag(column.key, event.clientX);
+                }}
+                onDoubleClick={() => onColumnWidth?.(side, column.key, null)}
+                className="absolute inset-y-0 right-0 z-10 w-1.5 cursor-col-resize rounded bg-transparent hover:bg-sky-400/40"
+              />
+            )}
+          </div>
+        ))}
       </div>
 
       <div

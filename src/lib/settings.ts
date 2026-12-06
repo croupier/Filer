@@ -2,7 +2,15 @@
 /// `jobLimits.ts` и `layout.ts`: значение живёт под одним ключом, а битое
 /// хранилище и поле, отредактированное человеком, не роняют интерфейс — наружу
 /// выходит только известная схема.
-import { columnsLabel, normalizeColumns, type ColumnKey } from './columns';
+import {
+  clampColumnWidth,
+  columnsLabel,
+  normalizeColumns,
+  parseColumnWidths,
+  widthsLabel,
+  type ColumnKey,
+  type ColumnWidths,
+} from './columns';
 
 export const SETTINGS_KEY = 'filer.settings.v1';
 
@@ -17,6 +25,12 @@ export interface AppSettings {
   /// стороне — своего набора нет, панель остаётся на пресете
   /// `Ctrl+F1`/`Ctrl+F2`.
   columns: PanelColumns;
+  /// Ширины колонок по панелям (строка 3.6, шаг 4, #252 (б)). У донора ширины
+  /// живут отдельно от состава — `LeftColumnSizesV10` и `RightColumnSizesV10`
+  /// рядом с `LeftDefColumns`, — поэтому переключение набора `Ctrl+F1`/`Ctrl+F2`
+  /// ширину не трогает, а придвинутая колонка остаётся придвинутой в любом
+  /// наборе, где она показана. Пустая карта на стороне — штатные ширины.
+  columnWidths: PanelWidths;
 }
 
 /// Стороны панелей: те же слова, что `side` у `FilePanel`, и те же ключи, что у
@@ -31,9 +45,17 @@ export interface PanelColumns {
   right: ColumnKey[] | null;
 }
 
+/// Сохранённые ширины на обе панели. Ключи те же, что у `PanelColumns` и у `side`
+/// панелей: сторона в интерфейсе, в хранилище и в обработчике мыши — одно слово.
+export interface PanelWidths {
+  left: ColumnWidths;
+  right: ColumnWidths;
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
   editor: '',
   columns: { left: null, right: null },
+  columnWidths: { left: {}, right: {} },
 };
 
 /// Потолок значения: путь длиннее почти наверняка вставлен случайно, и показывать
@@ -70,10 +92,23 @@ export function parsePanelColumns(value: unknown): PanelColumns {
   return { left: null, right: null };
 }
 
+/// Разбор сохранённых ширин по панелям. Только форма `{left, right}`: поле новое,
+/// старой формы у него нет, а выдуманную (массив колонок вместо карты) лучше
+/// вернуть пустой, чем угадывать сторону.
+export function parsePanelWidths(value: unknown): PanelWidths {
+  if (typeof value !== 'object' || value === null) return { left: {}, right: {} };
+  const raw = value as { left?: unknown; right?: unknown };
+  return { left: parseColumnWidths(raw.left), right: parseColumnWidths(raw.right) };
+}
+
 export function parseSettings(value: unknown): AppSettings {
   if (typeof value !== 'object' || value === null) return DEFAULT_SETTINGS;
-  const raw = value as { editor?: unknown; columns?: unknown };
-  return { editor: cleanProgram(raw.editor), columns: parsePanelColumns(raw.columns) };
+  const raw = value as { editor?: unknown; columns?: unknown; columnWidths?: unknown };
+  return {
+    editor: cleanProgram(raw.editor),
+    columns: parsePanelColumns(raw.columns),
+    columnWidths: parsePanelWidths(raw.columnWidths),
+  };
 }
 
 export function loadSettings(): AppSettings {
@@ -91,6 +126,24 @@ export function saveSettings(settings: AppSettings): void {
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(parseSettings(settings)));
 }
 
+/// Правка одной ширины: число пикселей или `null` — снять сохранённое значение и
+/// вернуть колонку к справочнику. Возвращает настройки целиком, потому что
+/// панель знает только свою сторону и свою колонку. Границы значения ставит
+/// `clampColumnWidth` — состояние приложения и то, что уйдёт в хранилище через
+/// `saveSettings`, обязаны сходиться, иначе после перезапуска колонка села бы на
+/// другую ширину.
+export function setColumnWidth(
+  settings: AppSettings,
+  side: PanelSide,
+  key: ColumnKey,
+  px: number | null,
+): AppSettings {
+  const widths: ColumnWidths = { ...settings.columnWidths[side] };
+  if (px === null) delete widths[key];
+  else widths[key] = clampColumnWidth(px);
+  return { ...settings, columnWidths: { ...settings.columnWidths, [side]: widths } };
+}
+
 /// Подпись для журнала и подсказки: пользователь должен видеть, что именно
 /// сохранено, а не что «настройка задана».
 export function editorLabel(settings: AppSettings): string {
@@ -99,5 +152,16 @@ export function editorLabel(settings: AppSettings): string {
 
 export function settingsSummary(settings: AppSettings): string {
   const { left, right } = settings.columns;
-  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}`;
+  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}`;
+}
+
+/// Часть сводки про ширины. Пустая настройка ничего не добавляет: «ширины:
+/// штатные» в журнале на каждое переключение набора читалось бы как изменение,
+/// которого не было. Если сдвинута колонка одной панели, вторая называется
+/// штатной прямо в сводке — иначе строка обещала бы одинаковые ширины.
+function widthNotes(widths: PanelWidths): string {
+  const left = widthsLabel(widths.left);
+  const right = widthsLabel(widths.right);
+  if (left === null && right === null) return '';
+  return ` · ширины: левая — ${left ?? 'штатные'}, правая — ${right ?? 'штатные'}`;
 }

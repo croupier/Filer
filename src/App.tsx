@@ -43,9 +43,11 @@ import { limitsAreDefault, limitsSummary, loadLimits, pushLimits, saveLimits, ty
 import {
   loadSettings,
   saveSettings,
+  setColumnWidth,
   settingsSummary,
   type AppSettings,
 } from './lib/settings';
+import type { ColumnKey } from './lib/columns';
 import { dropHistory, pushHistory } from './lib/cmdHistory';
 import type { Bookmark, CompareOutcome, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity, TransferName } from './types';
 import type { RenameRule } from './lib/multiRename';
@@ -286,6 +288,18 @@ export default function App() {
       addLog(`Настройки: ${settingsSummary(next)}`);
     },
     [addLog],
+  );
+
+  /// Ширина колонки из перетаскивания границы (TC 3.6, #252 (б)). Значение
+  /// проходит через `setColumnWidth` и `applySettings` тем же путём, что и окно
+  /// настроек: состояние, хранилище и строка журнала расходятся сразу же, если
+  /// правка минует любой из трёх шагов. `px = null` — двойной щелчок по границе,
+  /// колонка возвращается к справочной ширине.
+  const applyColumnWidth = useCallback(
+    (side: PanelSide, key: ColumnKey, px: number | null) => {
+      applySettings(setColumnWidth(settings, side, key, px));
+    },
+    [applySettings, settings],
   );
 
   // Стартовый осмотр восстановленных панелей: жёсткое завершение процесса между
@@ -2078,6 +2092,8 @@ export default function App() {
           clipboardFilled={fileClipboard !== null}
           editorProgram={settings.editor}
           columnKeys={settings.columns.left}
+          columnWidths={settings.columnWidths.left}
+          onColumnWidth={applyColumnWidth}
           searchCommand={searchCommand ?? undefined}
           searchPatch={searchPatch ?? undefined}
           compare={compareLeft}
@@ -2125,6 +2141,8 @@ export default function App() {
           clipboardFilled={fileClipboard !== null}
           editorProgram={settings.editor}
           columnKeys={settings.columns.right}
+          columnWidths={settings.columnWidths.right}
+          onColumnWidth={applyColumnWidth}
           searchCommand={searchCommand ?? undefined}
           searchPatch={searchPatch ?? undefined}
           compare={compareRight}

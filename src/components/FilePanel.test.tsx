@@ -17,7 +17,7 @@ import { emptySearchFilter } from '../lib/searchFilter';
 import { emptyPatch, type SearchPatch } from '../lib/searchPatch';
 import { FILTER_PRESETS } from '../lib/filterPresets';
 import { formatNumber } from '../lib/format';
-import type { ColumnKey } from '../lib/columns';
+import type { ColumnKey, ColumnWidths } from '../lib/columns';
 import type { CompareRow, CompareSide, CompareVerdict, DirectoryPage, FileEntry, PanelCommand } from '../types';
 import type { Visit } from '../lib/navigationHistory';
 import { FilePanel } from './FilePanel';
@@ -130,7 +130,10 @@ function renderPanel(options: {
   onMenuAction?: (action: string, path: string[]) => void;
   clipboardFilled?: boolean;
   editorProgram?: string;
+  side?: 'left' | 'right';
   columnKeys?: ColumnKey[] | null;
+  columnWidths?: ColumnWidths | null;
+  onColumnWidth?: (side: 'left' | 'right', key: ColumnKey, px: number | null) => void;
   searchCommand?: { side: 'left' | 'right'; request: SearchRequest; token: number };
   panelCommand?: PanelCommand;
   showHidden?: boolean;
@@ -157,6 +160,7 @@ function renderPanel(options: {
     cmdHistory: [] as string[],
     onCommandHistory: vi.fn(),
     onCommandHistoryDrop: vi.fn(),
+    onColumnWidth: vi.fn(),
     ...options,
   };
   return { ...render(<FilePanel {...props} />), props };
@@ -6651,5 +6655,162 @@ describe('догрузка тела при прокрутке окна (TC 3.1, 
     expect(mocks.readPreviewBytes).toHaveBeenCalledTimes(1);
     expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/log.txt');
     expect(previewText()).toBe('zzzz');
+  });
+});
+
+describe('перетаскивание границы колонки (TC 3.6 шаг 4, #252 (б))', () => {
+  const header = () => document.querySelector('[data-column-set]') as HTMLElement;
+  const template = () => header().style.gridTemplateColumns;
+  // jsdom приводит `minmax(0, 1fr)` к `minmax(0px, 1fr)`, когда значение попадает
+  // в style, поэтому ожидание пишется в приведённой форме.
+  const elastic = 'minmax(0px, 1fr)';
+  const handle = (label: string, dative = 'левой панели') =>
+    screen.getByRole('separator', { name: `Ширина колонки ${label} в ${dative}` });
+  const drag = (label: string, from: number, to: number) => {
+    fireEvent.mouseDown(handle(label), { clientX: from });
+    fireEvent.mouseMove(window, { clientX: to });
+  };
+
+  it('ручка есть у каждой колонки, кроме упругого имени', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+
+    expect(header().querySelectorAll('[data-column-resize]')).toHaveLength(2);
+    expect(handle('Размер')).toBeInTheDocument();
+    expect(handle('Изменён')).toBeInTheDocument();
+    expect(header().querySelector('[data-column-resize="name"]')).toBeNull();
+  });
+
+  it('сохранённая ширина доходит до шапки и строк одним значением', async () => {
+    renderPanel({ columnWidths: { size: 150 } });
+    await screen.findByText('file-0');
+
+    expect(template()).toBe(`${elastic} 150px 138px`);
+    const row = screen.getAllByRole('option')[0] as HTMLElement;
+    expect(row.style.gridTemplateColumns).toBe(template());
+  });
+
+  it('перетаскивание ведёт сетку под курсором и пишет ширину на отпускании', async () => {
+    const commit = vi.fn();
+    renderPanel({ onColumnWidth: commit });
+    await screen.findByText('file-0');
+
+    drag('Размер', 300, 360);
+    expect(template()).toBe(`${elastic} 152px 138px`);
+
+    fireEvent.mouseUp(window, { clientX: 360 });
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(commit).toHaveBeenCalledWith('left', 'size', 152);
+    // Живое значение снимается: дальше ширину задаёт настройка, а не состояние
+    // перетаскивания.
+    expect(template()).toBe(`${elastic} 92px 138px`);
+  });
+
+  it('дельта считается от нажатия, а не от предыдущего движения', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.mouseDown(handle('Размер'), { clientX: 300 });
+    fireEvent.mouseMove(window, { clientX: 360 });
+    expect(template()).toBe(`${elastic} 152px 138px`);
+    fireEvent.mouseMove(window, { clientX: 320 });
+    expect(template()).toBe(`${elastic} 112px 138px`);
+    fireEvent.mouseUp(window, { clientX: 320 });
+  });
+
+  it('мышь уходит за пределы шапки — ширина всё равно коммитится', async () => {
+    // Слушатели висят на окне: иначе жест, начатый в шапке и отпущенный над
+    // списком или за краем экрана, оставил бы панель с живой шириной навсегда.
+    const commit = vi.fn();
+    renderPanel({ onColumnWidth: commit });
+    await screen.findByText('file-0');
+
+    drag('Изменён', 500, 560);
+    fireEvent.mouseUp(document.body, { clientX: 560 });
+    expect(commit).toHaveBeenCalledWith('left', 'modified', 198);
+  });
+
+  it('клик по границе без движения настройку не пишет', async () => {
+    const commit = vi.fn();
+    renderPanel({ onColumnWidth: commit });
+    await screen.findByText('file-0');
+
+    fireEvent.mouseDown(handle('Размер'), { clientX: 300 });
+    fireEvent.mouseUp(window, { clientX: 300 });
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('границы не пускают колонку ближе 64 и дальше 1200 пикселей', async () => {
+    const commit = vi.fn();
+    renderPanel({ onColumnWidth: commit });
+    await screen.findByText('file-0');
+
+    drag('Размер', 300, -4000);
+    expect(template()).toBe(`${elastic} 64px 138px`);
+    fireEvent.mouseUp(window, { clientX: -4000 });
+    expect(commit).toHaveBeenLastCalledWith('left', 'size', 64);
+
+    commit.mockClear();
+    drag('Размер', 300, 9000);
+    expect(template()).toBe(`${elastic} 1200px 138px`);
+    fireEvent.mouseUp(window, { clientX: 9000 });
+    expect(commit).toHaveBeenLastCalledWith('left', 'size', 1200);
+  });
+
+  it('отсчёт идёт от сохранённой ширины, а не от справочной', async () => {
+    const commit = vi.fn();
+    renderPanel({ columnWidths: { size: 200 }, onColumnWidth: commit });
+    await screen.findByText('file-0');
+
+    drag('Размер', 100, 150);
+    expect(template()).toBe(`${elastic} 250px 138px`);
+    fireEvent.mouseUp(window, { clientX: 150 });
+    expect(commit).toHaveBeenCalledWith('left', 'size', 250);
+  });
+
+  it('двойной щелчок снимает сохранённую ширину', async () => {
+    const commit = vi.fn();
+    renderPanel({ columnWidths: { size: 200 }, onColumnWidth: commit });
+    await screen.findByText('file-0');
+    expect(template()).toBe(`${elastic} 200px 138px`);
+
+    fireEvent.doubleClick(handle('Размер'));
+    expect(commit).toHaveBeenCalledWith('left', 'size', null);
+  });
+
+  it('смена набора придвинутую колонку оставляет придвинутой', async () => {
+    renderPanel({ columnKeys: ['name', 'extension', 'size'], columnWidths: { size: 150, extension: 70 } });
+    await screen.findByText('file-0');
+    expect(template()).toBe(`${elastic} 70px 150px`);
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'F1', ctrlKey: true });
+    expect(header().getAttribute('data-column-set')).toBe('brief');
+    expect(template()).toBe(`${elastic} 70px`);
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'F2', ctrlKey: true });
+    expect(header().getAttribute('data-column-set')).toBe('detail');
+    expect(template()).toBe(`${elastic} 150px 138px`);
+  });
+
+  it('правая панель называет свою сторону и ей же отдаёт ширину', async () => {
+    const commit = vi.fn();
+    renderPanel({ side: 'right', onColumnWidth: commit });
+    await screen.findByText('file-0');
+
+    expect(header().querySelectorAll('[data-column-resize]')).toHaveLength(2);
+    fireEvent.mouseDown(handle('Размер', 'правой панели'), { clientX: 100 });
+    fireEvent.mouseMove(window, { clientX: 140 });
+    fireEvent.mouseUp(window, { clientX: 140 });
+    expect(commit).toHaveBeenCalledWith('right', 'size', 132);
+  });
+
+  it('без обработчика панель не падает и живую ширину держит до конца движения', async () => {
+    renderPanel({ onColumnWidth: undefined });
+    await screen.findByText('file-0');
+
+    drag('Размер', 100, 140);
+    expect(template()).toBe(`${elastic} 132px 138px`);
+    fireEvent.mouseUp(window, { clientX: 140 });
+    expect(header()).toBeInTheDocument();
   });
 });

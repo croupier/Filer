@@ -3,10 +3,15 @@ import { describe, expect, it, vi } from 'vitest';
 import { SettingsPanel } from './SettingsDialog';
 import type { SettingsPage } from './SettingsDialog';
 import type { ColumnKey } from '../lib/columns';
-import type { PanelColumns, PanelSide } from '../lib/settings';
+import { DEFAULT_SETTINGS } from '../lib/settings';
+import type { PanelColumns, PanelSide, PanelWidths } from '../lib/settings';
 
 /// Оба набора пусты: стороны без своего набора остаются на пресете.
 const NO_COLUMNS: PanelColumns = { left: null, right: null };
+
+/// Ширины панелей по умолчанию пусты: состав и ширина живут в разных ключах,
+/// поэтому проверки набора не должны зависеть от второго поля.
+const NO_WIDTHS: PanelWidths = { left: {}, right: {} };
 
 /// Проверки состава не про стороны панели — им нужен набор «везде».
 const both = (keys: ColumnKey[]): PanelColumns => ({ left: keys, right: keys });
@@ -17,7 +22,7 @@ function renderPanel(editor = '', columns: PanelColumns = NO_COLUMNS, initialPag
   const onClose = vi.fn();
   const view = render(
     <SettingsPanel
-      initialSettings={{ editor, columns }}
+      initialSettings={{ ...DEFAULT_SETTINGS, editor, columns }}
       initialLimits={{ kibPerSec: 1024, priority: null }}
       initialPage={initialPage}
       onApplySettings={onApplySettings}
@@ -72,7 +77,7 @@ describe('SettingsPanel', () => {
     fireEvent.change(field(), { target: { value: '  code  ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
 
-    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS });
+    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS, columnWidths: NO_WIDTHS });
     expect(onClose).toHaveBeenCalledOnce();
   });
 
@@ -82,7 +87,11 @@ describe('SettingsPanel', () => {
     fireEvent.change(field(), { target: { value: 'notepad2.exe' } });
     fireEvent.keyDown(field(), { key: 'Enter' });
 
-    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'notepad2.exe', columns: NO_COLUMNS });
+    expect(onApplySettings).toHaveBeenCalledWith({
+      editor: 'notepad2.exe',
+      columns: NO_COLUMNS,
+      columnWidths: NO_WIDTHS,
+    });
     expect(onClose).toHaveBeenCalledOnce();
   });
 
@@ -175,6 +184,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
     expect(onApplySettings).toHaveBeenCalledWith({
       editor: '',
       columns: { left: ['name', 'size', 'modified', 'extension'], right: null },
+      columnWidths: NO_WIDTHS,
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -204,6 +214,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
     expect(onApplySettings).toHaveBeenCalledWith({
       editor: '',
       columns: { left: ['name', 'size', 'modified'], right: ['name', 'extension'] },
+      columnWidths: NO_WIDTHS,
     });
   });
 
@@ -217,6 +228,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
     expect(onApplySettings).toHaveBeenCalledWith({
       editor: '',
       columns: { left: ['name', 'extension'], right: ['name', 'size', 'extension'] },
+      columnWidths: NO_WIDTHS,
     });
   });
 

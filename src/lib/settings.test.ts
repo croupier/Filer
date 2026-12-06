@@ -8,11 +8,15 @@ import {
   loadSettings,
   parseSettings,
   saveSettings,
+  setColumnWidth,
   settingsSummary,
 } from './settings';
 
 /// Оба набора пусты: стороны панели без своего набора остаются на пресете.
 const NO_COLUMNS = { left: null, right: null };
+/// Ширины не заданы ни на одной стороне — то же самое, что поле отсутствующее.
+const NO_WIDTHS = { left: {}, right: {} };
+
 
 beforeEach(() => {
   localStorage.clear();
@@ -26,9 +30,11 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
   });
 
   it('известное поле проходит, незнакомые отсекаются', () => {
-    expect(parseSettings({ editor: 'notepad2.exe' })).toEqual({ editor: 'notepad2.exe', columns: NO_COLUMNS });
-    expect(parseSettings({ editor: '  code  ' })).toEqual({ editor: 'code', columns: NO_COLUMNS });
-    expect(parseSettings({ editor: 'micro', лишнее: 1 })).toEqual({ editor: 'micro', columns: NO_COLUMNS });
+    // Ожидание собирается от штатных настроек: поле ширинок добавилось к схеме, и
+    // перечислять все поля значило бы переписывать каждую проверку на каждом шаге.
+    expect(parseSettings({ editor: 'notepad2.exe' })).toEqual({ ...DEFAULT_SETTINGS, editor: 'notepad2.exe' });
+    expect(parseSettings({ editor: '  code  ' })).toEqual({ ...DEFAULT_SETTINGS, editor: 'code' });
+    expect(parseSettings({ editor: 'micro', лишнее: 1 })).toEqual({ ...DEFAULT_SETTINGS, editor: 'micro' });
   });
 
   it('мусор в хранилище не проходит дальше схемы', () => {
@@ -75,14 +81,22 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
   });
 
   it('сохранение пишет наружу ровно то, что читает', () => {
-    saveSettings({ editor: '  notepad2.exe  ', columns: NO_COLUMNS });
-    expect(localStorage.getItem(SETTINGS_KEY)).toBe('{"editor":"notepad2.exe","columns":{"left":null,"right":null}}');
-    expect(loadSettings()).toEqual({ editor: 'notepad2.exe', columns: NO_COLUMNS });
+    saveSettings({ editor: '  notepad2.exe  ', columns: NO_COLUMNS, columnWidths: { left: { size: 140 }, right: {} } });
+    expect(localStorage.getItem(SETTINGS_KEY)).toBe(
+      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}}}',
+    );
+    expect(loadSettings()).toEqual({
+      editor: 'notepad2.exe',
+      columns: NO_COLUMNS,
+      columnWidths: { left: { size: 140 }, right: {} },
+    });
   });
 
   it('сохранение не оставляет в хранилище ничего кроме схемы', () => {
-    saveSettings({ editor: '', columns: NO_COLUMNS });
-    expect(localStorage.getItem(SETTINGS_KEY)).toBe('{"editor":"","columns":{"left":null,"right":null}}');
+    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS });
+    expect(localStorage.getItem(SETTINGS_KEY)).toBe(
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}}}',
+    );
     expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
   });
 
@@ -99,7 +113,7 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
     expect(settingsSummary(DEFAULT_SETTINGS)).toBe(
       'правка: штатная программа ОС · колонки: левая — штатный набор, правая — штатный набор',
     );
-    expect(settingsSummary({ editor: 'micro', columns: NO_COLUMNS })).toBe(
+    expect(settingsSummary({ ...DEFAULT_SETTINGS, editor: 'micro' })).toBe(
       'правка: micro · колонки: левая — штатный набор, правая — штатный набор',
     );
   });
@@ -108,11 +122,11 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
 describe('наборы колонок по панелям в настройках (TC 3.6 шаг 3, #252 (а))', () => {
   it('набор панели приходит массивом и всегда начинается с имени', () => {
     expect(parseSettings({ columns: { left: ['size', 'extension'], right: null } })).toEqual({
-      editor: '',
+      ...DEFAULT_SETTINGS,
       columns: { left: ['name', 'size', 'extension'], right: null },
     });
     expect(parseSettings({ columns: { left: [], right: ['modified'] } })).toEqual({
-      editor: '',
+      ...DEFAULT_SETTINGS,
       columns: { left: ['name'], right: ['name', 'modified'] },
     });
   });
@@ -127,11 +141,11 @@ describe('наборы колонок по панелям в настройка�
 
   it('отсутствующая сторона означает штатный набор, а не набор другой', () => {
     expect(parseSettings({ columns: { left: ['size'] } })).toEqual({
-      editor: '',
+      ...DEFAULT_SETTINGS,
       columns: { left: ['name', 'size'], right: null },
     });
     expect(parseSettings({ columns: { right: ['extension'] } })).toEqual({
-      editor: '',
+      ...DEFAULT_SETTINGS,
       columns: { left: null, right: ['name', 'extension'] },
     });
   });
@@ -140,23 +154,24 @@ describe('наборы колонок по панелям в настройка�
     // Иначе сохранённый список мог бы поставить «Размер» раньше «Имени» и столбец
     // с галочками в окне рисовал бы не то, что видит панель.
     expect(parseSettings({ columns: { left: ['extension', 'size'] } })).toEqual({
-      editor: '',
+      ...DEFAULT_SETTINGS,
       columns: { left: ['name', 'size', 'extension'], right: null },
     });
   });
 
   it('повторы и чужие ключи набора схлопываются', () => {
     expect(parseSettings({ columns: { left: ['size', 'size', 'modified'], right: ['нет-такой', 7, null, 'size'] } })).toEqual({
-      editor: '',
+      ...DEFAULT_SETTINGS,
       columns: { left: ['name', 'size', 'modified'], right: ['name', 'size'] },
     });
   });
 
   it('набора вне массива и объекта не бывает: панели остаётся штатный набор', () => {
     for (const value of [null, undefined, 'name', 'size', { name: 1 }, true, 7]) {
-      expect(parseSettings({ editor: 'micro', columns: value })).toEqual({ editor: 'micro', columns: NO_COLUMNS });
+      expect(parseSettings({ editor: 'micro', columns: value })).toEqual({ ...DEFAULT_SETTINGS, editor: 'micro' });
     }
     expect(parseSettings({ editor: 'micro', columns: { left: ['name'] } })).toEqual({
+      ...DEFAULT_SETTINGS,
       editor: 'micro',
       columns: { left: ['name'], right: null },
     });
@@ -166,35 +181,156 @@ describe('наборы колонок по панелям в настройка�
     // Сборки с общим набором уже выпущены: после обновления пользователь должен
     // получить свой состав, а не штатный набор.
     expect(parseSettings({ editor: 'micro', columns: ['name', 'extension'] })).toEqual({
+      ...DEFAULT_SETTINGS,
       editor: 'micro',
       columns: { left: ['name', 'extension'], right: ['name', 'extension'] },
     });
-    expect(parseSettings({ columns: [] })).toEqual({ editor: '', columns: { left: ['name'], right: ['name'] } });
-    expect(parseSettings({ columns: ['размер'] })).toEqual({ editor: '', columns: { left: ['name'], right: ['name'] } });
+    expect(parseSettings({ columns: [] })).toEqual({ ...DEFAULT_SETTINGS, columns: { left: ['name'], right: ['name'] } });
+    expect(parseSettings({ columns: ['размер'] })).toEqual({
+      ...DEFAULT_SETTINGS,
+      columns: { left: ['name'], right: ['name'] },
+    });
   });
 
   it('наборы доживают до перезапуска кругом через хранилище', () => {
-    saveSettings({ editor: '', columns: { left: ['name', 'extension'], right: ['name', 'size'] } });
+    saveSettings({
+      editor: '',
+      columns: { left: ['name', 'extension'], right: ['name', 'size'] },
+      columnWidths: NO_WIDTHS,
+    });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]}}',
+      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}}}',
     );
     expect(loadSettings()).toEqual({
-      editor: '',
+      ...DEFAULT_SETTINGS,
       columns: { left: ['name', 'extension'], right: ['name', 'size'] },
     });
 
     // Ключ, дописанный в хранилище человеком, наружу не выходит: панель рисуется
     // по колонкам справочника, и чужое имя означало бы пустую колонку без подписи.
     localStorage.setItem(SETTINGS_KEY, '{"editor":"","columns":{"left":["name","размер"],"right":null}}');
-    expect(loadSettings()).toEqual({ editor: '', columns: { left: ['name'], right: null } });
+    expect(loadSettings()).toEqual({ ...DEFAULT_SETTINGS, columns: { left: ['name'], right: null } });
   });
 
   it('сводка перечисляет колонки каждой панели отдельно', () => {
-    expect(settingsSummary({ editor: '', columns: { left: ['name', 'modified'], right: null } })).toBe(
+    expect(settingsSummary({ ...DEFAULT_SETTINGS, columns: { left: ['name', 'modified'], right: null } })).toBe(
       'правка: штатная программа ОС · колонки: левая — Имя · Изменён, правая — штатный набор',
     );
-    expect(settingsSummary({ editor: '', columns: { left: ['name'], right: ['name', 'size', 'extension'] } })).toBe(
+    expect(settingsSummary({ ...DEFAULT_SETTINGS, columns: { left: ['name'], right: ['name', 'size', 'extension'] } })).toBe(
       'правка: штатная программа ОС · колонки: левая — Имя, правая — Имя · Размер · Расширение',
     );
+  });
+});
+
+describe('ширины колонок по панелям в настройках (TC 3.6 шаг 4, #252 (б))', () => {
+  it('обе стороны читаются независимо и только своей формой', () => {
+    expect(parseSettings({ columnWidths: { left: { size: 140 }, right: { modified: 160 } } })).toEqual({
+      ...DEFAULT_SETTINGS,
+      columnWidths: { left: { size: 140 }, right: { modified: 160 } },
+    });
+    expect(parseSettings({ columnWidths: { left: { size: 140 } } })).toEqual({
+      ...DEFAULT_SETTINGS,
+      columnWidths: { left: { size: 140 }, right: {} },
+    });
+  });
+
+  it('ширина другой панели остаётся нетронутой', () => {
+    // Тот же смысл, что у независимых наборов: левая панель не имеет права
+    // двигать колонки правой.
+    const parsed = parseSettings({ columnWidths: { left: { size: 140 }, right: { size: 200 } } });
+    expect(parsed.columnWidths.left).toEqual({ size: 140 });
+    expect(parsed.columnWidths.right).toEqual({ size: 200 });
+  });
+
+  it('чужая форма поля даёт пустые ширины обеих панелей', () => {
+    // Старой формы у поля нет, поэтому непривычный ввод возвращается пустым, а не
+    // перенесённым на обе панели: угаданная сторона означала бы чужую правку.
+    for (const value of [null, undefined, 'size', 7, [], { size: 140 }]) {
+      expect(parseSettings({ columnWidths: value }).columnWidths).toEqual({ left: {}, right: {} });
+    }
+    // Сторона без карты — пустая карта, а не карта другой стороны.
+    expect(parseSettings({ columnWidths: { left: { size: 140 }, right: 'x' } }).columnWidths).toEqual({
+      left: { size: 140 },
+      right: {},
+    });
+  });
+
+  it('границы ширинок применяются при разборе', () => {
+    expect(parseSettings({ columnWidths: { left: { size: 1 }, right: { size: 99999 } } })).toEqual({
+      ...DEFAULT_SETTINGS,
+      columnWidths: { left: { size: 64 }, right: { size: 1200 } },
+    });
+    expect(parseSettings({ columnWidths: { left: { name: 400, size: 120 } } })).toEqual({
+      ...DEFAULT_SETTINGS,
+      columnWidths: { left: { size: 120 }, right: {} },
+    });
+  });
+
+  it('правка одной ширины не трогает ни соседнюю колонку, ни другую панель', () => {
+    const start = { ...DEFAULT_SETTINGS, columnWidths: { left: { size: 100, modified: 150 }, right: { size: 200 } } };
+    expect(setColumnWidth(start, 'left', 'extension', 90).columnWidths).toEqual({
+      left: { size: 100, modified: 150, extension: 90 },
+      right: { size: 200 },
+    });
+    expect(setColumnWidth(start, 'right', 'size', 210).columnWidths).toEqual({
+      left: { size: 100, modified: 150 },
+      right: { size: 210 },
+    });
+    // Остальные поля настроек правка сохраняет: ширина пишется тем же объектом.
+    const withEditor = { ...start, editor: 'micro' };
+    expect(setColumnWidth(withEditor, 'left', 'size', 110).editor).toBe('micro');
+  });
+
+  it('снятие ширины возвращает колонку к справочнику', () => {
+    // Двойной щелчок по границе отдаёт `null`: значение обязано исчезнуть из
+    // карты, а не остаться нулём или штатным числом — иначе сводка соврёт.
+    const start = { ...DEFAULT_SETTINGS, columnWidths: { left: { size: 100 }, right: { size: 200 } } };
+    const unset = setColumnWidth(start, 'left', 'size', null).columnWidths;
+    expect(unset).toEqual({ left: {}, right: { size: 200 } });
+    // Собственные ключи, а не `toEqual`: снятое значение обязано исчезнуть из
+    // карты. `undefined` под `toEqual` не виден, но попадает в сводку как
+    // «нет ширины» лишь случайно, а хранилище молча чинит его сериализацией.
+    expect(Object.keys(unset.left)).toEqual([]);
+    expect(Object.keys(unset.right)).toEqual(['size']);
+    expect(setColumnWidth(start, 'left', 'modified', null).columnWidths).toEqual(start.columnWidths);
+  });
+
+  it('правка ширины проходит границы на записи', () => {
+    expect(setColumnWidth(DEFAULT_SETTINGS, 'left', 'size', 99999).columnWidths.left).toEqual({ size: 1200 });
+    expect(setColumnWidth(DEFAULT_SETTINGS, 'left', 'size', 3).columnWidths.left).toEqual({ size: 64 });
+  });
+
+  it('сводка называет придвинутые колонки и молчит о штатных', () => {
+    expect(settingsSummary(DEFAULT_SETTINGS)).toBe(
+      'правка: штатная программа ОС · колонки: левая — штатный набор, правая — штатный набор',
+    );
+    expect(settingsSummary(setColumnWidth(DEFAULT_SETTINGS, 'left', 'size', 140))).toBe(
+      'правка: штатная программа ОС · колонки: левая — штатный набор, правая — штатный набор' +
+        ' · ширины: левая — Размер 140 px, правая — штатные',
+    );
+    const both = setColumnWidth(setColumnWidth(DEFAULT_SETTINGS, 'left', 'size', 140), 'right', 'modified', 160);
+    expect(settingsSummary(both)).toBe(
+      'правка: штатная программа ОС · колонки: левая — штатный набор, правая — штатный набор' +
+        ' · ширины: левая — Размер 140 px, правая — Изменён 160 px',
+    );
+  });
+
+  it('ширины доживают до перезапуска кругом через хранилище', () => {
+    saveSettings(setColumnWidth(setColumnWidth(DEFAULT_SETTINGS, 'right', 'extension', 80), 'left', 'size', 140));
+    expect(localStorage.getItem(SETTINGS_KEY)).toBe(
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}}}',
+    );
+    expect(loadSettings().columnWidths).toEqual({ left: { size: 140 }, right: { extension: 80 } });
+  });
+
+  it('хранилище без поля ширин читается штатным значением', () => {
+    // Сборки до этого шага поля не писали: отсутствие ключа — не битое
+    // хранилище, и панели обязаны остаться на справочных ширинах.
+    localStorage.setItem(SETTINGS_KEY, '{"editor":"micro","columns":{"left":["name","size"],"right":null}}');
+    expect(loadSettings()).toEqual({
+      editor: 'micro',
+      columns: { left: ['name', 'size'], right: null },
+      columnWidths: NO_WIDTHS,
+    });
   });
 });

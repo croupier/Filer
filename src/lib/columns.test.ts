@@ -1,16 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import {
+  baseWidthPx,
   cellText,
+  clampColumnWidth,
   COLUMN_CHOICES,
   COLUMN_LIBRARY,
   columnSetForKey,
   columnSpecs,
+  columnWidthPx,
   columnsLabel,
   DEFAULT_COLUMN_SET,
   gridColumnTemplate,
   isCustomColumnsKey,
   LOCKED_COLUMN,
+  MAX_COLUMN_WIDTH,
+  MIN_COLUMN_WIDTH,
   normalizeColumns,
+  parseColumnWidths,
+  widthsLabel,
 } from '../lib/columns';
 
 const file = {
@@ -139,5 +146,83 @@ describe('пользовательский набор колонок (TC 3.6 ш�
     expect(columnSetForKey('F1')).toBe('brief');
     expect(columnSetForKey('F2')).toBe('detail');
     expect(columnSetForKey('F3')).toBeNull();
+  });
+});
+
+describe('сохранённые ширины колонок (TC 3.6 шаг 4, #252 (б))', () => {
+  it('шаблон отдаёт сохранённую ширину вместо справочной', () => {
+    expect(gridColumnTemplate('detail', null, { size: 120, modified: 160 })).toBe('minmax(0, 1fr) 120px 160px');
+  });
+
+  it('ширина имени не превращает упругую колонку в числовую', () => {
+    // Панель без упругой колонки оставляет справа пустоту, и строки разъезжаются
+    // с шапкой, поэтому имя всегда остаётся minmax(0, 1fr).
+    expect(gridColumnTemplate('detail', null, { name: 400, size: 120 })).toBe('minmax(0, 1fr) 120px 138px');
+  });
+
+  it('ширина живёт рядом с составом своего набора', () => {
+    expect(gridColumnTemplate('custom', ['name', 'extension'], { extension: 90 })).toBe('minmax(0, 1fr) 90px');
+    // Колонка без сохранённого значения берёт ширину справочника.
+    expect(gridColumnTemplate('custom', ['name', 'extension', 'size'], { extension: 90 })).toBe(
+      'minmax(0, 1fr) 90px 92px',
+    );
+  });
+
+  it('переключение набора ширину не сбрасывает', () => {
+    // У донора ширины лежат в отдельных ключах: Ctrl+F1 меняет состав, а не
+    // придвинутые колонки.
+    expect(gridColumnTemplate('brief', null, { size: 140, extension: 70 })).toBe('minmax(0, 1fr) 70px');
+    expect(gridColumnTemplate('detail', null, { size: 140, extension: 70 })).toBe('minmax(0, 1fr) 140px 138px');
+  });
+
+  it('пустые ширины дают тот же шаблон, что справочник', () => {
+    expect(gridColumnTemplate('detail')).toBe('minmax(0, 1fr) 92px 138px');
+    expect(gridColumnTemplate('detail', null, {})).toBe('minmax(0, 1fr) 92px 138px');
+    expect(gridColumnTemplate('detail', null, null)).toBe('minmax(0, 1fr) 92px 138px');
+  });
+
+  it('разбор принимает числа и округляет их', () => {
+    expect(parseColumnWidths({ size: 120, modified: 160 })).toEqual({ size: 120, modified: 160 });
+    // Дробное — то же число пикселей в сетке; хранить его двумя способами нельзя.
+    expect(parseColumnWidths({ size: 120.6 })).toEqual({ size: 121 });
+  });
+
+  it('границы ширинок стоят на своих местах', () => {
+    // Литералы, а не константы: проверка обязана заметить смену самого лимита.
+    expect(MIN_COLUMN_WIDTH).toBe(64);
+    expect(MAX_COLUMN_WIDTH).toBe(1200);
+    expect(parseColumnWidths({ size: 1 })).toEqual({ size: 64 });
+    expect(parseColumnWidths({ size: 99999 })).toEqual({ size: 1200 });
+    expect(clampColumnWidth(-5)).toBe(64);
+    expect(clampColumnWidth(100500)).toBe(1200);
+    expect(clampColumnWidth(300.4)).toBe(300);
+  });
+
+  it('чужие колонки, имя и не-числа в разбор не проходят', () => {
+    expect(parseColumnWidths({ name: 400 })).toEqual({});
+    expect(parseColumnWidths({ размер: 100, нет: 'x' })).toEqual({});
+    for (const value of ['120', null, undefined, true, {}, [], Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(parseColumnWidths({ size: value })).toEqual({});
+    }
+    for (const value of [null, undefined, 'x', 7, []]) {
+      expect(parseColumnWidths(value)).toEqual({});
+    }
+  });
+
+  it('действующая ширина берётся из сохранённой, иначе из справочника', () => {
+    expect(columnWidthPx('size', { size: 150 })).toBe(150);
+    expect(columnWidthPx('size', {})).toBe(92);
+    expect(columnWidthPx('modified', null)).toBe(138);
+    expect(columnWidthPx('extension', { modified: 160 })).toBe(110);
+    // У имени ширины нет: граница между ним и соседом не двигается.
+    expect(baseWidthPx('name')).toBeNull();
+    expect(columnWidthPx('name', { name: 400 })).toBeNull();
+  });
+
+  it('подпись ширин пустой настройки не бывает', () => {
+    expect(widthsLabel({})).toBeNull();
+    expect(widthsLabel({ size: 120 })).toBe('Размер 120 px');
+    // Порядок — справочника колонок, а не порядок ключей объекта.
+    expect(widthsLabel({ modified: 160, size: 120 })).toBe('Размер 120 px · Изменён 160 px');
   });
 });

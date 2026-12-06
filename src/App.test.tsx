@@ -5,7 +5,7 @@ import { WORKSPACE_KEY } from './lib/workspace';
 import { LAYOUT_KEY } from './lib/layout';
 import { LIMITS_KEY } from './lib/jobLimits';
 import { SETTINGS_KEY } from './lib/settings';
-import type { ColumnKey } from './lib/columns';
+import type { ColumnKey, ColumnWidths } from './lib/columns';
 
 const mocks = vi.hoisted(() => ({
   expandSelection: vi.fn(),
@@ -50,7 +50,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -69,6 +69,8 @@ vi.mock('./components/FilePanel', () => ({
     cmdHistory?: string[];
     onCommandHistory?: (line: string) => void;
     onCommandHistoryDrop?: (at: number) => void;
+    columnWidths?: ColumnWidths | null;
+    onColumnWidth?: (side: 'left' | 'right', key: ColumnKey, px: number | null) => void;
   }) => (
     <div
       data-panel={side}
@@ -83,6 +85,7 @@ vi.mock('./components/FilePanel', () => ({
       data-compare-mode={compare ? `${compare.deep ? 'deep' : 'flat'}:${compare.hideSame ? 'hidden' : 'shown'}` : undefined}
       data-selected-only={selectedOnly ? 'on' : 'off'}
       data-cmd-history={JSON.stringify(cmdHistory ?? [])}
+      data-column-widths={JSON.stringify(columnWidths ?? null)}
     >
       {/* Кнопка отдаёт строку в общий список: проверка видит, что правая панель
           получает тот же список, а не свой собственный. */}
@@ -91,6 +94,14 @@ vi.mock('./components/FilePanel', () => ({
       </button>
       <button type="button" onClick={() => onCommandHistoryDrop?.(0)}>
         Убрать команду {side}
+      </button>
+      {/* TC 3.6, #252 (б): жест мыши живёт в панели, здесь панель замокана,
+          поэтому ширина приходит вызовом обработчика с той же стороной. */}
+      <button type="button" onClick={() => onColumnWidth?.(side, 'size', 150)}>
+        Придвинуть колонку {side}
+      </button>
+      <button type="button" onClick={() => onColumnWidth?.(side, 'size', null)}>
+        Вернуть ширину {side}
       </button>
       <button
         type="button"
@@ -1480,6 +1491,7 @@ describe('App editor settings', () => {
     expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}')).toEqual({
       editor: 'notepad2.exe',
       columns: { left: null, right: null },
+      columnWidths: { left: {}, right: {} },
     });
     expect(gear().getAttribute('title')).toBe('Настройки — правка: notepad2.exe');
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -1928,3 +1940,75 @@ describe('счётчики в диалогах без повтора слова'
   });
 });
 
+// TC 3.6, #252 (б): ширины колонок проходят через настройки приложения. Сама
+// панель в этом файле замокана, поэтому здесь проверяется только то, за что
+// отвечает `App`: значение доезжает до своей панели, возвращается в настройку и
+// в хранилище, не задевая состав колонок и соседнюю панель.
+describe('ширина колонки через настройки приложения (TC 3.6 шаг 4, #252 (б))', () => {
+  const panel = (side: string) =>
+    document.querySelector(`[data-file-panel="${side}"]`) as HTMLElement;
+  const widthsOf = (side: string) => JSON.parse(panel(side).getAttribute('data-column-widths') ?? 'null');
+  const stored = () => JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}');
+
+  it('записанная ширина приходит каждой панели своей', () => {
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({
+        editor: '',
+        columns: { left: null, right: null },
+        columnWidths: { left: { size: 150 }, right: { modified: 170 } },
+      }),
+    );
+    render(<App />);
+
+    expect(widthsOf('left')).toEqual({ size: 150 });
+    expect(widthsOf('right')).toEqual({ modified: 170 });
+  });
+
+  it('панель без своей ширины получает пустой набор, а не чужой', () => {
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ columnWidths: { left: {}, right: { size: 150 } } }),
+    );
+    render(<App />);
+
+    expect(widthsOf('left')).toEqual({});
+    expect(widthsOf('right')).toEqual({ size: 150 });
+  });
+
+  it('вызов панели пишет ширину своей стороны в настройку и в хранилище', () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Придвинуть колонку left' }));
+
+    expect(stored().columnWidths).toEqual({ left: { size: 150 }, right: {} });
+    expect(widthsOf('left')).toEqual({ size: 150 });
+    // У донора ширины лежат по сторонам отдельно: жест в левой не двигает правую.
+    expect(widthsOf('right')).toEqual({});
+    // Состав колонок от правки ширины не меняется.
+    expect(stored().columns).toEqual({ left: null, right: null });
+    expect(panel('left').getAttribute('data-column-keys')).toBe('');
+  });
+
+  it('правая панель отдаёт ширину своей стороне', () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Придвинуть колонку right' }));
+
+    expect(widthsOf('right')).toEqual({ size: 150 });
+    expect(widthsOf('left')).toEqual({});
+    expect(stored().columnWidths).toEqual({ left: {}, right: { size: 150 } });
+  });
+
+  it('сброс ширины убирает значение и из настройки, и из хранилища', () => {
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ columnWidths: { left: { size: 200 }, right: {} } }),
+    );
+    render(<App />);
+    expect(widthsOf('left')).toEqual({ size: 200 });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Вернуть ширину left' }));
+
+    expect(widthsOf('left')).toEqual({});
+    expect(stored().columnWidths).toEqual({ left: {}, right: {} });
+  });
+});

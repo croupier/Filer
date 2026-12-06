@@ -54,6 +54,69 @@ export const COLUMN_SETS: Record<PresetId, ColumnKey[]> = {
 /// поведение и ширина колонок у панелей не меняются.
 export const DEFAULT_COLUMN_SET: PresetId = 'detail';
 
+/// Ширины, заданные пользователем (TC 3.6, шаг 4, #252 (б)). Хранятся пиксели, а
+/// не CSS-строка: значение приходит от мыши, и `auto` или `2em` не должны уехать
+/// в `grid-template-columns` куском стиля.
+export type ColumnWidths = Partial<Record<ColumnKey, number>>;
+
+/// Границы перетаскивания. Уже 64 px колонка не показывает ни одной сигнатуры
+/// заголовка, шире 1200 px — выпадает из панели окна разумной ширины, а значение
+/// из битого хранилища обязано вернуться в эти границы, а не тянуть сетку.
+export const MIN_COLUMN_WIDTH = 64;
+export const MAX_COLUMN_WIDTH = 1200;
+
+export function clampColumnWidth(px: number): number {
+  return Math.min(Math.max(Math.round(px), MIN_COLUMN_WIDTH), MAX_COLUMN_WIDTH);
+}
+
+/// Разбор сохранённых ширин: наружу выходят только известные колонки и только
+/// числа в допустимых границах. Колонка имени пропускается намеренно — её ширина
+/// упругая, и сохранённое число съело бы остаток панели при любом наборе.
+/// Незнакомое поле, строка и `null` означают «своей ширины нет», а не «ширина
+/// равна нулю»: колонка остаётся на справочнике.
+export function parseColumnWidths(value: unknown): ColumnWidths {
+  if (typeof value !== 'object' || value === null) return {};
+  const raw = value as Record<string, unknown>;
+  const widths: ColumnWidths = {};
+  for (const key of COLUMN_CHOICES) {
+    if (key === LOCKED_COLUMN) continue;
+    const px = raw[key];
+    // Строка, `null` и не-конечное число — это «своей ширины нет», а не ширина:
+    // иначе `NaNpx` уехал бы в `grid-template-columns` и обнулил бы сетку панели.
+    if (typeof px !== 'number' || !Number.isFinite(px)) continue;
+    widths[key] = clampColumnWidth(px);
+  }
+  return widths;
+}
+
+/// Штатная ширина колонки в пикселях, если справочник задаёт её пикселями. У
+/// имени возвращается `null`: перетаскивать упругую колонку нечем, отсчитывать
+/// дельту мыши не от чего.
+export function baseWidthPx(key: ColumnKey): number | null {
+  const literal = /^\d+(?:\.\d+)?px$/.exec(COLUMN_LIBRARY[key].width);
+  return literal === null ? null : Number(literal[0].slice(0, -2));
+}
+
+/// Действующая ширина колонки: сохранённая, иначе справочная. `null` — у колонки
+/// ширины нет вовсе.
+export function columnWidthPx(key: ColumnKey, widths: ColumnWidths | null): number | null {
+  const base = baseWidthPx(key);
+  // Упругая колонка ширины не получает ни откуда: число вместо `minmax(0, 1fr)`
+  // оставило бы справа пустоту, и строки разъехались бы с шапкой.
+  return base === null ? null : (widths?.[key] ?? base);
+}
+
+/// Подпись сохранённых ширин для сводки настроек. `null`, когда пользователь не
+/// сдвинул ни одной колонки: сводка не обязана пересказывать штатное значение.
+/// Порядок — справочника колонок, поэтому одна и та же настройка описывается
+/// одним и тем же текстом.
+export function widthsLabel(widths: ColumnWidths): string | null {
+  const parts = COLUMN_CHOICES.filter((key) => widths[key] !== undefined).map(
+    (key) => `${COLUMN_LIBRARY[key].label} ${widths[key]} px`,
+  );
+  return parts.length === 0 ? null : parts.join(' · ');
+}
+
 /// Разбор сохранённого состава: наружу выходит только то, что есть в
 /// справочнике, и всегда в порядке справочника. Повторы схлопываются одним
 /// проходом, незнакомые ключи (колонку сняли с другой версии) отбрасываются,
@@ -79,11 +142,23 @@ export function columnSpecs(set: ColumnSetId, columns: ColumnKey[] | null = null
   return keys.map((key) => COLUMN_LIBRARY[key]);
 }
 
-export function gridColumnTemplate(set: ColumnSetId, columns: ColumnKey[] | null = null): string {
+/// Шаблон сетки панели. Ширины из справочника, кроме колонок с сохранённой
+/// шириной; упругая колонка имени остаётся `minmax(0, 1fr)` при любых сохранённых
+/// значениях — иначе панель с одной придвинутой колонкой потеряла бы остаток
+/// ширины, и строки разъехались бы с шапкой.
+export function gridColumnTemplate(
+  set: ColumnSetId,
+  columns: ColumnKey[] | null = null,
+  widths: ColumnWidths | null = null,
+): string {
   return columnSpecs(set, columns)
-    .map((column) => column.width)
+    .map((column) => {
+      const px = column.key === LOCKED_COLUMN ? undefined : widths?.[column.key];
+      return px === undefined ? column.width : `${px}px`;
+    })
     .join(' ');
 }
+
 
 /// Переключатель `Ctrl+F1`/`Ctrl+F2`: какой пресет соответствует функциональной
 /// клавише (в TC это короткие имена колонок). Свой набор этими клавишами не
