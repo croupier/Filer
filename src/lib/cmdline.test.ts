@@ -21,6 +21,7 @@ function outcome(patch: Partial<CommandOutcome> = {}): CommandOutcome {
     output: '',
     truncated: false,
     timedOut: false,
+    cancelled: false,
     lossy: false,
     durationMs: 12,
     directory: null,
@@ -169,5 +170,50 @@ describe('окно полного вывода команды (TC 3.7, #255 (б)
 
   it('целый вывод никакой плашки не получает', () => {
     expect(commandOutputNotice(outcome({ output: 'раз\nдва' }))).toBeNull();
+  });
+});
+
+describe('снятие команды по запросу (TC 3.7, #255 (в), шаг 1)', () => {
+  it('остановка названа действием пользователя, а не отсутствием кода', () => {
+    // У снятого процесса кода нет; «без кода возврата» не объясняло бы, почему
+    // команда кончилась на полуслове.
+    const summary = commandSummary(outcome({ exit: null, cancelled: true, output: 'раз' }), 'ping host');
+    expect(summary).toContain('остановлена пользователем');
+    expect(summary).toContain('снята по запросу пользователя раньше потолка 60 с');
+    expect(summary).not.toContain('без кода возврата');
+    expect(summary).not.toContain('код 0');
+  });
+
+  it('снятие важнее потолка: оба флага значат «остановили раньше»', () => {
+    const summary = commandSummary(outcome({ exit: null, cancelled: true, timedOut: true }), 'net share');
+    expect(summary).toContain('снята по запросу пользователя');
+    expect(summary).not.toContain('не уложилась');
+  });
+
+  it('обычная команда не называется остановленной', () => {
+    // Флаг `cancelled: false` обязан вести себя как раньше: иначе «остановлено»
+    // появилось бы в каждой строке журнала.
+    expect(commandSummary(outcome({ exit: null, timedOut: true }), 'net share')).not.toContain('остановлена');
+    expect(commandSummary(outcome({ output: 'раз' }), 'dir')).not.toContain('остановлена');
+  });
+
+  it('внутренний cd остаётся переходом, даже если снятие поднято', () => {
+    // Порядок веток в `finish`: «выполнена внутри» относится к `cd`, а не к процессу.
+    const summary = commandSummary(
+      outcome({ exit: null, cancelled: true, output: '/tmp/home/src', directory: '/tmp/home/src' }),
+      'cd src',
+    );
+    expect(summary).toContain('выполнена внутри');
+    expect(summary).toContain('переход: /tmp/home/src');
+    expect(summary).not.toContain('остановлена');
+  });
+
+  it('плашка окна вывода называет остановку, а не потолок', () => {
+    const stop = commandOutputNotice(outcome({ cancelled: true }));
+    expect(stop).toContain('остановлена по запросу пользователя');
+    expect(stop).toContain('вывод оборван');
+    const both = commandOutputNotice(outcome({ cancelled: true, timedOut: true }));
+    expect(both).toContain('по запросу пользователя');
+    expect(both).not.toContain('по потолку');
   });
 });

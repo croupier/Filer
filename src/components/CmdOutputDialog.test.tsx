@@ -10,6 +10,7 @@ function outcome(patch: Partial<CommandOutcome> = {}): CommandOutcome {
     output: '',
     truncated: false,
     timedOut: false,
+    cancelled: false,
     lossy: false,
     durationMs: 12,
     directory: null,

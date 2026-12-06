@@ -30,6 +30,7 @@ const mocks = vi.hoisted(() => ({
   cancelRemoteListing: vi.fn(),
   remoteHomePath: vi.fn(),
   runCommandLine: vi.fn(),
+  cancelCommandLine: vi.fn(),
   subscribeToListingProgress: vi.fn(),
   searchDirectory: vi.fn(),
   searchContent: vi.fn(),
@@ -58,6 +59,7 @@ vi.mock('../lib/files', async (importOriginal) => {
     cancelRemoteListing: mocks.cancelRemoteListing,
     remoteHomePath: mocks.remoteHomePath,
     runCommandLine: mocks.runCommandLine,
+    cancelCommandLine: mocks.cancelCommandLine,
     subscribeToListingProgress: mocks.subscribeToListingProgress,
     searchDirectory: mocks.searchDirectory,
     searchContent: mocks.searchContent,
@@ -207,11 +209,15 @@ beforeEach(() => {
   mocks.refreshObject.mockReset().mockResolvedValue(null);
   // Строка панели (TC 3.7): по умолчанию команда завершается успешно и без
   // вывода — проверки подменяют ответ, когда им важно содержимое.
+  // Снятие по умолчанию найдено и принято: проверки подменяют ответ, когда им
+  // важно, дошёл ли запрос до оболочки.
+  mocks.cancelCommandLine.mockReset().mockResolvedValue(true);
   mocks.runCommandLine.mockReset().mockResolvedValue({
     exit: 0,
     output: '',
     truncated: false,
     timedOut: false,
+    cancelled: false,
     lossy: false,
     durationMs: 5,
     directory: null,
@@ -4847,6 +4853,7 @@ describe('командная строка панели (TC 3.7, шаг 1)', () =
     output: '',
     truncated: false,
     timedOut: false,
+    cancelled: false,
     lossy: false,
     durationMs: 5,
     directory: null,
@@ -4870,7 +4877,12 @@ describe('командная строка панели (TC 3.7, шаг 1)', () =
     fireEvent.keyDown(cmd()!, { key: 'Enter' });
     await flush();
 
-    expect(mocks.runCommandLine).toHaveBeenCalledWith('/tmp/home', 'ls -l');
+    // Третий аргумент — ключ снятия: без него команда была бы неостановимой,
+    // и пустая строка на этом месте означала бы «канал отмены не запрошен».
+    const [runDir, runLine, runId] = mocks.runCommandLine.mock.calls[0];
+    expect([runDir, runLine]).toEqual(['/tmp/home', 'ls -l']);
+    expect(typeof runId).toBe('string');
+    expect(runId).not.toBe('');
     // Команда могла создать или удалить файлы: список обязан сойтись с диском.
     await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledWith(
       '/tmp/home',
@@ -5067,6 +5079,176 @@ describe('командная строка панели (TC 3.7, шаг 1)', () =
       'warning',
     );
     expect(logTexts(props.onLog).some((line) => line.includes('код 0'))).toBe(false);
+  });
+
+  // ── Снятие выполняющейся команды (TC 3.7, #255 (в), шаг 1) ───────────────
+
+  /// Запуск, который не отвечает, пока тест не отпустит его: так проверяется
+  /// поведение строки панели в окне, пока команда жива.
+  const pendingRun = () => {
+    const sink: { release?: (value: CommandOutcome) => void } = {};
+    mocks.runCommandLine.mockImplementation(
+      () => new Promise<CommandOutcome>((resolve) => { sink.release = resolve; }),
+    );
+    return sink;
+  };
+
+  const startRun = (line: string) => {
+    fireEvent.change(cmd()!, { target: { value: line } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+  };
+
+  const stopButton = () => document.querySelector<HTMLButtonElement>('[data-cmd-cancel]');
+
+  it('кнопка снятия живёт только во время запуска', async () => {
+    const sink = pendingRun();
+    renderPanel();
+    await screen.findByText('file-0');
+    // Пока команды нет, кнопки тоже нет: висящая «Остановить» обещала бы действие,
+    // которое некому выполнить.
+    expect(stopButton()).toBeNull();
+
+    startRun('ping host');
+    await flush();
+    expect(stopButton()).not.toBeNull();
+
+    act(() => sink.release?.(answer()));
+    await flush();
+    expect(stopButton()).toBeNull();
+    expect(mocks.cancelCommandLine).not.toHaveBeenCalled();
+  });
+
+  it('снятие шлёт id того же запуска, что ушёл в оболочку', async () => {
+    const sink = pendingRun();
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    startRun('ping host');
+    await flush();
+    const requestId = mocks.runCommandLine.mock.calls[0][2];
+    expect(requestId).toBeTruthy();
+
+    fireEvent.click(stopButton()!);
+    await flush();
+
+    expect(mocks.cancelCommandLine).toHaveBeenCalledWith(requestId);
+    expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('команда «ping host» останавливается по запросу пользователя'),
+    );
+
+    act(() => sink.release?.(answer({ exit: null, cancelled: true })));
+    await flush();
+    expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('остановлена пользователем'),
+      'warning',
+    );
+    // Снятая команда перечитывает каталог: до снятия она успела что-то изменить.
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledWith(
+      '/tmp/home',
+      expect.objectContaining({ offset: 0 }),
+      '',
+    ));
+  });
+
+  it('снятие, дошедшее после ответа, названо лишним', async () => {
+    // Гонка настоящая: оболочка ответила раньше, чем отрисовка успела на клик.
+    mocks.cancelCommandLine.mockResolvedValue(false);
+    const sink = pendingRun();
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    startRun('dir /s');
+    await flush();
+    fireEvent.click(stopButton()!);
+    await flush();
+
+    expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('уже завершилась — снятие не потребовалось'),
+      'warning',
+    );
+    act(() => sink.release?.(answer()));
+    await flush();
+    expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('код 0'), 'success');
+  });
+
+  it('несошедшийся запрос снятия назван ошибкой, а не молчанием', async () => {
+    mocks.cancelCommandLine.mockRejectedValue(new Error('канал закрыт'));
+    const sink = pendingRun();
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    startRun('robocopy a b');
+    await flush();
+    fireEvent.click(stopButton()!);
+    await flush();
+
+    expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('не снята — канал закрыт'),
+      'error',
+    );
+    act(() => sink.release?.(answer()));
+    await flush();
+  });
+
+  it('каждый запуск получает собственный ключ снятия', async () => {
+    // Кнопка обязана указывать на новый процесс: прежний ключ снял бы команду,
+    // которой уже нет.
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    mocks.runCommandLine.mockResolvedValueOnce(answer({ output: 'первый' }));
+    startRun('dir');
+    await flush();
+    expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('первый'));
+
+    const sink = pendingRun();
+    startRun('ping host');
+    await flush();
+
+    const ids = mocks.runCommandLine.mock.calls.map((call) => call[2]);
+    expect(ids).toHaveLength(2);
+    expect(new Set(ids).size).toBe(2);
+
+    fireEvent.click(stopButton()!);
+    await flush();
+    expect(mocks.cancelCommandLine).toHaveBeenCalledWith(ids[1]);
+    act(() => sink.release?.(answer({ exit: null, cancelled: true })));
+    await flush();
+  });
+
+  it('запрет второй команды называет кнопку снятия', async () => {
+    pendingRun();
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    startRun('ping host');
+    await flush();
+    startRun('dir');
+    await flush();
+
+    expect(mocks.runCommandLine).toHaveBeenCalledTimes(1);
+    expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('снимите её кнопкой «Остановить» или подождите 60 с'),
+      'warning',
+    );
+  });
+
+  it('остановленная команда сохраняет напечатанное и названа в окне вывода', async () => {
+    mocks.runCommandLine.mockResolvedValue(answer({ exit: null, cancelled: true, output: 'раз\nдва' }));
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    startRun('ping host');
+    await flush();
+
+    const logs = logTexts(props.onLog);
+    expect(logs).toContain('Левая панель: раз');
+    expect(logs).toContain('Левая панель: два');
+
+    // Окно полного вывода открывается на том же теле и объясняет остановку: снятие
+    // не обнуляет ответ и не оставляет его без причины.
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-cmd-out="left"]')!);
+    const notice = await screen.findByText(/остановлена по запросу пользователя/);
+    expect(notice.hasAttribute('data-cmdout-notice')).toBe(true);
   });
 
   // ── История командной строки (TC 3.7, #255 (а), шаг 1) ───────────────────
@@ -5444,6 +5626,7 @@ describe('окно полного вывода команды (TC 3.7, #255 (б)
     output: '',
     truncated: false,
     timedOut: false,
+    cancelled: false,
     lossy: false,
     durationMs: 5,
     directory: null,

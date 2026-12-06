@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  cancelCommandLine,
   cancelRemoteListing,
   expandSelection,
   findLeftoverArtifacts,
@@ -8,6 +9,7 @@ import {
   listDirectory,
   openInEditor,
   readPreviewBytes,
+  runCommandLine,
   remoteHomePath,
   refreshObject,
   searchDirectory,
@@ -413,6 +415,65 @@ describe('окно байт для догрузки (TC 3.1, #253 (б), шаг 1
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     await expect(readPreviewBytes('/tmp/home/а.txt', 1024, 1024))
       .rejects.toThrow('В демо-режиме просмотр объекта недоступен');
+    expect(invoked).not.toHaveBeenCalled();
+  });
+});
+
+describe('строка панели: запуск и снятие (TC 3.7, #255 (в))', () => {
+  const outcome = {
+    exit: 0,
+    output: '',
+    truncated: false,
+    timedOut: false,
+    cancelled: false,
+    lossy: false,
+    durationMs: 4,
+    directory: null,
+  };
+
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invoked.mockReset().mockResolvedValue(outcome);
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('запуск передаёт каталог, строку и ключ снятия', async () => {
+    await expect(runCommandLine('/tmp/home', 'dir', 'cmd-157-а')).resolves.toEqual(outcome);
+    expect(invoked).toHaveBeenCalledWith('run_command_line', {
+      dir: '/tmp/home', line: 'dir', requestId: 'cmd-157-а',
+    });
+  });
+
+  it('запуск без ключа остаётся без канала отмены', async () => {
+    await runCommandLine('/tmp/home', 'dir');
+    expect(invoked).toHaveBeenCalledWith('run_command_line', {
+      dir: '/tmp/home', line: 'dir', requestId: '',
+    });
+  });
+
+  it('в демо-режиме запуск отказывает, а не изображает вывод', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(runCommandLine('/tmp/home', 'dir', 'cmd-157-б')).rejects.toThrow('В демо-режиме командная строка отключена');
+    expect(invoked).not.toHaveBeenCalled();
+  });
+
+  it('снятие идёт своей командой с тем же id', async () => {
+    invoked.mockResolvedValue(true);
+    await expect(cancelCommandLine('cmd-157-в')).resolves.toBe(true);
+    expect(invoked).toHaveBeenCalledWith('cancel_command_line', { requestId: 'cmd-157-в' });
+  });
+
+  it('пустой ключ не отправляется в оболочку', async () => {
+    await expect(cancelCommandLine('')).resolves.toBe(false);
+    expect(invoked).not.toHaveBeenCalled();
+  });
+
+  it('в демо-режиме снятие отвечает ложью, а не броском', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(cancelCommandLine('cmd-157-г')).resolves.toBe(false);
     expect(invoked).not.toHaveBeenCalled();
   });
 });
