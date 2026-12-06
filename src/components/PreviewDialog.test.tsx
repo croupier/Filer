@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import { PreviewDialog } from './PreviewDialog';
 
@@ -259,7 +259,7 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
     expect(hint()).toBe(
       'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать ·'
         + ' 0 и цифры — кодировка · Ctrl+H — hex-форма · прокрутка вниз — догрузить.'
-        + ' Картинки, зум и HTML — следующие шаги просмотрщика (#253).',
+        + ' HTML и мультимедиа — следующие шаги просмотрщика (#253).',
     );
   });
 
@@ -901,5 +901,327 @@ describe('клавиатурное выделение hex-тела (TC 3.1, #253
       'Ничего не выделено: в буфер обмена ничего не пошло',
     ));
     expect(props.onCopyHex).not.toHaveBeenCalled();
+  });
+});
+
+/// Растровый показ (TC 3.1, #253 (г) шаг 1). Арифметику зума, нюх подписей и формулировки
+/// отказа проверяет `imagePreview.test.ts`; здесь проверяется то, чего слой не видит: что
+/// окно берёт объект-URL из показанных байт, снимает его при смене тела, перехватывает
+/// клавиши и колесо только на картинке и не оставляет пустое место вместо отказа декодера.
+describe('растровые картинки и зум (TC 3.1, #253 (г) шаг 1)', () => {
+  // В jsdom нет ни `URL.createObjectURL`, ни декодера картинок: `<img>` не загружается
+  // сам и никогда не зовёт `load`/`error`. Без подставок окно падало бы на первом же
+  // растре, и ни одна проверка не дошла бы до зума.
+  let created: { url: string; type: string }[] = [];
+  let revoked: string[] = [];
+
+  beforeEach(() => {
+    created = [];
+    revoked = [];
+    vi.stubGlobal('URL', {
+      createObjectURL: (blob: Blob) => {
+        const url = `blob:preview/${created.length}`;
+        created.push({ url, type: blob.type });
+        return url;
+      },
+      revokeObjectURL: (url: string) => {
+        revoked.push(url);
+      },
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const raster = (kind: 'png' | 'jpeg' | 'gif' | 'bmp' | 'webp', tail = 4) => {
+    const head = kind === 'png'
+      ? [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+      : kind === 'jpeg'
+        ? [0xff, 0xd8, 0xff, 0xe0]
+        : kind === 'gif'
+          ? [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]
+          : kind === 'bmp'
+            ? [0x42, 0x4d, 0x00, 0x00]
+            : [0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50];
+    // Хвост — нулевые байты: настоящий растр набит нулями, и слой считает такое тело
+    // двоичным. Именно на этой смеси видно, что окно оставляет одно объяснение — картинку,
+    // а не складывает под неё плашку «двоичный файл».
+    return new Uint8Array([...head, ...Array.from({ length: tail }, () => 0x00)]);
+  };
+
+  const bodyOf = (bytes: Uint8Array, endReached = true) => ({
+    status: 'ready' as const, bytes, endReached,
+  });
+
+  // Файл сознательно называется `.txt`: понюх идёт по первым байтам, и проверка не должна
+  // подсказывать себе ответ расширением.
+  const picture = (kind: 'png' | 'jpeg' | 'gif' | 'bmp' | 'webp' = 'png', tail = 4) => {
+    const bytes = raster(kind, tail);
+    return {
+      bytes,
+      view: bodyOf(bytes),
+      entry: { name: 'notes.txt', path: 'D:\\notes\\notes.txt', size: bytes.length },
+    };
+  };
+
+  const renderPicture = (shot: ReturnType<typeof picture>, over = {}) => {
+    const props = {
+      entry: shot.entry,
+      index: 0,
+      total: 2,
+      view: shot.view,
+      mode: 'auto' as const,
+      hex: false,
+      onNext: vi.fn(),
+      onPrev: vi.fn(),
+      onReload: vi.fn(),
+      onMode: vi.fn(),
+      onHex: vi.fn(),
+      onCopyHex: vi.fn().mockResolvedValue(true),
+      onLoadMore: vi.fn(),
+      onClose: vi.fn(),
+      ...over,
+    };
+    return { props, ...render(<PreviewDialog {...props} />) };
+  };
+
+  const imageEl = () => document.querySelector('[data-preview-image] img') as HTMLImageElement | null;
+  const refusal = () => document.querySelector('[data-preview-image-refusal]')?.textContent;
+  const decodeError = () => document.querySelector('[data-preview-image-error]')?.textContent;
+  const zoomPlate = () => document.querySelector('[data-preview-zoom]')?.textContent;
+
+  const loadPicture = (width = 800, height = 600) => {
+    const node = imageEl() as HTMLImageElement;
+    Object.defineProperty(node, 'naturalWidth', { value: width, configurable: true });
+    Object.defineProperty(node, 'naturalHeight', { value: height, configurable: true });
+    fireEvent.load(node);
+    return node;
+  };
+
+  const wheel = (init: WheelEventInit) => {
+    const event = new WheelEvent('wheel', { bubbles: true, cancelable: true, ...init });
+    act(() => {
+      bodyEl().dispatchEvent(event);
+    });
+    return event;
+  };
+
+  it('целый растр становится картинкой, а не плашкой двоичного тела', () => {
+    const shot = picture('png');
+    const { unmount } = renderDialog({ entry: shot.entry, view: shot.view });
+    const node = imageEl() as HTMLImageElement;
+    expect(node).toBeTruthy();
+    expect(node.getAttribute('src')).toBe('blob:preview/0');
+    expect(node.getAttribute('alt')).toBe('Изображение notes.txt');
+    // Тип объекта берётся из подписи в байтах: `.txt` в имени для движка ничего не значит.
+    expect(created).toEqual([{ url: 'blob:preview/0', type: 'image/png' }]);
+    expect(document.querySelector('[data-preview-binary]')).toBeNull();
+    expect(document.querySelector('[data-preview-text]')).toBeNull();
+    expect(refusal()).toBeUndefined();
+    expect(status()).toBe('ready');
+    unmount();
+    // Каждый формат уходит движку со своим MIME. Общий «image/png» на jpeg и gif означал бы,
+    // что окно отдаёт тело с чужой подписью: в браузере картинка либо не декодируется, либо
+    // декодируется вопреки заявленному типу.
+    const types = (['jpeg', 'gif', 'webp', 'bmp'] as const).map((kind) => {
+      const other = picture(kind, 2);
+      const { unmount: leave } = renderPicture(other);
+      const type = created[created.length - 1]?.type;
+      leave();
+      return `${kind} → ${type}`;
+    });
+    expect(types).toEqual([
+      'jpeg → image/jpeg',
+      'gif → image/gif',
+      'webp → image/webp',
+      'bmp → image/bmp',
+    ]);
+  });
+
+  it('плашка зума называет формат, размер картинки и коэффициент', () => {
+    const shot = picture('jpeg');
+    renderDialog({ entry: shot.entry, view: shot.view });
+    expect(zoomPlate()).toBe('JPEG · размер неизвестен · 100 %');
+    loadPicture(640, 480);
+    expect(zoomPlate()).toBe('JPEG · 640×480 · 100 %');
+  });
+
+  it('клавиши + и − двигают процент по донорской лестнице и меняют размер', () => {
+    const shot = picture('png');
+    renderDialog({ entry: shot.entry, view: shot.view });
+    const node = loadPicture(800, 600);
+    expect(node.style.width).toBe('800px');
+    expect(fireEvent.keyDown(shell(), { key: '+' })).toBe(false);
+    expect(zoomPlate()).toBe('PNG · 800×600 · 150 %');
+    expect(node.style.width).toBe('1200px');
+    // `=` — та же клавиша на основной строке без Shift: донорский вход, а не опечатка.
+    fireEvent.keyDown(shell(), { key: '=' });
+    expect(zoomPlate()).toBe('PNG · 800×600 · 200 %');
+    fireEvent.keyDown(shell(), { key: '-' });
+    expect(zoomPlate()).toBe('PNG · 800×600 · 150 %');
+    expect(node.style.height).toBe('900px');
+  });
+
+  it('клавиши цифровой клавиатуры Add и Subtract дают тот же зум', () => {
+    const shot = picture('bmp');
+    renderDialog({ entry: shot.entry, view: shot.view });
+    loadPicture(320, 200);
+    fireEvent.keyDown(shell(), { key: 'Add' });
+    expect(zoomPlate()).toBe('BMP · 320×200 · 150 %');
+    fireEvent.keyDown(shell(), { key: 'Subtract' });
+    expect(zoomPlate()).toBe('BMP · 320×200 · 100 %');
+  });
+
+  it('за краями лестницы процент не меняется, и картинка не растёт в никуда', () => {
+    const shot = picture('gif');
+    renderDialog({ entry: shot.entry, view: shot.view });
+    const node = loadPicture(100, 100);
+    fireEvent.keyDown(shell(), { key: '-' });
+    expect(zoomPlate()).toBe('GIF · 100×100 · 75 %');
+    for (let i = 0; i < 4; i += 1) fireEvent.keyDown(shell(), { key: '-' });
+    expect(zoomPlate()).toBe('GIF · 100×100 · 25 %');
+    expect(node.style.width).toBe('25px');
+    fireEvent.keyDown(shell(), { key: '-' });
+    expect(zoomPlate()).toBe('GIF · 100×100 · 25 %');
+  });
+
+  it('Ctrl+0 сбрасывает зум, а цифра без Ctrl остаётся выбором кодировки', () => {
+    const shot = picture('gif');
+    const { onMode } = renderDialog({ entry: shot.entry, view: shot.view });
+    loadPicture(320, 200);
+    fireEvent.keyDown(shell(), { key: '+' });
+    expect(zoomPlate()).toBe('GIF · 320×200 · 150 %');
+    expect(fireEvent.keyDown(shell(), { key: '0', ctrlKey: true })).toBe(false);
+    expect(zoomPlate()).toBe('GIF · 320×200 · 100 %');
+    expect(onMode).not.toHaveBeenCalled();
+    // Без Ctrl та же цифра — донорский выбор кодировки: на картинке его снимать нельзя.
+    fireEvent.keyDown(shell(), { key: '0' });
+    expect(onMode).toHaveBeenCalledWith('auto');
+    expect(zoomPlate()).toBe('GIF · 320×200 · 100 %');
+  });
+
+  it('Ctrl+колесо двигает зум и гасит прокрутку, колесо без Ctrl остаётся прокруткой', () => {
+    const shot = picture('png');
+    renderDialog({ entry: shot.entry, view: shot.view });
+    const node = loadPicture(800, 600);
+    expect(wheel({ deltaY: -120, ctrlKey: true }).defaultPrevented).toBe(true);
+    expect(zoomPlate()).toBe('PNG · 800×600 · 150 %');
+    expect(wheel({ deltaY: 120, ctrlKey: true }).defaultPrevented).toBe(true);
+    expect(zoomPlate()).toBe('PNG · 800×600 · 100 %');
+    // Ход без Ctrl — обычная прокрутка: окно не имеет права её перехватывать.
+    expect(wheel({ deltaY: -120 }).defaultPrevented).toBe(false);
+    expect(zoomPlate()).toBe('PNG · 800×600 · 100 %');
+    expect(node.style.width).toBe('800px');
+    // Нулевой ход — не жест.
+    expect(wheel({ deltaY: 0, ctrlKey: true }).defaultPrevented).toBe(false);
+  });
+
+  it('картинка не догружается: прокрутка тела не просит следующее окно байт', () => {
+    const shot = picture('webp');
+    const { onLoadMore } = renderDialog({ entry: shot.entry, view: shot.view });
+    loadPicture(400, 300);
+    fireEvent.scroll(bodyEl());
+    expect(onLoadMore).not.toHaveBeenCalled();
+  });
+
+  it('обрезанный по потолку растр не показывается, а отказ назван числами', () => {
+    renderDialog({
+      entry: { name: 'notes.txt', path: 'D:\\notes\\notes.txt', size: 1024 },
+      view: bodyOf(raster('png', 4), false),
+    });
+    expect(imageEl()).toBeNull();
+    expect(refusal()).toBe(
+      'PNG: прочитано 12 Б из 1.00 КиБ — целый файл в потолок чтения 2.00 МиБ не влез',
+    );
+    // Двоичная плашка уступает: отказ уже назвал формат и причину, вторая противоречила бы.
+    expect(document.querySelector('[data-preview-binary]')).toBeNull();
+    expect(hint()).not.toContain('зум по донорской лестнице');
+  });
+
+  it('растр без размера и без подтверждения конца называется отказом, а не половинкой', () => {
+    renderDialog({
+      entry: { name: 'notes.txt', path: 'D:\\notes\\notes.txt', size: null },
+      view: { status: 'ready', bytes: raster('bmp') },
+    });
+    expect(imageEl()).toBeNull();
+    expect(refusal()).toBe(
+      'BMP: размер объекта неизвестен, а чтение не подтверждено до конца — показываем только целые файлы',
+    );
+    expect(created).toEqual([]);
+  });
+
+  it('отказ декодера называется плашкой, а не пустым местом в теле', () => {
+    const shot = picture('jpeg');
+    renderDialog({ entry: shot.entry, view: shot.view });
+    fireEvent.error(imageEl() as HTMLImageElement);
+    expect(imageEl()).toBeNull();
+    expect(decodeError()).toBe(
+      'Декодер браузера не смог разобрать эти байты. Подпись JPEG, прочитано 8 Б.',
+    );
+    // Плашка зума исчезает вместе с картинкой: «100 %» на том, чего нет, было бы обещанием.
+    expect(zoomPlate()).toBeUndefined();
+    expect(refusal()).toBeUndefined();
+  });
+
+  it('шаг по списку снимает картинку предыдущего файла и освобождает её адрес', () => {
+    const shot = picture('png');
+    const { props, rerender } = renderPicture(shot);
+    loadPicture(640, 480);
+    fireEvent.keyDown(shell(), { key: '+' });
+    expect(zoomPlate()).toBe('PNG · 640×480 · 150 %');
+    // Отказ декодера относится к одной картинке: перенесённый на следующий файл, он оставил
+    // бы весь перебор списка «битым» — поэтому шаг проверяется именно с ним.
+    fireEvent.error(imageEl() as HTMLImageElement);
+    expect(decodeError()).toContain('Подпись PNG');
+    const other = picture('gif', 8);
+    rerender(<PreviewDialog {...props} entry={{ ...props.entry, path: 'D:\\notes\\other.gif' }} view={other.view} />);
+    expect(revoked).toEqual(['blob:preview/0']);
+    expect(created.map((item) => item.url)).toEqual(['blob:preview/0', 'blob:preview/1']);
+    expect((imageEl() as HTMLImageElement).getAttribute('src')).toBe('blob:preview/1');
+    expect(decodeError()).toBeUndefined();
+    // Новый показ начинается со ста процентов: прежний коэффициент относился к другой картинке.
+    expect(zoomPlate()).toBe('GIF · размер неизвестен · 100 %');
+  });
+
+  it('перечитка того же файла сбрасывает зум: показ начинается заново', () => {
+    const shot = picture('png');
+    const { props, rerender } = renderPicture(shot);
+    loadPicture(800, 600);
+    fireEvent.keyDown(shell(), { key: '+' });
+    expect(zoomPlate()).toBe('PNG · 800×600 · 150 %');
+    rerender(<PreviewDialog {...props} view={bodyOf(shot.bytes)} />);
+    expect(zoomPlate()).toBe('PNG · размер неизвестен · 100 %');
+  });
+
+  it('hex-форма остаётся hex-формой и на растре: картинки в ней нет', () => {
+    const shot = picture('png');
+    renderDialog({ entry: shot.entry, view: shot.view, hex: true });
+    expect(document.querySelector('[data-preview-hex]')).toBeTruthy();
+    expect(imageEl()).toBeNull();
+    expect(zoomPlate()).toBeUndefined();
+    expect(created).toEqual([]);
+  });
+
+  it('WMF остаётся двоичной плашкой: донор снял его из-за дыры в Windows', () => {
+    const bytes = new Uint8Array([0xd7, 0xcd, 0xc6, 0x9a, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    renderDialog({
+      entry: { name: 'notes.txt', path: 'D:\\notes\\notes.txt', size: bytes.length },
+      view: bodyOf(bytes),
+    });
+    expect(imageEl()).toBeNull();
+    expect(refusal()).toBeUndefined();
+    expect(document.querySelector('[data-preview-binary]')).toBeTruthy();
+  });
+
+  it('подсказка внизу называет клавиши зума на картинке и молчит о них в тексте', () => {
+    const shot = picture('png');
+    const { container } = renderDialog({ entry: shot.entry, view: shot.view });
+    const hintOf = (root: HTMLElement) => Array.from(root.querySelectorAll('p'))
+      .find((node) => node.textContent?.startsWith('Esc или q'))?.textContent;
+    expect(hintOf(container)).toContain('+ и − — зум по донорской лестнице');
+    const plainShot = renderDialog();
+    expect(hintOf(plainShot.container)).not.toContain('зум по донорской');
+    expect(hintOf(plainShot.container)).toContain('HTML и мультимедиа');
   });
 });

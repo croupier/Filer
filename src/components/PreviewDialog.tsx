@@ -17,6 +17,17 @@ import {
   type HexSel,
 } from '../lib/hexdump';
 import {
+  formatZoomLabel,
+  planImagePreview,
+  rasterLabel,
+  ZOOM_DEFAULT,
+  zoomByStep,
+  zoomByWheel,
+  zoomedSize,
+  zoomStepOfKey,
+  type RasterKind,
+} from '../lib/imagePreview';
+import {
   decodePreview,
   PREVIEW_ENCODING_CHOICES,
   previewLoadLimitNotice,
@@ -186,6 +197,59 @@ export function PreviewDialog({
     setHexSel(null);
   }, [entry.path, hex, hexDump]);
 
+  // Растровый показ (TC 3.1, #253 (г)): решение «показывать или назвать причину» живёт в
+  // слое `planImagePreview`, здесь только объект-URL для `<img>`. План считается из байт,
+  // формы и размера объекта, поэтому он меняется и на шаге по списку, и на перечитке.
+  const imagePlan = useMemo(
+    () => (view.status === 'ready' && !hex
+      ? planImagePreview(view.bytes, entry.size, view.endReached === true)
+      : null),
+    [view, hex, entry.size],
+  );
+  // Показанная картинка: `url` живёт ровно столько, сколько показано это тело, иначе
+  // следующий файл открылся бы картинкой предыдущего.
+  const [image, setImage] = useState<{ url: string; kind: RasterKind } | null>(null);
+  const [imageNatural, setImageNatural] = useState<{ width: number; height: number } | null>(null);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const [zoom, setZoom] = useState(ZOOM_DEFAULT);
+  const imageShown = imagePlan !== null && imagePlan.show && image !== null && imageError === null;
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (imagePlan === null || !imagePlan.show || view.status !== 'ready') {
+      setImage(null);
+      setImageNatural(null);
+      setImageError(null);
+      setZoom(ZOOM_DEFAULT);
+      return;
+    }
+    // `slice()` не косметика: `Uint8Array<ArrayBufferLike>` в `BlobPart` не помещается, а
+    // копия тела картинки стоит дешевле, чем обещание про тип буфера в приведении типа.
+    const url = URL.createObjectURL(new Blob([view.bytes.slice()], { type: imagePlan.mime }));
+    setImage({ url, kind: imagePlan.kind });
+    setImageNatural(null);
+    setImageError(null);
+    setZoom(ZOOM_DEFAULT);
+    return () => URL.revokeObjectURL(url);
+  }, [imagePlan, view]);
+
+  // `Ctrl`+колесо масштабирует картинку, а не страницу. React навешивает `onWheel`
+  // пассивным слушателем, и движок отклоняет `preventDefault` в нём, поэтому слушатель
+  // ставится сам — с явным `passive: false`.
+  useEffect(() => {
+    const node = bodyRef.current;
+    if (node === null || !imageShown) return;
+    const onWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey) return;
+      const delta = zoomByWheel(event.deltaY);
+      if (delta === null) return;
+      event.preventDefault();
+      setZoom((prev) => zoomByStep(prev, delta));
+    };
+    node.addEventListener('wheel', onWheel, { passive: false });
+    return () => node.removeEventListener('wheel', onWheel);
+  }, [imageShown]);
+
   /// Общая часть обеих форм: буфер обмена ОС даёт панель, и ответ «удалось» нужен именно
   /// оттуда, чтобы не сообщать об успехе наугад.
   const sendHexChunks = async (chunks: HexChunk[], form: 'text' | 'hex') => {
@@ -320,6 +384,23 @@ export function PreviewDialog({
       void copyHexSelection(event.shiftKey ? 'hex' : 'text');
       return;
     }
+    // Зум картинки: «Images can be zoomed in or out using the +/- keys on the numeric
+    // keypad or Ctrl+mouse wheel. … Ctrl+0 resets the zoom factor to 100%»
+    // (`.sandbox/tc-help/listercontents.htm`). Клавиши берутся только на показанном растре:
+    // в тексте и в hex `+`/`-` остаются нативными, а цифры — выбором кодировки.
+    if (imageShown && event.ctrlKey && !event.altKey && !event.metaKey && event.key === '0') {
+      event.preventDefault();
+      setZoom(ZOOM_DEFAULT);
+      return;
+    }
+    if (imageShown && plain) {
+      const delta = zoomStepOfKey(event.key);
+      if (delta !== null) {
+        event.preventDefault();
+        setZoom((prev) => zoomByStep(prev, delta));
+        return;
+      }
+    }
     if (!plain) return;
     const letter = event.key.toLowerCase();
     // Цифры — кодировка по номеру пункта; `0` возвращает автоопределение.
@@ -355,8 +436,9 @@ export function PreviewDialog({
   const onScrollBody = (event: UIEvent<HTMLDivElement>) => {
     // Догрузка — свойство текстового показа: hex-окно ограничено первыми
     // `HEX_MAX_BYTES`, и просить следующие байты, не показывая их, значило бы обещать
-    // прокрутку, которой нет. Плашка среза называет это прямо.
-    if (hex) return;
+    // прокрутку, которой нет. Плашка среза называет это прямо. Растр — тот же случай:
+    // картинка собирается из целого тела, а новое окно только сбросило бы зум.
+    if (hex || imagePlan !== null) return;
     const el = event.currentTarget;
     if (!previewNearBodyEnd(el.scrollTop, el.clientHeight, el.scrollHeight)) return;
     onLoadMore();
@@ -450,6 +532,16 @@ export function PreviewDialog({
               формат: hex — смещение и пары байт, текстовая колонка показана знаками ASCII
             </span>
           )}
+          {/* Донор держит коэффициент зума в правой части строки меню; заодно плашка
+              называет формат и размер картинки, потому что «это PNG 1024×768» иначе
+              пользователь узнаёт только на глаз. */}
+          {imageShown && image !== null && (
+            <span data-preview-zoom>
+              {`${rasterLabel(image.kind)} · `
+                + `${imageNatural ? `${imageNatural.width}×${imageNatural.height}` : 'размер неизвестен'}`
+                + ` · ${formatZoomLabel(zoom)}`}
+            </span>
+          )}
           <label className="flex shrink-0 items-center gap-1">
             показать как
             <select
@@ -509,6 +601,7 @@ export function PreviewDialog({
         </div>
 
         <div
+          ref={bodyRef}
           onScroll={onScrollBody}
           data-preview-body
           className="min-h-0 flex-1 overflow-auto bg-[#0e1219] p-3"
@@ -523,7 +616,35 @@ export function PreviewDialog({
               {view.message}
             </p>
           )}
-          {view.status === 'ready' && !hex && decoded?.binary && (
+          {/* Растр: картинка, отказ по потолку чтения или сорванный декод. Плашки
+              взаимоисключающие — показываем ровно одну, иначе «картинка + объяснение,
+              почему её нет» запутывает. */}
+          {view.status === 'ready' && imageShown && image !== null && (
+            <div data-preview-image className="flex justify-center">
+              <img
+                src={image.url}
+                alt={`Изображение ${entry.name}`}
+                style={imageNatural ? zoomedSize(imageNatural, zoom) : { maxWidth: '100%' }}
+                className="select-none rounded-md bg-white/5"
+                onLoad={(event) => {
+                  const node = event.currentTarget;
+                  setImageNatural({ width: node.naturalWidth, height: node.naturalHeight });
+                }}
+                onError={() => setImageError('Декодер браузера не смог разобрать эти байты.')}
+              />
+            </div>
+          )}
+          {view.status === 'ready' && image !== null && imageError !== null && (
+            <p className="text-amber-300" data-preview-image-error>
+              {`${imageError} Подпись ${rasterLabel(image.kind)}, прочитано ${formatBytes(view.bytes.length)}.`}
+            </p>
+          )}
+          {view.status === 'ready' && imagePlan !== null && !imagePlan.show && (
+            <p className="text-amber-300" data-preview-image-refusal>
+              {imagePlan.notice}
+            </p>
+          )}
+          {view.status === 'ready' && !hex && decoded?.binary && imagePlan === null && (
             <p className="text-amber-300" data-preview-binary>
               Двоичный файл: текст не показываем, {formatBytes(view.bytes.length)} прочитано.
             </p>
@@ -567,7 +688,7 @@ export function PreviewDialog({
               Файл пуст.
             </p>
           )}
-          {view.status === 'ready' && !hex && decoded && !decoded.binary && view.bytes.length > 0 && (
+          {view.status === 'ready' && !hex && decoded && !decoded.binary && view.bytes.length > 0 && imagePlan === null && (
             <pre
               data-preview-text
               className="whitespace-pre font-mono text-[11px] leading-4 text-slate-200"
@@ -599,7 +720,10 @@ export function PreviewDialog({
               + 'Ctrl+C — копировать выделение текстом, Ctrl+Shift+C — шестнадцатеричными символами. '
             : 'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать · '
               + '0 и цифры — кодировка · Ctrl+H — hex-форма · прокрутка вниз — догрузить. '}
-          {endReached && !loadError ? 'Файл прочитан до конца.' : 'Картинки, зум и HTML — следующие шаги просмотрщика (#253).'}
+          {imageShown
+            ? '+ и − — зум по донорской лестнице · Ctrl+колесо — тот же зум · Ctrl+0 — вернуть 100 %. '
+            : ''}
+          {endReached && !loadError ? 'Файл прочитан до конца.' : 'HTML и мультимедиа — следующие шаги просмотрщика (#253).'}
         </p>
       </div>
     </div>
