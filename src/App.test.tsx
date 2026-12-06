@@ -1575,4 +1575,22 @@ describe('режим «только выделенные» по панелям (
     expect(mode(right())).toBe('on');
     expect(menuFlag()).toBe('on');
   });
+
+  it('кнопка правой панели гасит режим справа и снимает флажок меню', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'view.selectedOnly' }));
+    fireEvent.keyDown(left()!, { key: 'Tab' });
+    await waitFor(() => expect(right()?.getAttribute('data-active')).toBe('true'));
+    fireEvent.click(screen.getByRole('button', { name: 'view.selectedOnly' }));
+    expect(mode(left())).toBe('on');
+    expect(mode(right())).toBe('on');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Выйти из режима справа' }));
+
+    expect(mode(right())).toBe('off');
+    // Левая — не активная: её режим чужая кнопка не трогает. Флажок меню
+    // смотрит на активную сторону, поэтому гаснет вместе с ней.
+    expect(mode(left())).toBe('on');
+    expect(menuFlag()).toBe('off');
+  });
 });

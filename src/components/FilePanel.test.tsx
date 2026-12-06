@@ -4215,4 +4215,66 @@ describe('режим «только выделенные» в панели (TC 1
 
     await waitFor(() => expect(screen.getByText('Нет выделенных объектов')).toBeTruthy());
   });
+
+  /// Сравнение и режим живут в одном списке: сопоставляются отметки с вердиктами,
+  /// поэтому фикстура своя, а не из блока сравнения.
+  const compareRow = (name: string, verdict: CompareVerdict): CompareRow => ({
+    path: `/tmp/home/${name}`,
+    name,
+    isDir: false,
+    size: 9,
+    modified: 2_000,
+    readOnly: false,
+    verdict,
+  });
+  const compareSide = (verdicts: [string, CompareVerdict][]): CompareSide => {
+    const rows = verdicts.map(([name, verdict]) => compareRow(name, verdict));
+    const count = (verdict: CompareVerdict) => rows.filter((row) => row.verdict === verdict).length;
+    return {
+      root: '/tmp/home',
+      rows,
+      missing: [],
+      counts: {
+        same: count('same'),
+        onlyHere: count('only_here'),
+        newer: count('newer'),
+        older: count('older'),
+        sizeOnly: count('size_only'),
+        conflict: count('conflict'),
+        missingThere: 0,
+      },
+      truncated: false,
+    };
+  };
+
+  it('режим не возвращает строки, скрытые сравнением', async () => {
+    mocks.listDirectory.mockImplementation(fourFiles);
+    const panel = renderPanel();
+    await screen.findByText('d.txt');
+
+    fireEvent.click(row('a.txt')!);
+    fireEvent.click(row('c.txt')!, { ctrlKey: true });
+    panel.rerender(
+      <FilePanel
+        {...panel.props}
+        selectedOnly
+        compare={{
+          data: compareSide([
+            ['a.txt', 'same'],
+            ['b.txt', 'same'],
+            ['c.txt', 'newer'],
+            ['d.txt', 'size_only'],
+          ]),
+          deep: false,
+          hideSame: true,
+          token: 6,
+        }}
+      />,
+    );
+
+    // `a.txt` отмечен, но совпал в сравнении: сокрытие одинаковых сильнее режима,
+    // иначе отметка возвращала бы строку, которую пользователь только что убрал.
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/c.txt']));
+    expect(strip()).toContain('1 из 4 на странице');
+  });
 });
