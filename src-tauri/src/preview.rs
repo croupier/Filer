@@ -314,6 +314,11 @@ mod tests {
         let tail = read_preview_window(&path, 3, Some(1024)).expect("хвост читается");
         assert_eq!(tail, b"def".to_vec(), "окно у конца отдаёт не хвост");
         assert_eq!(
+            read_preview_window(&path, 5, Some(1024)).expect("последний байт читается"),
+            b"f".to_vec(),
+            "смещение в шаге от конца не должно считаться концом файла"
+        );
+        assert_eq!(
             read_preview_window(&path, 6, Some(1024))
                 .expect("смещение на конце — не ошибка")
                 .len(),
@@ -326,6 +331,18 @@ mod tests {
                 .len(),
             0,
             "окно за концом файла вернуло байты"
+        );
+        // Пустой файл: размер в metadata ноль, и вычитание из него дало бы ноль под
+        // смещением любого размера — проверка держит этот путь без паники и без ошибки.
+        let empty = root.join("пусто.txt");
+        fs::write(&empty, b"").expect("пустой файл не создан");
+        let empty_path = empty.to_string_lossy().to_string();
+        assert_eq!(
+            read_preview_window(&empty_path, 1, Some(1024))
+                .expect("пустой файл на смещении — не ошибка")
+                .len(),
+            0,
+            "пустой файл вернул байты"
         );
         let _ = fs::remove_dir_all(&root);
     }
