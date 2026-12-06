@@ -39,6 +39,7 @@ const mocks = vi.hoisted(() => ({
   openShellContextMenu: vi.fn(),
   openShellOpenWith: vi.fn(),
   openInEditor: vi.fn(),
+  readPreviewBytes: vi.fn(),
   refreshObject: vi.fn(),
   currentPlatform: vi.fn(),
   treeChildren: vi.fn(),
@@ -65,6 +66,7 @@ vi.mock('../lib/files', async (importOriginal) => {
     openShellContextMenu: mocks.openShellContextMenu,
     openShellOpenWith: mocks.openShellOpenWith,
     openInEditor: mocks.openInEditor,
+    readPreviewBytes: mocks.readPreviewBytes,
     refreshObject: mocks.refreshObject,
     currentPlatform: mocks.currentPlatform,
     treeChildren: mocks.treeChildren,
@@ -3846,7 +3848,214 @@ describe('возврат из редактора (TC 3.3, шаг 2)', () => {
   });
 });
 
+// Плашки, кодировка и закрытие окна проверяются в своём файле
+// (`PreviewDialog.test.tsx`); здесь — только проводка команды и чтения.
+const previewShell = () => screen.getByRole('dialog', { name: /Просмотр / });
+const previewText = () => document.querySelector('[data-preview-text]')?.textContent;
+const previewStatus = () => previewShell().getAttribute('data-preview-status');
+
+describe('окно просмотра в панели (TC 3.1, шаг 2)', () => {
+  const preview = (token: number, side: 'left' | 'right' = 'left'): PanelCommand => ({
+    side,
+    kind: 'preview',
+    token,
+  });
+  const rows = (items: FileEntry[]): DirectoryPage => ({
+    entries: items,
+    total: items.length,
+    offset: 0,
+    limit: 200,
+  });
+  const flush = () =>
+    act(async () => {
+      await Promise.resolve();
+    });
+
+  beforeEach(() => {
+    mocks.readPreviewBytes.mockReset().mockResolvedValue(new TextEncoder().encode('тело'));
+  });
+
+  it('команда preview читает файл под курсором и показывает его текст', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenCalledWith('/tmp/home/file-0');
+    expect(previewStatus()).toBe('ready');
+    expect(previewText()).toBe('тело');
+  });
+
+  it('до ответа чтения окно открыто в состоянии загрузки', async () => {
+    let release: (bytes: Uint8Array) => void = () => {};
+    mocks.readPreviewBytes.mockImplementation(
+      () => new Promise<Uint8Array>((resolve) => { release = resolve; }),
+    );
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    expect(previewStatus()).toBe('loading');
+    expect(screen.getByText('Читаю файл…')).toBeTruthy();
+    release(new TextEncoder().encode('готово'));
+    await flush();
+    expect(previewText()).toBe('готово');
+  });
+
+  it('размер для плашки усечения берётся показанный в строке', async () => {
+    mocks.listDirectory.mockImplementation(async () =>
+      rows([{ ...entry('big.txt'), size: 5000 }]));
+    // «тело» в UTF-8 — 8 байт, строка показывает 5 000: окно обязано сказать,
+    // что показана только часть файла, иначе пользователь примет усечение за конец.
+    const { rerender, props } = renderPanel();
+    await screen.findByText('big.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(document.querySelector('[data-preview-truncated]')?.textContent).toBe(
+      'показаны первые 8 Б из 4.88 КиБ',
+    );
+  });
+
+  it('просмотр берёт строку под курсором, курсор и отметки не трогает', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt'), entry('б.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'ArrowDown' });
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'Insert' });
+    mocks.listDirectory.mockClear();
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenCalledWith('/tmp/home/б.txt');
+    // Закрытие не двигает ни курсор, ни выделение: донор в Lister оставляет
+    // панель ровно на той же строке, с которой открыли просмотр.
+    fireEvent.keyDown(previewShell(), { key: 'q' });
+    expect(screen.queryByRole('dialog', { name: /Просмотр / })).toBeNull();
+    expect(document.querySelector('[data-cursor]')?.getAttribute('data-entry-path')).toBe('/tmp/home/б.txt');
+    expect(document.querySelectorAll('[role="option"][aria-selected="true"]').length).toBe(1);
+    expect(mocks.listDirectory, 'просмотр не обязан перечитывать каталог').not.toHaveBeenCalled();
+  });
+
+  it('каталог под курсором остаётся без окна с подсказкой', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([{ ...entry('ветка'), isDir: true }]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('ветка');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(mocks.readPreviewBytes, 'у каталога нет байтов для показа').not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: /Просмотр / })).toBeNull();
+    expect(props.onLog).toHaveBeenCalledWith('Левая панель: ветка — каталог, показывать нечего', 'warning');
+  });
+
+  it('удалённая строка просмотра не получает', async () => {
+    mocks.listDirectory.mockImplementation(async () =>
+      rows([{ ...entry('remote.bin'), path: 'macmini:/srv/remote.bin' }]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('remote.bin');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(mocks.readPreviewBytes, 'чтение по SFTP — отдельная строка плана').not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: /Просмотр / })).toBeNull();
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: remote.bin — удалённый файл, просмотр не реализован',
+      'warning',
+    );
+  });
+
+  it('пустой каталог в просмотре отвечает подсказкой, а не падением', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+    mocks.listDirectory.mockImplementation(async () => rows([]));
+    fireEvent.click(screen.getByRole('button', { name: 'Обновить' }));
+    await waitFor(() => expect(screen.queryByText('file-0')).toBeNull());
+
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(mocks.readPreviewBytes, 'в пустом каталоге файла под курсором нет').not.toHaveBeenCalled();
+    expect(props.onLog).toHaveBeenCalledWith('Левая панель: просмотр — нужен файл под курсором', 'warning');
+  });
+
+  it('идущая загрузка каталога просмотр не открывает', async () => {
+    let releaseRows: (value: DirectoryPage) => void = () => {};
+    mocks.listDirectory.mockImplementation(
+      () => new Promise<DirectoryPage>((resolve) => { releaseRows = resolve; }),
+    );
+    const { rerender, props } = renderPanel();
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(mocks.readPreviewBytes, 'строк списка ещё нет').not.toHaveBeenCalled();
+    expect(props.onLog).toHaveBeenCalledWith('Левая панель: дождитесь завершения загрузки каталога', 'warning');
+    expect(screen.queryByRole('dialog', { name: /Просмотр / })).toBeNull();
+    releaseRows(rows([entry('дождался.txt')]));
+  });
+
+  it('отказ чтения показан в окне, а не в молчании', async () => {
+    mocks.readPreviewBytes.mockRejectedValue(new Error('В демо-режиме просмотр объекта недоступен'));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    await flush();
+    expect(previewStatus()).toBe('error');
+    expect(document.querySelector('[data-preview-error]')?.textContent).toBe(
+      'В демо-режиме просмотр объекта недоступен',
+    );
+  });
+
+  it('закрытое окно позднее чтение не поднимает', async () => {
+    let release: (bytes: Uint8Array) => void = () => {};
+    mocks.readPreviewBytes.mockImplementation(
+      () => new Promise<Uint8Array>((resolve) => { release = resolve; }),
+    );
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    fireEvent.keyDown(previewShell(), { key: 'Escape' });
+    release(new TextEncoder().encode('позднее'));
+    await flush();
+    await flush();
+    expect(screen.queryByRole('dialog', { name: /Просмотр / })).toBeNull();
+  });
+
+  it('закрытое окно позднему отказу чтения не возвращается', async () => {
+    let reject: (reason: Error) => void = () => {};
+    mocks.readPreviewBytes.mockImplementation(
+      () => new Promise<Uint8Array>((_resolve, fail) => { reject = fail; }),
+    );
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    fireEvent.keyDown(previewShell(), { key: 'Escape' });
+    reject(new Error('файл занят другой программой'));
+    await flush();
+    await flush();
+    expect(screen.queryByRole('dialog', { name: /Просмотр / })).toBeNull();
+  });
+
+  it('команда другой панели файл не читает', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+    rerender(<FilePanel {...props} panelCommand={preview(1, 'right')} />);
+    await flush();
+    expect(mocks.readPreviewBytes).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: /Просмотр / })).toBeNull();
+  });
+
+  it('закрытое окно новой командой открывается над другим файлом', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt'), entry('б.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/а.txt');
+    fireEvent.keyDown(previewShell(), { key: 'q' });
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'ArrowDown' });
+    rerender(<FilePanel {...props} panelCommand={preview(2)} />);
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/б.txt');
+    expect(previewText()).toBe('тело');
+  });
+});
+
 describe('пользовательский набор колонок панели (TC 3.6 шаг 1)', () => {
+
   const header = () => document.querySelector('[data-column-set]');
   const columnSet = () => header()?.getAttribute('data-column-set');
   const template = () => (header() as HTMLElement | null)?.style.gridTemplateColumns ?? '';

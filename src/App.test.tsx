@@ -1167,6 +1167,65 @@ describe('правка файла во внешнем редакторе в сп
   });
 });
 
+describe('окно просмотра файла под курсором (TC 3.1, шаг 2)', () => {
+  const left = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
+  const right = () => document.querySelector('[data-panel="right"]')?.getAttribute('data-command');
+
+  it('F3 отдаёт активной панели команду просмотра и гасит клавишу', async () => {
+    render(<App />);
+    expect(left()).toBe('left:refresh:0');
+
+    fireEvent.keyDown(window, { key: 'F3' });
+    await waitFor(() => expect(left()).toBe('left:preview:1'));
+
+    // Каждое нажатие — новый токен: окно рисует панель, `App` передаёт только
+    // глагол, потому что цель чтения — строка под её курсором.
+    fireEvent.keyDown(window, { key: 'F3' });
+    await waitFor(() => expect(left()).toBe('left:preview:2'));
+
+    // Клавиша гасится: без `preventDefault` браузер отдаёт F3 своей оболочке.
+    const event = new KeyboardEvent('keydown', { key: 'F3', bubbles: true, cancelable: true });
+    window.dispatchEvent(event);
+    expect(event.defaultPrevented, 'F3 не гасит стандартное действие клавиши').toBe(true);
+  });
+
+  it('F3 с Ctrl, Alt и со сдвигом панель не трогает', async () => {
+    render(<App />);
+    // `Ctrl+…` и `Alt+…` у файловых клавиш запрещены явно (`isUnmodifiedFileHotkey`):
+    // это связки меню и оконного менеджера, а не просмотр. Сдвиг оставлен пустым —
+    // донор не даёт `Shift+F3` глагола, и команда не имеет права на неё откликнуться.
+    fireEvent.keyDown(window, { key: 'F3', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'F3', altKey: true });
+    fireEvent.keyDown(window, { key: 'F3', shiftKey: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(left()).toBe('left:refresh:0');
+    expect(right() ?? '').not.toContain('preview');
+  });
+
+  it('после `Tab` команда относится к новой активной панели', async () => {
+    render(<App />);
+    fireEvent.keyDown(document.querySelector('[data-panel="left"]')!, { key: 'Tab' });
+    await waitFor(() => expect(document.querySelector('[data-panel="right"]')?.getAttribute('data-active')).toBe('true'));
+
+    fireEvent.keyDown(window, { key: 'F3' });
+    await waitFor(() => expect(right()).toContain('right:preview:'));
+    // Команда одна на обе панели, различает её только поле `side`, поэтому оно и
+    // читается у второй панели: проверка ловит связку клавиши с правой стороной
+    // там же, где группа TC 3.10 ловит её у списка истории.
+    expect(left()).toBe('right:preview:1');
+  });
+
+  it('раздел файлов перечисляет просмотр и его закрытие', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.files' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+
+    expect(within(dialog).getByText('F3').parentElement?.textContent).toContain('Просмотр файла под курсором');
+    expect(within(dialog).getByText('F3').parentElement?.textContent).toContain('Esc или q');
+  });
+});
+
 describe('история каталогов (TC 3.10)', () => {
   const command = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
 
