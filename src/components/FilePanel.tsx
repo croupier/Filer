@@ -41,9 +41,11 @@ import {
   RefreshCw,
   ScrollText,
   Search,
+  Square,
   X,
 } from 'lucide-react';
 import {
+  cancelCommandLine,
   cancelContentSearch,
   cancelLocalSearch,
   cancelRemoteListing,
@@ -514,7 +516,11 @@ export function FilePanel({
   /// панели и переживает вход в другой каталог — как у донора, где строка висит
   /// под списком и не чистится при навигации.
   const [cmdLine, setCmdLine] = useState('');
-  const [cmdRunning, setCmdRunning] = useState(false);
+  /// Живой запуск строки панели (TC 3.7, #255 (в)): ключ снятия и подпись для
+  /// журнала. Одно состояние вместо флага «идёт» плюс ref с id: плашка, кнопка и
+  /// отказ второй команде смотрят на один объект, поэтому состояния «команда идёт,
+  /// а снимать нечем» не существует ни в каком порядке перерисовок.
+  const [cmdRun, setCmdRun] = useState<{ id: string; label: string } | null>(null);
   /// Позиция в истории: `null` — навигации нет, в поле набранное. Отдельное
   /// состояние, а не вывод из `cmdLine`: ту же команду бывает и набрать
   /// вручную, и вызвать стрелкой, а стрелка вниз обязана эти случаи различать.
@@ -2646,11 +2652,12 @@ export function FilePanel({
       );
       return;
     }
-    if (cmdRunning) {
-      // Отмены запуска нет: команду снимает потолок ожидания в
-      // `src-tauri/src/cmdline.rs`, и это число видно в тексте предупреждения.
+    if (cmdRun) {
+      // Вторая команда одновременно не запускается: у строки панели один живой
+      // запуск, и снять нужно именно его — кнопкой или потолком ожидания в
+      // `src-tauri/src/cmdline.rs`.
       onLog(
-        `${panelName}: предыдущая команда ещё выполняется — она снимается через ${COMMAND_CEILING_SECONDS} с`,
+        `${panelName}: предыдущая команда ещё выполняется — снимите её кнопкой «Остановить» или подождите ${COMMAND_CEILING_SECONDS} с`,
         'warning',
       );
       return;
@@ -2663,16 +2670,21 @@ export function FilePanel({
     // означало бы искать ту же команду дважды — в поле и на первой стрелке.
     setCmdLine('');
     setCmdNavAt(null);
-    setCmdRunning(true);
     const label = commandLabel(line);
+    // Ключ готовится до обращения: команду можно остановить и пока бэкенд только
+    // регистрирует процесс.
+    const requestId = `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    setCmdRun({ id: requestId, label });
     onLog(`${panelName}: команда «${label}» запускается в ${dir}`);
     try {
-      const outcome = await runCommandLine(dir, line);
+      const outcome = await runCommandLine(dir, line, requestId);
       // Тело остаётся панели до ответа: журнал его уже не держит целиком, а окно
       // обязано показать ровно то, что вернула оболочка, а не перечитывать поток.
       setCmdLast({ line, dir, outcome });
       for (const row of commandOutputLines(outcome)) onLog(`${panelName}: ${row}`);
-      const failed = outcome.timedOut || (outcome.exit ?? 0) !== 0;
+      // Снятие — тоже отказ, а не тишина: кода у остановленной команды нет, и
+      // без этой ветки журнал показал бы «остановлена пользователем» зелёным.
+      const failed = outcome.cancelled || outcome.timedOut || (outcome.exit ?? 0) !== 0;
       onLog(
         `${panelName}: ${commandSummary(outcome, label)}`,
         failed ? 'warning' : 'success',
@@ -2697,8 +2709,32 @@ export function FilePanel({
     } catch (error) {
       onLog(`${panelName}: ${error instanceof Error ? error.message : String(error)}`, 'error');
     } finally {
-      setCmdRunning(false);
+      // Запуск закрыт: вместе с ним уходит и ключ, иначе кнопка осталась бы
+      // висеть на уже завершившейся команде.
+      setCmdRun(null);
     }
+  };
+
+  /// Снятие выполняющейся команды (TC 3.7, #255 (в)). Донор снимает Ctrl+C в своём
+  /// окне консоли; здесь консольного окна нет, а `Ctrl+C` в строке означает
+  /// «копировать», поэтому вход — кнопка.
+  const cancelPanelCommand = (run: { id: string; label: string }) => {
+    onLog(`${panelName}: команда «${run.label}» останавливается по запросу пользователя`);
+    void cancelCommandLine(run.id)
+      .then((found) => {
+        // `false` — команда успела ответить между отрисовкой кнопки и нажатием.
+        if (!found) {
+          onLog(`${panelName}: команда «${run.label}» уже завершилась — снятие не потребовалось`, 'warning');
+        }
+      })
+      .catch((error) => {
+        // Отмена не дошла: без этого журнал показал бы виснетшую команду как
+        // обычное ожидание потолка.
+        onLog(
+          `${panelName}: команда «${run.label}» не снята — ${error instanceof Error ? error.message : String(error)}`,
+          'error',
+        );
+      });
   };
 
   /// Порядок для `datalist`: раскрывающийся список показывает начало, поэтому
@@ -3894,14 +3930,29 @@ export function FilePanel({
           autoComplete="off"
           disabled={!currentPath}
           className={`min-w-0 flex-1 bg-transparent text-[11px] outline-none placeholder:text-slate-600 ${
-            cmdRunning ? 'text-amber-200' : 'text-slate-200'
+            cmdRun ? 'text-amber-200' : 'text-slate-200'
           }`}
         />
-        <span className="shrink-0" data-cmdline-state={cmdRunning ? 'running' : undefined}>
-          {cmdRunning
+        <span className="shrink-0" data-cmdline-state={cmdRun ? 'running' : undefined}>
+          {cmdRun
             ? `выполняется до ${COMMAND_CEILING_SECONDS} с`
             : remoteHost ? `SSH · ${remoteHost}` : 'Локально · UTF-8'}
         </span>
+        {/* Снятие живого запуска (#255 (в)): кнопка появляется только во время
+            команды, чтобы не оставлять мёртвую affordance в строке состояния. */}
+        {cmdRun && (
+          <button
+            type="button"
+            title="Остановить выполняющуюся команду"
+            aria-label="Остановить команду"
+            data-cmd-cancel={side}
+            onClick={() => cancelPanelCommand(cmdRun)}
+            className="flex h-5 shrink-0 items-center gap-1 rounded px-1 text-amber-300 hover:bg-white/6 hover:text-amber-100"
+          >
+            <Square size={9} />
+            Остановить
+          </button>
+        )}
         {/* Кликовый вход в окно истории: у донора есть только клавиша, и без
             кнопки список остаётся возможностью, о которой не догадаться. */}
         <button

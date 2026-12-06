@@ -610,6 +610,7 @@ export interface CommandOutcome {
   output: string;
   truncated: boolean;
   timedOut: boolean;
+  cancelled: boolean;
   lossy: boolean;
   durationMs: number;
   directory: string | null;
@@ -621,9 +622,25 @@ export interface CommandOutcome {
 /// и держать их может только тот, кто ждёт ответа. Длительную операцию пользователь
 /// запускает сам — `robocopy` из строки панели кончится через минуту ожидания, и
 /// это названо в журнале, а не превращено в тихий обрезок (#255).
-export async function runCommandLine(dir: string, line: string): Promise<CommandOutcome> {
+///
+/// `requestId` — ключ снятия (#255 (в)): бэкенд регистрирует запуск до старта
+/// фонового потока, поэтому запрос, пришедший сразу после Enter, тоже находится.
+/// Пустой id означает запуск без канала отмены.
+export async function runCommandLine(
+  dir: string,
+  line: string,
+  requestId = '',
+): Promise<CommandOutcome> {
   if (!isTauri()) throw new Error('В демо-режиме командная строка отключена');
-  return invoke<CommandOutcome>('run_command_line', { dir, line });
+  return invoke<CommandOutcome>('run_command_line', { dir, line, requestId });
+}
+
+/// Досрочное снятие команды строки панели (TC 3.7, #255 (в)). `true` — живой
+/// запуск с этим id найден и флаг поднят; мёртв ли уже процесс, отвечает поток,
+/// который его ждёт, а не этот ответ.
+export async function cancelCommandLine(requestId: string): Promise<boolean> {
+  if (!isTauri() || !requestId) return false;
+  return invoke<boolean>('cancel_command_line', { requestId });
 }
 
 /// Осиротевшие временные объекты прежних запусков (`.filer-stage-*`,

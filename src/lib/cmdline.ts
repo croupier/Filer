@@ -43,15 +43,26 @@ export function commandLineCount(outcome: CommandOutcome): number {
 export function commandSummary(outcome: CommandOutcome, label: string): string {
   const lines = commandLineCount(outcome);
   const notes: string[] = [];
-  if (outcome.timedOut) notes.push(`не уложилась в ${formatNumber(COMMAND_CEILING_SECONDS)} с и снята`);
+  // Снятие по запросу и потолок — разные причины: первая означает «я остановил»,
+  // вторая — «команда не успела». Оба флага разом значат «сняли раньше стены»,
+  // поэтому вторая формулировка вытесняется, а не добавляется к первой.
+  if (outcome.cancelled) {
+    notes.push(`снята по запросу пользователя раньше потолка ${formatNumber(COMMAND_CEILING_SECONDS)} с`);
+  } else if (outcome.timedOut) {
+    notes.push(`не уложилась в ${formatNumber(COMMAND_CEILING_SECONDS)} с и снята`);
+  }
   if (outcome.truncated) notes.push('байт больше потолка — вывод обрезан');
   if (outcome.lossy) notes.push('часть байт не читается как текст');
   if (outcome.directory) notes.push(`переход: ${outcome.directory}`);
+  // `остановлена пользователем` стоит выше `без кода возврата`: у снятого
+  // процесса кода нет, и одна только фраза «без кода» не объясняла бы, почему.
   const finish = outcome.directory
     ? 'выполнена внутри'
-    : outcome.exit === null
-      ? 'без кода возврата'
-      : `код ${formatNumber(outcome.exit)}`;
+    : outcome.cancelled
+      ? 'остановлена пользователем'
+      : outcome.exit === null
+        ? 'без кода возврата'
+        : `код ${formatNumber(outcome.exit)}`;
   const tail = notes.length > 0 ? ` · ${notes.join(' · ')}` : '';
   return `команда «${label}» — ${finish} · ${formatNumber(outcome.durationMs)} мс · строк вывода ${formatNumber(lines)}${tail}`;
 }
@@ -86,6 +97,11 @@ export function commandHiddenLines(outcome: CommandOutcome, limit = COMMAND_LOG_
 /// поток отдельно (`read_capped` в `src-tauri/src/cmdline.rs`), и тело со вставкой
 /// «поток ошибок:» больше одного потока — «показаны первые N» по нему соврало бы.
 export function commandOutputNotice(outcome: CommandOutcome): string | null {
+  // Порядок веток значим: оба флага одновременно означают «сняли раньше, чем
+  // кончился потолок», и называть такой ответ потолком было бы неправдой.
+  if (outcome.cancelled) {
+    return 'команда остановлена по запросу пользователя — вывод оборван на этом месте';
+  }
   if (outcome.timedOut) {
     return `команда снята по потолку ${formatNumber(COMMAND_CEILING_SECONDS)} с — вывод оборван на этом месте`;
   }

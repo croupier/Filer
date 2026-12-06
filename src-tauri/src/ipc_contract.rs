@@ -33,6 +33,7 @@ mod tests {
                 crate::platform::open_editor,
                 crate::preview::preview_object,
                 crate::cmdline::run_command_line,
+                crate::cmdline::cancel_command_line,
             ])
             .build(mock_context(noop_assets()))
             .expect("мок-приложение не собралось")
@@ -321,14 +322,21 @@ mod tests {
         fs::create_dir_all(&root).expect("песочница команды не создана");
         let path = root.to_string_lossy().to_string();
 
-        let blank = invoke("run_command_line", json!({ "dir": path, "line": "   " }))
+        let blank = invoke(
+            "run_command_line",
+            json!({ "dir": path, "line": "   ", "requestId": "ipc-157-blank" }),
+        )
             .expect_err("пустая строка — отказ");
         let blank = blank.as_str().unwrap_or_else(|| panic!("ошибка не строкой: {blank}"));
         assert!(blank.contains("пуста"), "{blank}");
 
         let missing = invoke(
             "run_command_line",
-            json!({ "dir": "/нет-такого-каталога-151-ipc", "line": "echo x" }),
+            json!({
+                "dir": "/нет-такого-каталога-151-ipc",
+                "line": "echo x",
+                "requestId": "ipc-157-missing",
+            }),
         )
         .expect_err("каталога нет — отказ");
         let missing = missing.as_str().unwrap_or_else(|| panic!("ошибка не строкой: {missing}"));
@@ -344,7 +352,11 @@ mod tests {
         fs::create_dir_all(&root).expect("песочница формы не создана");
         let value = invoke(
             "run_command_line",
-            json!({ "dir": root.to_string_lossy(), "line": "exit 3" }),
+            json!({
+                "dir": root.to_string_lossy(),
+                "line": "exit 3",
+                "requestId": "ipc-157-shape",
+            }),
         )
         .expect("run_command_line должен ответить");
         for key in [
@@ -352,6 +364,7 @@ mod tests {
             "output",
             "truncated",
             "timedOut",
+            "cancelled",
             "lossy",
             "durationMs",
             "directory",
@@ -361,9 +374,33 @@ mod tests {
         assert_eq!(value["exit"], 3, "код возврата потерялся: {value}");
         assert_eq!(value["truncated"], false);
         assert_eq!(value["timedOut"], false);
+        assert_eq!(value["cancelled"], false, "обычный ответ помечен снятием");
         assert_eq!(value["lossy"], false);
         assert!(value["directory"].is_null(), "у процесса нет каталога перехода: {value}");
+
+        // Пустой ключ — запуск без канала отмены: команда обязана выполниться и
+        // не оставить в реестре запись, которую снял бы следующий такой же id.
+        let anonymous = invoke(
+            "run_command_line",
+            json!({ "dir": root.to_string_lossy(), "line": "echo x", "requestId": "" }),
+        )
+        .expect("запуск без ключа должен ответить");
+        assert_eq!(anonymous["exit"], 0, "анонимный запуск не отработал: {anonymous}");
+        assert_eq!(anonymous["cancelled"], false, "анонимный запуск помечен снятием");
+        let orphan = invoke("cancel_command_line", json!({ "requestId": "" }))
+            .expect("снятие без ключа должно ответить");
+        assert_eq!(orphan, false, "анонимный запуск оставил запись в реестре: {orphan}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Отмена команды проверяется именем аргумента: расхождение дало бы системный
+    /// «missing required key» вместо ответа `false`, и проверка отличила бы одно
+    /// от другого только если держится за наш текст или за `false`.
+    #[test]
+    fn cancel_command_line_reads_the_request_id_and_answers_false_for_unknown_run() {
+        let answer = invoke("cancel_command_line", json!({ "requestId": "нет-такого-запуска-157" }))
+            .expect("cancel_command_line должен ответить");
+        assert_eq!(answer, false, "несуществующий запуск отменён: {answer}");
     }
 
     #[test]

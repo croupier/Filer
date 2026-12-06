@@ -26,15 +26,21 @@
 //! - стена по времени гасит процессную группу (Windows — всё дерево через
 //!   `taskkill /T`), иначе `cmd` унёс бы за собой `ping` и оставил живого ребёнка,
 //!   пишущего в журнал уже после «завершения»;
+//! - команду можно снять досрочно: строка панели имеет кнопку остановки, а ответ
+//!   отличает снятие по запросу от потолка отдельным флагом (`cancelled`) — иначе
+//!   «остановил я» и «не уложилась» были бы для журнала одним и тем же;
 //! - пустая строка не запускает оболочку: `cmd /C ""` — это приглашение без команды,
 //!   а не ошибка, и панель получила бы пустой успех вместо отказа;
 //! - несуществующий каталог панели называется путём: команда «не найдена» и «нет
 //!   каталога» — разные отказы, и второй пользователь читает как опечатку в команде.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::async_runtime::spawn_blocking;
@@ -54,7 +60,68 @@ pub const COMMAND_CEILING_MS: u64 = 60_000;
 /// дольше самой стены — процесс уже убит, а поток не закрыт.
 const STREAM_DRAIN_GRACE_MS: u64 = 5_000;
 
-/// Ответ строке панели: что напечатано, с каким кодом завершилось и куда уйти.
+/// Живые запуски строки панели: id запроса → флаг отмены.
+fn runs() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn runs_lock() -> MutexGuard<'static, HashMap<String, Arc<AtomicBool>>> {
+    // Паника потока команды не должна запирать реестр: после этого кнопка снятия
+    // перестала бы работать до перезапуска.
+    runs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Запись реестра на время одного запуска; снимается сама при выходе потока.
+///
+/// Pid здесь не хранится: процесс обязан дождаться тот же поток, который его
+/// запустил. Убивать pid из чужого потока — значит рисковать попасть в процесс,
+/// который успел получить этот номер заново, а цикл ожидания опрашивает флаг
+/// каждые 20 мс, и задержка снятия меньше одного тика.
+struct RunGuard {
+    key: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl RunGuard {
+    fn start(key: &str) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        // Повторный id перезаписывает запись: панель одновременно держит один
+        // запуск, а коллизия оставила бы прежний поток без снятия. Прежний
+        // поток при этом не выписывает чужую запись — см. `Drop`.
+        runs_lock().insert(key.to_string(), Arc::clone(&cancelled));
+        Self {
+            key: key.to_string(),
+            cancelled,
+        }
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        let mut registry = runs_lock();
+        if registry
+            .get(&self.key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.cancelled))
+        {
+            registry.remove(&self.key);
+        }
+    }
+}
+
+/// Отмена запуска по id запроса. `true` — запуск найден и флаг поднят; мёртв ли
+/// уже процесс, отвечает тело команды, а не этот возврат.
+fn cancel_run(key: &str) -> bool {
+    let Some(flag) = runs_lock().get(key).cloned() else {
+        return false;
+    };
+    flag.store(true, Ordering::SeqCst);
+    true
+}
+
+/// Ответ строки панели: что напечатано, с каким кодом завершилось и куда уйти.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandOutcome {
@@ -66,6 +133,9 @@ pub struct CommandOutcome {
     pub truncated: bool,
     /// Команда не уложилась в стену и была снята.
     pub timed_out: bool,
+    /// Команда снята по запросу пользователя раньше стены: процесса, его кода и,
+    /// возможно, части вывода больше нет.
+    pub cancelled: bool,
     /// Часть байт не читается как текст: они заменены на `` — вывод деградировал.
     pub lossy: bool,
     pub duration_ms: u64,
@@ -75,11 +145,40 @@ pub struct CommandOutcome {
 
 /// Запуск команды из строки панели. Выполняется вне потока интерфейса: вывод может
 /// занимать секунды, а отрисовка панели — продолжаться.
+///
+/// `request_id` — ключ снятия: панель регистрирует запуск до ухода в фоновый
+/// поток, поэтому запрос, пришедший в окно между вызовом команды и стартом
+/// потока, тоже находится. Пустой id означает запуск без канала отмены — таким
+/// остаётся вызов из теста или из другой части программы.
 #[tauri::command]
-pub async fn run_command_line(dir: String, line: String) -> Result<CommandOutcome, String> {
-    spawn_blocking(move || run_command(&dir, &line))
+pub async fn run_command_line(
+    dir: String,
+    line: String,
+    request_id: String,
+) -> Result<CommandOutcome, String> {
+    let guard = (!request_id.trim().is_empty()).then(|| RunGuard::start(&request_id));
+    let cancel = guard.as_ref().map(|guard| Arc::clone(&guard.cancelled));
+    spawn_blocking(move || {
+        run_command_with(
+            &dir,
+            &line,
+            COMMAND_CEILING_MS,
+            MAX_COMMAND_OUTPUT_BYTES,
+            guard,
+            cancel,
+        )
+    })
+    .await
+    .map_err(|error| format!("Команда прервана: {error}"))?
+}
+
+/// Досрочное снятие команды строки панели (TC 3.7, #255 (в)). `true` — живой
+/// запуск с таким id найден; сам процесс останавливает ожидающий его поток.
+#[tauri::command]
+pub async fn cancel_command_line(request_id: String) -> Result<bool, String> {
+    spawn_blocking(move || cancel_run(&request_id))
         .await
-        .map_err(|error| format!("Команда прервана: {error}"))?
+        .map_err(|error| format!("отмена команды прервана: {error}"))
 }
 
 /// (программа, аргументы) оболочки для текущей ОС. Строка команды — последний
@@ -106,15 +205,21 @@ pub(crate) fn shell_command(line: &str) -> (String, Vec<String>) {
 /// читаются из констант: иначе каждая проверка усечения требовала бы вывода на
 /// десятки килобайт и минуты реального ожидания.
 pub(crate) fn run_command(dir: &str, line: &str) -> Result<CommandOutcome, String> {
-    run_command_with(dir, line, COMMAND_CEILING_MS, MAX_COMMAND_OUTPUT_BYTES)
+    run_command_with(dir, line, COMMAND_CEILING_MS, MAX_COMMAND_OUTPUT_BYTES, None, None)
 }
 
+/// `cancel` поднимает флаг отмены и держит регистрацию живой, пока поток не
+/// вышел (`guard` снимает её в `Drop`); `None` — канал отмены не запрошен.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_command_with(
     dir: &str,
     line: &str,
     ceiling_ms: u64,
     cap: usize,
+    guard: Option<RunGuard>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<CommandOutcome, String> {
+    let _guard = guard;
     let started = Instant::now();
     let command = line.trim();
     if command.is_empty() {
@@ -137,6 +242,7 @@ pub(crate) fn run_command_with(
             output: shown.clone(),
             truncated: false,
             timed_out: false,
+            cancelled: false,
             lossy: false,
             duration_ms: elapsed_ms(started),
             directory: Some(shown),
@@ -159,6 +265,20 @@ pub(crate) fn run_command_with(
         use std::os::unix::process::CommandExt;
         builder.process_group(0);
     }
+    if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        // Снятие пришло в окно между регистрацией и запуском: оболочки не было,
+        // поэтому выводить нечего и придумывать код возврата нельзя.
+        return Ok(CommandOutcome {
+            exit: None,
+            output: String::new(),
+            truncated: false,
+            timed_out: false,
+            cancelled: true,
+            lossy: false,
+            duration_ms: elapsed_ms(started),
+            directory: None,
+        });
+    }
     let mut child = fs_error(&program, || builder.spawn())?;
 
     // Читатели стартуют до ожидания процесса: труба короткая, и процесс с выводом
@@ -172,6 +292,7 @@ pub(crate) fn run_command_with(
 
     let deadline = Duration::from_millis(ceiling_ms);
     let mut timed_out = false;
+    let mut cancelled = false;
     let mut exit = None;
     loop {
         match child.try_wait() {
@@ -180,6 +301,14 @@ pub(crate) fn run_command_with(
                 break;
             }
             Ok(None) => {
+                if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    // Пользователь снял команду раньше стены: тот же останов
+                    // группы процессов, но ответ называется иначе.
+                    cancelled = true;
+                    crate::jobs::terminate(child.id());
+                    let _ = child.wait();
+                    break;
+                }
                 if Instant::now() - started >= deadline {
                     timed_out = true;
                     // Сигнал группе, а не только оболочке: `taskkill /T` на Windows
@@ -223,6 +352,7 @@ pub(crate) fn run_command_with(
         output,
         truncated: out_cut || err_cut,
         timed_out,
+        cancelled,
         lossy: out_lossy || err_lossy,
         duration_ms: elapsed_ms(started),
         directory: None,
@@ -520,7 +650,14 @@ mod tests {
     #[test]
     fn long_output_is_capped_and_says_so() {
         let dir = sandbox("cmdline-cap");
-        let outcome = run_command_with(&dir.to_string_lossy(), &noisy_command(4000), 5000, 64)
+        let outcome = run_command_with(
+            &dir.to_string_lossy(),
+            &noisy_command(4000),
+            5000,
+            64,
+            None,
+            None,
+        )
             .expect("команда не запустилась");
         assert!(outcome.truncated, "усечение не помечено: {} байт", outcome.output.len());
         assert!(
@@ -536,7 +673,14 @@ mod tests {
         // Стена — единственный выход из интерактивной команды: у запуска из GUI нет
         // ни консоли, ни Ctrl+C, а stdin закрыт.
         let dir = sandbox("cmdline-stall");
-        let outcome = run_command_with(&dir.to_string_lossy(), &stalling_command(), 200, 4096)
+        let outcome = run_command_with(
+            &dir.to_string_lossy(),
+            &stalling_command(),
+            200,
+            4096,
+            None,
+            None,
+        )
             .expect("команда не запустилась");
         assert!(outcome.timed_out, "зависшая команда вернулась как завершённая");
         assert_eq!(outcome.exit, None, "код убитой команды ничего не значит: {:?}", outcome.exit);
@@ -732,5 +876,142 @@ mod tests {
         assert!(lossy, "байт вне UTF-8 не помечен");
         assert!(text.contains(char::REPLACEMENT_CHARACTER), "{text}");
         assert!(text.contains('A') && text.contains('B'), "читаемые байты потеряны: {text}");
+    }
+
+    /// Команда, которая печатает и потом висит: снятие обязано вернуть напечатанное.
+    fn chatty_stalling_command() -> String {
+        if cfg!(windows) {
+            "echo раз & ping -n 30 127.0.0.1 >nul".to_string()
+        } else {
+            "echo раз; sleep 30".to_string()
+        }
+    }
+
+    #[test]
+    fn live_command_is_canceled_well_before_its_ceiling() {
+        // Отмена, которая ждёт стены, — не отмена: пользователь нажимает кнопку,
+        // чтобы не ждать 60 секунд.
+        let dir = sandbox("cmdline-cancel-live");
+        let key = "run-157-live";
+        let guard = RunGuard::start(key);
+        let flag = Arc::clone(&guard.cancelled);
+        let dir_path = dir.to_string_lossy().to_string();
+        let thread = std::thread::spawn(move || {
+            run_command_with(
+                &dir_path,
+                &stalling_command(),
+                30_000,
+                4096,
+                Some(guard),
+                Some(flag),
+            )
+            .expect("команда не запустилась")
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(cancel_run(key), "живой запуск не найден по своему id");
+        let outcome = thread.join().expect("поток команды упал");
+        assert!(outcome.cancelled, "снятие не помечено в ответе");
+        assert!(!outcome.timed_out, "снятие по запросу названо потолком");
+        assert_eq!(outcome.exit, None, "убитому процессу код не принадлежит");
+        assert!(
+            outcome.duration_ms < 5_000,
+            "ожидание снятия дольше тика опроса: {} мс",
+            outcome.duration_ms
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellation_before_the_spawn_leaves_no_process_output() {
+        // Запрос в окне между регистрацией и `spawn` не должен поднимать оболочку:
+        // иначе «снятая» команда успевает создать файл, которого в журнале нет.
+        let dir = sandbox("cmdline-cancel-early");
+        let key = "run-157-early";
+        let guard = RunGuard::start(key);
+        assert!(cancel_run(key), "запрос до запуска не найден");
+        let flag = Arc::clone(&guard.cancelled);
+        let marker = dir.join("метка-157.txt");
+        let line = if cfg!(windows) {
+            format!("echo x > {}", marker.to_string_lossy())
+        } else {
+            format!("echo x > '{}'", marker.to_string_lossy())
+        };
+        let outcome = run_command_with(
+            &dir.to_string_lossy(),
+            &line,
+            5_000,
+            4096,
+            Some(guard),
+            Some(flag),
+        )
+        .expect("команда не ответила");
+        assert!(outcome.cancelled, "отмена до запуска потеряна: {outcome:?}");
+        assert!(!outcome.timed_out && outcome.exit.is_none(), "{outcome:?}");
+        assert!(outcome.output.is_empty(), "пустой запуск дал вывод: {outcome:?}");
+        assert!(!marker.exists(), "оболочка всё равно выполнилась: {outcome:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canceled_run_keeps_the_output_printed_before_the_stop() {
+        // Вывод, который shell уже напечатал, полезнее «пустого отказа»: `robocopy`
+        // до снятия успевает сообщить статус скопированных файлов.
+        let dir = sandbox("cmdline-cancel-partial");
+        let key = "run-157-partial";
+        let guard = RunGuard::start(key);
+        let flag = Arc::clone(&guard.cancelled);
+        let dir_path = dir.to_string_lossy().to_string();
+        let thread = std::thread::spawn(move || {
+            run_command_with(
+                &dir_path,
+                &chatty_stalling_command(),
+                30_000,
+                4096,
+                Some(guard),
+                Some(flag),
+            )
+            .expect("команда не запустилась")
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(cancel_run(key), "запуск с выводом не найден");
+        let outcome = thread.join().expect("поток команды упал");
+        assert!(outcome.cancelled, "{outcome:?}");
+        assert!(
+            outcome.output.contains('р'),
+            "напечатанное до снятия потеряно: {:?}",
+            outcome.output
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finished_run_leaves_the_cancellation_registry() {
+        // Снятая строка в реестре означала бы, что следующий запрос с тем же id
+        // останавливает уже завершившуюся команду.
+        let key = "run-157-finish";
+        assert!(!cancel_run("нет-такого-запроса-157"), "чужой id найден");
+        let guard = RunGuard::start(key);
+        assert!(cancel_run(key), "живой запуск не найден");
+        assert!(cancel_run(key), "повторное снятие названо новым запуском");
+        drop(guard);
+        assert!(!cancel_run(key), "запись осталась после выхода потока");
+    }
+
+    #[test]
+    fn repeated_request_id_belongs_to_the_newest_run() {
+        // Коллизия id: снимать обязан новый запуск, а старый — не выписать чужую
+        // запись при своём выходе.
+        let key = "run-157-collision";
+        let first = RunGuard::start(key);
+        let second = RunGuard::start(key);
+        assert!(!first.cancelled.load(Ordering::SeqCst));
+        assert!(cancel_run(key), "id не указывает на новый запуск");
+        assert!(
+            !first.cancelled.load(Ordering::SeqCst),
+            "отмена ушла прежнему запуску с тем же id"
+        );
+        assert!(second.cancelled.load(Ordering::SeqCst), "новый запуск не снят");
+        drop(first);
+        assert!(cancel_run(key), "выход прежнего потока снял чужую регистрацию");
     }
 }
