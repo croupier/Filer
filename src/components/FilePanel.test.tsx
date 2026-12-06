@@ -4114,6 +4114,9 @@ describe('перебор файлов в окне просмотра (TC 3.1, ш
     await flush();
     expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/б.txt');
     expect(previewText()).toBe('б.txt');
+    // Заголовок окна обязан уйти за строкой перебора: иначе пользователь листает
+    // один файл, глядя на имя другого.
+    expect(previewShell().getAttribute('aria-label')).toBe('Просмотр б.txt');
     expect(position()).toBe('файл 2 из 3');
     expect(props.onLog, 'шаг по списку не обязан ничего сообщать').not.toHaveBeenCalledWith(
       'Левая панель: в списке больше нет файлов для просмотра',
@@ -4193,12 +4196,17 @@ describe('перебор файлов в окне просмотра (TC 3.1, ш
     rerender(<FilePanel {...props} panelCommand={preview(1)} />);
     await flush();
     expect(previewText()).toBe('а.txt');
+    // Перечитка относится к показанному файлу, а не к началу списка: шагаем вперёд
+    // и уже там жмём `F2`.
+    fireEvent.keyDown(previewShell(), { key: 'n' });
+    await flush();
+    expect(previewText()).toBe('б.txt');
     let release: (bytes: Uint8Array) => void = () => {};
     mocks.readPreviewBytes.mockImplementation(
       () => new Promise<Uint8Array>((resolve) => { release = resolve; }),
     );
     fireEvent.keyDown(previewShell(), { key: 'F2' });
-    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/а.txt');
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/б.txt');
     // Правка легла на диск между ответами: окно обязано показать ожидание, иначе
     // пользователь увидит прежний текст и решит, что перечитки не было.
     expect(previewStatus()).toBe('loading');
@@ -4206,6 +4214,8 @@ describe('перебор файлов в окне просмотра (TC 3.1, ш
     release(new TextEncoder().encode('правку видно'));
     await flush();
     expect(previewText()).toBe('правку видно');
+    expect(position()).toBe('файл 2 из 2');
+    expect(previewShell().getAttribute('aria-label')).toBe('Просмотр б.txt');
   });
 
   it('список перебора — снимок на момент открытия', async () => {
