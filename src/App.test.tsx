@@ -50,7 +50,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -66,6 +66,8 @@ vi.mock('./components/FilePanel', () => ({
     ) => void;
     selectedOnly?: boolean;
     onSelectedOnlyChange?: (next: boolean) => void;
+    cmdHistory?: string[];
+    onCommandHistory?: (line: string) => void;
   }) => (
     <div
       data-panel={side}
@@ -79,7 +81,13 @@ vi.mock('./components/FilePanel', () => ({
       data-compare={compare ? `${compare.token}:${compare.data.root}` : undefined}
       data-compare-mode={compare ? `${compare.deep ? 'deep' : 'flat'}:${compare.hideSame ? 'hidden' : 'shown'}` : undefined}
       data-selected-only={selectedOnly ? 'on' : 'off'}
+      data-cmd-history={JSON.stringify(cmdHistory ?? [])}
     >
+      {/* Кнопка отдаёт строку в общий список: проверка видит, что правая панель
+          получает тот же список, а не свой собственный. */}
+      <button type="button" onClick={() => onCommandHistory?.('net use')}>
+        Записать команду {side}
+      </button>
       <button
         type="button"
         onClick={() => onTabsChange?.(side, [
@@ -1180,6 +1188,11 @@ describe('строка панели в справке (TC 3.7, шаг 1)', () =>
     expect(row?.textContent).toContain('команда в каталоге панели');
     expect(row?.textContent).toContain('объект под курсором');
     expect(row?.textContent).toContain('вернуться в список');
+    // История называется отдельной строкой: без неё клавиши стрелок остались бы
+    // только в подсказке поля, а справку читают раньше, чем наводят курсор.
+    const arrows = within(dialog).getByText('Стрелки в строке панели').parentElement;
+    expect(arrows?.textContent).toContain('вверх — старее');
+    expect(arrows?.textContent).toContain('остаётся кареткой');
   });
 });
 
@@ -1671,5 +1684,36 @@ describe('режим «только выделенные» по панелям (
     // смотрит на активную сторону, поэтому гаснет вместе с ней.
     expect(mode(left())).toBe('on');
     expect(menuFlag()).toBe('off');
+  });
+});
+
+describe('история командной строки живёт в приложении (TC 3.7, #255 (а))', () => {
+  const rows = (side: 'left' | 'right') =>
+    JSON.parse(document.querySelector('[data-panel="' + side + '"]')?.getAttribute('data-cmd-history') ?? '[]') as string[];
+
+  it('список один на обе панели', async () => {
+    render(<App />);
+    expect(rows('left')).toEqual([]);
+    expect(rows('right')).toEqual([]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Записать команду left' }));
+    await waitFor(() => expect(rows('right')).toEqual(['net use']));
+
+    // Правая панель видит ту же строку: разделённые списки заставили бы искать
+    // нужную команду дважды.
+    expect(rows('left')).toEqual(['net use']);
+  });
+
+  it('повтор подряд не удваивает запись', async () => {
+    render(<App />);
+    const button = screen.getByRole('button', { name: 'Записать команду left' });
+
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(rows('left')).toEqual(['net use']));
+
+    // Схлопывает слой, а не панель: без него два ENTER подряд вытеснили бы из
+    // списка предыдущую команду.
+    expect(rows('right')).toEqual(['net use']);
   });
 });

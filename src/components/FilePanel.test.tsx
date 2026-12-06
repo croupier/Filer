@@ -139,6 +139,8 @@ function renderPanel(options: {
   onCompareHideSame?: (next: boolean) => void;
   selectedOnly?: boolean;
   onSelectedOnlyChange?: (next: boolean) => void;
+  cmdHistory?: string[];
+  onCommandHistory?: (line: string) => void;
 } = {}) {
   const props = {
     side: 'left' as const,
@@ -149,6 +151,8 @@ function renderPanel(options: {
     onOpenEntry: vi.fn(),
     onSelectionChange: vi.fn(),
     onMenuAction: vi.fn(),
+    cmdHistory: [] as string[],
+    onCommandHistory: vi.fn(),
     ...options,
   };
   return { ...render(<FilePanel {...props} />), props };
@@ -5061,5 +5065,141 @@ describe('командная строка панели (TC 3.7, шаг 1)', () =
       'warning',
     );
     expect(logTexts(props.onLog).some((line) => line.includes('код 0'))).toBe(false);
+  });
+
+  // ── История командной строки (TC 3.7, #255 (а), шаг 1) ───────────────────
+
+  it('запуск уходит в историю и очищает поле', async () => {
+    mocks.runCommandLine.mockResolvedValue(answer());
+    const { props } = renderPanel({ cmdHistory: ['dir'] });
+    await screen.findByText('file-0');
+
+    fireEvent.change(cmd()!, { target: { value: 'net use' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+
+    expect(props.onCommandHistory).toHaveBeenCalledWith('net use');
+    // Набранное переехало в список: держать его в поле — значит показывать одну
+    // команду в двух местах.
+    expect(cmd()?.value).toBe('');
+  });
+
+  it('отказанная SSH-панелью строка в историю не попадает', async () => {
+    const { props } = renderPanel({ initialPaths: ['macmini:/tmp/filer-x-check'] });
+    await screen.findByText('file-0');
+
+    fireEvent.change(cmd()!, { target: { value: 'ls' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+
+    // Команда не выполнялась, и в списке её быть не должно: иначе стрелка вернёт
+    // строку, которая никогда не работала.
+    expect(props.onCommandHistory).not.toHaveBeenCalled();
+    expect(mocks.runCommandLine).not.toHaveBeenCalled();
+  });
+
+  it('пробельная строка командой не считается', async () => {
+    mocks.runCommandLine.mockResolvedValue(answer());
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.change(cmd()!, { target: { value: '   ' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+
+    expect(props.onCommandHistory).not.toHaveBeenCalled();
+    expect(mocks.runCommandLine).not.toHaveBeenCalled();
+  });
+
+  it('стрелка вверх с пустого поля подставляет свежую команду', async () => {
+    renderPanel({ cmdHistory: ['git status', 'dir /s'] });
+    await screen.findByText('file-0');
+
+    expect(fireEvent.keyDown(cmd()!, { key: 'ArrowUp' })).toBe(false);
+
+    expect(cmd()?.value).toBe('dir /s');
+    // Каретка в конце: правка после подстановки продолжает команду, а не впихивает
+    // текст в её начало.
+    expect(cmd()?.selectionStart).toBe(6);
+    expect(cmd()?.getAttribute('data-cmd-recalled')).toBe('true');
+  });
+
+  it('стрелки листают историю и выходят из неё за последней записью', async () => {
+    renderPanel({ cmdHistory: ['a', 'b', 'c'] });
+    await screen.findByText('file-0');
+    const up = () => fireEvent.keyDown(cmd()!, { key: 'ArrowUp' });
+    const down = () => fireEvent.keyDown(cmd()!, { key: 'ArrowDown' });
+
+    expect(up()).toBe(false);
+    expect(cmd()?.value).toBe('c');
+    up();
+    expect(cmd()?.value).toBe('b');
+    up();
+    expect(cmd()?.value).toBe('a');
+    // Ниже самого старого хода пустоты нет: стрелка остаётся на первой записи.
+    up();
+    expect(cmd()?.value).toBe('a');
+    down();
+    expect(cmd()?.value).toBe('b');
+    down();
+    expect(cmd()?.value).toBe('c');
+    // За свежей записью навигация кончается пустым полем: черновика у стрелок не
+    // было, вспоминать нечего.
+    down();
+    expect(cmd()?.value).toBe('');
+    expect(cmd()?.getAttribute('data-cmd-recalled')).toBeNull();
+  });
+
+  it('на набранном тексте стрелка остаётся кареткой', async () => {
+    renderPanel({ cmdHistory: ['a', 'b'] });
+    await screen.findByText('file-0');
+    fireEvent.change(cmd()!, { target: { value: 'git ' } });
+
+    // true = клавиша не взята: нативное редактирование поля важнее истории
+    // (решение #255 (д)).
+    expect(fireEvent.keyDown(cmd()!, { key: 'ArrowUp' })).toBe(true);
+    expect(cmd()?.value).toBe('git ');
+  });
+
+  it('правка вызванной строки снимает навигацию', async () => {
+    renderPanel({ cmdHistory: ['a', 'b'] });
+    await screen.findByText('file-0');
+    fireEvent.keyDown(cmd()!, { key: 'ArrowUp' });
+    expect(cmd()?.value).toBe('b');
+
+    fireEvent.change(cmd()!, { target: { value: 'b | more' } });
+    expect(cmd()?.getAttribute('data-cmd-recalled')).toBeNull();
+
+    // Дальше вниз — нативная стрелка, а не возврат к пустому полю: иначе правка
+    // пропала бы от одного нажатия.
+    expect(fireEvent.keyDown(cmd()!, { key: 'ArrowDown' })).toBe(true);
+    expect(cmd()?.value).toBe('b | more');
+  });
+
+  it('пустая история оставляет стрелку нативной', async () => {
+    renderPanel({ cmdHistory: [] });
+    await screen.findByText('file-0');
+
+    expect(fireEvent.keyDown(cmd()!, { key: 'ArrowUp' })).toBe(true);
+    expect(cmd()?.value).toBe('');
+  });
+
+  it('datalist отдаёт строки от свежих и связан с полем', async () => {
+    const { container } = renderPanel({ cmdHistory: ['старая', 'свежая'] });
+    await screen.findByText('file-0');
+    const list = container.querySelector('datalist');
+
+    expect(cmd()?.getAttribute('list')).toBe('bmf-cmd-history-left');
+    expect([...(list?.querySelectorAll('option') ?? [])].map((node) => node.value)).toEqual(['свежая', 'старая']);
+    expect(cmd()?.getAttribute('data-cmd-history')).toBe('2');
+  });
+
+  it('подсказка поля называет потолок истории числом', async () => {
+    renderPanel({ cmdHistory: ['a'] });
+    await screen.findByText('file-0');
+
+    // Литерал: перенос потолка в другое число обязан оставить проверку красной
+    // (урок Этапа 146).
+    expect(cmd()?.getAttribute('title')).toContain('(50 последних команд)');
   });
 });
