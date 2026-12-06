@@ -39,10 +39,9 @@ describe('decodePreview', () => {
   it('UTF-8 читается без BOM и называется UTF-8', () => {
     const bytes = new TextEncoder().encode(PHRASE);
     const decoded = decodePreview(bytes);
-    expect(decoded.text).toBe(PHRASE);
-    expect(decoded.encoding).toBe('utf-8');
-    expect(decoded.binary).toBe(false);
-    expect(decoded.auto).toBe(true);
+    // Ответ сверяется целиком: признаки `auto` и `tailCut` иначе можно было бы
+    // переворачивать на целом файле без единой упавшей проверки.
+    expect(decoded).toEqual({ text: PHRASE, encoding: 'utf-8', auto: true, binary: false, tailCut: false });
   });
 
   it('BOM UTF-8 не попадает в текст', () => {
@@ -81,6 +80,8 @@ describe('decodePreview', () => {
       expect(decoded.encoding, encoding).toBe(encoding);
       expect(decoded.auto, encoding).toBe(false);
       expect(decoded.binary, encoding).toBe(false);
+      // Явный выбор не «дорезает» хвост: окно показывает ровно те байты, что прочитало.
+      expect(decoded.tailCut, encoding).toBe(false);
     }
     expect(decodePreview(new TextEncoder().encode(PHRASE), 'utf-8').text).toBe(PHRASE);
   });
@@ -151,6 +152,11 @@ describe('decodePreview', () => {
     const decoded = decodePreview(new TextEncoder().encode(line));
     expect(decoded.binary).toBe(false);
     expect(decoded.text).toContain('second');
+  });
+
+  it('текст с частыми пробелами остаётся текстом: пробел печатный', () => {
+    const line = 'а; б; в; г; д; е; ж; з; и; к; л; м; н; о; п; р';
+    expect(decodePreview(new TextEncoder().encode(line)).binary).toBe(false);
   });
 
   it('редкие ESC в раскрашенном выводе не переводят файл в двоичные', () => {
