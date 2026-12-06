@@ -39,6 +39,7 @@ import {
   PinOff,
   Plus,
   RefreshCw,
+  ScrollText,
   Search,
   X,
 } from 'lucide-react';
@@ -68,6 +69,7 @@ import {
   searchContent,
   searchDirectory,
   subscribeToListingProgress,
+  type CommandOutcome,
   type ContentHit,
   type ContentResult,
   type ListingProgress,
@@ -76,6 +78,8 @@ import {
   type SearchResult,
 } from '../lib/files';
 import {
+  commandBodyRows,
+  commandHiddenLines,
   commandLabel,
   commandOutputLines,
   commandSummary,
@@ -110,6 +114,7 @@ import { ContextMenu } from './ContextMenu';
 import { TabListDialog } from './TabListDialog';
 import { HistoryDialog } from './HistoryDialog';
 import { CmdHistoryDialog } from './CmdHistoryDialog';
+import { CmdOutputDialog } from './CmdOutputDialog';
 import { PreviewDialog, type PreviewMode, type PreviewView } from './PreviewDialog';
 import type { MenuNode } from './MenuSurface';
 import { SearchResults, type SearchState } from './SearchResults';
@@ -516,6 +521,13 @@ export function FilePanel({
   /// Окно истории команд (`Alt+F8`, `Ctrl+↓`): список держит `App`, окно только
   /// показывает его и передаёт выбор и удаление.
   const [cmdDialog, setCmdDialog] = useState(false);
+  /// Ответ последней завершённой команды: окно полного вывода (TC 3.7, #255 (б))
+  /// показывает тело целиком, а журнал — только его начало. Живёт в панели, а не в
+  /// `App`: вывод относится к каталогу запуска, и на другой панели он другой. В
+  /// настройки не попадает по той же причине, что и история — в строку печатают
+  /// секреты аргументами.
+  const [cmdLast, setCmdLast] = useState<{ line: string; dir: string; outcome: CommandOutcome } | null>(null);
+  const [cmdOutOpen, setCmdOutOpen] = useState(false);
 
   // Дерево каталогов вместо списка (`Ctrl+F8`, TC 2.9): режим просмотра панели.
   // Само дерево и его узлы живут в `DirTree`, здесь только включение и выключение.
@@ -2606,6 +2618,9 @@ export function FilePanel({
     onLog(`${panelName}: команда «${label}» запускается в ${dir}`);
     try {
       const outcome = await runCommandLine(dir, line);
+      // Тело остаётся панели до ответа: журнал его уже не держит целиком, а окно
+      // обязано показать ровно то, что вернула оболочка, а не перечитывать поток.
+      setCmdLast({ line, dir, outcome });
       for (const row of commandOutputLines(outcome)) onLog(`${panelName}: ${row}`);
       const failed = outcome.timedOut || (outcome.exit ?? 0) !== 0;
       onLog(
@@ -2886,6 +2901,20 @@ export function FilePanel({
     }
     setSelectionScope(null);
     setSelectedPaths(new Set([entry.path]));
+  };
+
+  /// Весь вывод последней команды в буфер обмена ОС (окно #255 (б)). Отдельная
+  /// ветка, а не вызов копирования имён: здесь копируется тело целиком, включая
+  /// строки, которые в журнал не влезли.
+  const copyCommandOutput = async () => {
+    if (!cmdLast) return;
+    const rows = commandBodyRows(cmdLast.outcome);
+    try {
+      await navigator.clipboard.writeText(cmdLast.outcome.output);
+      onLog(`${panelName}: в буфер обмена ОС скопирован вывод команды — ${formatNumber(rows.length)} строк`);
+    } catch {
+      onLog(`${panelName}: буфер обмена ОС недоступен`, 'error');
+    }
   };
 
   const copyPathsToOs = async (targets: MenuEntry[]) => {
@@ -3748,6 +3777,15 @@ export function FilePanel({
               listRef.current?.focus();
               return;
             }
+            if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === 'ArrowUp') {
+              // `Ctrl+↑` — окно полного вывода последней команды. Связка с `Ctrl+↓`
+              // (история) выбранная нами, а не донорская: у донора вывод остаётся в
+              // окне консоли, которого у нас нет. Сдвиг не отсекается: `Ctrl+Shift+↑`
+              // ничем в строке не занят, а стрелка без Ctrl остаётся историей ниже.
+              event.preventDefault();
+              if (cmdLast) setCmdOutOpen(true);
+              return;
+            }
             if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === 'ArrowDown') {
               // Донор: `Ctrl+↓` в командной строке раскрывает список истории.
               // Стрелка без модификатора — навигация по записям (ветка ниже),
@@ -3801,7 +3839,7 @@ export function FilePanel({
           aria-label="Командная строка"
           data-cmd-history={cmdHistory.length}
           data-cmd-recalled={cmdRecalled ? 'true' : undefined}
-          title={`Командная строка (TC 3.7): Enter — выполнить в каталоге панели, пустой Enter — запустить объект под курсором, Esc — очистить и вернуться в список, Tab — вернуться в список. Стрелки над пустым полем листают историю (${COMMAND_HISTORY_LIMIT} последних команд), Ctrl+↓ и Alt+F8 открывают её окном, Ctrl+E подставляет последнюю команду. Выполняет оболочка ОС (cmd.exe, zsh, sh); cd выполняется внутри и меняет каталог панели.`}
+          title={`Командная строка (TC 3.7): Enter — выполнить в каталоге панели, пустой Enter — запустить объект под курсором, Esc — очистить и вернуться в список, Tab — вернуться в список. Стрелки над пустым полем листают историю (${COMMAND_HISTORY_LIMIT} последних команд), Ctrl+↓ и Alt+F8 открывают её окном, Ctrl+E подставляет последнюю команду, Ctrl+↑ показывает весь вывод последней команды. Выполняет оболочка ОС (cmd.exe, zsh, sh); cd выполняется внутри и меняет каталог панели.`}
           spellCheck={false}
           autoComplete="off"
           disabled={!currentPath}
@@ -3826,6 +3864,26 @@ export function FilePanel({
           className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-500 hover:bg-white/6 hover:text-slate-200 disabled:text-slate-700"
         >
           <History size={11} />
+        </button>
+        {/* Кликовый вход в окно вывода: у донора такого окна нет, и без кнопки и
+            числа скрытых строк пользователь видел бы только обрезок в журнале. */}
+        <button
+          type="button"
+          title={cmdLast
+            ? `Вывод команды «${commandLabel(cmdLast.line)}» целиком (Ctrl+Up)`
+            : 'Вывода ещё не было — выполните команду'}
+          aria-label="Полный вывод последней команды"
+          data-cmd-out={side}
+          disabled={!cmdLast}
+          onClick={() => setCmdOutOpen(true)}
+          className="flex h-5 shrink-0 items-center gap-1 rounded px-1 text-slate-500 hover:bg-white/6 hover:text-slate-200 disabled:text-slate-700"
+        >
+          <ScrollText size={11} />
+          {cmdLast && commandHiddenLines(cmdLast.outcome) > 0 && (
+            <span className="text-[9px] tabular-nums" data-cmd-out-hidden>
+              {formatNumber(commandHiddenLines(cmdLast.outcome))}
+            </span>
+          )}
         </button>
       </div>
 
@@ -3874,6 +3932,15 @@ export function FilePanel({
           }}
           onSwitch={(kind) => setHistoryDialog((current) => (current ? { ...current, kind } : current))}
           onClose={() => setHistoryDialog(null)}
+        />
+      )}
+      {cmdOutOpen && cmdLast && (
+        <CmdOutputDialog
+          line={cmdLast.line}
+          dir={cmdLast.dir}
+          outcome={cmdLast.outcome}
+          onCopy={copyCommandOutput}
+          onClose={() => setCmdOutOpen(false)}
         />
       )}
       {previewDialog && (

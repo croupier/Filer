@@ -7,7 +7,7 @@
 /// (`src/App.tsx:231` — `current.slice(-99)`), и одна команда с тысячестрочным
 /// `dir /s` вытеснила бы из него историю всех предыдущих операций. Остаток
 /// назван числом строк, а не молчанием.
-import { formatNumber } from './format';
+import { formatBytes, formatNumber } from './format';
 import type { CommandOutcome } from './files';
 
 /// Потолок ожидания в секундах — то же значение, что `COMMAND_CEILING_MS` в
@@ -17,6 +17,11 @@ export const COMMAND_CEILING_SECONDS = 60;
 
 /// Сколько строк вывода уходит в журнал.
 export const COMMAND_LOG_LINES = 20;
+
+/// Потолок байт ответа: то же число, что `MAX_COMMAND_OUTPUT_BYTES` в
+/// `src-tauri/src/cmdline.rs`. Окно полного вывода обязано называть его словами,
+/// иначе усечённое тело пользователь примет за весь вывод команды.
+export const COMMAND_OUTPUT_BYTE_LIMIT = 64 * 1024;
 
 /// Команда в подписи: строка может быть в несколько сотен символов, и целиком она
 /// вытеснила бы из записи журнала всё остальное.
@@ -53,10 +58,42 @@ export function commandSummary(outcome: CommandOutcome, label: string): string {
 
 /// Строки вывода для журнала: не больше `COMMAND_LOG_LINES`, остаток назван числом.
 export function commandOutputLines(outcome: CommandOutcome, limit = COMMAND_LOG_LINES): string[] {
-  const rows = outcome.output ? outcome.output.split(/\r?\n/) : [];
+  const rows = commandBodyRows(outcome);
   if (rows.length <= limit) return rows;
   const rest = rows.length - limit;
   // Пометка — отдельная запись журнала: приклеенная к последней строке вывода,
   // она выглядела бы как напечатанная самой командой.
   return [...rows.slice(0, limit), `… и ещё ${formatNumber(rest)} строк(и) вывода`];
+}
+
+/// Полный вывод построчно. Отдельная функция, а не `outcome.output.split(...)`.
+/// потому что пустой ответ — это ноль строк, а не одна пустая: окно по этому числу
+/// решает, показывать тело или «Команда ничего не вывела».
+export function commandBodyRows(outcome: CommandOutcome): string[] {
+  return outcome.output ? outcome.output.split(/\r?\n/) : [];
+}
+
+/// Сколько строк журнал не показал: у окна и у кнопки панели один источник числа,
+/// иначе плашка «+N» и пометка в журнале разошлись бы при переносе лимита.
+export function commandHiddenLines(outcome: CommandOutcome, limit = COMMAND_LOG_LINES): number {
+  return Math.max(0, commandBodyRows(outcome).length - limit);
+}
+
+/// Чем именно вывод неполон: три причины дают три разных хвоста, и слово
+/// «обрезан» для всех трёх было бы неправдой.
+///
+/// Про усечение называется потолок, а не число прочитанных байт: Rust режет каждый
+/// поток отдельно (`read_capped` в `src-tauri/src/cmdline.rs`), и тело со вставкой
+/// «поток ошибок:» больше одного потока — «показаны первые N» по нему соврало бы.
+export function commandOutputNotice(outcome: CommandOutcome): string | null {
+  if (outcome.timedOut) {
+    return `команда снята по потолку ${formatNumber(COMMAND_CEILING_SECONDS)} с — вывод оборван на этом месте`;
+  }
+  if (outcome.truncated) {
+    return `оболочка отдала больше ${formatBytes(COMMAND_OUTPUT_BYTE_LIMIT)} на поток — часть вывода не попала в ответ`;
+  }
+  if (outcome.lossy) {
+    return 'часть байт не читается как текст и показана заменителем';
+  }
+  return null;
 }
