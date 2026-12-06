@@ -50,7 +50,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -68,6 +68,7 @@ vi.mock('./components/FilePanel', () => ({
     onSelectedOnlyChange?: (next: boolean) => void;
     cmdHistory?: string[];
     onCommandHistory?: (line: string) => void;
+    onCommandHistoryDrop?: (at: number) => void;
   }) => (
     <div
       data-panel={side}
@@ -87,6 +88,9 @@ vi.mock('./components/FilePanel', () => ({
           получает тот же список, а не свой собственный. */}
       <button type="button" onClick={() => onCommandHistory?.('net use')}>
         Записать команду {side}
+      </button>
+      <button type="button" onClick={() => onCommandHistoryDrop?.(0)}>
+        Убрать команду {side}
       </button>
       <button
         type="button"
@@ -1193,6 +1197,13 @@ describe('строка панели в справке (TC 3.7, шаг 1)', () =>
     const arrows = within(dialog).getByText('Стрелки в строке панели').parentElement;
     expect(arrows?.textContent).toContain('вверх — старее');
     expect(arrows?.textContent).toContain('остаётся кареткой');
+    // Клавиши окна перечислены в справке: без строки `Alt+F8` пользователь
+    // о списке не узнает, а `Shift+Del` в подсказке окна ищут редко.
+    const list = within(dialog).getByText('Alt+F8').parentElement;
+    expect(list?.textContent).toContain('подставляет в поле');
+    expect(list?.textContent).toContain('Shift+Del убирает строку');
+    expect(within(dialog).getByText('Ctrl+Down в строке панели').parentElement?.textContent).toContain('окно истории команд');
+    expect(within(dialog).getByText('Ctrl+E в строке панели').parentElement?.textContent).toContain('последнюю выполненную команду');
   });
 });
 
@@ -1717,3 +1728,51 @@ describe('история командной строки живёт в прил�
     expect(rows('right')).toEqual(['net use']);
   });
 });
+
+
+describe('окно истории команд строки панели (TC 3.7, #255 (а), шаг 2)', () => {
+  const left = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
+  const right = () => document.querySelector('[data-panel="right"]')?.getAttribute('data-command');
+  const historyOf = (side: 'left' | 'right') =>
+    JSON.parse(document.querySelector(`[data-panel="${side}"]`)?.getAttribute('data-cmd-history') ?? '[]') as string[];
+
+  it('Alt+F8 отдаёт активной панели команду окна истории', async () => {
+    render(<App />);
+
+    fireEvent.keyDown(window, { key: 'F8', altKey: true });
+    await waitFor(() => expect(left()).toBe('left:cmd-history:1'));
+    expect(right()).not.toBe('right:cmd-history:1');
+  });
+
+  it('Alt+Shift+F8 окно не открывает', async () => {
+    // Сдвиг у `F8` занят другими клавишами плана, и общая ветка обязана его
+    // отсекать: иначе первый счётчик достался бы не той клавише.
+    render(<App />);
+
+    fireEvent.keyDown(window, { key: 'F8', altKey: true, shiftKey: true });
+    fireEvent.keyDown(window, { key: 'F8', altKey: true });
+    await waitFor(() => expect(left()).toBe('left:cmd-history:1'));
+  });
+
+  it('снятая правой панелью запись исчезает из списка обеих', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Записать команду left' }));
+    await waitFor(() => expect(historyOf('left')).toEqual(['net use']));
+    fireEvent.click(screen.getByRole('button', { name: 'Убрать команду right' }));
+
+    await waitFor(() => expect(historyOf('right')).toEqual([]));
+    expect(historyOf('left')).toEqual([]);
+  });
+
+  it('команда окна доходит до правой панели, когда активна она', async () => {
+    render(<App />);
+
+    // `Tab` в панели меняет активную: окно обязано открыться там, где сейчас
+    // работает пользователь.
+    fireEvent.keyDown(document.querySelector('[data-panel="left"]')!, { key: 'Tab' });
+    fireEvent.keyDown(window, { key: 'F8', altKey: true });
+    await waitFor(() => expect(right()).toBe('right:cmd-history:1'));
+  });
+});
+

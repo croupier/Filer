@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { COMMAND_HISTORY_LIMIT, pushHistory, stepHistory } from './cmdHistory';
+import { COMMAND_HISTORY_LIMIT, dropHistory, historyRows, pushHistory, stepHistory } from './cmdHistory';
 
-describe('история строки панели (TC 3.7, шаг 1)', () => {
+describe('история строки панели: список и окно (TC 3.7, #255 (а))', () => {
   it('потолок назван литералом, а не сравнением с константой', () => {
     // Литерал обязателен: перенос значения в другую константу или файл не должен
     // оставаться незамеченным (урок Этапа 146).
@@ -77,5 +77,54 @@ describe('история строки панели (TC 3.7, шаг 1)', () => {
     // обращение дало бы undefined и поле показало бы «undefined» как команду.
     expect(stepHistory(['a'], 5, -1)).toEqual({ at: 0, value: 'a' });
     expect(stepHistory(['a'], 5, 1)).toEqual({ at: null, value: '' });
+  });
+
+  it('окно перечисляет строки от свежих к старым с хронологическим индексом', () => {
+    // Индексы остаются от исходного списка: `Shift+Del` снимает запись по нему, а
+    // не по позиции в перевёрнутом окне.
+    expect(historyRows(['a', 'b', 'c'])).toEqual([
+      { line: 'c', at: 2 },
+      { line: 'b', at: 1 },
+      { line: 'a', at: 0 },
+    ]);
+  });
+
+  it('пустая история даёт окну пустой список', () => {
+    expect(historyRows([])).toEqual([]);
+  });
+
+  it('окно отдаёт копии повторов раздельно', () => {
+    // Дубликаты не подряд — разные строки списка, и ключи React обязаны
+    // различаться: одинаковый ключ на двух строках роняет список в предупреждение
+    // и делает курсор неуверенным.
+    const rows = historyRows(['git status', 'dir', 'git status']);
+    expect(rows.map((row) => row.at)).toEqual([2, 1, 0]);
+    expect(new Set(rows.map((row) => row.at)).size).toBe(3);
+  });
+
+  it('Shift+Del снимает ровно строку под индексом', () => {
+    expect(dropHistory(['a', 'b', 'c'], 1)).toEqual(['a', 'c']);
+  });
+
+  it('Shift+Del на повторе снимает одну копию', () => {
+    // У донора список показывает историю вызовов, а не множество: убрать одну
+    // строку — значит оставить вторую на её месте.
+    expect(dropHistory(['git status', 'dir', 'git status'], 2)).toEqual(['git status', 'dir']);
+  });
+
+  it('индекс вне списка ничего не убирает', () => {
+    // Курсор окна мог устареть: потолок истории снял запись, пока окно открыто.
+    expect(dropHistory(['a', 'b'], 5)).toEqual(['a', 'b']);
+    expect(dropHistory(['a', 'b'], -1)).toEqual(['a', 'b']);
+    expect(dropHistory([], 0)).toEqual([]);
+  });
+
+  it('список после Shift+Del — новая версия, а не правка на месте', () => {
+    // React сверяет ссылки: правка исходного массива оставила бы панель со
+    // старым числом записей.
+    const source = ['a', 'b', 'c'];
+    const next = dropHistory(source, 0);
+    expect(source).toEqual(['a', 'b', 'c']);
+    expect(next).not.toBe(source);
   });
 });

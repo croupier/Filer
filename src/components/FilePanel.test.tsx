@@ -141,6 +141,7 @@ function renderPanel(options: {
   onSelectedOnlyChange?: (next: boolean) => void;
   cmdHistory?: string[];
   onCommandHistory?: (line: string) => void;
+  onCommandHistoryDrop?: (at: number) => void;
 } = {}) {
   const props = {
     side: 'left' as const,
@@ -153,6 +154,7 @@ function renderPanel(options: {
     onMenuAction: vi.fn(),
     cmdHistory: [] as string[],
     onCommandHistory: vi.fn(),
+    onCommandHistoryDrop: vi.fn(),
     ...options,
   };
   return { ...render(<FilePanel {...props} />), props };
@@ -5203,3 +5205,223 @@ describe('командная строка панели (TC 3.7, шаг 1)', () =
     expect(cmd()?.getAttribute('title')).toContain('(50 последних команд)');
   });
 });
+
+
+describe('окно истории команд строки панели (TC 3.7, #255 (а), шаг 2)', () => {
+  const cmd = () => document.querySelector<HTMLInputElement>('[data-cmdline="left"]');
+  const dialog = () => screen.queryByRole('dialog', { name: 'История команд' });
+  const rows = () => Array.from(document.querySelectorAll('[data-cmd-row]')).map((node) => node.getAttribute('data-cmd-row'));
+  const cursor = () => document.querySelector('[data-cmd-cursor="true"]')?.getAttribute('data-cmd-row');
+
+  it('Alt+F8 в поле открывает окно истории', async () => {
+    renderPanel({ cmdHistory: ['dir /s', 'git status'] });
+    await screen.findByText('file-0');
+    expect(dialog()).toBeNull();
+
+    fireEvent.keyDown(cmd()!, { key: 'F8', altKey: true });
+    expect(await screen.findByRole('dialog', { name: 'История команд' })).toBeTruthy();
+    // Окно перечисляет от свежей, а индексы держит хронологические.
+    expect(rows()).toEqual(['1', '0']);
+  });
+
+  it('Alt+Shift+F8 в поле окно не открывает', async () => {
+    // Сдвиг у F8 занят другими клавишами плана. `App` отсекает его в своей ветке,
+    // и поле обязано вести себя так же: иначе одна клавиша открыла бы два окна.
+    renderPanel({ cmdHistory: ['dir /s'] });
+    await screen.findByText('file-0');
+
+    expect(fireEvent.keyDown(cmd()!, { key: 'F8', altKey: true, shiftKey: true })).toBe(true);
+    expect(dialog()).toBeNull();
+  });
+
+  it('стрелка вниз с Ctrl открывает окно, без Ctrl — листает историю', async () => {
+    renderPanel({ cmdHistory: ['dir /s', 'git status'] });
+    await screen.findByText('file-0');
+
+    fireEvent.keyDown(cmd()!, { key: 'ArrowDown', ctrlKey: true });
+    expect(await screen.findByRole('dialog', { name: 'История команд' })).toBeTruthy();
+  });
+
+  it('обычная стрелка вниз окно не открывает', async () => {
+    renderPanel({ cmdHistory: ['dir /s', 'git status'] });
+    await screen.findByText('file-0');
+
+    fireEvent.keyDown(cmd()!, { key: 'ArrowDown' });
+    expect(dialog()).toBeNull();
+    // С пустого поля стрелка вниз вне навигации остаётся кареткой.
+    expect(cmd()?.value).toBe('');
+  });
+
+  it('кнопка строки открывает окно, пустая история её глушит', async () => {
+    const empty = renderPanel({ cmdHistory: [] });
+    await screen.findByText('file-0');
+    const button = screen.getByRole('button', { name: 'История команд' }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    empty.unmount();
+
+    renderPanel({ cmdHistory: ['dir /s'] });
+    await screen.findByText('file-0');
+    fireEvent.click(screen.getByRole('button', { name: 'История команд' }));
+    expect(await screen.findByRole('dialog', { name: 'История команд' })).toBeTruthy();
+  });
+
+  it('команда App открывает окно у той панели, которой она адресована', async () => {
+    renderPanel({ cmdHistory: ['dir /s'], panelCommand: { side: 'right', kind: 'cmd-history', token: 3 } as PanelCommand });
+    await screen.findByText('file-0');
+    expect(dialog()).toBeNull();
+
+    renderPanel({ cmdHistory: ['dir /s'], panelCommand: { side: 'left', kind: 'cmd-history', token: 4 } as PanelCommand });
+    await screen.findByText('file-0');
+    expect(dialog()).toBeTruthy();
+  });
+
+  it('выбор из окна встаёт в поле, закрывает окно и продолжает навигацию от своей строки', async () => {
+    renderPanel({ cmdHistory: ['старая', 'средняя', 'свежая'] });
+    await screen.findByText('file-0');
+    fireEvent.keyDown(cmd()!, { key: 'ArrowDown', ctrlKey: true });
+    await screen.findByRole('dialog', { name: 'История команд' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Подставить команду средняя' }));
+    expect(cmd()?.value).toBe('средняя');
+    expect(dialog()).toBeNull();
+    expect(cmd()?.getAttribute('data-cmd-recalled')).toBe('true');
+    // Навигация встала на выбранный индекс, а не на конец списка: вверх — старее.
+    fireEvent.keyDown(cmd()!, { key: 'ArrowUp' });
+    expect(cmd()?.value).toBe('старая');
+  });
+
+  it('подстановка из окна возвращает фокус в поле строки', async () => {
+    renderPanel({ cmdHistory: ['dir /s'] });
+    await screen.findByText('file-0');
+    fireEvent.keyDown(cmd()!, { key: 'F8', altKey: true });
+    const box = await screen.findByRole('dialog', { name: 'История команд' });
+    expect(document.activeElement).toBe(box);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Подставить команду dir /s' }));
+    expect(document.activeElement).toBe(cmd());
+  });
+
+  it('Shift+Del при набранном черновике оставляет навигацию выключенной', async () => {
+    // Окно снимает запись, а поле держит то, что пользователь набрал сам. Если бы
+    // снятие включило навигацию, следующая стрелка стёрла бы черновик.
+    let history = ['старая', 'свежая'];
+    let update: (next: string[]) => void = () => {};
+    const result = renderPanel({
+      cmdHistory: history,
+      onCommandHistoryDrop: (at: number) => {
+        history = history.filter((_, index) => index !== at);
+        update(history);
+      },
+    });
+    update = (next) => result.rerender(<FilePanel {...result.props} cmdHistory={next} />);
+    await screen.findByText('file-0');
+    fireEvent.change(cmd()!, { target: { value: 'мой черновик' } });
+
+    fireEvent.keyDown(cmd()!, { key: 'F8', altKey: true });
+    const box = await screen.findByRole('dialog', { name: 'История команд' });
+    fireEvent.keyDown(box, { key: 'Delete', shiftKey: true });
+
+    expect(cmd()?.value).toBe('мой черновик');
+    expect(fireEvent.keyDown(cmd()!, { key: 'ArrowUp' })).toBe(true);
+    expect(cmd()?.value).toBe('мой черновик');
+  });
+
+  it('Shift+Del в окне просит снять строку под курсором по её индексу', async () => {
+    const { props } = renderPanel({ cmdHistory: ['a', 'b', 'c'] });
+    await screen.findByText('file-0');
+    fireEvent.keyDown(cmd()!, { key: 'F8', altKey: true });
+    const box = await screen.findByRole('dialog', { name: 'История команд' });
+
+    fireEvent.keyDown(box, { key: 'ArrowDown' });
+    expect(cursor()).toBe('1');
+    fireEvent.keyDown(box, { key: 'Delete', shiftKey: true });
+    expect(props.onCommandHistoryDrop).toHaveBeenCalledWith(1);
+  });
+
+  it('Del без Shift в окне ничего не снимает', async () => {
+    const { props } = renderPanel({ cmdHistory: ['a', 'b'] });
+    await screen.findByText('file-0');
+    fireEvent.keyDown(cmd()!, { key: 'F8', altKey: true });
+    const box = await screen.findByRole('dialog', { name: 'История команд' });
+
+    fireEvent.keyDown(box, { key: 'Delete' });
+    expect(props.onCommandHistoryDrop).not.toHaveBeenCalled();
+  });
+
+  it('навигация стрелок следует за снятой записью', async () => {
+    // Окно живёт над списком в `App`, поэтому после снятия индексы сдвигаются:
+    // без сдвига стрелка вверх вернула бы удалённую строку вместо соседней.
+    let history = ['старая', 'средняя', 'свежая'];
+    let update: (next: string[]) => void = () => {};
+    const result = renderPanel({
+      cmdHistory: history,
+      onCommandHistoryDrop: (at: number) => {
+        history = history.filter((_, index) => index !== at);
+        update(history);
+      },
+    });
+    update = (next) => result.rerender(<FilePanel {...result.props} cmdHistory={next} />);
+    await screen.findByText('file-0');
+
+    fireEvent.keyDown(cmd()!, { key: 'ArrowUp' });
+    fireEvent.keyDown(cmd()!, { key: 'ArrowUp' });
+    expect(cmd()?.value).toBe('средняя');
+
+    fireEvent.keyDown(cmd()!, { key: 'F8', altKey: true });
+    const box = await screen.findByRole('dialog', { name: 'История команд' });
+    fireEvent.keyDown(box, { key: 'ArrowDown' });
+    fireEvent.keyDown(box, { key: 'ArrowDown' });
+    expect(cursor()).toBe('0');
+    fireEvent.keyDown(box, { key: 'Delete', shiftKey: true });
+
+    expect(cmd()?.value).toBe('средняя');
+    expect(cmd()?.getAttribute('data-cmd-recalled')).toBe('true');
+    fireEvent.keyDown(cmd()!, { key: 'ArrowDown' });
+    expect(cmd()?.value).toBe('свежая');
+  });
+
+  it('Ctrl+E подставляет последнюю выполненную команду', async () => {
+    renderPanel({ cmdHistory: ['старая', 'свежая'] });
+    await screen.findByText('file-0');
+
+    fireEvent.keyDown(cmd()!, { key: 'e', ctrlKey: true });
+    expect(cmd()?.value).toBe('свежая');
+    expect(cmd()?.getAttribute('data-cmd-recalled')).toBe('true');
+  });
+
+  it('Ctrl+E на пустой истории оставляет поле в покое', async () => {
+    renderPanel({ cmdHistory: [] });
+    await screen.findByText('file-0');
+
+    expect(fireEvent.keyDown(cmd()!, { key: 'e', ctrlKey: true })).toBe(true);
+    expect(cmd()?.value).toBe('');
+  });
+
+  it('datalist не спорит ключами на повторе не подряд', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { container } = renderPanel({ cmdHistory: ['git status', 'dir /s', 'git status'] });
+      await screen.findByText('file-0');
+      const options = [...container.querySelectorAll<HTMLOptionElement>('datalist option')];
+      expect(options.map((node) => node.value)).toEqual([
+        'git status',
+        'dir /s',
+        'git status',
+      ]);
+      expect(spy.mock.calls.map((call) => String(call[0])).filter((text) => /key/i.test(text))).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('подсказка поля называет окно истории и его клавиши', async () => {
+    renderPanel({ cmdHistory: ['a'] });
+    await screen.findByText('file-0');
+    const title = cmd()?.getAttribute('title') ?? '';
+
+    expect(title).toContain('Ctrl+↓');
+    expect(title).toContain('Alt+F8');
+    expect(title).toContain('Ctrl+E');
+  });
+});
+
