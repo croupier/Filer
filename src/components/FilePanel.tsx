@@ -3723,9 +3723,8 @@ export function FilePanel({
               const step = stepHistory(cmdHistory, cmdNavAt, event.key === 'ArrowUp' ? -1 : 1);
               if (!step) return;
               event.preventDefault();
-              // Каретка — в конец вызванной строки: иначе правка после подстановки
-              // уходит в середину прежней команды.
-              event.currentTarget.setSelectionRange(step.value.length, step.value.length);
+              // Каретку в конец ставит сам сеттер `value`: React перезаписывает поле
+              // вызванной строкой, и спецификация схлопывает выделение на её конец.
               setCmdLine(step.value);
               setCmdNavAt(step.at);
               return;
