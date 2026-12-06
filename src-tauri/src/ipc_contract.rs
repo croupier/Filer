@@ -6,7 +6,7 @@
 mod tests {
     use serde_json::{json, Value};
     use std::fs;
-    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
     use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
     use tauri::webview::InvokeRequest;
     use tauri::{App, WebviewWindowBuilder};
@@ -31,6 +31,7 @@ mod tests {
                 crate::sync::sync_plan,
                 crate::tree::tree_children,
                 crate::platform::open_editor,
+                crate::preview::preview_object,
             ])
             .build(mock_context(noop_assets()))
             .expect("мок-приложение не собралось")
@@ -58,6 +59,32 @@ mod tests {
         };
         get_ipc_response(&window, request)
             .map(|body| body.deserialize::<Value>().expect("ответ не JSON"))
+    }
+
+    /// Просмотр отвечает сырым телом, а не JSON: `get_ipc_response` отдаёт
+    /// `InvokeResponseBody::Raw`, и разбор в `Value` здесь был бы подделкой контракта.
+    fn invoke_raw_body(command: &str, args: Value) -> InvokeResponseBody {
+        let app = ipc_app();
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("мок-окно не создано");
+        let request = InvokeRequest {
+            cmd: command.to_owned(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .expect("некорректный URL мока"),
+            body: InvokeBody::Json(args),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_owned(),
+        };
+        get_ipc_response(&window, request)
+            .expect("команда должна ответить")
     }
 
     #[test]
@@ -201,6 +228,51 @@ mod tests {
             .as_str()
             .unwrap_or_else(|| panic!("ошибка не строкой: {remote}"));
         assert!(text.contains("macmini"), "{text}");
+    }
+
+    /// Байты для просмотрщика приходят настоящим сырым ответом: через JSON-контракт
+    /// `Vec<u8>` стал бы массивом чисел, и фронтенд получил бы другой тип тела.
+    #[test]
+    fn preview_object_answers_with_raw_bytes() {
+        let root = crate::test_sandbox("ipc-preview");
+        fs::create_dir_all(&root).expect("песочница просмотра не создана");
+        let target = root.join("кодировка.txt");
+        fs::write(&target, [0xEF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]).expect("файл просмотра не создан");
+
+        let body = invoke_raw_body(
+            "preview_object",
+            json!({ "path": target.to_string_lossy(), "maxBytes": null }),
+        );
+        match body {
+            InvokeResponseBody::Raw(bytes) => {
+                assert_eq!(bytes, vec![0xEF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]);
+            }
+            _ => panic!("просмотр ответил не сырыми байтами"),
+        };
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Имя аргумента проверяется ответом, а не разбором: `max_bytes` в теле доехал бы
+    /// как `None`, лимит схлопнулся бы в общий потолок, и окно молча читало бы две МиБ
+    /// вместо запрошенного префикса.
+    #[test]
+    fn preview_object_takes_the_prefix_limit_by_camel_case_name() {
+        let root = crate::test_sandbox("ipc-preview-limit");
+        fs::create_dir_all(&root).expect("песочница лимита не создана");
+        let target = root.join("четыре.bin");
+        fs::write(&target, [1, 2, 3, 4]).expect("файл лимита не создан");
+        let path = target.to_string_lossy().to_string();
+
+        let limited = invoke_raw_body("preview_object", json!({ "path": path, "maxBytes": 2 }));
+        let ignored = invoke_raw_body("preview_object", json!({ "path": path, "max_bytes": 2 }));
+        match (limited, ignored) {
+            (InvokeResponseBody::Raw(short), InvokeResponseBody::Raw(long)) => {
+                assert_eq!(short, vec![1, 2], "camelCase-лимит не дошёл до команды");
+                assert_eq!(long, vec![1, 2, 3, 4], "snake_case сработал — имя аргумента разошлось");
+            }
+            _ => panic!("просмотр ответил не сырыми байтами"),
+        };
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Связка имён «`program` во фронтенде → параметр команды» проверяется

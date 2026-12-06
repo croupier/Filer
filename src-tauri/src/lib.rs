@@ -6,6 +6,7 @@ mod jobs;
 mod limits;
 mod matcher;
 mod platform;
+mod preview;
 mod progress;
 mod publish;
 mod remote;
@@ -109,6 +110,7 @@ pub fn run() {
             content::search_in_content,
             content::cancel_content_search,
             tree::tree_children,
+            preview::preview_object,
             shell_menu::shell_context_menu,
             shell_menu::shell_open_with,
             jobs::run_task,

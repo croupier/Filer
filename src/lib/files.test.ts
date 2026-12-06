@@ -7,6 +7,7 @@ import {
   leftoverSummary,
   listDirectory,
   openInEditor,
+  readPreviewBytes,
   remoteHomePath,
   refreshObject,
   searchDirectory,
@@ -338,6 +339,37 @@ describe('сверка объекта после правки (TC 3.3, шаг 2)
     // Отказ вместо `null` выглядел бы в журнале как несостоявшаяся правка, а
     // вызов IPC в превью повис бы надолго.
     await expect(refreshObject('/tmp/home/а.txt')).resolves.toBeNull();
+    expect(invoked).not.toHaveBeenCalled();
+  });
+});
+
+describe('байты объекта для просмотрщика (TC 3.1, шаг 1)', () => {
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invoked.mockReset();
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('сырое тело становится байтами, а не списком чисел', async () => {
+    invoked.mockResolvedValue(new Uint8Array([0xef, 0xf0, 0xe8]).buffer);
+    await expect(readPreviewBytes('/tmp/home/а.txt')).resolves.toEqual(new Uint8Array([0xef, 0xf0, 0xe8]));
+    expect(invoked).toHaveBeenCalledWith('preview_object', { path: '/tmp/home/а.txt', maxBytes: undefined });
+  });
+
+  // snake_case в теле доехал бы как `undefined`, лимит схлопнулся бы в общий потолок,
+  // и окно молча читало бы две МиБ вместо запрошенного префикса.
+  it('префикс запрашивается именем maxBytes', async () => {
+    invoked.mockResolvedValue(new Uint8Array([1, 2]).buffer);
+    await readPreviewBytes('/tmp/home/б.bin', 2);
+    expect(invoked).toHaveBeenCalledWith('preview_object', { path: '/tmp/home/б.bin', maxBytes: 2 });
+  });
+
+  it('в демо-режиме просмотр отказывает, а не показывает пустой файл', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(readPreviewBytes('/tmp/home/а.txt')).rejects.toThrow('В демо-режиме просмотр объекта недоступен');
     expect(invoked).not.toHaveBeenCalled();
   });
 });

@@ -580,6 +580,18 @@ export async function treeChildren(path: string, showHidden: boolean): Promise<T
   return invoke<TreeLevel>('tree_children', { path, showHidden });
 }
 
+/// Байты префикса объекта для внутреннего просмотрщика (`F3`). Ответ приходит сырым
+/// телом, поэтому `invoke` отдаёт `ArrayBuffer`, а не JSON: массив чисел на две МиБ
+/// стал бы ~8 МБ текста и другим типом ответа. `maxBytes` — потолок чтения; без него
+/// команда берёт общий потолок, и повторный вызов отдаёт те же байты. Каталог и
+/// удалённый путь команда отказывает текстом: просмотрщик обязан назвать причину,
+/// а не показать пустой файл.
+export async function readPreviewBytes(path: string, maxBytes?: number): Promise<Uint8Array> {
+  if (!isTauri()) throw new Error('В демо-режиме просмотр объекта недоступен');
+  const body = await invoke<ArrayBuffer>('preview_object', { path, maxBytes });
+  return new Uint8Array(body);
+}
+
 /// Осиротевшие временные объекты прежних запусков (`.filer-stage-*`,
 /// `.filer-sync-*`, `.filer-merge-*`) в перечисленных локальных каталогах.
 /// Операция только читает: удаление остаётся за штатным диалогом подтверждения,
