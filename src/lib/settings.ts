@@ -11,12 +11,30 @@ export interface AppSettings {
   /// площадки: Windows — Блокнот, macOS — `open -t`, Linux — `$VISUAL`,
   /// `$EDITOR`, иначе `xdg-open`.
   editor: string;
-  /// Пользовательский набор колонок (строка 3.6). `null` — своего набора нет,
-  /// панели остаются на пресете `Ctrl+F1`/`Ctrl+F2`.
-  columns: ColumnKey[] | null;
+  /// Пользовательские наборы колонок по панелям (строка 3.6, шаг 3, #252 (а)).
+  /// У донора составы независимы (`LeftDefColumns` и `RightDefColumns` в
+  /// `wincmd.ini`), поэтому набор левой панели не меняет правую. `null` на
+  /// стороне — своего набора нет, панель остаётся на пресете
+  /// `Ctrl+F1`/`Ctrl+F2`.
+  columns: PanelColumns;
 }
 
-export const DEFAULT_SETTINGS: AppSettings = { editor: '', columns: null };
+/// Стороны панелей: те же слова, что `side` у `FilePanel`, и те же ключи, что у
+/// `PanelColumns`, поэтому выбор панели в интерфейсе и в хранилище не разъезжается.
+export type PanelSide = 'left' | 'right';
+export const PANEL_SIDES: PanelSide[] = ['left', 'right'];
+
+/// Наборы колонок на обе панели. Ключи совпадают с `side` панелей, чтобы выбор
+/// стороны в интерфейсе и в хранилище был одним и тем же словом.
+export interface PanelColumns {
+  left: ColumnKey[] | null;
+  right: ColumnKey[] | null;
+}
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  editor: '',
+  columns: { left: null, right: null },
+};
 
 /// Потолок значения: путь длиннее почти наверняка вставлен случайно, и показывать
 /// его в поле смысла нет — он не помещается и не правится.
@@ -36,10 +54,26 @@ export function cleanProgram(value: unknown): string {
   return trimmed;
 }
 
+/// Разбор наборов колонок. Принимаются две формы: объект `{left, right}` —
+/// нынешняя, и массив — форма шага 1 (один набор на обе панели). Массив не
+/// выбрасывается: сборки с ним уже выпущены, и после обновления пользователь
+/// должен получить свой состав на обеих панелях, а не штатный набор.
+export function parsePanelColumns(value: unknown): PanelColumns {
+  if (Array.isArray(value)) {
+    const shared = normalizeColumns(value);
+    return { left: shared, right: shared };
+  }
+  if (typeof value === 'object' && value !== null) {
+    const raw = value as { left?: unknown; right?: unknown };
+    return { left: normalizeColumns(raw.left), right: normalizeColumns(raw.right) };
+  }
+  return { left: null, right: null };
+}
+
 export function parseSettings(value: unknown): AppSettings {
   if (typeof value !== 'object' || value === null) return DEFAULT_SETTINGS;
   const raw = value as { editor?: unknown; columns?: unknown };
-  return { editor: cleanProgram(raw.editor), columns: normalizeColumns(raw.columns) };
+  return { editor: cleanProgram(raw.editor), columns: parsePanelColumns(raw.columns) };
 }
 
 export function loadSettings(): AppSettings {
@@ -64,5 +98,6 @@ export function editorLabel(settings: AppSettings): string {
 }
 
 export function settingsSummary(settings: AppSettings): string {
-  return `правка: ${editorLabel(settings)} · колонки: ${columnsLabel(settings.columns)}`;
+  const { left, right } = settings.columns;
+  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}`;
 }

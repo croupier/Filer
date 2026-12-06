@@ -177,7 +177,7 @@ describe('Dialog settings', () => {
     const request: DialogRequest = {
       kind: 'settings',
       title: 'Настройки',
-      settings: { editor: 'notepad2.exe', columns: null },
+      settings: { editor: 'notepad2.exe', columns: { left: null, right: null } },
       limits: { kibPerSec: 1024, priority: null },
       onApplySettings,
       onApplyLimits,

@@ -2068,7 +2068,7 @@ export default function App() {
           onMenuAction={handleMenuAction}
           clipboardFilled={fileClipboard !== null}
           editorProgram={settings.editor}
-          columnKeys={settings.columns}
+          columnKeys={settings.columns.left}
           searchCommand={searchCommand ?? undefined}
           searchPatch={searchPatch ?? undefined}
           compare={compareLeft}
@@ -2115,7 +2115,7 @@ export default function App() {
           onMenuAction={handleMenuAction}
           clipboardFilled={fileClipboard !== null}
           editorProgram={settings.editor}
-          columnKeys={settings.columns}
+          columnKeys={settings.columns.right}
           searchCommand={searchCommand ?? undefined}
           searchPatch={searchPatch ?? undefined}
           compare={compareRight}

@@ -1477,7 +1477,10 @@ describe('App editor settings', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
 
     expect(programInPanels()).toEqual(['notepad2.exe', 'notepad2.exe']);
-    expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}')).toEqual({ editor: 'notepad2.exe', columns: null });
+    expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}')).toEqual({
+      editor: 'notepad2.exe',
+      columns: { left: null, right: null },
+    });
     expect(gear().getAttribute('title')).toBe('Настройки — правка: notepad2.exe');
     expect(screen.queryByRole('dialog')).toBeNull();
   });
@@ -1524,22 +1527,45 @@ describe('App column set (TC 3.6 шаг 1)', () => {
     expect(stored()).toEqual({});
   });
 
-  it('применение состава из окна уходит обеим панелям и в хранилище', () => {
+  it('применение состава из окна уходит своей панели и в хранилище', () => {
     render(<App />);
     const dialog = columnsPage();
 
-    fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Колонка Расширение' }));
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Колонка Расширение в левой панели' }));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
 
-    expect(keysInPanels()).toEqual([
-      JSON.stringify(['name', 'size', 'modified', 'extension']),
-      JSON.stringify(['name', 'size', 'modified', 'extension']),
-    ]);
-    expect(stored().columns).toEqual(['name', 'size', 'modified', 'extension']);
+    // Правая панель остаётся на штатном наборе: у донора составы независимы
+    // (`LeftDefColumns`, `RightDefColumns`), поэтому левая галочка не имеет права
+    // переставлять правую колонку.
+    expect(keysInPanels()).toEqual([JSON.stringify(['name', 'size', 'modified', 'extension']), '']);
+    expect(stored().columns).toEqual({ left: ['name', 'size', 'modified', 'extension'], right: null });
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('набор восстанавливается из хранилища при запуске', () => {
+  it('галочки правой панели уходят правой, а не левой', () => {
+    render(<App />);
+    const dialog = columnsPage();
+
+    // «Изменён» входит в штатный подробный набор, поэтому клик по нему снимает
+    // колонку — и снимает только на правой панели: левая остаётся на штатном.
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Колонка Изменён в правой панели' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
+
+    expect(keysInPanels()).toEqual(['', JSON.stringify(['name', 'size'])]);
+    expect(stored().columns).toEqual({ left: null, right: ['name', 'size'] });
+  });
+
+  it('свои наборы панелей восстанавливаются из хранилища при запуске', () => {
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ editor: 'micro', columns: { left: ['name', 'extension'], right: ['name', 'size'] } }),
+    );
+    render(<App />);
+
+    expect(keysInPanels()).toEqual([JSON.stringify(['name', 'extension']), JSON.stringify(['name', 'size'])]);
+  });
+
+  it('старый общий набор в хранилище переходит на обе панели', () => {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify({ editor: 'micro', columns: ['name', 'extension'] }));
     render(<App />);
 
@@ -1556,12 +1582,15 @@ describe('App column set (TC 3.6 шаг 1)', () => {
     expect(keysInPanels()).toEqual(['', '']);
     const dialog = columnsPage();
     expect(
-      within(dialog).getByRole('checkbox', { name: 'Колонка Изменён' }),
+      within(dialog).getByRole('checkbox', { name: 'Колонка Изменён в левой панели' }),
     ).toBeChecked();
   });
 
-  it('сброс в окне снимает набор и у панелей, и в хранилище', () => {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ editor: '', columns: ['name', 'extension'] }));
+  it('сброс в окне снимает наборы и у панелей, и в хранилище', () => {
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ editor: '', columns: { left: ['name', 'extension'], right: ['name', 'extension'] } }),
+    );
     render(<App />);
     const dialog = columnsPage();
 
@@ -1569,7 +1598,7 @@ describe('App column set (TC 3.6 шаг 1)', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
 
     expect(keysInPanels()).toEqual(['', '']);
-    expect(stored().columns).toBeNull();
+    expect(stored().columns).toEqual({ left: null, right: null });
   });
 });
 
@@ -1610,24 +1639,19 @@ describe('вход в свой набор колонок (TC 3.6 шаг 2)', () 
     expect(screen.getByRole('textbox', { name: 'Своя программа для правки' })).toHaveValue('');
   });
 
-  it('состав из окна, открытого меню, уходит панелям и в хранилище', () => {
+  it('состав из окна, открытого меню, уходит панели и в хранилище', () => {
     render(<App />);
 
     fireEvent.click(screen.getByRole('button', { name: 'settings.columns' }));
     const dialog = screen.getByRole('dialog', { name: 'Настройки' });
-    fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Колонка Расширение' }));
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Колонка Расширение в левой панели' }));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
 
-    expect(keysInPanels()).toEqual([
-      JSON.stringify(['name', 'size', 'modified', 'extension']),
-      JSON.stringify(['name', 'size', 'modified', 'extension']),
-    ]);
-    expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}').columns).toEqual([
-      'name',
-      'size',
-      'modified',
-      'extension',
-    ]);
+    expect(keysInPanels()).toEqual([JSON.stringify(['name', 'size', 'modified', 'extension']), '']);
+    expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}').columns).toEqual({
+      left: ['name', 'size', 'modified', 'extension'],
+      right: null,
+    });
   });
 
   it('раздел файлов справки перечисляет Shift+F1', async () => {

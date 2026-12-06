@@ -1,11 +1,17 @@
 import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { LimitsPanel } from './LimitsDialog';
-import { DEFAULT_SETTINGS, parseSettings, settingsSummary, type AppSettings } from '../lib/settings';
+import { DEFAULT_SETTINGS, PANEL_SIDES, parseSettings, settingsSummary, type AppSettings, type PanelSide } from '../lib/settings';
 import { COLUMN_CHOICES, COLUMN_LIBRARY, COLUMN_SETS, DEFAULT_COLUMN_SET, LOCKED_COLUMN, type ColumnKey } from '../lib/columns';
 import type { TransferLimits } from '../lib/jobLimits';
 
 export type SettingsPage = 'editor' | 'columns' | 'transfer';
+
+/// Заголовки групп состава колонок и форма названия панели в доступном имени
+/// чекбокса: две группы дают одинаковые подписи колонок, поэтому без панели в
+/// имени `getByRole` нашёл бы два элемента вместо одного.
+const PANEL_TITLES: Record<PanelSide, string> = { left: 'Левая панель', right: 'Правая панель' };
+const PANEL_DATIVE: Record<PanelSide, string> = { left: 'левой панели', right: 'правой панели' };
 
 /// Страниц ровно столько, сколько реализовано. Заглушки «скоро» показывать нельзя:
 /// они обещают поведение, которого в приложении нет, а остальные донорские страницы
@@ -47,16 +53,17 @@ export function SettingsPanel({
     onClose();
   };
 
-  /// Пока своего набора нет, чекбоксы показывают штатный подробный набор:
-  /// иначе страница стартовала бы с пустого состава, и первое же применение
+  /// Пока своего набора нет на стороне, чекбоксы показывают штатный подробный
+  /// набор: иначе страница стартовала бы с пустого состава, и первое же применение
   /// схлопывало бы список колонок в одну.
-  const shownColumns: ColumnKey[] = draft.columns ?? COLUMN_SETS[DEFAULT_COLUMN_SET];
+  const shownColumns = (side: PanelSide): ColumnKey[] =>
+    draft.columns[side] ?? COLUMN_SETS[DEFAULT_COLUMN_SET];
 
-  const toggleColumn = (key: ColumnKey, checked: boolean) => {
-    const next = new Set<ColumnKey>(shownColumns);
+  const toggleColumn = (side: PanelSide, key: ColumnKey, checked: boolean) => {
+    const next = new Set<ColumnKey>(shownColumns(side));
     if (checked) next.add(key);
     else next.delete(key);
-    setDraft({ ...draft, columns: COLUMN_CHOICES.filter((choice) => next.has(choice)) });
+    setDraft({ ...draft, columns: { ...draft.columns, [side]: COLUMN_CHOICES.filter((choice) => next.has(choice)) } });
   };
 
   return (
@@ -103,40 +110,41 @@ export function SettingsPanel({
               </p>
             </>
           ) : (
-            <div className="space-y-1" data-columns-state={draft.columns === null ? 'preset' : 'custom'}>
-              <span className="block text-[11px] font-medium text-slate-300">Состав колонок</span>
-              {COLUMN_CHOICES.map((key) => (
-                <label key={key} className="flex items-center gap-2 text-[12px] text-slate-200">
-                  <input
-                    type="checkbox"
-                    checked={shownColumns.includes(key)}
-                    disabled={key === LOCKED_COLUMN}
-                    aria-label={`Колонка ${COLUMN_LIBRARY[key].label}`}
-                    onChange={(event) => toggleColumn(key, event.target.checked)}
-                    className="h-3.5 w-3.5 accent-blue-500 disabled:opacity-45"
-                  />
-                  {COLUMN_LIBRARY[key].label}
-                  {key === LOCKED_COLUMN && (
-                    <span className="text-[10px] text-slate-500">обязательная</span>
-                  )}
-                </label>
+            <div className="space-y-2">
+              {PANEL_SIDES.map((side) => (
+                <div
+                  key={side}
+                  className="space-y-1"
+                  data-columns-panel={side}
+                  data-columns-state={draft.columns[side] === null ? 'preset' : 'custom'}
+                >
+                  <span className="block text-[11px] font-medium text-slate-300">
+                    {PANEL_TITLES[side]}
+                  </span>
+                  {COLUMN_CHOICES.map((key) => (
+                    <label key={key} className="flex items-center gap-2 text-[12px] text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={shownColumns(side).includes(key)}
+                        disabled={key === LOCKED_COLUMN}
+                        aria-label={`Колонка ${COLUMN_LIBRARY[key].label} в ${PANEL_DATIVE[side]}`}
+                        onChange={(event) => toggleColumn(side, key, event.target.checked)}
+                        className="h-3.5 w-3.5 accent-blue-500 disabled:opacity-45"
+                      />
+                      {COLUMN_LIBRARY[key].label}
+                      {key === LOCKED_COLUMN && (
+                        <span className="text-[10px] text-slate-500">обязательная</span>
+                      )}
+                    </label>
+                  ))}
+                </div>
               ))}
               <p className="text-[10px] leading-4 text-slate-500">
-                Свой набор включается сразу для обеих панелей и переживает перезапуск. Клавиши
-                Ctrl+F1 и Ctrl+F2 переключают панель на штатные наборы, Shift+F1 переводит её
-                между своим набором и подробным.
+                Наборы колонок у панелей свои: снять колонку в левой — не значит снять её в
+                правой. Клавиши Ctrl+F1 и Ctrl+F2 переключают активную панель на штатные
+                наборы, Shift+F1 переводит её между своим набором и подробным.
               </p>
             </div>
-          )}
-
-          {page === 'editor' && (
-            <p className="text-[10px] leading-4 text-slate-500">
-              Программа запускается без аргументов: файл передаётся ей единственным параметром. Пустое
-              значение оставляет штатную программу площадки — в Windows это Блокнот, в macOS —
-              приложение, назначенное для типа файла, в Linux — переменные среды VISUAL и EDITOR, иначе
-              назначенная для типа программа. Значение с расширением .app на macOS запускается через
-              «open -a», остальные — напрямую.
-            </p>
           )}
 
           <p className="text-[11px] text-slate-400" data-settings-summary={settingsSummary(draft)}>
