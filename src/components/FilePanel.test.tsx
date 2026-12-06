@@ -4216,6 +4216,21 @@ describe('режим «только выделенные» в панели (TC 1
     await waitFor(() => expect(screen.getByText('Нет выделенных объектов')).toBeTruthy());
   });
 
+  it('«выделить всё» из пустого режима возвращает список', async () => {
+    mocks.parentDirectory.mockResolvedValue('');
+    mocks.listDirectory.mockImplementation(fourFiles);
+    const panel = renderPanel({ selectedOnly: true });
+    await waitFor(() => expect(strip()).toContain('0 из 4 на странице'));
+    expect(shownPaths()).toEqual([]);
+
+    // Второй выход, кроме кнопки плашки: «выделить всё» ставит скоуп «весь каталог»,
+    // сокрытие по нему молчит, и строки возвращаются сами.
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+
+    await waitFor(() => expect(shownPaths()).toHaveLength(4));
+    expect(strip()).toContain('выделен весь каталог — список не меняем');
+  });
+
   /// Сравнение и режим живут в одном списке: сопоставляются отметки с вердиктами,
   /// поэтому фикстура своя, а не из блока сравнения.
   const compareRow = (name: string, verdict: CompareVerdict): CompareRow => ({
