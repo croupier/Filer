@@ -81,6 +81,7 @@ import {
   commandSummary,
   COMMAND_CEILING_SECONDS,
 } from '../lib/cmdline';
+import { COMMAND_HISTORY_LIMIT, stepHistory } from '../lib/cmdHistory';
 import { emptySearchFilter, filterChips, isFilterEmpty } from '../lib/searchFilter';
 import { applyPatch, patchAffectsList, type SearchPatch } from '../lib/searchPatch';
 import { contentHitCount, contentListView, mergeContentViews, patchContentIndex } from '../lib/contentRows';
@@ -240,6 +241,13 @@ interface FilePanelProps {
   /** Открыть диалог расширенного поиска с этими условиями — кнопка в заголовке
    *  результата. Модалку рисует не панель, а общий слой `Dialog` в `App`. */
   onAdvancedSearch?: (prefill: SearchRequest) => void;
+  /** История команд строки (TC 3.7, #255 (а)). Список живёт в `App` и он один на
+   *  обе панели: команда описывает действие пользователя, а не каталог, где его
+   *  сделали. Разделённый список удвоил бы число стрелок до нужной строки. */
+  cmdHistory: string[];
+  /** Запуск ушёл в оболочку: панель просит `App` добавить строку. Сама панель
+   *  список не хранит — иначе вторая панель не увидела бы первую половину. */
+  onCommandHistory: (line: string) => void;
 }
 
 /// Открытое контекстное меню панели. `targets` — цели на момент раскрытия: их
@@ -462,6 +470,8 @@ export function FilePanel({
   selectedOnly = false,
   onSelectedOnlyChange,
   onAdvancedSearch,
+  cmdHistory,
+  onCommandHistory,
 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
   // Переименование живёт на одном ярлыке: id вкладки и её черновик. Esc обязан
@@ -493,8 +503,10 @@ export function FilePanel({
   /// под списком и не чистится при навигации.
   const [cmdLine, setCmdLine] = useState('');
   const [cmdRunning, setCmdRunning] = useState(false);
-  /// Номер запуска: ответ медленной команды не должен уходить в панель, которая
-  /// за время ожидания ушла на другой каталог или получила новый запуск.
+  /// Позиция в истории: `null` — навигации нет, в поле набранное. Отдельное
+  /// состояние, а не вывод из `cmdLine`: ту же команду бывает и набрать
+  /// вручную, и вызвать стрелкой, а стрелка вниз обязана эти случаи различать.
+  const [cmdNavAt, setCmdNavAt] = useState<number | null>(null);
 
   // Дерево каталогов вместо списка (`Ctrl+F8`, TC 2.9): режим просмотра панели.
   // Само дерево и его узлы живут в `DirTree`, здесь только включение и выключение.
@@ -2568,6 +2580,14 @@ export function FilePanel({
       );
       return;
     }
+    // Строка попадает в историю до ответа оболочки: отказ команды (нет такой
+    // программы, неверный путь) пользователь ищет повтором — это тоже ввод,
+    // а не только удачный запуск.
+    onCommandHistory(line);
+    // Поле очищается: набранное переехало в список, и держать его строкой ниже
+    // означало бы искать ту же команду дважды — в поле и на первой стрелке.
+    setCmdLine('');
+    setCmdNavAt(null);
     setCmdRunning(true);
     const label = commandLabel(line);
     onLog(`${panelName}: команда «${label}» запускается в ${dir}`);
@@ -2602,6 +2622,13 @@ export function FilePanel({
       setCmdRunning(false);
     }
   };
+
+  /// Порядок для `datalist`: раскрывающийся список показывает начало, поэтому
+  /// свежие команды идут первыми. Потолок держит слой истории (`cmdHistory.ts`),
+  /// здесь только разворот. Метка «та же строка уже в поле» считается отдельно:
+  /// она нужна подсказке, а не содержимому списка.
+  const cmdRows = useMemo(() => [...cmdHistory].reverse(), [cmdHistory]);
+  const cmdRecalled = cmdNavAt !== null && cmdHistory[cmdNavAt] === cmdLine;
 
   const onListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     // Ctrl+Shift+A открывает окно списка вкладок, и оно не должно ещё и
@@ -3657,10 +3684,23 @@ export function FilePanel({
         {/* Строка панели (TC 3.7, шаг 1): каталог показан подсказкой, пока поле
             пустое, — как у донора, где под списком висит путь, а набранная команда
             его заменяет. */}
+        {/* Родительский `list` даёт штатную стрелку раскрытия: свои кнопки
+            рисовать нечем, WebView2 показывает этот список нативно. */}
+        <datalist id={`bmf-cmd-history-${side}`}>
+          {cmdRows.map((row) => (
+            <option key={row} value={row} />
+          ))}
+        </datalist>
         <input
+          list={`bmf-cmd-history-${side}`}
           data-cmdline={side}
           value={cmdLine}
-          onChange={(event) => setCmdLine(event.target.value)}
+          onChange={(event) => {
+            setCmdLine(event.target.value);
+            // Набранное снимает навигацию: следующая стрелка обязана идти от
+            // конца списка, а не от строки, которую пользователь уже поправил.
+            setCmdNavAt(null);
+          }}
           onFocus={() => onActivate(side)}
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
@@ -3675,6 +3715,21 @@ export function FilePanel({
               listRef.current?.focus();
               return;
             }
+            if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+              // Навигация начинается с пустого поля и продолжается, пока в поле
+              // стоит вызванная строка. На набранном тексте стрелка остаётся
+              // кареткой: в строке работает нативное редактирование (#255 (д)).
+              if (cmdNavAt === null && cmdLine !== '') return;
+              const step = stepHistory(cmdHistory, cmdNavAt, event.key === 'ArrowUp' ? -1 : 1);
+              if (!step) return;
+              event.preventDefault();
+              // Каретка — в конец вызванной строки: иначе правка после подстановки
+              // уходит в середину прежней команды.
+              event.currentTarget.setSelectionRange(step.value.length, step.value.length);
+              setCmdLine(step.value);
+              setCmdNavAt(step.at);
+              return;
+            }
             if (event.key === 'Tab') {
               // Донор: «TAB Puts the cursor back to the source directory» — Tab
               // возвращается в список этой панели, а не уходит на другую.
@@ -3685,7 +3740,9 @@ export function FilePanel({
           }}
           placeholder={currentPath || 'Загрузка…'}
           aria-label="Командная строка"
-          title="Командная строка (TC 3.7): Enter — выполнить в каталоге панели, пустой Enter — запустить объект под курсором, Esc — очистить и вернуться в список, Tab — вернуться в список. Выполняет оболочка ОС (cmd.exe, zsh, sh); `cd` выполняется внутри и меняет каталог панели."
+          data-cmd-history={cmdHistory.length}
+          data-cmd-recalled={cmdRecalled ? 'true' : undefined}
+          title={`Командная строка (TC 3.7): Enter — выполнить в каталоге панели, пустой Enter — запустить объект под курсором, Esc — очистить и вернуться в список, Tab — вернуться в список. Стрелки над пустым полем листают историю (${COMMAND_HISTORY_LIMIT} последних команд). Выполняет оболочка ОС (cmd.exe, zsh, sh); cd выполняется внутри и меняет каталог панели.`}
           spellCheck={false}
           autoComplete="off"
           disabled={!currentPath}

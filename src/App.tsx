@@ -46,6 +46,7 @@ import {
   settingsSummary,
   type AppSettings,
 } from './lib/settings';
+import { pushHistory } from './lib/cmdHistory';
 import type { Bookmark, CompareOutcome, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity, TransferName } from './types';
 import type { RenameRule } from './lib/multiRename';
 import {
@@ -157,6 +158,13 @@ export default function App() {
   // старте и пишутся окном настроек; лимиты держатся отдельным состоянием,
   // потому что они уходят ещё и в очереди задач (`pushLimits`).
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  /// История командной строки (TC 3.7, #255 (а)): список один на обе панели и
+  /// живёт до закрытия окна. В `AppSettings` его нет: в командную строку печатают
+  /// пароли и токены аргументами, а настройки пишутся в localStorage открытым
+  /// текстом и пережили бы выход из приложения. Что попадает в список, решает
+  /// слой (`pushHistory`): пустое и повтор подряд.
+  const [cmdHistory, setCmdHistory] = useState<string[]>([]);
+  const rememberCommand = (line: string) => setCmdHistory((prev) => pushHistory(prev, line));
   const [reloadToken, setReloadToken] = useState(0);
   const [selectionCommand, setSelectionCommand] = useState<{
     side: PanelSide;
@@ -1385,6 +1393,7 @@ export default function App() {
             { label: 'Alt+Shift+Up', value: 'Часто используемые каталоги' },
             { label: 'Tab', value: 'Сменить активную панель' },
             { label: 'Строка панели', value: 'Enter — команда в каталоге панели, пустая строка — объект под курсором; cd — переход внутри панели; Esc — очистить, Tab — вернуться в список' },
+            { label: 'Стрелки в строке панели', value: 'История команд: вверх — старее, вниз — новее; начинается с пустого поля, на набранном тексте стрелка остаётся кареткой' },
             { label: 'Ctrl+A', value: 'Выделить все объекты каталога с учётом поиска' },
             { label: 'Ctrl+F', value: 'Поиск в панели' },
             { label: 'Ctrl+R', value: 'Обновить' },
@@ -2053,6 +2062,8 @@ export default function App() {
           selectedOnly={selectedOnly.left}
           onSelectedOnlyChange={(next) => toggleSelectedOnly('left', next)}
           onAdvancedSearch={askAdvancedSearch}
+          cmdHistory={cmdHistory}
+          onCommandHistory={rememberCommand}
         />
 
         <div className={layout.rail} data-rail={orientation}>
@@ -2097,6 +2108,8 @@ export default function App() {
           selectedOnly={selectedOnly.right}
           onSelectedOnlyChange={(next) => toggleSelectedOnly('right', next)}
           onAdvancedSearch={askAdvancedSearch}
+          cmdHistory={cmdHistory}
+          onCommandHistory={rememberCommand}
         />
       </main>
 
