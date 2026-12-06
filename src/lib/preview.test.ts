@@ -3,12 +3,15 @@ import {
   appendPreviewBytes,
   decodePreview,
   previewLoadLimitNotice,
+  previewMoreRequest,
+  previewNearBodyEnd,
   previewNextWindow,
   previewTruncationNotice,
   previewWindowReachedEnd,
   PREVIEW_CHUNK_BYTES,
   PREVIEW_DEFAULT_ENCODING,
   PREVIEW_ENCODING_CHOICES,
+  PREVIEW_LOAD_AHEAD_PX,
   PREVIEW_LOADED_LIMIT_BYTES,
   type PreviewEncoding,
 } from './preview';
@@ -366,5 +369,66 @@ describe('догрузка тела окна (TC 3.1, #253 (б), шаг 1)', () 
     expect(previewLoadLimitNotice(8 * MEB, 8 * MEB)).toBeNull();
     expect(previewLoadLimitNotice(8 * MEB, null)).toBeNull();
     expect(previewLoadLimitNotice(0, 12 * MEB)).toBeNull();
+  });
+
+  // Запас догружается пикселями, а не строками: высота строки знает окно, и привязка к
+  // строкам сделала бы правило зависимым от масштаба вебвью.
+  it('запас прокрутки стоит заявленными пикселями', () => {
+    expect(PREVIEW_LOAD_AHEAD_PX).toBe(240);
+  });
+
+  it('до конца тела считается расстояние от нижней кромки видимой части', () => {
+    // 3 760 + 400 = 4 160 ниже низа файла на 240 px — ровно запас, и дальше просим.
+    expect(previewNearBodyEnd(3_760, 400, 4_000)).toBe(true);
+    expect(previewNearBodyEnd(3_360, 400, 4_000)).toBe(true);
+    // Пиксель выше запаса — до конца ещё далеко, и читать рано.
+    expect(previewNearBodyEnd(3_359, 400, 4_000)).toBe(false);
+    expect(previewNearBodyEnd(0, 400, 4_000)).toBe(false);
+  });
+
+  it('тело без прокрутки считается дошедшим до конца', () => {
+    // В jsdom вся геометрия нулевая, и на нулях правило обязано давать «у конца»:
+    // окно с коротким файлом не листается, а план дальше сам отказывает в запросе.
+    expect(previewNearBodyEnd(0, 0, 0)).toBe(true);
+    expect(previewNearBodyEnd(0, 400, 400)).toBe(true);
+  });
+});
+
+describe('отказ догрузки по состоянию тела (TC 3.1, #253 (б), шаг 2)', () => {
+  const MEB = 1024 * 1024;
+  const bytes = (count: number) => new Uint8Array(count);
+  // Плашки передаются состоянием, а не отдельными аргументами: если окно и панель решают
+  // об одном по-разному, пользователь видит «Догружаю…» там, где ничего не грузится.
+  it('готовое тело без плашек просит окно по плану', () => {
+    expect(previewMoreRequest({ status: 'ready', bytes: bytes(2 * MEB) }, 12 * MEB))
+      .toEqual({ offset: 2 * MEB, maxBytes: MEB });
+  });
+
+  it('не готовое состояние ничего не просит', () => {
+    expect(previewMoreRequest({ status: 'loading' }, 12 * MEB)).toBeNull();
+    expect(previewMoreRequest({ status: 'error', message: 'нет файла' }, 12 * MEB)).toBeNull();
+  });
+
+  it('идущая догрузка и оборванная не складываются в две', () => {
+    const body = { status: 'ready' as const, bytes: bytes(2 * MEB) };
+    expect(previewMoreRequest({ ...body, loadingMore: true }, 12 * MEB)).toBeNull();
+    expect(previewMoreRequest({ ...body, loadError: 'файл занят другой программой' }, 12 * MEB)).toBeNull();
+    // Пустая строка ошибки — тоже отказ: «плашка есть» и «ошибки нет» читаются одинаково.
+    expect(previewMoreRequest({ ...body, loadError: '' }, 12 * MEB)).toEqual({ offset: 2 * MEB, maxBytes: MEB });
+    expect(previewMoreRequest({ ...body, loadError: null }, 12 * MEB)).toEqual({ offset: 2 * MEB, maxBytes: MEB });
+  });
+
+  it('флаг конца файла глушит запрос там, где план ещё дал бы окно', () => {
+    expect(previewNextWindow(2 * MEB, 12 * MEB, false)).not.toBeNull();
+    expect(previewMoreRequest({ status: 'ready', bytes: bytes(2 * MEB), endReached: true }, 12 * MEB)).toBeNull();
+    expect(previewMoreRequest({ status: 'ready', bytes: bytes(2 * MEB), endReached: false }, 12 * MEB))
+      .toEqual({ offset: 2 * MEB, maxBytes: MEB });
+  });
+
+  it('прочитанный файл, неизвестный размер и потолок накопленного отказывают через состояние', () => {
+    const body = { status: 'ready' as const, bytes: bytes(2 * MEB) };
+    expect(previewMoreRequest(body, 2 * MEB)).toBeNull();
+    expect(previewMoreRequest(body, null)).toBeNull();
+    expect(previewMoreRequest({ status: 'ready', bytes: bytes(8 * MEB) }, 64 * MEB)).toBeNull();
   });
 });

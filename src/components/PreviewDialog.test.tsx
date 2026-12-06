@@ -5,26 +5,37 @@ import { PreviewDialog } from './PreviewDialog';
 
 const utf8 = new TextEncoder();
 
+// Флаги догрузки — часть состояния тела, а не отдельные аргументы окна, поэтому тесты
+// правят их вместе с байтами: иначе окно имело бы второе решение о том, что читается.
+function readyView(
+  content = 'привет\nworld',
+  flags: { endReached?: boolean; loadingMore?: boolean; loadError?: string | null } = {},
+) {
+  return { status: 'ready' as const, bytes: utf8.encode(content), ...flags };
+}
+
 function renderDialog(over: Partial<ComponentProps<typeof PreviewDialog>> = {}) {
   const onClose = vi.fn();
   const onNext = vi.fn();
   const onPrev = vi.fn();
   const onReload = vi.fn();
   const onMode = vi.fn();
+  const onLoadMore = vi.fn();
   const props: ComponentProps<typeof PreviewDialog> = {
     entry: { name: 'notes.txt', path: 'D:\\notes\\notes.txt', size: 12 },
     index: 1,
     total: 3,
-    view: { status: 'ready', bytes: utf8.encode('привет\nworld') },
+    view: readyView(),
     mode: 'auto',
     onNext,
     onPrev,
     onReload,
     onMode,
+    onLoadMore,
     onClose,
   };
   const result = render(<PreviewDialog {...props} {...over} />);
-  return { ...result, onClose, onNext, onPrev, onReload, onMode };
+  return { ...result, onClose, onNext, onPrev, onReload, onMode, onLoadMore };
 }
 
 const shell = () => screen.getByRole('dialog', { name: 'Просмотр notes.txt' });
@@ -34,6 +45,8 @@ const encoding = () => document.querySelector('[data-preview-encoding]')?.textCo
 const position = () => document.querySelector('[data-preview-position]')?.textContent;
 const modeSelect = () => document.querySelector('[data-preview-encoding-select]') as HTMLSelectElement;
 const replacement = () => document.querySelector('[data-preview-replacement]')?.textContent;
+const hint = () =>
+  Array.from(document.querySelectorAll('p')).find((node) => node.textContent?.startsWith('Esc или q'))?.textContent;
 
 describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
   it('показывает имя, путь и размер строки и берёт фокус на себя', () => {
@@ -153,6 +166,7 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
           onPrev={vi.fn()}
           onReload={vi.fn()}
           onMode={vi.fn()}
+          onLoadMore={vi.fn()}
           onClose={vi.fn()}
         />
       </div>,
@@ -232,13 +246,102 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
-  it('подсказка обещает перебор, перечитку и цифры кодировки, но не hex', () => {
+  it('подсказка обещает перебор, перечитку, цифры кодировки и догрузку, но не hex', () => {
     renderDialog();
-    const hint = Array.from(document.querySelectorAll('p')).find((node) => node.textContent?.startsWith('Esc или q'));
-    expect(hint?.textContent).toBe(
+    expect(hint()).toBe(
       'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать ·'
-        + ' 0 и цифры — кодировка. Догрузка при прокрутке, hex и картинки — следующие шаги просмотрщика (#253).',
+        + ' 0 и цифры — кодировка · прокрутка вниз — догрузить. hex и картинки — следующие шаги просмотрщика (#253).',
     );
+  });
+
+  it('дочитанный файл называется прочитанным до конца, а не следующим шагом', () => {
+    renderDialog({ view: readyView('привет\nworld', { endReached: true }) });
+    expect(hint()).toContain('Файл прочитан до конца.');
+    expect(hint()).not.toContain('следующие шаги');
+  });
+
+  it('оборванная догрузка не объявляет файл прочитанным до конца', () => {
+    renderDialog({ view: readyView('привет\nworld', { endReached: true, loadError: 'файл занят другой программой' }) });
+    expect(hint()).not.toContain('Файл прочитан до конца.');
+    expect(hint()).toContain('следующие шаги');
+  });
+});
+
+describe('догрузка при прокрутке окна (TC 3.1, #253 (б) шаг 2)', () => {
+  /// Геометрия тела в jsdom нулевая, и правило близости к концу на нулях даёт «у конца».
+  /// Поэтому далёкий прокрут подделывается измеримыми числами, иначе проверка не могла бы
+  /// отличить «просим» от «не просим».
+  function scrollBody(over: Partial<ComponentProps<typeof PreviewDialog>> = {}, geometry: { top: number; height: number; full: number }) {
+    const view = renderDialog({ view: { status: 'ready', bytes: utf8.encode('тело') }, ...over });
+    const body = document.querySelector('[data-preview-body]') as HTMLElement;
+    Object.defineProperty(body, 'scrollTop', { configurable: true, value: geometry.top });
+    Object.defineProperty(body, 'clientHeight', { configurable: true, value: geometry.height });
+    Object.defineProperty(body, 'scrollHeight', { configurable: true, value: geometry.full });
+    fireEvent.scroll(body);
+    return view;
+  }
+
+  it('прокрутка к концу тела просит следующее окно', () => {
+    const { onLoadMore } = scrollBody({}, { top: 100, height: 400, full: 420 });
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
+  });
+
+  it('далеко от конца тела не просит', () => {
+    const { onLoadMore } = scrollBody({}, { top: 0, height: 400, full: 4_000 });
+    expect(onLoadMore).not.toHaveBeenCalled();
+  });
+
+  it('запас в 240 px считается от нижней кромки видимой части, а не от низа файла', () => {
+    // Ровно на границе запаса (4 000 − (3 360 + 400) = 240) уже просим, на пиксель выше — нет.
+    expect(scrollBody({}, { top: 3_360, height: 400, full: 4_000 }).onLoadMore).toHaveBeenCalledTimes(1);
+    expect(scrollBody({}, { top: 3_359, height: 400, full: 4_000 }).onLoadMore).not.toHaveBeenCalled();
+  });
+
+  it('идущая догрузка подписана, чтобы короткое тело не выглядело целым файлом', () => {
+    renderDialog({ view: readyView('привет\nworld', { loadingMore: true }) });
+    expect(document.querySelector('[data-preview-loading-more]')?.textContent).toBe('Догружаю…');
+  });
+
+  it('без идущей догрузки плашки «Догружаю…» нет', () => {
+    renderDialog();
+    expect(document.querySelector('[data-preview-loading-more]')).toBeNull();
+  });
+
+  it('потолок окна назван байтами, а не молчит', () => {
+    const loaded = 8 * 1024 * 1024;
+    renderDialog({
+      entry: { name: 'notes.txt', path: 'D:\\notes\\notes.txt', size: 20 * 1024 * 1024 },
+      view: { status: 'ready', bytes: new Uint8Array(loaded) },
+    });
+    expect(document.querySelector('[data-preview-load-limit]')?.textContent).toBe(
+      'окно догружает до 8.00 МиБ — показано 8.00 МиБ из 20.0 МиБ',
+    );
+  });
+
+  it('тело ниже потолка не получает плашку предела', () => {
+    renderDialog({
+      entry: { name: 'notes.txt', path: 'D:\\notes\\notes.txt', size: 20 * 1024 * 1024 },
+      view: { status: 'ready', bytes: new Uint8Array(1024) },
+    });
+    expect(document.querySelector('[data-preview-load-limit]')).toBeNull();
+  });
+
+  it('оборвавшаяся догрузка сохраняет показанное тело и называется словами', () => {
+    renderDialog({ view: readyView('первая\nвторая\n', { loadError: 'нет доступа' }) });
+    expect(text()).toBe('первая\nвторая\n');
+    expect(document.querySelector('[data-preview-load-error]')?.textContent).toBe(
+      'Догрузка оборвалась: нет доступа. Показано 26 Б.',
+    );
+  });
+
+  it('ошибка первого чтения не даёт плашек догрузки', () => {
+    // Флаги догрузки — часть готового состояния, поэтому отказ не может притащить чужую
+    // ошибку окна: проверка держит все три производные величины пустыми.
+    renderDialog({ view: { status: 'error', message: 'нет файла' } });
+    expect(document.querySelector('[data-preview-error]')?.textContent).toBe('нет файла');
+    expect(document.querySelector('[data-preview-load-error]')).toBeNull();
+    expect(document.querySelector('[data-preview-loading-more]')).toBeNull();
+    expect(document.querySelector('[data-preview-load-limit]')).toBeNull();
   });
 });
 
@@ -338,6 +441,7 @@ describe('выбор кодировки в окне просмотра (TC 3.1, 
           onPrev={vi.fn()}
           onReload={vi.fn()}
           onMode={vi.fn()}
+          onLoadMore={vi.fn()}
           onClose={vi.fn()}
         />
       </div>,

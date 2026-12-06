@@ -5615,3 +5615,311 @@ describe('окно полного вывода команды (TC 3.7, #255 (б)
     expect(cmd()?.getAttribute('title')).toContain('Ctrl+↑');
   });
 });
+
+describe('догрузка тела при прокрутке окна (TC 3.1, #253 (б) шаг 2)', () => {
+  const preview = (token: number): PanelCommand => ({ side: 'left', kind: 'preview', token });
+  const rows = (items: FileEntry[]): DirectoryPage => ({
+    entries: items,
+    total: items.length,
+    offset: 0,
+    limit: 200,
+  });
+  // Два прохода: ответ догрузки приходит через микросвязку после разрешённого промиса.
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+  };
+  const body = () => document.querySelector('[data-preview-body]') as HTMLElement;
+  const scroll = () => fireEvent.scroll(body());
+  const hint = () =>
+    Array.from(document.querySelectorAll('p')).find((node) => node.textContent?.startsWith('Esc или q'))?.textContent;
+  const enc = (value: string) => new TextEncoder().encode(value);
+
+  /// Потолок первого чтения живёт в Rust (`MAX_PREVIEW_BYTES` = 2 МиБ) и панели неизвестен,
+  /// поэтому в фикстуре он подделан маленьким числом: окно обязано догружать по размеру
+  /// строки списка, а не по размеру ответа. Ответы дальше режут байты так же, как команда.
+  let firstWindow = 4;
+  let content = 'x';
+
+  beforeEach(() => {
+    firstWindow = 4;
+    content = 'a'.repeat(200);
+    mocks.readPreviewBytes.mockReset();
+    mocks.readPreviewBytes.mockImplementation(async (_path: string, maxBytes?: number, offset?: number) => {
+      const all = enc(content);
+      const from = offset ?? 0;
+      return all.slice(from, from + (maxBytes ?? firstWindow));
+    });
+  });
+
+  const open = async (size: number) => {
+    mocks.listDirectory.mockImplementation(async () => rows([{ ...entry('log.txt'), size }]));
+    const view = renderPanel();
+    await screen.findByText('log.txt');
+    view.rerender(<FilePanel {...view.props} panelCommand={preview(1)} />);
+    await flush();
+    return view;
+  };
+
+  it('прокрутка к концу читает следующее окно по смещению и копит тело', async () => {
+    await open(200);
+    expect(previewText()).toBe('aaaa');
+    expect(document.querySelector('[data-preview-truncated]')?.textContent).toBe('показаны первые 4 Б из 200 Б');
+    scroll();
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/log.txt', 196, 4);
+    expect(previewText()).toBe(content);
+    expect(document.querySelector('[data-preview-loading-more]')).toBeNull();
+    expect(document.querySelector('[data-preview-truncated]'), 'тело цело — плашка усечения снята').toBeNull();
+  });
+
+  it('окно не объявляет файл дочитанным, когда ответ равен запрошенному', async () => {
+    content = 'b'.repeat(400);
+    await open(400);
+    scroll();
+    await flush();
+    expect(previewText()).toBe(content);
+    expect(hint()).not.toContain('Файл прочитан до конца.');
+    expect(document.querySelector('[data-preview-load-error]')).toBeNull();
+  });
+
+  it('короткий ответ ставит точку: следующая прокрутка не читает', async () => {
+    content = 'c'.repeat(12);
+    await open(200);
+    scroll();
+    await flush();
+    expect(previewText()).toBe(content);
+    expect(hint()).toContain('Файл прочитан до конца.');
+    mocks.readPreviewBytes.mockClear();
+    scroll();
+    await flush();
+    expect(mocks.readPreviewBytes, 'ответ короче запрошенного — конец файла').not.toHaveBeenCalled();
+  });
+
+  it('полностью прочитанный файл прокруткой не перечитывается', async () => {
+    content = 'd'.repeat(12);
+    firstWindow = 12;
+    await open(12);
+    expect(previewText()).toBe(content);
+    mocks.readPreviewBytes.mockClear();
+    scroll();
+    await flush();
+    expect(mocks.readPreviewBytes, 'размер строки уже прочитан — просить нечего').not.toHaveBeenCalled();
+    expect(document.querySelector('[data-preview-loading-more]')).toBeNull();
+  });
+
+  it('идущая догрузка не множится повторными прокрутками', async () => {
+    await open(200);
+    let release: (bytes: Uint8Array) => void = () => {};
+    mocks.readPreviewBytes.mockImplementation(
+      () => new Promise<Uint8Array>((resolve) => { release = resolve; }),
+    );
+    scroll();
+    expect(document.querySelector('[data-preview-loading-more]')?.textContent).toBe('Догружаю…');
+    scroll();
+    scroll();
+    await flush();
+    expect(mocks.readPreviewBytes, 'одно окно — один запрос').toHaveBeenCalledTimes(2);
+    release(enc('a'.repeat(196)));
+    await flush();
+    expect(previewText()).toBe(content);
+  });
+
+  it('отказ догрузки сохраняет показанное тело и называется', async () => {
+    await open(200);
+    mocks.readPreviewBytes.mockRejectedValue(new Error('файл занят другой программой'));
+    scroll();
+    await flush();
+    expect(previewText()).toBe('aaaa');
+    expect(document.querySelector('[data-preview-load-error]')?.textContent).toBe(
+      'Догрузка оборвалась: файл занят другой программой. Показано 4 Б.',
+    );
+    // Обрыв — тоже конец запроса: плашка «Догружаю…» обязана сняться, а не висеть вечно.
+    expect(document.querySelector('[data-preview-loading-more]')).toBeNull();
+    // «Файл прочитан до конца» при оборванном чтении было бы ложью: плашка об ошибке
+    // отменяет это утверждение, а не дополняет его.
+    expect(hint()).not.toContain('Файл прочитан до конца.');
+    mocks.readPreviewBytes.mockClear();
+    scroll();
+    await flush();
+    expect(mocks.readPreviewBytes, 'оборванная догрузка не повторяется на каждую прокрутку').not.toHaveBeenCalled();
+  });
+
+  it('шаг по списку сбрасывает накопленное тело и окна догрузки', async () => {
+    mocks.listDirectory.mockImplementation(async () =>
+      rows([{ ...entry('a.txt'), size: 12 }, { ...entry('b.txt'), size: 12 }]));
+    mocks.readPreviewBytes.mockImplementation(async (path: string, maxBytes?: number, offset?: number) => {
+      const all = enc((path.split('/').at(-1) ?? '').padEnd(12, '.'));
+      const from = offset ?? 0;
+      return all.slice(from, from + (maxBytes ?? firstWindow));
+    });
+    const view = renderPanel();
+    await screen.findByText('a.txt');
+    view.rerender(<FilePanel {...view.props} panelCommand={preview(1)} />);
+    await flush();
+    scroll();
+    await flush();
+    expect(previewText()).toBe('a.txt.......');
+    mocks.readPreviewBytes.mockClear();
+    fireEvent.keyDown(previewShell(), { key: 'n' });
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenCalledTimes(1);
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/b.txt');
+    expect(previewText()).toBe('b.tx');
+    expect(document.querySelector('[data-preview-load-error]')).toBeNull();
+    expect(document.querySelector('[data-preview-loading-more]')).toBeNull();
+  });
+
+  it('прокрутка во время первого чтения догрузку не просит', async () => {
+    // Пока нет тела, нечего и догружать: без охраны запрос ушёл бы со смещением
+    // undefined, то есть перечитал файл целиком вместо следующего окна.
+    let release: (bytes: Uint8Array) => void = () => {};
+    mocks.listDirectory.mockImplementation(async () => rows([{ ...entry('log.txt'), size: 200 }]));
+    mocks.readPreviewBytes.mockImplementation(
+      () => new Promise<Uint8Array>((resolve) => { release = resolve; }),
+    );
+    const view = renderPanel();
+    await screen.findByText('log.txt');
+    view.rerender(<FilePanel {...view.props} panelCommand={preview(1)} />);
+    scroll();
+    expect(previewStatus()).toBe('loading');
+    release(enc(content));
+    await flush();
+    expect(mocks.readPreviewBytes, 'прокрутка до ответа чтения читает один раз').toHaveBeenCalledTimes(1);
+    expect(previewText()).toBe(content);
+  });
+
+  it('поздний ответ догрузки прежнего сеанса не попадает в новое окно', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([{ ...entry('log.txt'), size: 200 }]));
+    // Запросы записываются со своими аргументами: номера вызовов полагаться нельзя,
+    // а различить первое чтение и догрузку можно именно по смещению.
+    const calls: { path: string; offset: number; resolve: (bytes: Uint8Array) => void }[] = [];
+    mocks.readPreviewBytes.mockImplementation((path: string, _maxBytes?: number, offset?: number) => {
+      let resolve: (bytes: Uint8Array) => void = () => {};
+      const pending = new Promise<Uint8Array>((res) => { resolve = res; });
+      calls.push({ path, offset: offset ?? 0, resolve });
+      return pending;
+    });
+    const pick = (offset: number, after = 0) =>
+      calls.slice(after).find((call) => call.offset === offset);
+    const view = renderPanel();
+    await screen.findByText('log.txt');
+    view.rerender(<FilePanel {...view.props} panelCommand={preview(1)} />);
+    expect(calls.map((call) => call.offset)).toEqual([0]);
+    pick(0)?.resolve(enc(content.slice(0, 4)));
+    await flush();
+    expect(previewText()).toBe('aaaa');
+    scroll();
+    await flush();
+    expect(calls.map((call) => call.offset)).toEqual([0, 4]);
+    fireEvent.keyDown(previewShell(), { key: 'Escape' });
+    view.rerender(<FilePanel {...view.props} panelCommand={preview(2)} />);
+    expect(calls.map((call) => call.offset)).toEqual([0, 4, 0]);
+    pick(0, 1)?.resolve(enc(content.slice(0, 4)));
+    await flush();
+    expect(previewText()).toBe('aaaa');
+    // Окно открыто заново, а ответ прежнего сеанса ещё в пути: токен обязан сбросить
+    // его, иначе тело нового окна начнётся с чужого куска.
+    pick(4)?.resolve(enc(content.slice(4, 200)));
+    await flush();
+    expect(previewText()).toBe('aaaa');
+  });
+
+  it('переоткрытое окно позднему отказу прежней догрузки не верит', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([{ ...entry('log.txt'), size: 200 }]));
+    const calls: { offset: number; settle: () => void; break_: (reason: Error) => void }[] = [];
+    mocks.readPreviewBytes.mockImplementation((_path: string, _maxBytes?: number, offset?: number) => {
+      let resolve: (bytes: Uint8Array) => void = () => {};
+      let reject: (reason: Error) => void = () => {};
+      const settled = new Promise<Uint8Array>((res, fail) => {
+        resolve = res;
+        reject = fail;
+      });
+      calls.push({ offset: offset ?? 0, settle: () => resolve(enc(content.slice(0, 4))), break_: reject });
+      return settled;
+    });
+    const view = renderPanel();
+    await screen.findByText('log.txt');
+    view.rerender(<FilePanel {...view.props} panelCommand={preview(1)} />);
+    const first = calls.find((call) => call.offset === 0);
+    first?.settle();
+    await flush();
+    scroll();
+    await flush();
+    const stale = calls.find((call) => call.offset === 4);
+    fireEvent.keyDown(previewShell(), { key: 'Escape' });
+    view.rerender(<FilePanel {...view.props} panelCommand={preview(2)} />);
+    const again = calls.filter((call) => call.offset === 0).at(-1);
+    again?.settle();
+    await flush();
+    expect(previewText()).toBe('aaaa');
+    stale?.break_(new Error('файл закрылся'));
+    await flush();
+    // Отказ относится к прежнему сеансу: новое окно обязана интересовать только своя догрузка.
+    expect(document.querySelector('[data-preview-load-error]')).toBeNull();
+    expect(previewStatus()).toBe('ready');
+  });
+
+  it('F2 снимает плашку оборванной догрузки и начинает тело заново', async () => {
+    await open(200);
+    mocks.readPreviewBytes.mockRejectedValueOnce(new Error('файл занят другой программой'));
+    scroll();
+    await flush();
+    expect(document.querySelector('[data-preview-load-error]')).toBeTruthy();
+    fireEvent.keyDown(previewShell(), { key: 'F2' });
+    await flush();
+    expect(previewText()).toBe('aaaa');
+    expect(document.querySelector('[data-preview-load-error]')).toBeNull();
+    expect(document.querySelector('[data-preview-loading-more]')).toBeNull();
+  });
+
+  it('F2 возвращает догрузку после короткого ответа', async () => {
+    // Короткий ответ закрыл окно, но файл на диске мог вырасти: перечитка обязана
+    // снять точку, иначе «прочитано до конца» осталось бы навсегда.
+    content = 'c'.repeat(12);
+    await open(200);
+    scroll();
+    await flush();
+    expect(previewText()).toBe(content);
+    expect(hint()).toContain('Файл прочитан до конца.');
+    fireEvent.keyDown(previewShell(), { key: 'F2' });
+    await flush();
+    expect(hint()).not.toContain('Файл прочитан до конца.');
+    mocks.readPreviewBytes.mockClear();
+    scroll();
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/log.txt', 196, 4);
+  });
+
+  it('закрытое окно позднему ответу догрузки не возвращается', async () => {
+    await open(200);
+    let release: (bytes: Uint8Array) => void = () => {};
+    mocks.readPreviewBytes.mockImplementation(
+      () => new Promise<Uint8Array>((resolve) => { release = resolve; }),
+    );
+    scroll();
+    await flush();
+    fireEvent.keyDown(previewShell(), { key: 'Escape' });
+    release(enc('a'.repeat(196)));
+    await flush();
+    expect(screen.queryByRole('dialog', { name: /Просмотр / })).toBeNull();
+  });
+
+  it('перечитка по F2 начинает окно заново, а не дописывает в старое тело', async () => {
+    await open(200);
+    scroll();
+    await flush();
+    expect(previewText()).toBe(content);
+    content = 'z'.repeat(200);
+    mocks.readPreviewBytes.mockClear();
+    fireEvent.keyDown(previewShell(), { key: 'F2' });
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenCalledTimes(1);
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/log.txt');
+    expect(previewText()).toBe('zzzz');
+  });
+});
