@@ -8,6 +8,7 @@ import {
   navigationTarget,
   pushNavigation,
   recordVisit,
+  parseVisitLog,
 } from './navigationHistory';
 
 describe('navigationHistory', () => {
@@ -111,5 +112,33 @@ describe('navigationHistory', () => {
       '/Work/Src',
     ]);
     expect(historyList([], 'frequent', '')).toEqual([]);
+  });
+
+  it('разбор журнала оставляет только пути и считает битый счётчик одним входом', () => {
+    expect(parseVisitLog([{ path: '/a', visits: 3 }, { path: '/b' }, { path: '', visits: 2 }, { path: '/c\0', visits: 1 }])).toEqual([
+      { path: '/a', visits: 3 },
+      { path: '/b', visits: 1 },
+    ]);
+    expect(parseVisitLog([{ path: '/a', visits: 0 }, { path: '/b', visits: 1.5 }, { path: '/c', visits: -4 }])).toEqual([
+      { path: '/a', visits: 1 },
+      { path: '/b', visits: 1 },
+      { path: '/c', visits: 1 },
+    ]);
+  });
+
+  it('разбор журнала отвергает мусор, не плодит повтор пути и режет древний конец', () => {
+    expect(parseVisitLog(undefined)).toBeNull();
+    expect(parseVisitLog('/a')).toBeNull();
+    expect(parseVisitLog([])).toBeNull();
+    expect(parseVisitLog([null, 2, 'x'])).toBeNull();
+    expect(parseVisitLog([{ path: '/a', visits: 5 }, { path: '/b', visits: 1 }, { path: '/a', visits: 9 }])).toEqual([
+      { path: '/a', visits: 5 },
+      { path: '/b', visits: 1 },
+    ]);
+    const many = Array.from({ length: 150 }, (_, index) => ({ path: `/p${index}`, visits: 1 }));
+    const restored = parseVisitLog(many);
+    expect(restored).toHaveLength(100);
+    expect(restored?.[0].path).toBe('/p50');
+    expect(restored?.at(-1)?.path).toBe('/p149');
   });
 });

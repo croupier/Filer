@@ -16,6 +16,7 @@ import { emptyPatch, type SearchPatch } from '../lib/searchPatch';
 import { FILTER_PRESETS } from '../lib/filterPresets';
 import { formatNumber } from '../lib/format';
 import type { CompareRow, CompareSide, CompareVerdict, DirectoryPage, FileEntry, PanelCommand } from '../types';
+import type { Visit } from '../lib/navigationHistory';
 import { FilePanel } from './FilePanel';
 
 const mocks = vi.hoisted(() => ({
@@ -106,8 +107,12 @@ function hit(name: string, parent: string, root = '/tmp/home'): SearchHit {
 
 function renderPanel(options: {
   initialPaths?: string[];
+  initialVisits?: ({ path: string; visits: number }[] | null)[];
   initialActiveIndex?: number;
-  onTabsChange?: (side: 'left' | 'right', tabs: { path: string; active: boolean }[]) => void;
+  onTabsChange?: (
+    side: 'left' | 'right',
+    tabs: { path: string; active: boolean; visits?: { path: string; visits: number }[] }[],
+  ) => void;
   onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean) => void;
   onMenuAction?: (action: string, path: string[]) => void;
   clipboardFilled?: boolean;
@@ -132,6 +137,15 @@ function renderPanel(options: {
     ...options,
   };
   return { ...render(<FilePanel {...props} />), props };
+}
+
+/// Последний вызов `onTabsChange` без журналов вкладок. Счётчики входов уехали в
+/// этот же payload (#246 (а)), и оставь их в сравнении — каждая проверка
+/// полоски стала бы зависеть от числа перерисовок панели. Сторона остаётся.
+function lastTabs(mock: { mock: { calls: unknown[][] } }): ['left' | 'right', Record<string, unknown>[]] {
+  const call = mock.mock.calls.at(-1) ?? [];
+  const tabs = ((call[1] ?? []) as Record<string, unknown>[]).map(({ visits: _visits, ...tab }) => tab);
+  return [call[0] as 'left' | 'right', tabs];
 }
 
 beforeEach(() => {
@@ -1129,10 +1143,10 @@ describe('FilePanel', () => {
 
     await screen.findByRole('button', { name: 'b' });
     expect(screen.getByRole('textbox', { name: 'Путь' })).toHaveValue('/tmp/b');
-    await waitFor(() => expect(onTabsChange).toHaveBeenCalledWith('left', [
+    await waitFor(() => expect(lastTabs(onTabsChange)).toEqual(['left', [
       { path: '/tmp/a', active: false },
       { path: '/tmp/b', active: true },
-    ]));
+    ]]));
   });
 
   describe('состояние на вкладку (TC 2.7)', () => {
@@ -1560,10 +1574,10 @@ describe('FilePanel', () => {
       expect(screen.getByRole('button', { name: 'Логи' })).toBeTruthy();
       expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
       // Соседняя вкладка осталась активной, состав вкладок не изменился.
-      expect(onTabsChange).toHaveBeenLastCalledWith('left', [
+      expect(lastTabs(onTabsChange)).toEqual(['left', [
         { path: '/tmp/a', active: true },
         { path: '/tmp/b', active: false },
-      ]);
+      ]]);
     });
 
     it('переключение вкладки закрывает поле без сохранения черновика', async () => {
@@ -1599,10 +1613,10 @@ describe('FilePanel', () => {
 
       expect(screen.queryByRole('button', { name: 'a (2)' })).toBeNull();
       expect(tabCount()).toBe(2);
-      await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [
+      await waitFor(() => expect(lastTabs(onTabsChange)).toEqual(['left', [
         { path: '/tmp/a', active: true },
         { path: '/tmp/b', active: false },
-      ]));
+      ]]));
     });
 
     it('переименованная копия того же пути считается дубликатом, и поле правки снимается', async () => {
@@ -1646,7 +1660,7 @@ describe('FilePanel', () => {
       // Возврат именно через enterTab: иначе маска первого вхождения не вернулась бы.
       await waitFor(() => expect(filter()).toHaveValue('*.log'));
       expect(document.querySelector('[data-tab-id]')?.getAttribute('data-active')).toBe('true');
-      await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [{ path: '/tmp/a', active: true }]));
+      await waitFor(() => expect(lastTabs(onTabsChange)).toEqual(['left', [{ path: '/tmp/a', active: true }]]));
     });
 
     it('без повторов пункт отключён, и список вкладок не меняется', async () => {
@@ -1734,10 +1748,10 @@ describe('FilePanel', () => {
       expect(second).not.toBe(first);
       fireEvent.keyDown(surface, { key: 'Enter' });
       expect(screen.queryByRole('dialog', { name: 'Вкладки панели' })).toBeNull();
-      await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [
+      await waitFor(() => expect(lastTabs(onTabsChange)).toEqual(['left', [
         { path: '/tmp/a', active: false },
         { path: '/tmp/b', active: true },
-      ]));
+      ]]));
     });
 
     it('Delete в окне убирает вкладку из полоски', async () => {
@@ -1748,10 +1762,10 @@ describe('FilePanel', () => {
       fireEvent.keyDown(surface, { key: 'Delete' });
       expect(rows()).toHaveLength(2);
       expect(rows().map((row) => row.querySelector('span')?.textContent)).toEqual(['a', 'c']);
-      await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [
+      await waitFor(() => expect(lastTabs(onTabsChange)).toEqual(['left', [
         { path: '/tmp/a', active: true },
         { path: '/tmp/c', active: false },
-      ]));
+      ]]));
     });
 
     it('F2 из окна отдаёт правку выбранной вкладке', async () => {
@@ -1965,10 +1979,10 @@ describe('FilePanel', () => {
       await waitFor(() => expect(lockedAttr()).toBe('true'));
       rightClick(strip()[1]);
       fireEvent.click(await screen.findByRole('menuitem', { name: /Закрыть другие/ }));
-      await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [
+      await waitFor(() => expect(lastTabs(onTabsChange)).toEqual(['left', [
         { path: '/tmp/a', active: false },
         { path: '/tmp/b', active: true },
-      ]));
+      ]]));
     });
 
     it('закреплённая копия пути не закрывается как дубликат', async () => {
@@ -2062,7 +2076,7 @@ describe('FilePanel', () => {
     });
     expect(screen.queryByText('ghost-b')).toBeNull();
     expect(screen.getByRole('textbox', { name: 'Путь' })).toHaveValue('/tmp/a');
-    expect(onTabsChange).toHaveBeenLastCalledWith('left', [{ path: '/tmp/a', active: true }]);
+    expect(lastTabs(onTabsChange)).toEqual(['left', [{ path: '/tmp/a', active: true }]]);
   });
 
   it('гасит backend-скоуп при изменении строки поиска', async () => {
@@ -3334,7 +3348,13 @@ describe('история каталогов в панели (TC 3.10)', () => {
     expect(dialog.getAttribute('data-cursor-path')).toBe('/tmp/b');
     fireEvent.keyDown(dialog, { key: 'Enter' });
 
-    await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [{ path: '/tmp/b', active: true }]));
+    // Счётчики проверяются именно здесь, а не в полоске: этот вход — четвёртый
+    // в панели, и журнал обязан показать по два входа в каждый каталог.
+    await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [{
+      path: '/tmp/b',
+      active: true,
+      visits: [{ path: '/tmp/a', visits: 2 }, { path: '/tmp/b', visits: 2 }],
+    }]));
     expect(screen.queryByRole('dialog', { name: 'История каталогов' })).toBeNull();
   });
 
@@ -3392,5 +3412,47 @@ describe('история каталогов в панели (TC 3.10)', () => {
     fireEvent.click(await screen.findByRole('menuitem', { name: /^Часто используемые каталоги/ }));
     await screen.findByRole('dialog', { name: 'Часто используемые каталоги' });
     expect(rows()).toEqual(['/tmp/b', '/tmp/a']);
+  });
+
+  it('журнал из хранилища возвращается в окно счётчиками (#246 (а))', async () => {
+    renderPanel({
+      initialPaths: ['/tmp/a', '/tmp/b'],
+      initialVisits: [[{ path: '/old/x', visits: 4 }, { path: '/tmp/a', visits: 2 }], null],
+    });
+    await screen.findByRole('button', { name: 'a' });
+    fireEvent.click(screen.getByRole('button', { name: 'История каталогов' }));
+    await screen.findByRole('dialog', { name: 'История каталогов' });
+    // Стартовый вход восстановленной вкладки — тот же каталог, что уже стоит
+    // последним в её журнале: счётчик обязан остаться 2, а не стать 3.
+    expect(rows()).toEqual(['/tmp/a', '/old/x']);
+    expect(visitsOf('/tmp/a')).toBe('2');
+    expect(visitsOf('/old/x')).toBe('4');
+  });
+
+  it('возврат на вкладку не поднимает её счётчик (#246 (а))', async () => {
+    renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 1 });
+    await screen.findByRole('button', { name: 'b' });
+    const labels = () => document.querySelectorAll('[data-tab-id] button');
+
+    fireEvent.click(labels()[0]);
+    await waitFor(() => expect(activeLabel()).toBe('a'));
+    fireEvent.click(labels()[1]);
+    await waitFor(() => expect(activeLabel()).toBe('b'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'История каталогов' }));
+    await screen.findByRole('dialog', { name: 'История каталогов' });
+    expect(rows()).toEqual(['/tmp/b']);
+    expect(visitsOf('/tmp/b')).toBe('1');
+  });
+
+  it('панель отдаёт журнал вверх вместе со списком вкладок (#246 (а))', async () => {
+    const onTabsChange = vi.fn();
+    renderPanel({ initialPaths: ['/tmp/a'], onTabsChange });
+    await screen.findByRole('button', { name: 'a' });
+    await enter('/tmp/b');
+
+    const tabs = onTabsChange.mock.calls.at(-1)?.[1] as { path: string; visits?: Visit[] }[];
+    expect(tabs.map((tab) => tab.path)).toEqual(['/tmp/b']);
+    expect(tabs[0].visits).toEqual([{ path: '/tmp/a', visits: 1 }, { path: '/tmp/b', visits: 1 }]);
   });
 });

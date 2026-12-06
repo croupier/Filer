@@ -48,23 +48,37 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, onTabsChange }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
     onSelectionChange: (side: 'left' | 'right', selection: unknown) => void;
     compare?: { data: { root: string }; token: number; deep: boolean; hideSame: boolean };
     panelCommand?: { side: 'left' | 'right'; kind: string; token: number };
+    initialVisits?: ({ path: string; visits: number }[] | null)[];
+    onTabsChange?: (
+      side: 'left' | 'right',
+      tabs: { path: string; active: boolean; visits?: { path: string; visits: number }[] }[],
+    ) => void;
   }) => (
     <div
       data-panel={side}
       data-file-panel={side}
       data-active={String(active)}
       data-hidden={String(Boolean(hidden))}
+      data-initial-visits={initialVisits ? JSON.stringify(initialVisits) : undefined}
       data-command={panelCommand ? `${panelCommand.side}:${panelCommand.kind}:${panelCommand.token}` : undefined}
       data-compare={compare ? `${compare.token}:${compare.data.root}` : undefined}
       data-compare-mode={compare ? `${compare.deep ? 'deep' : 'flat'}:${compare.hideSame ? 'hidden' : 'shown'}` : undefined}
     >
+      <button
+        type="button"
+        onClick={() => onTabsChange?.(side, [
+          { path: '/tmp/src', active: true, visits: [{ path: '/tmp/src', visits: 7 }] },
+        ])}
+      >
+        Отдать журнал
+      </button>
       <button
         type="button"
         onClick={() => onSelectionChange(side, side === 'left'
@@ -812,6 +826,51 @@ describe('стартовый осмотр остатков прерванных 
     await new Promise((resolve) => { setTimeout(resolve, 0); });
 
     expect(mocks.findLeftoverArtifacts).not.toHaveBeenCalled();
+  });
+});
+
+// TC 3.10, #246 (а): журнал входов живёт в панели, но носителем его между
+// перезапусками остаётся запись workspace — App обязан отнести счётчики вниз при
+// старте и принять их обратно при росте.
+describe('журналы вкладок через хранилище (TC 3.10, #246 (а))', () => {
+  const panelEl = (side: 'left' | 'right') =>
+    document.querySelector<HTMLElement>(`[data-panel="${side}"]`)!;
+  const savedVisits = (side: 'left' | 'right') =>
+    JSON.parse(panelEl(side).getAttribute('data-initial-visits') ?? 'null');
+
+  it('отдаёт панели сохранённые журналы по позициям вкладок', async () => {
+    localStorage.setItem(WORKSPACE_KEY, JSON.stringify({
+      left: { paths: ['/tmp/src', '/tmp/dst'], active: 1, visits: [[{ path: '/tmp/src', visits: 4 }], []] },
+      right: { paths: ['/tmp'], active: 0 },
+    }));
+
+    render(<App />);
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+
+    // Пустой список в сохранённой записи равен его отсутствию: панель должна
+    // получить `null`, иначе она восстановит пустой цикл и спрячет подсказку.
+    expect(savedVisits('left')).toEqual([[{ path: '/tmp/src', visits: 4 }], null]);
+    expect(savedVisits('right')).toEqual([null]);
+  });
+
+  it('отданный панелью журнал уходит в хранилище той же стороны', async () => {
+    localStorage.setItem(WORKSPACE_KEY, JSON.stringify({
+      left: { paths: ['/tmp/src'], active: 0 },
+      right: { paths: ['/tmp'], active: 0 },
+    }));
+
+    render(<App />);
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+
+    fireEvent.click(within(panelEl('left')).getByRole('button', { name: 'Отдать журнал' }));
+
+    const saved = JSON.parse(localStorage.getItem(WORKSPACE_KEY) ?? '{}') as {
+      left?: { paths?: string[]; visits?: unknown };
+      right?: { visits?: unknown };
+    };
+    expect(saved.left?.paths).toEqual(['/tmp/src']);
+    expect(saved.left?.visits).toEqual([[{ path: '/tmp/src', visits: 7 }]]);
+    expect(saved.right?.visits).toEqual([null]);
   });
 });
 

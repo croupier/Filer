@@ -42,6 +42,36 @@ export function recordVisit(history: NavigationHistory, path: string): Navigatio
   return { ...history, visits: countVisit(history.visits, path) };
 }
 
+/// Журнал принадлежит вкладке и до этого шага жил только в её памяти. Разбор
+/// нужен внешний: сохранённое значение приходит из хранилища, где вместо массива
+/// может лежать что угодно, и доверять ему нельзя.
+/// `null` — журнала нет (старые записи workspace, битое поле); пустой массив
+/// не отличается от отсутствующего, потому что пустой журнал не пишется вовсе.
+export function parseVisitLog(value: unknown): Visit[] | null {
+  if (!Array.isArray(value)) return null;
+  const seen = new Set<string>();
+  const log: Visit[] = [];
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null) continue;
+    const visit = item as { path?: unknown; visits?: unknown };
+    const path = visit.path;
+    if (typeof path !== 'string' || path.length === 0 || path.includes('\0')) continue;
+    // Повтор пути в сохранённом журнале означал бы две строки в окне и две
+    // цели для перехода: оставляем первую, у неё счётчик честнее.
+    if (seen.has(path)) continue;
+    const count = typeof visit.visits === 'number' && Number.isInteger(visit.visits) && visit.visits > 0
+      ? visit.visits
+      : 1;
+    seen.add(path);
+    log.push({ path, visits: count });
+  }
+  // Порядок = от древнего к свежему, поэтому переполнение снимает голову, как
+  // это делает `countVisit`, а не хвост. Пустой результат равен отсутствию
+  // журнала: восстанавливать панели нечего, цикл начнётся с первого входа.
+  if (log.length === 0) return null;
+  return log.length > HISTORY_LIMIT ? log.slice(log.length - HISTORY_LIMIT) : log;
+}
+
 export function canGoBack(history: NavigationHistory | undefined) {
   return (history?.index ?? 0) > 0;
 }

@@ -180,6 +180,9 @@ interface FilePanelProps {
   selectionCommand?: { side: PanelSide; kind: 'all' | 'none'; token: number };
   panelCommand?: PanelCommand;
   initialPaths?: string[];
+  /** Журналы входов тех же вкладок, что и `initialPaths`, позициями. Нужны,
+   *  чтобы «часто используемые» переживали перезапуск (#246 (а)). */
+  initialVisits?: (Visit[] | null)[];
   initialActiveIndex?: number;
   onTabsChange?: (side: PanelSide, tabs: WorkspaceTab[]) => void;
   onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean) => void;
@@ -403,6 +406,7 @@ export function FilePanel({
   selectionCommand,
   panelCommand,
   initialPaths,
+  initialVisits,
   initialActiveIndex = 0,
   onTabsChange,
   onTransferEntries,
@@ -540,6 +544,7 @@ export function FilePanel({
   // «Загрузка» и блокировка Ctrl+A/F5 описывают блокирующий вход, а не сверку.
   const revalidateIdRef = useRef<{ tabId: string; id: string } | null>(null);
   const initialPathsRef = useRef(initialPaths);
+  const initialVisitsRef = useRef(initialVisits);
   const initialActiveIndexRef = useRef(initialActiveIndex);
   const viewSettingsReadyRef = useRef(false);
   const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
@@ -582,8 +587,11 @@ export function FilePanel({
     if (mode === 'push') next = pushNavigation(next, path);
     else if (mode === 'back') next = { ...next, index: Math.max(0, next.index - 1) };
     else if (mode === 'forward') next = { ...next, index: Math.min(next.paths.length - 1, next.index + 1) };
-    next = recordVisit(next, path);
-    navigationHistoryRef.current.set(tabId, next);
+    // Вход в тот же каталог, что уже стоит последним в журнале, счётчик не
+    // поднимает: иначе стартовый вход восстановленной вкладки и возврат на неё
+    // надували бы «часто используемые» на каждом перезапуске и переключении.
+    if (next.visits.at(-1)?.path !== path) next = recordVisit(next, path);
+    if (next !== current) navigationHistoryRef.current.set(tabId, next);
     refreshNavigationAvailability(tabId);
   }, [refreshNavigationAvailability]);
 
@@ -1183,14 +1191,23 @@ export function FilePanel({
         // parentDirectory не имеет права превращать открытие панели в ошибку.
         const parent = await parentDirectory(home).catch(() => null);
         if (cancelled) return;
-        const savedPaths = initialPathsRef.current
-          ?.filter((path) => path.length > 0 && !path.includes('\0'))
-          .slice(0, WORKSPACE_TAB_LIMIT) ?? [];
-        const paths = savedPaths.length > 0 ? savedPaths : [home, parent].filter((path): path is string => Boolean(path));
+        const saved = (initialPathsRef.current ?? [])
+          .map((path, index) => ({ path, visits: initialVisitsRef.current?.[index] ?? null }))
+          .filter((tab) => tab.path.length > 0 && !tab.path.includes('\0'))
+          .slice(0, WORKSPACE_TAB_LIMIT);
+        const paths = saved.length > 0
+          ? saved.map((tab) => tab.path)
+          : [home, parent].filter((path): path is string => Boolean(path));
         const initialTabs: PanelTab[] = [];
-        for (const path of paths) {
+        for (const [index, path] of paths.entries()) {
           const id = createId();
           initialTabs.push({ id, path, label: uniqueTabLabel(path, initialTabs, id, home) });
+          // Журнал восстанавливается только у вкладок из хранилища: у стартовой
+          // пары `[дом, родитель] своего журнала нет, и стек начинается с нуля.
+          const visits = saved[index]?.visits;
+          if (visits?.length) {
+            navigationHistoryRef.current.set(id, { ...createNavigationHistory(path), visits });
+          }
         }
         const activeIndex = Math.max(0, Math.min(initialActiveIndexRef.current, initialTabs.length - 1));
         const firstId = initialTabs[activeIndex].id;
@@ -1214,7 +1231,20 @@ export function FilePanel({
 
   useEffect(() => {
     if (!activeTabId || tabs.length === 0) return;
-    onTabsChange?.(side, tabs.map((tab) => ({ path: tab.path, active: tab.id === activeTabId })));
+    // Журнал лежит в `ref`, поэтому эффект обязан идти после входа: каждый
+    // `commitNavigation` вызывается сразу за `applyDirectoryPage`, а тот отдаёт
+    // панелям новый массив вкладок — на нём и перезапускается эта отдача.
+    onTabsChange?.(side, tabs.map((tab) => {
+      const log = navigationHistoryRef.current.get(tab.id)?.visits;
+      return {
+        path: tab.path,
+        active: tab.id === activeTabId,
+        // Пустой журнал отдаётся как отсутствие поля: `workspace.ts` всё равно
+        // пишет из него `null`, а отличие `[]` от `undefined` заставило бы
+        // каждую проверку полоски вкладок предсказывать счётчики.
+        visits: log?.length ? log : undefined,
+      };
+    }));
   }, [activeTabId, onTabsChange, side, tabs]);
 
   useEffect(() => () => {

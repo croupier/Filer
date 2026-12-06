@@ -1944,6 +1944,7 @@ export default function App() {
           onOpenEntry={openEntry}
           onSelectionChange={handleSelectionChange}
           initialPaths={workspace.left.paths}
+          initialVisits={workspace.left.visits}
           initialActiveIndex={workspace.left.active}
           onTabsChange={handleTabsChange}
           onTransferEntries={transferEntries}
@@ -1983,6 +1984,7 @@ export default function App() {
           onOpenEntry={openEntry}
           onSelectionChange={handleSelectionChange}
           initialPaths={workspace.right.paths}
+          initialVisits={workspace.right.visits}
           initialActiveIndex={workspace.right.active}
           onTabsChange={handleTabsChange}
           onTransferEntries={transferEntries}
