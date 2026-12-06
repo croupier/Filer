@@ -718,6 +718,188 @@ describe('hex-форма тела и копирование выделения (
     renderDialog({ hex: true });
     expect(hint()).toContain('Ctrl+H — обратно в текст');
     expect(hint()).toContain('Ctrl+Shift+C');
+    expect(hint()).toContain('Ctrl+A — выделить всё');
+    expect(hint()).toContain('Shift+стрелки');
     expect(hint()).not.toContain('прокрутка вниз — догрузить');
+  });
+});
+
+/// Клавиатурное выделение hex-тела (`Ctrl+A`, `Shift+стрелки`, `Home`/`End`): арифметику
+/// интервалов считает слой и проверяет `hexdump.test.ts`, здесь проверяется то, чего слой
+/// не видит, — перехват клавиш, подсветка в теле и выбор между клавиатурной и мышиной
+/// формой на одном и том же копировании.
+describe('клавиатурное выделение hex-тела (TC 3.1, #253 (в), шаг 5)', () => {
+  const hexBodyEl = () => document.querySelector('[data-preview-hex]') as HTMLElement;
+  const pickedNodes = () => Array.from(document.querySelectorAll('[data-hex-sel]'));
+  const pickedText = () => pickedNodes().map((node) => node.textContent ?? '').join('\n');
+  const bodyOf = (content: string) => ({ status: 'ready' as const, bytes: utf8.encode(content) });
+
+  it('Ctrl+A подсвечивает всё показанное тело и копирует его целиком', async () => {
+    const { onCopyHex } = renderDialog({ hex: true, view: bodyOf('ABCDEFGHIJKLMNOPQRST') });
+    expect(pickedNodes()).toHaveLength(0);
+    // `false` — окно забрало клавишу: без перехвата нативный select-all выделяет всю
+    // оболочку, и копирование отвечало бы «выделение взято не из hex-тела».
+    expect(fireEvent.keyDown(shell(), { key: 'a', ctrlKey: true })).toBe(false);
+    expect(pickedNodes()).toHaveLength(2);
+    expect(pickedText()).toBe(Array.from(hexRows()).map((row) => row.textContent).join('\n'));
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    await waitFor(() => expect(onCopyHex).toHaveBeenCalledWith('ABCDEFGHIJKLMNOP\nQRST'));
+    expect(hexCopyPlate()?.textContent).toBe(
+      'в буфер обмена ОС скопировано 20 Б со смещения 00000000 — текстом',
+    );
+    // Чужой модификатор клавишу не забирает: `Ctrl+Alt+A` у окна не занят, и окно не
+    // должно молча гасить системное сочетание.
+    expect(fireEvent.keyDown(shell(), { key: 'a', ctrlKey: true, altKey: true })).toBe(true);
+  });
+
+  it('Shift+стрелки тянут выделение по одному знаку', async () => {
+    const { onCopyHex } = renderDialog({ hex: true, view: bodyOf('ABCD') });
+    for (let i = 0; i < 11; i += 1) {
+      fireEvent.keyDown(shell(), { key: 'ArrowRight', shiftKey: true });
+    }
+    expect(pickedText()).toBe('00000000  4');
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    await waitFor(() => expect(onCopyHex).toHaveBeenCalledWith('A'));
+    expect(hexCopyPlate()?.textContent).toBe(
+      'в буфер обмена ОС скопировано 1 Б со смещения 00000000 — текстом',
+    );
+  });
+
+  it('выделение в колонке смещения называется отказом, а не пустой копией', async () => {
+    const { onCopyHex } = renderDialog({ hex: true, view: bodyOf('ABCD') });
+    fireEvent.keyDown(shell(), { key: 'ArrowRight', shiftKey: true });
+    fireEvent.keyDown(shell(), { key: 'ArrowRight', shiftKey: true });
+    expect(pickedText()).toBe('00');
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    await waitFor(() => expect(hexCopyPlate()?.textContent).toBeTruthy());
+    expect(onCopyHex).not.toHaveBeenCalled();
+    expect(hexCopyPlate()?.getAttribute('data-preview-hex-copy')).toBe('fail');
+    expect(hexCopyPlate()?.textContent).toBe(
+      'В выделении нет байтов (колонка смещения или пустой хвост строки): копировать нечего',
+    );
+  });
+
+  it('стрелка без Shift снимает выделение, и копирование зовёт отказ', async () => {
+    const { onCopyHex } = renderDialog({ hex: true, view: bodyOf('ABCD') });
+    fireEvent.keyDown(shell(), { key: 'a', ctrlKey: true });
+    fireEvent.keyDown(shell(), { key: 'ArrowRight' });
+    expect(pickedNodes()).toHaveLength(0);
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(hexCopyPlate()?.textContent).toBeTruthy());
+    expect(onCopyHex).not.toHaveBeenCalled();
+    expect(hexCopyPlate()?.textContent).toBe('Ничего не выделено: в буфер обмена ничего не пошло');
+  });
+
+  it('без клавиатурного выделения стрелки остаются нативной прокруткой тела', () => {
+    renderDialog({ hex: true, view: bodyOf('ABCD') });
+    expect(fireEvent.keyDown(shell(), { key: 'ArrowDown' })).toBe(true);
+    expect(fireEvent.keyDown(shell(), { key: 'Home' })).toBe(true);
+    // С активным выделением та же клавиша принадлежит курсору: у донора `Home` и стрелки
+    // значат прокрутку только пока курсора нет.
+    fireEvent.keyDown(shell(), { key: 'a', ctrlKey: true });
+    expect(fireEvent.keyDown(shell(), { key: 'ArrowDown' })).toBe(false);
+    // `Ctrl+стрелка` — переход словами, это следующий шаг: окно её не забирает и выделение
+    // не двигает.
+    const before = pickedText();
+    expect(fireEvent.keyDown(shell(), { key: 'ArrowRight', ctrlKey: true })).toBe(true);
+    expect(pickedText()).toBe(before);
+  });
+
+  it('выделение через границу строк захватывает оба ряда и сохраняет перенос', async () => {
+    const { onCopyHex } = renderDialog({ hex: true, view: bodyOf('ABCDEFGHIJKLMNOPQRST') });
+    fireEvent.keyDown(shell(), { key: 'a', ctrlKey: true });
+    // Стрелка без Shift снимает выделение в курсор на его конце, а `Shift+ArrowUp` тянет
+    // назад до столбца той же ширины — до 63-го знака первой строки.
+    fireEvent.keyDown(shell(), { key: 'ArrowRight' });
+    fireEvent.keyDown(shell(), { key: 'ArrowUp', shiftKey: true });
+    expect(pickedNodes()).toHaveLength(2);
+    expect(pickedText()).toBe(`${hexRows()[0].textContent?.slice(63)}\n${hexRows()[1].textContent}`);
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    await waitFor(() => expect(onCopyHex).toHaveBeenCalledWith('EFGHIJKLMNOP\nQRST'));
+  });
+
+  it('клик мышью снимает клавиатурное выделение, и копируется мышиное', async () => {
+    const { onCopyHex } = renderDialog({ hex: true, view: bodyOf('ABCD') });
+    fireEvent.keyDown(shell(), { key: 'a', ctrlKey: true });
+    expect(pickedNodes()).toHaveLength(1);
+    fireEvent.pointerDown(hexBodyEl());
+    expect(pickedNodes()).toHaveLength(0);
+    mockSelection('42', 0);
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    await waitFor(() => expect(onCopyHex).toHaveBeenCalledWith('B'));
+  });
+
+  it('Ctrl+A на незагруженном hex-теле остаётся нативным', () => {
+    renderDialog({ hex: true, view: { status: 'loading' } });
+    expect(fireEvent.keyDown(shell(), { key: 'a', ctrlKey: true })).toBe(true);
+    expect(pickedNodes()).toHaveLength(0);
+  });
+
+  it('Ctrl+A в текстовом режиме остаётся нативным выделением окна', () => {
+    renderDialog({ view: bodyOf('ABCD') });
+    expect(fireEvent.keyDown(shell(), { key: 'a', ctrlKey: true })).toBe(true);
+    expect(pickedNodes()).toHaveLength(0);
+  });
+
+  it('выделение не доживает ни до шага по списку, ни до возврата в текст', () => {
+    const props = {
+      entry: { name: 'notes.txt', path: 'D:\\notes\\a.txt', size: 4 },
+      index: 0,
+      total: 2,
+      view: bodyOf('ABCD'),
+      mode: 'auto' as const,
+      hex: true,
+      onNext: vi.fn(),
+      onPrev: vi.fn(),
+      onReload: vi.fn(),
+      onMode: vi.fn(),
+      onHex: vi.fn(),
+      onCopyHex: async () => true,
+      onLoadMore: vi.fn(),
+      onClose: vi.fn(),
+    };
+    const { rerender } = render(<PreviewDialog {...props} />);
+    fireEvent.keyDown(shell(), { key: 'a', ctrlKey: true });
+    expect(pickedNodes()).toHaveLength(1);
+    rerender(<PreviewDialog {...props} entry={{ ...props.entry, path: 'D:\\notes\\b.txt' }} />);
+    expect(pickedNodes()).toHaveLength(0);
+    // Обратное включение формы — новый показ: прежние позиции относятся к прошлому телу.
+    rerender(<PreviewDialog {...props} entry={{ ...props.entry, path: 'D:\\notes\\a.txt' }} />);
+    fireEvent.keyDown(shell(), { key: 'a', ctrlKey: true });
+    rerender(<PreviewDialog {...props} hex={false} />);
+    rerender(<PreviewDialog {...props} hex={props.hex} />);
+    expect(pickedNodes()).toHaveLength(0);
+  });
+
+  it('перечитка снимает выделение: те же позиции на новом теле значат другие байты', async () => {
+    const props = {
+      entry: { name: 'notes.txt', path: 'D:\\notes\\a.txt', size: 4 },
+      index: 0,
+      total: 2,
+      view: bodyOf('ABCD'),
+      mode: 'auto' as const,
+      hex: true,
+      onNext: vi.fn(),
+      onPrev: vi.fn(),
+      onReload: vi.fn(),
+      onMode: vi.fn(),
+      onHex: vi.fn(),
+      onCopyHex: vi.fn().mockResolvedValue(true),
+      onLoadMore: vi.fn(),
+      onClose: vi.fn(),
+    };
+    const { rerender } = render(<PreviewDialog {...props} />);
+    fireEvent.keyDown(shell(), { key: 'a', ctrlKey: true });
+    expect(pickedNodes()).toHaveLength(1);
+    // `F2` перечитывает тот же путь: панель отдаёт другое тело, а подсветка осталась бы на
+    // прежних числах — копирование унесло бы байты, которые пользователь не выбирал.
+    rerender(<PreviewDialog {...props} view={bodyOf('ABCDEFGHIJKLMNOPQRST')} />);
+    expect(pickedNodes()).toHaveLength(0);
+    mockSelection('', null);
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    await waitFor(() => expect(hexCopyPlate()?.textContent).toBe(
+      'Ничего не выделено: в буфер обмена ничего не пошло',
+    ));
+    expect(props.onCopyHex).not.toHaveBeenCalled();
   });
 });

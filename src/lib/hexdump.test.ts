@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildHexDump,
+  hexBodyLength,
   hexChunksAsHex,
   hexChunksAsText,
   hexChunksSize,
   hexDumpNotice,
   hexOffsetLabel,
+  hexRangeChunks,
+  hexRowParts,
+  hexSelectAll,
   hexSelectionChunks,
+  hexStepSel,
   HEX_BYTES_PER_LINE,
   HEX_HEX_COL,
   HEX_MAX_BYTES,
@@ -177,5 +182,134 @@ describe('hex-форма тела просмотрщика (TC 3.1, #253 (в), �
     // Выделение захватывает плашку под телом: в `dump` такой строки нет, и копия
     // обязана быть отказом, а не первыми подходящими байтами.
     expect(hexSelectionChunks(dump, 'ABCDEFGHIJKLMNOP\nhex показывает первые', 0)).toBeNull();
+  });
+});
+
+/// `Ctrl+A` и `Shift+стрелки` у донора владеют тем же выделением, что и мышь: «Select all:
+/// Selects the whole file for copying to the clipboard. Shortcut: CTRL+A»
+/// (`.sandbox/tc-help/lister_menuedit.htm`), «With the text cursor you can select text with
+/// Shift+Arrow keys, and copy with Ctrl+C to the clipboard»
+/// (`.sandbox/tc-help/listercontents.htm`). Поэтому клавиатурная выборка считается в тех же
+/// координатах, что и разбор мышиного текста, — позиция в `lines.join('\n')`.
+describe('клавиатурное выделение hex-тела (TC 3.1, #253 (в), шаг 5)', () => {
+  const TWO = buildHexDump(bytesOf('ABCDEFGHIJKLMNOPQRST'));
+  /// Начало второй строки: первая занимает 75 знаков плюс перевод строки.
+  const SECOND = 76;
+
+  it('два ряда по 16 байт: длина тела — показанный текст вместе с переводами строк', () => {
+    expect(TWO.lines).toHaveLength(2);
+    expect(TWO.lines[0]).toHaveLength(75);
+    expect(TWO.lines[1]).toHaveLength(63);
+    expect(hexBodyLength(TWO)).toBe(139);
+  });
+
+  it('выделение всего тела берёт обе строки целиком', () => {
+    expect(hexSelectAll(TWO)).toEqual({ anchor: 0, head: 139 });
+    const chunks = hexRangeChunks(TWO, hexSelectAll(TWO));
+    expect(chunks.map((chunk) => chunk.offset)).toEqual([0, 16]);
+    expect(hexChunksSize(chunks)).toBe(20);
+    expect(hexChunksAsText(chunks)).toBe('ABCDEFGHIJKLMNOP\nQRST');
+  });
+
+  it('клавиатурное выделение отдаёт те же байты, что мышиное по тому же интервалу', () => {
+    // Инвариант формы: у окна один разбор колонок, а не два. Иначе `Ctrl+A` и протянутая
+    // мышью строка скопировали бы разное, и проверка видела бы только одну из половин.
+    expect(hexRangeChunks(TWO, hexSelectAll(TWO))).toEqual(
+      hexSelectionChunks(TWO, TWO.lines.join('\n'), 0),
+    );
+  });
+
+  it('стрелка с Shift тянет голову, без Shift курсор схлопывается', () => {
+    const one = hexStepSel(TWO, null, 'ArrowRight', true);
+    expect(one).toEqual({ anchor: 0, head: 1 });
+    const two = hexStepSel(TWO, one, 'ArrowRight', true);
+    expect(two).toEqual({ anchor: 0, head: 2 });
+    expect(hexStepSel(TWO, two, 'ArrowLeft', false)).toEqual({ anchor: 1, head: 1 });
+    // Якорь при протягивании не двигается: иначе выделение «убегало» бы за курсором.
+    expect(hexStepSel(TWO, { anchor: 40, head: 44 }, 'ArrowLeft', true)).toEqual({ anchor: 40, head: 43 });
+  });
+
+  it('выделение в колонке смещения не даёт байтов', () => {
+    expect(hexRangeChunks(TWO, { anchor: 0, head: 2 })).toEqual([]);
+    expect(hexRangeChunks(TWO, { anchor: 0, head: 8 })).toEqual([]);
+  });
+
+  it('Home и End берут границы своей строки', () => {
+    const inSecond = { anchor: SECOND + 5, head: SECOND + 5 };
+    expect(hexStepSel(TWO, inSecond, 'Home', false).head).toBe(SECOND);
+    // Конец короткой последней строки — это и конец тела: пустой хвост колонок курсор
+    // не проходит, иначе `End` выглядел бы провалившимся.
+    expect(hexStepSel(TWO, inSecond, 'End', false).head).toBe(139);
+    // Конец первой строки — её собственный последний знак, без перевода строки: `End`
+    // обязан оставить курсор на строке, иначе следующая оказалась бы захвачена молча.
+    expect(hexStepSel(TWO, { anchor: 5, head: 5 }, 'End', false).head).toBe(75);
+    expect(hexStepSel(TWO, { anchor: 3, head: 3 }, 'Home', true)).toEqual({ anchor: 3, head: 0 });
+  });
+
+  it('вертикальный шаг сохраняет столбец и не выходит за края тела', () => {
+    expect(hexStepSel(TWO, { anchor: 12, head: 12 }, 'ArrowDown', true)).toEqual({
+      anchor: 12,
+      head: SECOND + 12,
+    });
+    expect(hexStepSel(TWO, { anchor: SECOND + 12, head: SECOND + 12 }, 'ArrowUp', true)).toEqual({
+      anchor: SECOND + 12,
+      head: 12,
+    });
+    expect(hexStepSel(TWO, { anchor: 0, head: 0 }, 'ArrowUp', false).head).toBe(0);
+    expect(hexStepSel(TWO, { anchor: 0, head: 139 }, 'ArrowDown', false).head).toBe(139);
+  });
+
+  it('выделение справа налево копирует те же байты, что слева направо', () => {
+    expect(hexRangeChunks(TWO, { anchor: 20, head: 10 })).toEqual(hexRangeChunks(TWO, { anchor: 10, head: 20 }));
+    // Интервал обрывается посреди пары: затронут один из её знаков — байт в выборке.
+    expect(hexChunksAsHex(hexRangeChunks(TWO, { anchor: 10, head: 16 }))).toBe('41 42');
+  });
+
+  it('пустой хвост короткой строки байтов не добавляет', () => {
+    // Последняя строка короче 16 байт: колонка пар добита пробелами, и эти пробелы — не
+    // значения. Без фильтра в копию уехали бы `NaN` и лишние точки текстовой формы.
+    const tail = hexRangeChunks(TWO, { anchor: SECOND + 10, head: SECOND + 63 });
+    expect(hexChunksSize(tail)).toBe(4);
+    expect(hexChunksAsHex(tail)).toBe('51 52 53 54');
+    expect(hexChunksAsText(tail)).toBe('QRST');
+  });
+
+  it('строка режется по выделению, и её текст не меняется', () => {
+    const parts = hexRowParts(TWO, 0, { anchor: 10, head: 14 });
+    expect(parts.picked).toBe('41 4');
+    expect(parts.before + parts.picked + parts.after).toBe(TWO.lines[0]);
+    // Строка вне интервала остаётся целой: подсветка не имеет права резать чужие строки.
+    expect(hexRowParts(TWO, 1, { anchor: 10, head: 14 })).toEqual({
+      before: TWO.lines[1],
+      picked: '',
+      after: '',
+    });
+    expect(hexRowParts(TWO, 0, null)).toEqual({ before: TWO.lines[0], picked: '', after: '' });
+  });
+
+  it('выделение доходит до конца короткой строки без выдуманных знаков', () => {
+    const parts = hexRowParts(TWO, 1, hexSelectAll(TWO));
+    expect(parts.picked).toBe(TWO.lines[1]);
+    expect(parts.after).toBe('');
+  });
+
+  it('пустое тело не даёт ни длины, ни курсора, ни байтов', () => {
+    const empty = buildHexDump(new Uint8Array(0));
+    expect(hexBodyLength(empty)).toBe(0);
+    expect(hexSelectAll(empty)).toEqual({ anchor: 0, head: 0 });
+    expect(hexRangeChunks(empty, hexSelectAll(empty))).toEqual([]);
+    expect(hexStepSel(empty, null, 'ArrowRight', true)).toEqual({ anchor: 0, head: 0 });
+    expect(hexRowParts(empty, 0, hexSelectAll(empty))).toEqual({ before: '', picked: '', after: '' });
+  });
+
+  it('выделение после перечитки более короткого файла остаётся в теле', () => {
+    const short = buildHexDump(bytesOf('AB'));
+    expect(hexBodyLength(short)).toBe(61);
+    expect(hexRangeChunks(short, { anchor: 0, head: 400 }).map((chunk) => chunk.bytes))
+      .toEqual([[0x41, 0x42]]);
+    expect(hexStepSel(short, { anchor: 400, head: 400 }, 'ArrowLeft', true)).toEqual({
+      anchor: 61,
+      head: 60,
+    });
   });
 });

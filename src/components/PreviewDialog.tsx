@@ -7,7 +7,14 @@ import {
   hexChunksSize,
   hexDumpNotice,
   hexOffsetLabel,
+  hexRangeChunks,
+  hexRowParts,
+  hexSelectAll,
   hexSelectionChunks,
+  hexStepSel,
+  HEX_STEP_KEYS,
+  type HexChunk,
+  type HexSel,
 } from '../lib/hexdump';
 import {
   decodePreview,
@@ -117,6 +124,16 @@ function encodingLabel(decoded: PreviewDecoded) {
 /// тот же приём, что с меню Encoding: выбор сделан кнопками и клавишами `Ctrl+C` /
 /// `Ctrl+Shift+C`, а буфер обмена ОС отдаёт панель, потому что отказ нужно называть в журнале.
 ///
+/// Выделение клавишами (#253 (в), шаг 5) — вторая половина донорского текста: «Select all …
+/// Shortcut: CTRL+A» и «With the text cursor you can select text with Shift+Arrow keys,
+/// and copy with Ctrl+C» (`.sandbox/tc-help/lister_menuedit.htm`, `listercontents.htm`).
+/// Окно держит позиции в самом теле, а не в DOM, и подсвечивает их той же выборкой, которой
+/// копирует, — иначе клавиатура давала бы невидимое выделение. Отличия от донора сознательные
+/// и ждут своих шагов: у донора курсор включается `F6`, а без него стрелки прокручивают тело
+/// sideways; у нас курсор живёт, пока есть выделение, а до него стрелки остаются нативной
+/// прокруткой. Курсор по клику (позиция под мышью) и переход словами по `Ctrl+стрелка` —
+/// следующие шаги, поэтому клик снимает клавиатурное выделение, а не ставит курсор.
+///
 /// Байты в окно приходят целиком: разделение «слой чтения / окно» осталось с Этапа
 /// 146, и здесь оно нужно — декодирование обязано быть перерисовкой, а не новым
 /// обращением к диску.
@@ -152,16 +169,38 @@ export function PreviewDialog({
     [hex, view],
   );
   const [hexCopy, setHexCopy] = useState<{ kind: 'ok' | 'fail'; text: string } | null>(null);
+  // Клавиатурное выделение hex-тела: `null` — выделения нет, и копирование берёт то, что
+  // вытянуто мышью. Позиции — числа в показанных строках, а не `Range`: см. `hexdump.ts`.
+  const [hexSel, setHexSel] = useState<HexSel | null>(null);
 
   useEffect(() => {
     shellRef.current?.focus();
   }, []);
 
-  // Плашка копирования живёт до следующего копирования, смены файла или возврата в текст:
-  // иначе «Скопировано 4 байта» висело бы на пустом выделении следующего файла.
+  // Плашка копирования живёт до следующего копирования, смены файла, перечитки или возврата
+  // в текст: иначе «Скопировано 4 байта» висело бы на пустом выделении следующего файла.
+  // Выделение снимается вместе с ней — позиции считаются по показанным строкам, и на новом
+  // теле те же числа означали бы другие байты.
   useEffect(() => {
     setHexCopy(null);
-  }, [entry.path, hex]);
+    setHexSel(null);
+  }, [entry.path, hex, hexDump]);
+
+  /// Общая часть обеих форм: буфер обмена ОС даёт панель, и ответ «удалось» нужен именно
+  /// оттуда, чтобы не сообщать об успехе наугад.
+  const sendHexChunks = async (chunks: HexChunk[], form: 'text' | 'hex') => {
+    const text = form === 'hex' ? hexChunksAsHex(chunks) : hexChunksAsText(chunks);
+    const size = hexChunksSize(chunks);
+    const ok = await onCopyHex(text);
+    // Число в байтах, а не словом «байт/байта/байтов»: склонение слоя не проверяет,
+    // а `formatBytes` уже даёт тот же формат, что и размер в шапке окна.
+    setHexCopy({
+      kind: ok ? 'ok' : 'fail',
+      text: ok
+        ? `в буфер обмена ОС скопировано ${formatBytes(size)} со смещения ${hexOffsetLabel(chunks[0].offset)} — ${form === 'hex' ? 'шестнадцатеричными символами' : 'текстом'}`
+        : 'Буфер обмена ОС недоступен: копирование не удалось',
+    });
+  };
 
   /// Копирование выделения из hex-тела в одной из двух донорских форм.
   ///
@@ -170,8 +209,25 @@ export function PreviewDialog({
   /// остаётся строковой и проверяемой — `Range` в jsdom для привязки к колонкам нет.
   /// Строка-подсказка (`data-hex-row` под началом выделения) нужна, чтобы одинаковые
   /// строки из нулей не скопировались с начала файла.
+  ///
+  /// Клавиатурное выделение главнее мышиного: пока пользователь тянул его стрелками,
+  /// случайный клик и нативный select-all окна не должны подменять то, что уйдёт в буфер.
   const copyHexSelection = async (form: 'text' | 'hex') => {
     if (!hexDump) return;
+    if (hexSel !== null) {
+      const chunks = hexRangeChunks(hexDump, hexSel);
+      if (chunks.length === 0) {
+        setHexCopy({
+          kind: 'fail',
+          text: hexSel.anchor === hexSel.head
+            ? 'Ничего не выделено: в буфер обмена ничего не пошло'
+            : 'В выделении нет байтов (колонка смещения или пустой хвост строки): копировать нечего',
+        });
+        return;
+      }
+      await sendHexChunks(chunks, form);
+      return;
+    }
     const sel = window.getSelection?.() ?? null;
     const raw = sel?.toString() ?? '';
     const host = sel?.anchorNode?.parentElement ?? null;
@@ -187,17 +243,21 @@ export function PreviewDialog({
       });
       return;
     }
-    const text = form === 'hex' ? hexChunksAsHex(chunks) : hexChunksAsText(chunks);
-    const size = hexChunksSize(chunks);
-    const ok = await onCopyHex(text);
-    // Число в байтах, а не словом «байт/байта/байтов»: склонение слоя не проверяет,
-    // а `formatBytes` уже даёт тот же формат, что и размер в шапке окна.
-    setHexCopy({
-      kind: ok ? 'ok' : 'fail',
-      text: ok
-        ? `в буфер обмена ОС скопировано ${formatBytes(size)} со смещения ${hexOffsetLabel(chunks[0].offset)} — ${form === 'hex' ? 'шестнадцатеричными символами' : 'текстом'}`
-        : 'Буфер обмена ОС недоступен: копирование не удалось',
-    });
+    await sendHexChunks(chunks, form);
+  };
+
+  /// Клавиша донорского текстового курсора в hex-форме. Возвращает `false`, когда окно
+  /// клавишу не забрало: без активного выделения стрелки и `Home`/`End` обязаны остаться
+  /// нативной прокруткой тела — у донора они значат ровно это, пока курсор выключен
+  /// (`F6`), а курсор по клику — следующий шаг просмотрщика.
+  const stepHexSelection = (event: KeyboardEvent<HTMLDivElement>): boolean => {
+    if (!hex) return false;
+    const step = HEX_STEP_KEYS.find((key) => key === event.key) ?? null;
+    if (step === null || event.ctrlKey || event.altKey || event.metaKey) return false;
+    if (hexDump === null || (!event.shiftKey && hexSel === null)) return false;
+    event.preventDefault();
+    setHexSel((prev) => hexStepSel(hexDump, prev, step, event.shiftKey));
+    return true;
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -238,6 +298,20 @@ export function PreviewDialog({
       onHex();
       return;
     }
+    // `Ctrl+A` — донорский «Select all: Selects the whole file for copying to the clipboard.
+    // Shortcut: CTRL+A» (`.sandbox/tc-help/lister_menuedit.htm`). В hex-форме клавиша
+    // перехвачена: нативный select-all выделяет всё окно вместе с шапкой и плашками, и
+    // копирование отвечало бы «выделение взято не из hex-тела».
+    if (hex && hexDump && event.ctrlKey && !event.altKey && !event.metaKey
+      && event.key.toLowerCase() === 'a') {
+      event.preventDefault();
+      setHexSel(hexSelectAll(hexDump));
+      return;
+    }
+    // Стрелки и `Home`/`End` — донорский текстовый курсор («With the text cursor you can
+    // select text with Shift+Arrow keys, and copy with Ctrl+C»,
+    // `.sandbox/tc-help/listercontents.htm`).
+    if (stepHexSelection(event)) return;
     // В hex-показе `Ctrl+C` означает донорскую форму «как текст», а `Ctrl+Shift+C` —
     // «как шестнадцатеричные символы»: обе вместо нативного копирования, потому что
     // нативное унесло бы в буфер колонку смещения и разделители колонок.
@@ -455,17 +529,37 @@ export function PreviewDialog({
             </p>
           )}
           {view.status === 'ready' && hex && view.bytes.length > 0 && hexDump && (
-            <div data-preview-hex className="font-mono text-[11px] leading-4 text-slate-200">
+            <div
+              data-preview-hex
+              className="font-mono text-[11px] leading-4 text-slate-200"
+              onPointerDown={() => {
+                // Мышь забирает тело себе: клавиатурное выделение снимается, иначе под
+                // новым мышиным осталась бы подсветка старой выборки, и копирование
+                // держало бы её главнее.
+                setHexSel(null);
+              }}
+            >
               {hexDump.capped && (
                 <p className="mb-2 text-amber-300" data-preview-hex-notice>
                   {hexDumpNotice(hexDump, view.bytes.length)}
                 </p>
               )}
-              {hexDump.lines.map((line, row) => (
-                <div key={row} data-hex-row={row} className="whitespace-pre">
-                  {line}
-                </div>
-              ))}
+              {hexDump.lines.map((line, row) => {
+                const parts = hexRowParts(hexDump, row, hexSel);
+                return (
+                  <div key={row} data-hex-row={row} className="whitespace-pre">
+                    {parts.picked === ''
+                      ? line
+                      : (
+                        <>
+                          {parts.before}
+                          <span data-hex-sel className="bg-sky-400/30 text-slate-50">{parts.picked}</span>
+                          {parts.after}
+                        </>
+                      )}
+                  </div>
+                );
+              })}
             </div>
           )}
           {view.status === 'ready' && decoded && !decoded.binary && view.bytes.length === 0 && (
@@ -500,7 +594,9 @@ export function PreviewDialog({
 
         <p className="shrink-0 border-t border-white/8 px-3 py-1.5 text-[11px] text-slate-500">
           {hex
-            ? 'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать · Ctrl+H — обратно в текст · Ctrl+C — копировать выделение текстом, Ctrl+Shift+C — шестнадцатеричными символами. '
+            ? 'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать · Ctrl+H — обратно в текст · '
+              + 'Ctrl+A — выделить всё тело, Shift+стрелки и Home/End — тянуть выделение · '
+              + 'Ctrl+C — копировать выделение текстом, Ctrl+Shift+C — шестнадцатеричными символами. '
             : 'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать · '
               + '0 и цифры — кодировка · Ctrl+H — hex-форма · прокрутка вниз — догрузить. '}
           {endReached && !loadError ? 'Файл прочитан до конца.' : 'Картинки, зум и HTML — следующие шаги просмотрщика (#253).'}

@@ -12,7 +12,9 @@ import { formatNumber } from './format';
 /// поэтому обе донорские формы («the right-click context menu can be used to copy the
 /// selection as text or hexadecimal characters», `.sandbox/tc-help/listercontents.htm`)
 /// считаются от показанного, а не из DOM: `window.getSelection()` в jsdom нет, и
-/// привязка к `Range` осталась бы непроверенной.
+/// привязка к `Range` осталась бы непроверенной. Клавиатурное выделение (`Ctrl+A`,
+/// `Shift+стрелки`) живёт в тех же координатах — позиция в `lines.join('\n')`, — поэтому
+/// мышь и клавиатура отдают копированию один и тот же разбор колонок.
 ///
 /// Молчаливые поведения, закрытые слоем:
 /// - hex рендерится по всему накопленному телу (до 8 МиБ = 512 тыс. строк), а такой текст
@@ -117,6 +119,158 @@ export interface HexChunk {
   bytes: number[];
 }
 
+/// Начало каждой показанной строки в координатах тела (`lines.join('\n')`): перевод строки
+/// тоже часть тела, поэтому шаг между строками равен её длине плюс один.
+///
+/// Считается один раз на `dump` и держится в `WeakMap`: тело — до 4096 строк, а разрез по
+/// выделению нужен каждой строке при каждой перерисовке. Без кэша подсветка стала бы
+/// квадратичной по числу строк.
+const startsCache = new WeakMap<HexDump, number[]>();
+
+function rowStarts(dump: HexDump): number[] {
+  const cached = startsCache.get(dump);
+  if (cached) return cached;
+  const starts: number[] = [];
+  let cursor = 0;
+  for (const line of dump.lines) {
+    starts.push(cursor);
+    cursor += line.length + 1;
+  }
+  startsCache.set(dump, starts);
+  return starts;
+}
+
+/// Байты строки, затронутые показанным интервалом. Границы `lo`/`hi` — относительные
+/// (внутри строки), потому что обе формы выделения приходят из колонок раскладки:
+/// байт попадает в выборку только когда затронут хотя бы один из его двух знаков.
+function rowBytesTouched(line: string, lo: number, hi: number): number[] {
+  const bytes: number[] = [];
+  for (let i = 0; i < HEX_BYTES_PER_LINE; i += 1) {
+    const pairStart = HEX_HEX_COL + i * 3;
+    const pairEnd = pairStart + 2;
+    const textPos = HEX_TEXT_COL + i;
+    const touched = (lo < pairEnd && hi > pairStart) || (lo <= textPos && hi > textPos);
+    if (!touched) continue;
+    // Клетка колонки всегда либо две шестнадцатеричных цифры, либо два пробела хвоста
+    // (строки короче 16 байт): `parseInt` от пробелов даёт `NaN`, и байт в выборку не
+    // входит. Отдельная проверка формата здесь была бы недостижимой веткой.
+    const value = Number.parseInt(line.slice(pairStart, pairEnd), 16);
+    if (!Number.isNaN(value)) bytes.push(value);
+  }
+  return bytes;
+}
+
+/// Клавиатурное выделение hex-тела: две позиции в координатах показанных строк — `anchor`,
+/// где выделение началось, и `head`, куда его дотянули. Тот же интервал рисзуется в теле и
+/// тот же уходит в копирование, поэтому мышиная и клавиатурная формы не расходятся.
+export interface HexSel {
+  anchor: number;
+  head: number;
+}
+
+/// Клавиши донорского текстового курсора, которые слой умеет считать: «You can use the
+/// cursor keys and Home, End… With the text cursor you can select text with Shift+Arrow
+/// keys» (`.sandbox/tc-help/listercontents.htm`). `PgUp`/`PgDn` у донора прокручивают тело,
+/// а не двигают курсор, поэтому их здесь нет.
+export const HEX_STEP_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'] as const;
+export type HexStep = typeof HEX_STEP_KEYS[number];
+
+/// Длина показанного тела в тех же координатах: `Ctrl+A` выделяет ровно её, а короткое
+/// тело (одна строка из двух байт) остаётся коротким — выделение не обязано дотягиваться
+/// до полной ширины строки.
+export function hexBodyLength(dump: HexDump): number {
+  const starts = rowStarts(dump);
+  if (starts.length === 0) return 0;
+  const last = starts.length - 1;
+  return starts[last] + dump.lines[last].length;
+}
+
+/// Выделение всего тела — донорский «Select all: Selects the whole file for copying to the
+/// clipboard. Shortcut: CTRL+A» (`.sandbox/tc-help/lister_menuedit.htm`).
+export function hexSelectAll(dump: HexDump): HexSel {
+  return { anchor: 0, head: hexBodyLength(dump) };
+}
+
+/// Сдвиг курсора по одной клавише. `extend` — с `Shift`: голова уходит, якорь остаётся.
+/// Без `Shift` курсор схлопывается в новую точку, как в любом текстовом поле.
+///
+/// Вертикальный шаг сохраняет столбец строки, а не смещение в теле: строки hex-окна
+/// равной ширины, и пользователю видно, что курсор встал под тем же знаком. На краях
+/// тела клавиша не уходит за границу.
+export function hexStepSel(
+  dump: HexDump,
+  sel: HexSel | null,
+  step: HexStep,
+  extend: boolean,
+): HexSel {
+  const starts = rowStarts(dump);
+  const body = hexBodyLength(dump);
+  const clamp = (value: number) => Math.max(0, Math.min(body, value));
+  const base = sel ?? { anchor: 0, head: 0 };
+  const from = clamp(base.head);
+  // Номер строки, в которой стоит курсор: позиции идут по возрастанию, и `findLastIndex`
+  // здесь не при чём — в `lib: ES2022` его нет.
+  let row = -1;
+  for (let i = 0; i < starts.length; i += 1) {
+    if (starts[i] > from) break;
+    row = i;
+  }
+  const column = row === -1 ? 0 : from - starts[row];
+  let next: number;
+  if (step === 'ArrowLeft') next = from - 1;
+  else if (step === 'ArrowRight') next = from + 1;
+  else if (step === 'Home') next = row === -1 ? 0 : starts[row];
+  else if (step === 'End') next = row === -1 ? 0 : starts[row] + dump.lines[row].length;
+  else if (step === 'ArrowUp') {
+    // Переход через начало первой строки остаётся в теле: `Home` уже стоит на нуле.
+    next = row <= 0 ? 0 : starts[row - 1] + Math.min(column, dump.lines[row - 1].length);
+  } else {
+    next = row >= starts.length - 1 ? body : starts[row + 1] + Math.min(column, dump.lines[row + 1].length);
+  }
+  const head = clamp(next);
+  return extend ? { anchor: clamp(base.anchor), head } : { anchor: head, head };
+}
+
+/// Клавиатурное выделение → байты. Интервал симметричен: выделение тянут и снизу вверх,
+/// и справа налево. Пустой массив — в интервале нет ни одного байта (колонка смещения,
+/// разделитель колонок или пустой хвост короткой строки); окно обязано назвать отказ,
+/// а не положить в буфер пусто.
+export function hexRangeChunks(dump: HexDump, sel: HexSel): HexChunk[] {
+  const starts = rowStarts(dump);
+  const lo = Math.max(0, Math.min(sel.anchor, sel.head));
+  const hi = Math.min(hexBodyLength(dump), Math.max(sel.anchor, sel.head));
+  const chunks: HexChunk[] = [];
+  for (let row = 0; row < starts.length; row += 1) {
+    const rowStart = starts[row];
+    const rowEnd = rowStart + dump.lines[row].length;
+    if (rowEnd <= lo || rowStart >= hi) continue;
+    const bytes = rowBytesTouched(dump.lines[row], Math.max(lo, rowStart) - rowStart, Math.min(hi, rowEnd) - rowStart);
+    if (bytes.length === 0) continue;
+    chunks.push({ offset: row * HEX_BYTES_PER_LINE, bytes });
+  }
+  return chunks;
+}
+
+/// Разрез показанной строки по выделению: середина подсвечивается в окне. Без подсветки
+/// клавиатурная выборка была бы невидимой, и пользователь узнал бы её границы только
+/// после вставки.
+export interface HexRowParts {
+  before: string;
+  picked: string;
+  after: string;
+}
+
+export function hexRowParts(dump: HexDump, row: number, sel: HexSel | null): HexRowParts {
+  const line = dump.lines[row] ?? '';
+  const starts = rowStarts(dump);
+  if (sel === null || row < 0 || row >= starts.length) return { before: line, picked: '', after: '' };
+  const rowStart = starts[row];
+  const lo = Math.max(Math.min(sel.anchor, sel.head) - rowStart, 0);
+  const hi = Math.min(Math.max(sel.anchor, sel.head) - rowStart, line.length);
+  if (hi <= lo) return { before: line, picked: '', after: '' };
+  return { before: line.slice(0, lo), picked: line.slice(lo, hi), after: line.slice(hi) };
+}
+
 /// Выделение текста тела → байты, которые оно затрагивает.
 ///
 /// `sel` ищется в `dump` с `anchorRow` — строки, в которой выделение началось. Подсказка
@@ -132,12 +286,7 @@ export function hexSelectionChunks(
   anchorRow: number | null = null,
 ): HexChunk[] | null {
   if (sel.length === 0) return null;
-  const starts: number[] = [];
-  let cursor = 0;
-  for (const line of dump.lines) {
-    starts.push(cursor);
-    cursor += line.length + 1; // перевод строки тоже часть тела
-  }
+  const starts = rowStarts(dump);
   const from = anchorRow !== null && anchorRow >= 0 && anchorRow < starts.length
     ? starts[anchorRow]
     : 0;
@@ -152,22 +301,7 @@ export function hexSelectionChunks(
     const rowStart = starts[row];
     const rowEnd = rowStart + dump.lines[row].length;
     if (rowEnd <= start || rowStart >= end) continue;
-    const lo = Math.max(start, rowStart) - rowStart;
-    const hi = Math.min(end, rowEnd) - rowStart;
-    const bytes: number[] = [];
-    for (let i = 0; i < HEX_BYTES_PER_LINE; i += 1) {
-      const pairStart = HEX_HEX_COL + i * 3;
-      const pairEnd = pairStart + 2;
-      const textPos = HEX_TEXT_COL + i;
-      const touched = (lo < pairEnd && hi > pairStart) || (lo <= textPos && hi > textPos);
-      if (!touched) continue;
-      const pair = dump.lines[row].slice(pairStart, pairEnd);
-      // Клетка колонки всегда либо две шестнадцатеричных цифры, либо два пробела хвоста
-      // (строки короче 16 байт): `parseInt` от пробелов даёт `NaN`, и байт в выборку не
-      // входит. Отдельная проверка формата здесь была бы недостижимой веткой.
-      const value = Number.parseInt(pair, 16);
-      if (!Number.isNaN(value)) bytes.push(value);
-    }
+    const bytes = rowBytesTouched(dump.lines[row], Math.max(start, rowStart) - rowStart, Math.min(end, rowEnd) - rowStart);
     if (bytes.length === 0) continue;
     chunks.push({ offset: row * HEX_BYTES_PER_LINE, bytes });
   }
