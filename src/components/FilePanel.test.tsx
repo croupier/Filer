@@ -5111,6 +5111,9 @@ describe('командная строка панели (TC 3.7, шаг 1)', () =
     startRun('ping host');
     await flush();
     expect(stopButton()).not.toBeNull();
+    // Имя кнопки обязано быть доступным: снятие ищут не только мышью по
+    // `data-cmd-cancel`, но и с клавиатуры, и скринридером.
+    expect(screen.getAllByRole('button', { name: 'Остановить команду' })).toHaveLength(1);
 
     act(() => sink.release?.(answer()));
     await flush();
