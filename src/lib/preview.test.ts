@@ -107,8 +107,24 @@ describe('decodePreview', () => {
     expect(decoded.encoding).toBe('utf-8');
     expect(decoded.tailCut).toBe(true);
     expect(decoded.binary).toBe(false);
-    expect(PHRASE.startsWith(decoded.text)).toBe(true);
-    expect(decoded.text.length).toBeLessThan(PHRASE.length);
+    // Снят ровно один байт: точное имя текста не даёт снять лишний символ.
+    expect(decoded.text).toBe(PHRASE.slice(0, -1));
+  });
+
+  it('два висячих байта снимаются двумя, а не одним', () => {
+    // «€» — три байта: у отсечки на два остаются ведущие E2 82, целый символ один.
+    const bytes = new TextEncoder().encode('a€€').subarray(0, 6);
+    const decoded = decodePreview(bytes);
+    expect(decoded).toMatchObject({ encoding: 'utf-8', binary: false, tailCut: true });
+    expect(decoded.text).toBe('a€');
+  });
+
+  it('три висячих байта четырёхбайтного символа тоже снимаются', () => {
+    // Эмодзи — четыре байта: на отсечке внутри него остаются F0 9F 98.
+    const bytes = new TextEncoder().encode('ab😀').subarray(0, 5);
+    const decoded = decodePreview(bytes);
+    expect(decoded).toMatchObject({ encoding: 'utf-8', binary: false, tailCut: true });
+    expect(decoded.text).toBe('ab');
   });
 
   it('ноль в начале — двоичный файл, а не пустой текст', () => {
@@ -125,6 +141,33 @@ describe('decodePreview', () => {
 
   it('сплошные управляющие байты — тоже двоичный файл', () => {
     const bytes = Uint8Array.from(Array.from({ length: 64 }, (_, i) => 0x01 + (i % 0x1e)));
+    expect(decodePreview(bytes).binary).toBe(true);
+  });
+
+  // Порог живёт на реальных логах: без печатных исключаций файл из строк уехал бы в
+  // «двоичный», а без самого порога поток управляющих байтов показали бы как текст.
+  it('переводы строк и табуляция печатные: лог остаётся текстом', () => {
+    const line = 'section\tfirst\nsecond\nthird\r\n';
+    const decoded = decodePreview(new TextEncoder().encode(line));
+    expect(decoded.binary).toBe(false);
+    expect(decoded.text).toContain('second');
+  });
+
+  it('редкие ESC в раскрашенном выводе не переводят файл в двоичные', () => {
+    const line = '\u001b[31mошибка\u001b[39m: сборка упала в src/lib/preview.ts\n';
+    const decoded = decodePreview(new TextEncoder().encode(line));
+    expect(decoded.binary).toBe(false);
+    expect(decoded.text).toContain('сборка упала');
+  });
+
+  it('DEL вперемешку с буквами — двоичный файл', () => {
+    const bytes = Uint8Array.from(Array.from({ length: 64 }, (_, i) => (i % 2 ? 0x7f : 0x41)));
+    expect(decodePreview(bytes).binary).toBe(true);
+  });
+
+  it('C1-зона в UTF-8 тоже считается управляющей', () => {
+    // 0xC2 0x80…0x9F — валидный UTF-8, но печатных символов в этой зоне нет.
+    const bytes = Uint8Array.from(Array.from({ length: 32 }, (_, i) => (i % 2 ? 0x80 + (i % 0x1f) : 0xc2)));
     expect(decodePreview(bytes).binary).toBe(true);
   });
 
@@ -164,6 +207,15 @@ describe('decodePreview', () => {
     expect(binary.binary).toBe(false);
     expect(binary.text).toContain('ELF');
   });
+
+  // Неполная пара байт — обычное дело для усечённого префикса: декодер не строгий,
+  // иначе окно падало бы на последнем символе вместо того чтобы показать прочитанное.
+  it('обрезанный UTF-16 на нечётном байте показывает текст, а не роняет окно', () => {
+    const decoded = decodePreview(Uint8Array.from([0x30, 0x04, 0x31, 0x04, 0x32]), 'utf-16le');
+    expect(decoded.text).toBe('аб\uFFFD');
+    expect(decoded.auto).toBe(false);
+    expect(decoded.binary).toBe(false);
+  });
 });
 
 describe('PREVIEW_ENCODING_CHOICES', () => {
@@ -181,6 +233,12 @@ describe('PREVIEW_ENCODING_CHOICES', () => {
 
   it('страница по умолчанию стоит в списке предложения первой', () => {
     expect(PREVIEW_ENCODING_CHOICES[0].id).toBe(PREVIEW_DEFAULT_ENCODING);
+  });
+
+  // Литерал закреплён отдельно: иначе слой мог бы называть «ANSI» любую страницу, и
+  // проверки выше сверялись бы сами с собой.
+  it('страница по умолчанию — локальная кодировка 1251, а не UTF-8', () => {
+    expect(PREVIEW_DEFAULT_ENCODING).toBe('windows-1251');
   });
 });
 
