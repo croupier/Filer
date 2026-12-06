@@ -1,5 +1,13 @@
-import { useEffect, useMemo, useRef, type KeyboardEvent, type UIEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type UIEvent } from 'react';
 import { ChevronLeft, ChevronRight, FileText, RefreshCw, X } from 'lucide-react';
+import {
+  buildHexDump,
+  hexChunksAsHex,
+  hexChunksAsText,
+  hexChunksSize,
+  hexDumpNotice,
+  hexSelectionChunks,
+} from '../lib/hexdump';
 import {
   decodePreview,
   PREVIEW_ENCODING_CHOICES,
@@ -51,10 +59,19 @@ export interface PreviewDialogProps {
   /// Выбранный режим разбора. Окно держит его само: байты уже прочитаны, и смена
   /// кодировки обязана быть перерисовкой, а не новым обращением к диску.
   mode: PreviewMode;
+  /// Hex-форма тела (TC 3.1, #253 (в) шаг 1). Живёт в панели, как и кодировка: шаг по
+  /// списку обязан оставить тот же показ, а закрытие окна — снять его.
+  hex: boolean;
   onNext: () => void;
   onPrev: () => void;
   onReload: () => void;
   onMode: (mode: PreviewMode) => void;
+  /// Переключение hex-формы: окно знает показ, а решение о том, жить ли ему при шаге по
+  /// списку и при закрытии, принимает панель — там же, где и кодировка.
+  onHex: () => void;
+  /// Копирование выделения из hex-тела. Буфер обмена ОС — сторона панели: окно отдаёт
+  /// готовый текст и получает ответ удалось ли, чтобы не сообщать об успехе наугад.
+  onCopyHex: (text: string) => Promise<boolean>;
   /// Зовётся, когда нижняя кромка видимой части тела дошла до запаса прокрутки.
   onLoadMore: () => void;
   onClose: () => void;
@@ -69,9 +86,9 @@ function encodingLabel(decoded: PreviewDecoded) {
   return `${choice?.label ?? decoded.encoding}${decoded.auto ? ' · авто' : ''}`;
 }
 
-/// Окно внутреннего просмотрщика (TC 3.1, шаги 2–4). Шаг 2 дал контур «файл под
-/// курсором → его текст», шаг 3 — перебор файлов списка (`n`, `p`, `Alt+←`/`Alt+→`)
-/// и перечитку (`F2`), шаг 4 — выбор кодировки. У донора «you can switch from one
+/// Окно внутреннего просмотрщика (TC 3.1, шаги 2–4 и hex-форма #253 (в)). Шаг 2 дал контур
+/// «файл под курсором → его текст», шаг 3 — перебор файлов списка (`n`, `p`,
+/// `Alt+←`/`Alt+→`) и перечитку (`F2`), шаг 4 — выбор кодировки. У донора «you can switch from one
 /// file to the next/previous
 /// using the keys n (next) and p (previous file). Alternatively you can use
 /// Alt+Arrow Left and Alt+Arrow Right» и «Press F2 to refresh the content of a file»
@@ -87,9 +104,17 @@ function encodingLabel(decoded: PreviewDecoded) {
 /// по списку: каталог в чужой странице читают подряд. Выбор живёт, пока открыто окно.
 ///
 /// Догрузка при прокрутке закрыта шагом 2 (#253 (б)): тело копится в панели, окно только
-/// просит следующее окно байт и называет то, что тело не цело. hex и картинки остаются за
-/// этой границей, поэтому подсказка внизу обещает перебор, перечитку, кодировку, догрузку
-/// и закрытие.
+/// просит следующее окно байт и называет то, что тело не цело. Шаг 3 (#253 (в)) добавил
+/// hex-форму: `Ctrl+H` переключает показ, тело остаётся тем же, и догрузка в hex не идёт,
+/// потому что окно рисует только первые `HEX_MAX_BYTES` и обязана назвать срез. Картинки,
+/// зум и HTML остаются за этой границей, поэтому подсказка внизу перечисляет перебор,
+/// перечитку, кодировку, hex, копирование и закрытие.
+///
+/// Копирование выделения у донора живёт в меню правой кнопки («the right-click context
+/// menu can be used to copy the selection as text or hexadecimal characters»,
+/// `.sandbox/tc-help/listercontents.htm`), а не на клавишах. Своего меню у окна нет —
+/// тот же приём, что с меню Encoding: выбор сделан кнопками и клавишами `Ctrl+C` /
+/// `Ctrl+Shift+C`, а буфер обмена ОС отдаёт панель, потому что отказ нужно называть в журнале.
 ///
 /// Байты в окно приходят целиком: разделение «слой чтения / окно» осталось с Этапа
 /// 146, и здесь оно нужно — декодирование обязано быть перерисовкой, а не новым
@@ -104,10 +129,13 @@ export function PreviewDialog({
   total,
   view,
   mode,
+  hex,
   onNext,
   onPrev,
   onReload,
   onMode,
+  onHex,
+  onCopyHex,
   onLoadMore,
   onClose,
 }: PreviewDialogProps) {
@@ -116,10 +144,60 @@ export function PreviewDialog({
     () => (view.status === 'ready' ? decodePreview(view.bytes, mode) : null),
     [view, mode],
   );
+  // Hex-тело считается из накопленных байт, а не из `decoded.text`: донорская форма
+  // показывает байты, и текстовая колонка в ней — те же байты, а не расшифровка страницы.
+  const hexDump = useMemo(
+    () => (hex && view.status === 'ready' ? buildHexDump(view.bytes) : null),
+    [hex, view],
+  );
+  const [hexCopy, setHexCopy] = useState<{ kind: 'ok' | 'fail'; text: string } | null>(null);
 
   useEffect(() => {
     shellRef.current?.focus();
   }, []);
+
+  // Плашка копирования живёт до следующего копирования, смены файла или возврата в текст:
+  // иначе «Скопировано 4 байта» висело бы на пустом выделении следующего файла.
+  useEffect(() => {
+    setHexCopy(null);
+  }, [entry.path, hex]);
+
+  /// Копирование выделения из hex-тела в одной из двух донорских форм.
+  ///
+  /// Выделение берётся как текст (`getSelection().toString()`), а слой находит его в
+  /// показанном теле и переводит в байты: колонки раскладки постоянны, поэтому проверка
+  /// остаётся строковой и проверяемой — `Range` в jsdom для привязки к колонкам нет.
+  /// Строка-подсказка (`data-hex-row` под началом выделения) нужна, чтобы одинаковые
+  /// строки из нулей не скопировались с начала файла.
+  const copyHexSelection = async (form: 'text' | 'hex') => {
+    if (!hexDump) return;
+    const sel = window.getSelection?.() ?? null;
+    const raw = sel?.toString() ?? '';
+    const host = sel?.anchorNode?.parentElement ?? null;
+    const marked = host?.closest('[data-hex-row]')?.getAttribute('data-hex-row');
+    const anchorRow = marked === null || marked === undefined ? null : Number(marked);
+    const chunks = hexSelectionChunks(hexDump, raw, anchorRow);
+    if (chunks === null) {
+      setHexCopy({
+        kind: 'fail',
+        text: raw.length === 0
+          ? 'Ничего не выделено: в буфер обмена ничего не пошло'
+          : 'Выделение взято не из hex-тела (смещение или текст за пределами строк): копировать нечего',
+      });
+      return;
+    }
+    const text = form === 'hex' ? hexChunksAsHex(chunks) : hexChunksAsText(chunks);
+    const size = hexChunksSize(chunks);
+    const ok = await onCopyHex(text);
+    // Число в байтах, а не словом «байт/байта/байтов»: склонение слоя не проверяет,
+    // а `formatBytes` уже даёт тот же формат, что и размер в шапке окна.
+    setHexCopy({
+      kind: ok ? 'ok' : 'fail',
+      text: ok
+        ? `в буфер обмена ОС скопировано ${formatBytes(size)} — ${form === 'hex' ? 'шестнадцатеричными символами' : 'текстом'}`
+        : 'Буфер обмена ОС недоступен: копирование не удалось',
+    });
+  };
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     // Клавиши принадлежат окну: панель под ним иначе ответила бы на Escape и на
@@ -149,6 +227,22 @@ export function PreviewDialog({
       event.preventDefault();
       if (event.key === 'ArrowRight') onNext();
       else onPrev();
+      return;
+    }
+    // `Ctrl+H` — переключатель hex-формы. У донора клавиши у режима нет (Lister переключают
+    // кнопкой своей панели инструментов и настройкой «Display at startup»), поэтому клавиша
+    // наша и выбрана по мнемонике hex-редакторов.
+    if (event.ctrlKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 'h') {
+      event.preventDefault();
+      onHex();
+      return;
+    }
+    // В hex-показе `Ctrl+C` означает донорскую форму «как текст», а `Ctrl+Shift+C` —
+    // «как шестнадцатеричные символы»: обе вместо нативного копирования, потому что
+    // нативное унесло бы в буфер колонку смещения и разделители колонок.
+    if (hex && event.ctrlKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 'c') {
+      event.preventDefault();
+      void copyHexSelection(event.shiftKey ? 'hex' : 'text');
       return;
     }
     if (!plain) return;
@@ -184,6 +278,10 @@ export function PreviewDialog({
   const shownBytes = view.status === 'ready' ? view.bytes.length : 0;
 
   const onScrollBody = (event: UIEvent<HTMLDivElement>) => {
+    // Догрузка — свойство текстового показа: hex-окно ограничено первыми
+    // `HEX_MAX_BYTES`, и просить следующие байты, не показывая их, значило бы обещать
+    // прокрутку, которой нет. Плашка среза называет это прямо.
+    if (hex) return;
     const el = event.currentTarget;
     if (!previewNearBodyEnd(el.scrollTop, el.clientHeight, el.scrollHeight)) return;
     onLoadMore();
@@ -214,11 +312,22 @@ export function PreviewDialog({
           </span>
           <button
             type="button"
+            data-preview-hex-toggle
+            aria-label={hex ? 'Вернуть текстовый показ' : 'Показать шестнадцатеричные байты'}
+            aria-pressed={hex}
+            title={hex ? 'Вернуть текстовый показ (Ctrl+H)' : 'Hex-форма тела (Ctrl+H)'}
+            onClick={onHex}
+            className="ml-auto shrink-0 rounded-md border border-white/12 px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-white/6 hover:text-slate-200"
+          >
+            {hex ? 'Текст' : 'HEX'}
+          </button>
+          <button
+            type="button"
             aria-label="Прежний файл"
             title="Прежний файл списка (p, Alt+←)"
             onClick={onPrev}
             disabled={total < 2}
-            className="ml-auto shrink-0 rounded-md p-1 text-slate-500 hover:bg-white/6 hover:text-slate-200 disabled:opacity-35"
+            className="shrink-0 rounded-md p-1 text-slate-500 hover:bg-white/6 hover:text-slate-200 disabled:opacity-35"
           >
             <ChevronLeft size={14} />
           </button>
@@ -258,8 +367,13 @@ export function PreviewDialog({
           {total > 1 && (
             <span className="shrink-0" data-preview-position>{`файл ${index + 1} из ${total}`}</span>
           )}
-          {decoded && (
+          {decoded && !hex && (
             <span data-preview-encoding>{`кодировка: ${encodingLabel(decoded)}`}</span>
+          )}
+          {decoded && hex && (
+            <span data-preview-format>
+              формат: hex — смещение и пары байт, текстовая колонка показана знаками ASCII
+            </span>
           )}
           <label className="flex shrink-0 items-center gap-1">
             показать как
@@ -278,13 +392,45 @@ export function PreviewDialog({
               ))}
             </select>
           </label>
-          {decoded && decoded.text.includes(REPLACEMENT_CHAR) && (
+          {hex && (
+            <>
+              <button
+                type="button"
+                data-preview-copy-text
+                aria-label="Скопировать выделение как текст"
+                title="Скопировать выделение как текст (Ctrl+C)"
+                onClick={() => void copyHexSelection('text')}
+                className="shrink-0 rounded-md border border-white/12 px-1.5 py-0.5 text-[11px] text-slate-300 hover:bg-white/6"
+              >
+                как текст
+              </button>
+              <button
+                type="button"
+                data-preview-copy-hex
+                aria-label="Скопировать выделение как шестнадцатеричные символы"
+                title="Скопировать выделение как hex (Ctrl+Shift+C)"
+                onClick={() => void copyHexSelection('hex')}
+                className="shrink-0 rounded-md border border-white/12 px-1.5 py-0.5 text-[11px] text-slate-300 hover:bg-white/6"
+              >
+                как hex
+              </button>
+              {hexCopy && (
+                <span
+                  data-preview-hex-copy={hexCopy.kind}
+                  className={hexCopy.kind === 'ok' ? 'shrink-0 text-emerald-300' : 'shrink-0 text-amber-300'}
+                >
+                  {hexCopy.text}
+                </span>
+              )}
+            </>
+          )}
+          {decoded && !hex && decoded.text.includes(REPLACEMENT_CHAR) && (
             <span data-preview-replacement>
               байты вне выбранной страницы показаны заменителем — попробуйте другую кодировку
             </span>
           )}
           {truncation && <span data-preview-truncated>{truncation}</span>}
-          {decoded?.tailCut && <span data-preview-tailcut>обрезок символа в конце снят</span>}
+          {decoded?.tailCut && !hex && <span data-preview-tailcut>обрезок символа в конце снят</span>}
         </div>
 
         <div
@@ -302,17 +448,31 @@ export function PreviewDialog({
               {view.message}
             </p>
           )}
-          {view.status === 'ready' && decoded?.binary && (
+          {view.status === 'ready' && !hex && decoded?.binary && (
             <p className="text-amber-300" data-preview-binary>
               Двоичный файл: текст не показываем, {formatBytes(view.bytes.length)} прочитано.
             </p>
+          )}
+          {view.status === 'ready' && hex && view.bytes.length > 0 && hexDump && (
+            <div data-preview-hex className="font-mono text-[11px] leading-4 text-slate-200">
+              {hexDump.capped && (
+                <p className="mb-2 text-amber-300" data-preview-hex-notice>
+                  {hexDumpNotice(hexDump, view.bytes.length)}
+                </p>
+              )}
+              {hexDump.lines.map((line, row) => (
+                <div key={row} data-hex-row={row} className="whitespace-pre">
+                  {line}
+                </div>
+              ))}
+            </div>
           )}
           {view.status === 'ready' && decoded && !decoded.binary && view.bytes.length === 0 && (
             <p className="text-slate-500" data-preview-empty>
               Файл пуст.
             </p>
           )}
-          {view.status === 'ready' && decoded && !decoded.binary && view.bytes.length > 0 && (
+          {view.status === 'ready' && !hex && decoded && !decoded.binary && view.bytes.length > 0 && (
             <pre
               data-preview-text
               className="whitespace-pre font-mono text-[11px] leading-4 text-slate-200"
@@ -338,8 +498,11 @@ export function PreviewDialog({
         </div>
 
         <p className="shrink-0 border-t border-white/8 px-3 py-1.5 text-[11px] text-slate-500">
-          Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать ·
-          0 и цифры — кодировка · прокрутка вниз — догрузить. {endReached && !loadError ? 'Файл прочитан до конца.' : 'hex и картинки — следующие шаги просмотрщика (#253).'}
+          {hex
+            ? 'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать · Ctrl+H — обратно в текст · Ctrl+C — копировать выделение текстом, Ctrl+Shift+C — шестнадцатеричными символами. '
+            : 'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать · '
+              + '0 и цифры — кодировка · Ctrl+H — hex-форма · прокрутка вниз — догрузить. '}
+          {endReached && !loadError ? 'Файл прочитан до конца.' : 'Картинки, зум и HTML — следующие шаги просмотрщика (#253).'}
         </p>
       </div>
     </div>

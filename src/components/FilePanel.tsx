@@ -512,6 +512,10 @@ export function FilePanel({
   /// Кодировка, выбранная в окне (TC 3.1, шаг 4). Живёт, пока открыто окно: ручную
   /// страницу применяют ко всему каталогу подряд, а закрытие возвращает автоопределение.
   const [previewMode, setPreviewMode] = useState<PreviewMode>('auto');
+  /// Hex-форма показанного тела (TC 3.1, #253 (в) шаг 1). Тоже живёт до закрытия окна:
+  /// двоичные файлы смотрят подряд, и сброс на каждом шаге списка заставил бы
+  /// переключать форму заново.
+  const [previewHex, setPreviewHex] = useState(false);
   /// Строка панели (TC 3.7, шаг 1): набранное и факт запуска. Текст принадлежит
   /// панели и переживает вход в другой каталог — как у донора, где строка висит
   /// под списком и не чистится при навигации.
@@ -1847,12 +1851,13 @@ export function FilePanel({
 
   /// Закрытие снимает токен: идущее чтение иначе подняло бы окно обратно после
   /// `Esc` — пользователь нажал закрыть, а не открыл просмотр заново. Ручная
-  /// кодировка снимается тем же шагом: новый просмотр начинается с автоопределения,
-  /// как у донора при открытии файла.
+  /// кодировка и hex-форма снимаются тем же шагом: новый просмотр начинается с
+  /// автоопределения и текстового показа, как у донора при открытии файла.
   const closePreview = useCallback(() => {
     previewTokenRef.current += 1;
     setPreviewDialog(null);
     setPreviewMode('auto');
+    setPreviewHex(false);
   }, []);
 
   /// Возврат из редактора: сверка стоит одного `stat`, а не перечитки каталога.
@@ -3003,6 +3008,21 @@ export function FilePanel({
     }
   };
 
+  /// Копирование выделения из hex-окна (TC 3.1, #253 (в) шаг 1): окно отдаёт готовую
+  /// донорскую форму, панель пишет её в буфер обмена ОС и отвечает удалось ли — окно
+  /// обязано показать отказ, а не молча оставить прежнюю плашку. Тот же порядок, что с
+  /// выводом команды (#255 (б)).
+  const copyPreviewHex = useCallback(async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onLog(`${panelName}: в буфер обмена ОС скопировано выделение окна просмотра — ${formatNumber(text.length)} знаков`);
+      return true;
+    } catch {
+      onLog(`${panelName}: буфер обмена ОС недоступен`, 'error');
+      return false;
+    }
+  }, [panelName, onLog]);
+
   const copyPathsToOs = async (targets: MenuEntry[]) => {
     const paths = menuPaths(targets);
     try {
@@ -4052,6 +4072,9 @@ export function FilePanel({
           view={previewDialog.view}
           mode={previewMode}
           onMode={setPreviewMode}
+          hex={previewHex}
+          onHex={() => setPreviewHex((current) => !current)}
+          onCopyHex={copyPreviewHex}
           onLoadMore={loadMorePreview}
           onNext={() => stepPreview(1)}
           onPrev={() => stepPreview(-1)}
