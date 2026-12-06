@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import { PreviewDialog } from './PreviewDialog';
@@ -168,6 +168,7 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
           view={{ status: 'ready', bytes: utf8.encode('текст') }}
           mode="auto"
           hex={false}
+          onHex={vi.fn()}
           onCopyHex={async () => true}
           onNext={vi.fn()}
           onPrev={vi.fn()}
@@ -446,6 +447,7 @@ describe('выбор кодировки в окне просмотра (TC 3.1, 
           view={{ status: 'ready', bytes: utf8.encode('текст') }}
           mode="auto"
           hex={false}
+          onHex={vi.fn()}
           onCopyHex={async () => true}
           onNext={vi.fn()}
           onPrev={vi.fn()}
@@ -549,7 +551,7 @@ describe('hex-форма тела и копирование выделения (
     renderDialog({ hex: true, view: { status: 'ready', bytes: new Uint8Array(65_552) } });
     expect(hexRows()).toHaveLength(4096);
     expect(hexNotice()).toBe(
-      'hex показывает первые 64.00 КиБ из 64.02 КиБ — остальные байты догружаются в текстовом режиме',
+      'hex показывает первые 65\u202f536 байт из 65\u202f552 — остальные байты догружаются в текстовом режиме',
     );
   });
 
@@ -591,8 +593,54 @@ describe('hex-форма тела и копирование выделения (
     await waitFor(() => expect(hexCopyPlate()?.textContent).toBeTruthy());
     expect(hexCopyPlate()?.getAttribute('data-preview-hex-copy')).toBe('ok');
     expect(hexCopyPlate()?.textContent).toBe(
-      'в буфер обмена ОС скопировано 2 Б — шестнадцатеричными символами',
+      'в буфер обмена ОС скопировано 2 Б со смещения 00000000 — шестнадцатеричными символами',
     );
+  });
+
+  it('плашка называет смещение первой скопированной строки', async () => {
+    const { onCopyHex } = renderDialog({ hex: true, view: { status: 'ready', bytes: new Uint8Array(32) } });
+    // Строки из нулей в теле одинаковы, кроме колонки смещения: без якоря копия второй
+    // строки неотличилась бы от копии первой, и проверка не видела бы разницы.
+    mockSelection('00 00', 1);
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(onCopyHex).toHaveBeenCalledWith('00 00'));
+    expect(hexCopyPlate()?.textContent).toContain('со смещения 00000010');
+  });
+
+  it('в текстовом режиме Ctrl+C остаётся нативным копированием', async () => {
+    const { onCopyHex } = renderDialog({ view: { status: 'ready', bytes: utf8.encode('ABCD') } });
+    mockSelection('AB', null);
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onCopyHex).not.toHaveBeenCalled();
+    expect(hexCopyPlate()).toBeNull();
+  });
+
+  it('возврат в текстовую форму снимает плашку копирования', async () => {
+    const props = {
+      entry: { name: 'notes.txt', path: 'D:\\notes\\a.txt', size: 2 },
+      index: 0,
+      total: 2,
+      view: { status: 'ready' as const, bytes: utf8.encode('AB') },
+      mode: 'auto' as const,
+      hex: true,
+      onNext: vi.fn(),
+      onPrev: vi.fn(),
+      onReload: vi.fn(),
+      onMode: vi.fn(),
+      onHex: vi.fn(),
+      onCopyHex: async () => true,
+      onLoadMore: vi.fn(),
+      onClose: vi.fn(),
+    };
+    const { rerender } = render(<PreviewDialog {...props} />);
+    mockSelection('41 42', 0);
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    await waitFor(() => expect(hexCopyPlate()?.textContent).toBeTruthy());
+    rerender(<PreviewDialog {...props} hex={false} />);
+    expect(hexCopyPlate()).toBeNull();
   });
 
   it('пустое выделение не копируется и называется отказом', async () => {

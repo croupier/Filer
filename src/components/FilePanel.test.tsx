@@ -4424,6 +4424,20 @@ describe('hex-форма окна просмотра (TC 3.1, #253 (в) шаг 1
     expect(format()).toContain('формат: hex');
   });
 
+  it('повторное нажатие возвращает текстовый показ', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(toggle());
+    await flush();
+    expect(hexRows()).toHaveLength(1);
+    fireEvent.click(toggle());
+    await flush();
+    expect(hexRows()).toHaveLength(0);
+    expect(previewText()).toBe('AB');
+  });
+
   it('hex-форма доживает до шага по списку файлов', async () => {
     const { rerender, props } = renderPanel();
     await screen.findByText('а.txt');

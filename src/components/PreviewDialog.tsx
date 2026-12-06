@@ -6,6 +6,7 @@ import {
   hexChunksAsText,
   hexChunksSize,
   hexDumpNotice,
+  hexOffsetLabel,
   hexSelectionChunks,
 } from '../lib/hexdump';
 import {
@@ -194,7 +195,7 @@ export function PreviewDialog({
     setHexCopy({
       kind: ok ? 'ok' : 'fail',
       text: ok
-        ? `в буфер обмена ОС скопировано ${formatBytes(size)} — ${form === 'hex' ? 'шестнадцатеричными символами' : 'текстом'}`
+        ? `в буфер обмена ОС скопировано ${formatBytes(size)} со смещения ${hexOffsetLabel(chunks[0].offset)} — ${form === 'hex' ? 'шестнадцатеричными символами' : 'текстом'}`
         : 'Буфер обмена ОС недоступен: копирование не удалось',
     });
   };

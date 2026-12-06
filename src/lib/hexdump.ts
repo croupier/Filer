@@ -1,4 +1,4 @@
-import { formatBytes } from './format';
+import { formatNumber } from './format';
 
 /// Этап 158 (TC 3.1, #253 (в) шаг 1): hex-форма показанного тела просмотрщика.
 ///
@@ -95,11 +95,20 @@ function hexChar(byte: number): string {
 }
 
 /// Плашка среза: чем именно hex-показ не цел. `null`, когда тело влезло в окно целиком.
-/// Ограничитель назван байтами, а не строками: пользователь сравнивает его с размером из
-/// шапки окна, а не с числом строк.
+/// Числа — байты, а не `formatBytes`: граница окна (65 536) и показанное тело (65 552)
+/// в КиБ округляются до «64.0 КиБ» и «64.0 КиБ», то есть плашка утверждала бы, что срезан
+/// ноль байт.
 export function hexDumpNotice(dump: HexDump, loaded: number): string | null {
   if (!dump.capped) return null;
-  return `hex показывает первые ${formatBytes(HEX_MAX_BYTES)} из ${formatBytes(loaded)} — остальные байты догружаются в текстовом режиме`;}
+  return `hex показывает первые ${formatNumber(HEX_MAX_BYTES)} байт из ${formatNumber(loaded)} — остальные байты догружаются в текстовом режиме`;
+}
+
+/// Смещение восемью знаками — та же колонка, что в теле строки. Плашке копирования оно
+/// нужно, чтобы было видно, откуда взяты байты: строки из нулей в теле повторяются, и без
+/// смещения копия выглядела бы одинаковой для любого выделения.
+export function hexOffsetLabel(offset: number): string {
+  return offset.toString(16).toUpperCase().padStart(HEX_OFFSET_DIGITS, '0');
+}
 
 /// Кусок выделения: байты одной строки тела и смещение первого из них. Окно всегда
 /// начинает hex от начала файла, поэтому смещение равно номеру строки, умноженному на 16.
@@ -111,7 +120,7 @@ export interface HexChunk {
 /// Выделение текста тела → байты, которые оно затрагивает.
 ///
 /// `sel` ищется в `dump` с `anchorRow` — строки, в которой выделение началось. Подсказка
-/// нужна не для скорости: повторяющиеся строки (`00 00 00 …`) встречаются в dump-е
+/// нужна не для скорости: повторяющиеся строки (`00 00 00 …`) встречаются в hex-теле
 /// многократно, и первое совпадение дало бы чужие байты. Без подсказки (`null`) берётся
 /// первое совпадение, и вызывающая сторона обязана это учитывать.
 ///
@@ -133,9 +142,8 @@ export function hexSelectionChunks(
     ? starts[anchorRow]
     : 0;
   const body = dump.lines.join('\n');
-  const start = body.indexOf(sel, from) === -1 && anchorRow !== null
-    ? body.indexOf(sel) // выделение началось выше строки-подсказки: ищем по всему телу
-    : body.indexOf(sel, from);
+  let start = body.indexOf(sel, from);
+  if (start === -1 && from !== 0) start = body.indexOf(sel);
   if (start === -1) return null;
   const end = start + sel.length;
 

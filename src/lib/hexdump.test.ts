@@ -5,11 +5,11 @@ import {
   hexChunksAsText,
   hexChunksSize,
   hexDumpNotice,
+  hexOffsetLabel,
   hexSelectionChunks,
   HEX_BYTES_PER_LINE,
   HEX_HEX_COL,
   HEX_MAX_BYTES,
-  HEX_MAX_LINES,
   HEX_TEXT_COL,
 } from './hexdump';
 
@@ -40,7 +40,7 @@ describe('hex-форма тела просмотрщика (TC 3.1, #253 (в), �
 
   it('непечатный байт становится точкой, печатный остаётся собой', () => {
     const dump = buildHexDump(Uint8Array.from([0x41, 0x20, 0x7e, 0x7f, 0x09, 0x00]));
-    expect(dump.lines[0].slice(HEX_TEXT_COL)).toBe('A ~....');
+    expect(dump.lines[0].slice(HEX_TEXT_COL)).toBe('A ~...');
     expect(dump.lines[0].slice(HEX_HEX_COL, HEX_HEX_COL + 17)).toBe('41 20 7E 7F 09 00');
   });
 
@@ -59,13 +59,15 @@ describe('hex-форма тела просмотрщика (TC 3.1, #253 (в), �
     expect(hexDumpNotice(dump, 0)).toBeNull();
   });
 
-  it('окно ограничено 64 КиБ и обязано назвать срез байтами', () => {
+  it('окно ограничено 64 КиБ и обязано назвать срез точными байтами', () => {
     const dump = buildHexDump(new Uint8Array(HEX_MAX_BYTES + HEX_BYTES_PER_LINE));
-    expect(dump.lines).toHaveLength(HEX_MAX_LINES);
-    expect(dump.shownBytes).toBe(HEX_MAX_BYTES);
+    expect(dump.lines).toHaveLength(4096);
+    expect(dump.shownBytes).toBe(65_536);
     expect(dump.capped).toBe(true);
+    // Числа стоят байтами именно здесь: в КиБ граница окна и показанное тело совпадают
+    // после округления, и плашка называла бы несрезанные байты срезанными.
     expect(hexDumpNotice(dump, HEX_MAX_BYTES + HEX_BYTES_PER_LINE)).toBe(
-      'hex показывает первые 64.00 КиБ из 64.02 КиБ — остальные байты догружаются в текстовом режиме',
+      'hex показывает первые 65\u202f536 байт из 65\u202f552 — остальные байты догружаются в текстовом режиме',
     );
   });
 
@@ -133,6 +135,31 @@ describe('hex-форма тела просмотрщика (TC 3.1, #253 (в), �
     const second = hexSelectionChunks(dump, '00 00', 1);
     expect(second?.[0].offset).toBe(16);
     expect(hexSelectionChunks(dump, '00 00', null)?.[0].offset).toBe(0);
+  });
+
+  it('выделение выше строки-подсказки всё равно находится', () => {
+    const dump = buildHexDump(LETTERS);
+    // Якорь приходит из DOM и может указывать на следующую строку (выделение тянут
+    // снизу вверх); отказ искать по всему телу оставил бы пользователя без копии.
+    expect(hexSelectionChunks(dump, '41 42', 1)?.[0].offset).toBe(0);
+  });
+
+  it('смещение в плашке копирования читается восемью знаками', () => {
+    expect(hexOffsetLabel(16)).toBe('00000010');
+    expect(hexOffsetLabel(0)).toBe('00000000');
+  });
+
+  it('строка без байтов не оставляет пустой кусок и лишний перенос в текстовой форме', () => {
+    const dump = buildHexDump(bytesOf('ABCDEFGHIJKLMNOPQRST'));
+    // Выделение дошло до колонки смещения второй строки: байтов там нет, и вторая строка
+    // не должна порождать пустой кусок — иначе в текстовой форме появился бы лишний
+    // перевод строки, которого на экране не было.
+    const sel = `${dump.lines[0]}\n${dump.lines[1].slice(0, 8)}`;
+    const chunks = hexSelectionChunks(dump, sel, 0);
+    expect(chunks).toHaveLength(1);
+    expect(chunks?.[0].offset).toBe(0);
+    expect(hexChunksAsText(chunks!)).toBe('ABCDEFGHIJKLMNOP');
+    expect(hexChunksSize(chunks!)).toBe(16);
   });
 
   it('выделения нет в показанном теле — копировать нечего', () => {
