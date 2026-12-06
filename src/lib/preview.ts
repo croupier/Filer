@@ -80,6 +80,66 @@ export function previewTruncationNotice(bytesRead: number, size: number): string
   return `показаны первые ${formatBytes(bytesRead)} из ${formatBytes(size)}`;
 }
 
+/// Сколько байт просит одна догрузка (TC 3.1, #253 (б)). Меньше потолка первого
+/// чтения нарочно: тело окна копится, а разбор идёт по всему накопленному буферу,
+/// поэтому каждая догрузка стоит дороже предыдущей. По замеру на macOS-зеркале
+/// (`.sandbox/probe-155.mjs`, 06.12.2026) 1 МиБ разбирается за 2.9 мс, 2 МиБ — за 5.2 мс.
+export const PREVIEW_CHUNK_BYTES = 1024 * 1024;
+
+/// Потолок накопленного тела окна. Дальше догрузка не идёт, и окно обязана назвать это
+/// словами: молча остановиться на 8 МиБ стотысяц-строчного лога значило бы выдать
+/// начало за целый файл. Выбран по тому же замеру: 8 МиБ разбираются за 20.6 мс и дают
+/// ~144 тыс. строк, 16 МиБ — уже 32.2 мс. Цена отрисовки такого тела в webview
+/// живым прогоном не измерена и остаётся в #253.
+export const PREVIEW_LOADED_LIMIT_BYTES = 8 * 1024 * 1024;
+
+/// Запрос следующего окна чтения: смещение в байтах от начала файла и потолок ответа.
+/// `null` значит «догружать нечего»: файл прочитан до конца, упёрся в потолок окна, а
+/// размер неизвестен и планировать не от чего.
+export interface PreviewWindowRequest {
+  offset: number;
+  maxBytes: number;
+}
+
+export function previewNextWindow(
+  loaded: number,
+  size: number | null,
+  endReached: boolean,
+): PreviewWindowRequest | null {
+  // Короткий ответ — верный признак конца файла, и он важнее размера из списка:
+  // файл мог сократиться после листинга, и тогда «догружай» уходило бы в вечный ноль.
+  if (endReached) return null;
+  if (size === null || loaded >= size) return null;
+  if (loaded >= PREVIEW_LOADED_LIMIT_BYTES) return null;
+  const room = Math.min(size - loaded, PREVIEW_LOADED_LIMIT_BYTES - loaded);
+  return { offset: loaded, maxBytes: Math.min(PREVIEW_CHUNK_BYTES, room) };
+}
+
+/// Дочитался ли файл этим окном: ответ короче запрошенного может означать только конец,
+/// потому что команда упирается в потолок, только когда байт хватает.
+export function previewWindowReachedEnd(chunkLength: number, maxBytes: number): boolean {
+  return chunkLength < maxBytes;
+}
+
+/// Накопленное тело: старое окно плюс новое. Отдельная функция, а не `concat` в окне,
+/// потому что пустой ответ обязан оставить прежнее тело тем же типом, а не `undefined`.
+export function appendPreviewBytes(head: Uint8Array, chunk: Uint8Array): Uint8Array {
+  if (chunk.length === 0) return head;
+  const joined = new Uint8Array(head.length + chunk.length);
+  joined.set(head);
+  joined.set(chunk, head.length);
+  return joined;
+}
+
+/// Плашка предела догрузки: чем именно тело не цело, когда окно остановилось на своём
+/// потолке, а не на конце файла. `null` — догружать было нечего или файл влез целиком.
+export function previewLoadLimitNotice(loaded: number, size: number | null): string | null {
+  if (size === null) return null;
+  if (loaded < PREVIEW_LOADED_LIMIT_BYTES) return null;
+  if (loaded >= size) return null;
+  return `окно догружает до ${formatBytes(PREVIEW_LOADED_LIMIT_BYTES)} — показано ${formatBytes(loaded)} из ${formatBytes(size)}`;
+}
+
 export function decodePreview(bytes: Uint8Array, mode: PreviewEncoding | 'auto' = 'auto'): PreviewDecoded {
   if (bytes.length === 0) {
     // Пустой файл не имеет признаков, но назван обязан быть выбранной страницей:

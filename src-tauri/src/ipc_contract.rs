@@ -276,6 +276,37 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Смещение догрузки проверяется ответом, а не разбором: если имя аргумента в команде
+    /// разойдётся с именем в теле запроса, `offset` доедет как `None`, окно молча
+    /// перечитает начало файла, и в накопленном теле начнётся повтор.
+    #[test]
+    fn preview_object_reads_the_window_from_the_requested_offset() {
+        let root = crate::test_sandbox("ipc-preview-offset");
+        fs::create_dir_all(&root).expect("песочница смещения не создана");
+        let target = root.join("четыре.bin");
+        fs::write(&target, [1, 2, 3, 4]).expect("файл смещения не создан");
+        let path = target.to_string_lossy().to_string();
+
+        let moved = invoke_raw_body("preview_object", json!({ "path": path, "maxBytes": 2, "offset": 2 }));
+        let plain = invoke_raw_body("preview_object", json!({ "path": path, "maxBytes": 2 }));
+        match (moved, plain) {
+            (InvokeResponseBody::Raw(window), InvokeResponseBody::Raw(prefix)) => {
+                assert_eq!(window, vec![3, 4], "смещение не дошло до команды");
+                assert_eq!(prefix, vec![1, 2], "чтение без смещения сдвинулось");
+            }
+            _ => panic!("просмотр ответил не сырыми байтами"),
+        };
+
+        let beyond = invoke_raw_body("preview_object", json!({ "path": path, "offset": 4096 }));
+        match beyond {
+            InvokeResponseBody::Raw(empty) => {
+                assert!(empty.is_empty(), "смещение за концом вернуло байты: {empty:?}");
+            }
+            _ => panic!("просмотр ответил не сырыми байтами"),
+        };
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Связка имён «`program` во фронтенде → параметр команды» проверяется
     /// запуском: своей программе даётся файл без бита исполнения, поэтому базовая
     /// ветка обязана отказаться. Если имя параметра в команде разойдётся с именем
