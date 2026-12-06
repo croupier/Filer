@@ -948,7 +948,7 @@ fn compare_two(left: &str, right: &str) -> Result<CompareReport, String> {
         sizes.push(metadata.len());
     }
     let command = crate::platform::compare_command(left, right);
-    let status = std::process::Command::new(&command.program)
+    let status = crate::platform::quiet_command(&command.program)
         .args(&command.args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

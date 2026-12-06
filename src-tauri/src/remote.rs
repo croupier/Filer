@@ -9,7 +9,7 @@ use crate::files::{
     TransferBlock, TransferPreflight, DEFAULT_DIRECTORY_LIMIT, MAX_DIRECTORY_LIMIT,
     MAX_SELECTION_ENTRIES,
 };
-use crate::platform::{ExternalCommand, Task};
+use crate::platform::{quiet_command, ExternalCommand, Task};
 use crate::sync::Endpoint;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Read};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -812,7 +812,7 @@ fn send_signal(signal: &str, target: &str) -> bool {
     // записями сигнала, выходит с кодом 0 и не трогает группу — тот же замер,
     // что застал `terminate` в jobs.rs.
     ["/bin/kill", "kill"].iter().any(|program| {
-        Command::new(program)
+        quiet_command(program)
             .args([format!("-{signal}"), "--".to_string(), target.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -825,7 +825,7 @@ fn send_signal(signal: &str, target: &str) -> bool {
 
 #[cfg(not(unix))]
 fn terminate_process_group(pid: u32) -> bool {
-    Command::new("taskkill.exe")
+    quiet_command("taskkill.exe")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1294,7 +1294,7 @@ fn ssh_bytes_tracked(
     if !crate::sync::valid_ssh_host(host) {
         return Err(format!("Недопустимый SSH-хост: {host}"));
     }
-    let mut builder = Command::new("ssh");
+    let mut builder = quiet_command("ssh");
     builder
         .args([
             "-o",

@@ -210,8 +210,8 @@ fn merge_without_overwrite(
 ) -> Result<(), String> {
     #[cfg(unix)]
     {
-        use std::process::Command;
-        let output = Command::new("cp")
+        use crate::platform::quiet_command;
+        let output = quiet_command("cp")
             .args(["-a", "-n", "--"])
             .arg(backup.join("."))
             .arg(target)
@@ -230,8 +230,8 @@ fn merge_without_overwrite(
     }
     #[cfg(windows)]
     {
-        use std::process::Command;
-        let status = Command::new("Robocopy.exe")
+        use crate::platform::quiet_command;
+        let status = quiet_command("Robocopy.exe")
             .args([
                 backup.to_string_lossy().as_ref(),
                 target.to_string_lossy().as_ref(),

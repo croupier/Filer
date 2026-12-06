@@ -10,9 +10,9 @@
 //! `scp -l` — килобиты в секунду, а `renice -n` на macOS читается как надбавка,
 //! поэтому приоритет ставится абсолютной формой без флага.
 
-use crate::platform::ExternalCommand;
+use crate::platform::{quiet_command, ExternalCommand};
 use serde::{Deserialize, Serialize};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Потолок лимита: 1 ГиБ/с. Выше него ограничитель бессмысленен, а опечатка в
 /// настройке не должна уходить в наружу абсурдное значение.
@@ -293,18 +293,12 @@ fn priority_args(target: u32, pids: &[u32]) -> Vec<String> {
 /// Служебный запуск со сбором stderr: отказ обязан быть читаем в журнале задачи,
 /// а не сводиться к коду выхода.
 fn run_priority_command(program: &str, args: &[String]) -> Result<(), String> {
-    let mut builder = Command::new(program);
+    let mut builder = quiet_command(program);
     builder
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    // Служебный вызов не должен показывать окно консоли поверх приложения.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        builder.creation_flags(0x0800_0000);
-    }
     let out = builder
         .output()
         .map_err(|error| format!("не удалось запустить {program}: {error}"))?;
@@ -321,7 +315,7 @@ fn run_priority_command(program: &str, args: &[String]) -> Result<(), String> {
 /// Состав группы процессов шага; пустой список — группа уже завершилась.
 #[cfg(unix)]
 fn read_group(pid: u32) -> Result<Vec<(u32, i32)>, String> {
-    let mut builder = Command::new("ps");
+    let mut builder = quiet_command("ps");
     builder
         .args(["-o", "pid=,nice=", "-g", &pid.to_string()])
         .stdin(Stdio::null())
@@ -389,6 +383,9 @@ fn confirm_group_priority(program: &str, pid: u32, target: u32) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+    // `rsync`, `ps` и `/bin/kill` в этих проверках — POSIX: на Windows импорт лишний.
+    #[cfg(unix)]
+    use std::process::Command;
 
     fn command(program: &str, args: &[&str]) -> ExternalCommand {
         ExternalCommand::new("Шаг", program, args)

@@ -5,14 +5,14 @@
 //! dry-run'ом rsync либо обходом двух деревьев в Rust. Выбор движка определяется
 //! по факту наличия инструментов, а не по настройке.
 
-use crate::platform::{ExternalCommand, Task};
+use crate::platform::{quiet_command, ExternalCommand, Task};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::UNIX_EPOCH;
 
 /// Строк плана, уходящих во фронтенд: больше — только счётчики, иначе диалог
@@ -193,7 +193,7 @@ fn probe(program: &str) -> Detected {
 }
 
 fn probe_with(program: &str, flag: &str) -> Detected {
-    let Ok(mut child) = Command::new(program)
+    let Ok(mut child) = quiet_command(program)
         .arg(flag)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -637,7 +637,7 @@ fn remote_real_path(host: &str, path: &str) -> Option<String> {
         return None;
     }
     let script = format!("CDPATH= cd {} && pwd -P", sh_quote(path));
-    let output = Command::new("ssh")
+    let output = quiet_command("ssh")
         .args([
             "-o",
             "BatchMode=yes",
@@ -749,7 +749,7 @@ pub fn build_plan(
 
     match engine {
         Engine::Rsync => {
-            let mut command = Command::new("rsync");
+            let mut command = quiet_command("rsync");
             command.args(["-an", "-i", "--out-format=%i|%l|%n"]);
             if checksum {
                 command.arg("-c");
@@ -1267,7 +1267,7 @@ fn remote_rsync_cached(host: &str, cache: &mut HashMap<String, bool>) -> bool {
     if let Some(value) = cache.get(host) {
         return *value;
     }
-    let available = Command::new("ssh")
+    let available = quiet_command("ssh")
         .args([
             "-o",
             "BatchMode=yes",
@@ -1610,6 +1610,7 @@ fn tar_program() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn caps(local: bool, remote: bool, ssh: bool) -> Capabilities {
         Capabilities {

@@ -6,14 +6,16 @@
 
 use crate::capacity::explain_os_error;
 use crate::limits::{apply_limits, apply_priority, Limits, Priority};
-use crate::platform::{explain_exit_code, is_error_line, plan, ExternalCommand, Task};
+use crate::platform::{
+    explain_exit_code, is_error_line, plan, quiet_command, ExternalCommand, Task,
+};
 use crate::progress::{tracker_for, Feed, RsyncProgress};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1142,7 +1144,7 @@ fn run_one_inner(
         _ => None,
     };
 
-    let mut builder = Command::new(&command.program);
+    let mut builder = quiet_command(&command.program);
     builder
         .args(&command.args)
         .stdin(Stdio::null())
@@ -1582,7 +1584,7 @@ pub(crate) fn terminate(pid: u32) {
 /// оставляла бы зомби-процесс killer. Результат — действительно ли доставлен
 /// сигнал, а не только запущен `kill`.
 fn run_killer(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
+    quiet_command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1722,6 +1724,9 @@ fn emit_event(app: &AppHandle, event: &JobEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Убивающие утилиты тестов — POSIX-ветка отмены: на Windows импорт не нужен.
+    #[cfg(unix)]
+    use std::process::Command;
 
     fn collect_bytes(bytes: &[u8]) -> Vec<String> {
         collect_lines(bytes, Arc::new(AtomicU64::new(0)), Instant::now(), None)

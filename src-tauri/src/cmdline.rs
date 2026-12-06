@@ -34,10 +34,11 @@
 //! - несуществующий каталог панели называется путём: команда «не найдена» и «нет
 //!   каталога» — разные отказы, и второй пользователь читает как опечатку в команде.
 
+use crate::platform::quiet_command;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -250,7 +251,7 @@ pub(crate) fn run_command_with(
     }
 
     let (program, args) = shell_command(command);
-    let mut builder = Command::new(&program);
+    let mut builder = quiet_command(&program);
     builder
         .args(&args)
         // Каталог панели: именно поэтому `dir` и `ls` показывают то, что видно в списке.

@@ -195,10 +195,10 @@ mod win {
         routes_to_menu_handler, MenuTarget, OWNER_CLASS_REGISTERED, WM_DRAWITEM, WM_INITMENUPOPUP,
         WM_MEASUREITEM, WM_MENUSELECT,
     };
+    use crate::platform::quiet_command;
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::path::Path;
-    use std::process::Command;
     use std::ptr;
     use windows::core::{HSTRING, Interface, PCSTR, PCWSTR};
     use windows::Win32::Foundation::{
@@ -561,7 +561,7 @@ mod win {
     }
 
     pub(super) fn open_with(path: &Path) -> Result<(), String> {
-        Command::new("rundll32.exe")
+        quiet_command("rundll32.exe")
             .arg("shell32.dll,OpenAs_RunDLL")
             .arg(path)
             .spawn()

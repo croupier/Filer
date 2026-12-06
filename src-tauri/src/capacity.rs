@@ -1,9 +1,9 @@
 //! Оценка места и inodes до передачи: только нативные API ОС и потоковый обход.
 
+use crate::platform::quiet_command;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use tauri::async_runtime::spawn_blocking;
 
 const MAX_ESTIMATE_ENTRIES: u64 = 100_000;
@@ -286,7 +286,7 @@ fn windows_capacity(path: &str) -> Result<Capacity, String> {
 }
 
 fn run_command(program: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(program)
+    let output = quiet_command(program)
         .args(args)
         .output()
         .map_err(|error| format!("{program}: не удалось запустить: {error}"))?;

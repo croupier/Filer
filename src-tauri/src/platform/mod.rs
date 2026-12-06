@@ -244,6 +244,39 @@ pub enum Task {
     },
 }
 
+/// Флаг `CreateProcess`, которым Windows не создаёт окно консоли для дочернего
+/// консольного процесса; равен `CREATE_NO_WINDOW` из WinAPI.
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Собирает запуск внешней утилиты без всплывающего окна консоли.
+///
+/// Filer — GUI-процесс без собственной консоли, и Windows выделяет новое чёрное
+/// окно каждому запуску консольной утилиты: Robocopy, PowerShell, `fc`, `ssh`,
+/// `taskkill`. Наблюдение пользователя 06.12.2026 — на `F5` и подобных операциях
+/// окна мелькают поверх панелей (issue #328). `CREATE_NO_WINDOW` убирает окно и
+/// оставляет трубы `stdout`/`stderr` рабочими, поэтому разбор вывода, прогресс и
+/// отмена не меняются.
+///
+/// На площадках кроме Windows это обычный `Command::new`: флаг существует только
+/// в `CreateProcess`.
+pub fn quiet_command(program: &str) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut builder = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        builder.creation_flags(CREATE_NO_WINDOW);
+    }
+    builder
+}
+
+/// Собирает запуск, который обязан остаться видимым: интерактивный терминал и
+/// текстовый редактор. Консольному редактору окно нужно как интерфейс — иначе
+/// процесс стал бы невидимым, недоступным ни для чтения, ни для остановки.
+pub fn visible_command(program: &str) -> Command {
+    Command::new(program)
+}
+
 #[tauri::command]
 pub async fn open_system_terminal(path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || open_terminal(&path))
@@ -259,7 +292,7 @@ pub fn open_terminal(path: &str) -> Result<(), String> {
         "macos" => mac::terminal_command(path),
         _ => linux::terminal_command(path),
     };
-    let mut child = Command::new(command.program);
+    let mut child = visible_command(&command.program);
     child.args(command.args);
     child
         .stdin(Stdio::null())
@@ -308,7 +341,7 @@ pub fn edit_file(path: &str, program: Option<&str>) -> Result<(), String> {
         "macos" => mac::editor_command(path, editor),
         _ => linux::editor_command(path, editor),
     };
-    let mut child = Command::new(&command.program);
+    let mut child = visible_command(&command.program);
     child.args(&command.args);
     child
         .stdin(Stdio::null())
@@ -1012,6 +1045,135 @@ pub fn posix_touch(path: &str, update_existing: bool) -> ExternalCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `CREATE_NO_WINDOW` из WinAPI — `0x0800_0000`. Ошибка в цифре превращает
+    /// «тихий» запуск обратно в мелькающее окно (или в `DETACHED_PROCESS` без
+    /// труб), и проверка обязана ловить это на любой площадке: сам флаг Windows
+    /// ставится под `cfg`, а значение живёт вне его.
+    #[test]
+    fn create_no_window_matches_the_winapi_value() {
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+    }
+
+    /// Тихий запуск обязан остаться запуском той же программы с теми же
+    /// аргументами: оболочка внутрь `quiet_command` не переезжает.
+    #[test]
+    fn quiet_command_keeps_the_program_and_arguments() {
+        let mut builder = quiet_command("Robocopy.exe");
+        builder.arg("/?");
+        let shown = format!("{builder:?}");
+        assert!(shown.contains("Robocopy.exe"), "{shown}");
+        assert!(shown.contains("/?"), "{shown}");
+    }
+
+    /// Флаг ставится в одной точке, поэтому и проверка одна: рабочий код не
+    /// собирает запуск напрямую, иначе `CREATE_NO_WINDOW` теряется с новым
+    /// вызовом и окно возвращается (issue #328). Тестовые модули не считаются:
+    /// их запуска пользователь не видит.
+    #[test]
+    fn production_code_launches_only_through_the_helpers() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs(&root, &mut files);
+        let mut offenders = Vec::new();
+        let mut visible_calls = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            // `trim_end` убирает и `\r`: на Windows-выкатке файлы с CRLF, и
+            // сравнение с `"}"` иначе перестало бы видеть границы блоков.
+            let lines: Vec<&str> = text.lines().map(|value| value.trim_end()).collect();
+            let mut index = 0;
+            let mut function = String::new();
+            while index < lines.len() {
+                let line = lines[index];
+                if line == "#[cfg(test)]" {
+                    index = skip_test_item(&lines, index + 1);
+                    continue;
+                }
+                if line == "}" {
+                    function.clear();
+                }
+                if let Some(name) = function_name(line) {
+                    function = name.to_string();
+                }
+                if line.contains("visible_command(")
+                    && function != "visible_command"
+                    && !line.trim_start().starts_with("//")
+                {
+                    visible_calls.push(function.clone());
+                }
+                if line.contains("Command::new(")
+                    && !line.trim_start().starts_with("//")
+                    && !line.contains("ExternalCommand::new(")
+                    && !matches!(function.as_str(), "quiet_command" | "visible_command")
+                {
+                    offenders.push(format!(
+                        "{}:{} в fn {function}",
+                        file.file_name().unwrap().to_string_lossy(),
+                        index + 1
+                    ));
+                }
+                index += 1;
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "запуск вне quiet_command/visible_command даёт окну консоли шанс \
+             появиться: {}\n{}",
+            offenders.len(),
+            offenders.join("\n")
+        );
+        visible_calls.sort();
+        assert_eq!(
+            visible_calls,
+            vec!["edit_file".to_string(), "open_terminal".to_string()],
+            "окно консоли разрешено ровно двум запускам — терминалу и редактору: \
+             {visible_calls:?}"
+        );
+    }
+
+    /// Имя функции, к которой относится строка: префиксы видимости и `async`
+    /// отделяются, потому что объявления в коде стоят по-разному.
+    fn function_name(line: &str) -> Option<&str> {
+        let mut head = line.trim_start();
+        for prefix in ["pub(crate) ", "pub(super) ", "pub ", "async "] {
+            if let Some(rest) = head.strip_prefix(prefix) {
+                head = rest.trim_start();
+                break;
+            }
+        }
+        head.strip_prefix("fn ")
+            .or_else(|| head.strip_prefix("unsafe fn "))
+            .map(|name| name.split('(').next().unwrap_or_default())
+    }
+
+    /// Пропускает объявление после `#[cfg(test)]`: строку с `;` (импорт, `mod`)
+    /// или блок до `}` в первой колонке — иначе рабочий код между тестовыми
+    /// функциями попал бы в «тестовую» область.
+    fn skip_test_item(lines: &[&str], mut index: usize) -> usize {
+        while index < lines.len() && lines[index].trim().is_empty() {
+            index += 1;
+        }
+        let head = lines.get(index).copied().unwrap_or("");
+        if head.ends_with(';') {
+            return index + 1;
+        }
+        while index < lines.len() && lines[index] != "}" {
+            index += 1;
+        }
+        index + 1
+    }
+
+    fn collect_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_rs(&path, out);
+            } else if path.extension().and_then(|value| value.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
 
     #[test]
     fn editor_refuses_remote_and_empty_paths_before_spawning() {

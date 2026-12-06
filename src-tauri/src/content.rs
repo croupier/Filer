@@ -28,12 +28,13 @@
 //! Windows-ветка (`Select-String`) собрана по описанию флагов и живого прогона не
 //! видела: формат выдачи, UTF-16 и цена запуска PowerShell — #238.
 
+use crate::platform::quiet_command;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
     io::{BufRead, BufReader, Read},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard, OnceLock,
@@ -695,7 +696,7 @@ fn run_content(app: &AppHandle, query: ContentQuery, request_id: String) -> Resu
 
     let os = std::env::consts::OS;
     let (program, args) = content_command(os, &query);
-    let mut command = Command::new(&program);
+    let mut command = quiet_command(&program);
     command
         .args(&args)
         .stdin(Stdio::null())
