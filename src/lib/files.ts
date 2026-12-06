@@ -82,6 +82,11 @@ export async function openTerminal(path: string) {
   await invoke('open_system_terminal', { path });
 }
 
+export async function openInEditor(path: string) {
+  if (!isTauri()) throw new Error('В демо-режиме редактор недоступен');
+  await invoke('open_editor', { path });
+}
+
 /// Платформа для состава меню: в браузере (демо-режим) признак неизвестен, и
 /// построитель прячет платформенные пункты. Читается один раз при старте.
 export type ShellPlatform = 'windows' | 'macos' | 'linux' | 'unknown';

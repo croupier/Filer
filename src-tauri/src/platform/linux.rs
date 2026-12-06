@@ -95,6 +95,20 @@ pub fn terminal_command(path: &str) -> ExternalCommand {
     )
 }
 
+/// Штатный текстовый редактор Linux: `$VISUAL`, затем `$EDITOR`, и только без них
+/// программа, назначенная для типа (`xdg-open`). Переменные читает `sh`, а не мы:
+/// пользователь задал их в профиле, который видит только его оболочка. Имя
+/// раскрывается без кавычек намеренно — `EDITOR="code -w"` тоже план.
+pub fn editor_command(path: &str) -> ExternalCommand {
+    let quoted = crate::sync::sh_quote(path);
+    let script = format!(
+        "editor=\"${{VISUAL:-${{EDITOR:-}}}}\"; if [ -n \"$editor\" ]; then \
+         exec $editor {file}; else exec xdg-open {file}; fi",
+        file = quoted
+    );
+    ExternalCommand::new("Правка", "sh", &["-c", &script])
+}
+
 pub fn is_error_line(line: &str) -> bool {
     super::unix_error_line(
         &[
@@ -121,6 +135,17 @@ pub fn is_error_line(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_prefers_visual_then_editor_then_xdg_open() {
+        let command = editor_command("/tmp/a b");
+        assert_eq!(command.program, "sh");
+        assert_eq!(command.args[0], "-c");
+        let script = &command.args[1];
+        assert!(script.contains("${VISUAL:-${EDITOR:-}}"), "{script}");
+        assert!(script.contains("exec $editor '/tmp/a b'"), "{script}");
+        assert!(script.contains("else exec xdg-open '/tmp/a b'"), "{script}");
+    }
 
     #[test]
     fn terminal_uses_system_terminal_and_quoted_shell() {

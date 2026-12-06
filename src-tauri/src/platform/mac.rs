@@ -96,6 +96,13 @@ pub fn terminal_command(path: &str) -> ExternalCommand {
     )
 }
 
+/// Штатный текстовый редактор macOS: `open -t` отдаёт файл программе,
+/// назначенной системой для его типа, — тот же смысл, что у донорской «правка не
+/// своей программой». Проверка «не каталог» остаётся за панелью.
+pub fn editor_command(path: &str) -> ExternalCommand {
+    ExternalCommand::new("Правка", "open", &["-t", path])
+}
+
 fn applescript_quote(value: &str) -> String {
     let escaped = value
         .replace('\\', "\\\\")
@@ -224,6 +231,13 @@ mod tests {
         });
         assert_eq!(commands[0].program, "open");
         assert_eq!(commands[0].args, vec!["/tmp/a b.txt"]);
+    }
+
+    #[test]
+    fn editor_asks_the_default_text_app_for_the_type() {
+        let command = editor_command("/tmp/a b.txt");
+        assert_eq!(command.program, "open");
+        assert_eq!(command.args, vec!["-t", "/tmp/a b.txt"]);
     }
 
     #[test]

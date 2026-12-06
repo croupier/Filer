@@ -36,6 +36,7 @@ const mocks = vi.hoisted(() => ({
   importTabSet: vi.fn(),
   openShellContextMenu: vi.fn(),
   openShellOpenWith: vi.fn(),
+  openInEditor: vi.fn(),
   currentPlatform: vi.fn(),
   treeChildren: vi.fn(),
 }));
@@ -60,6 +61,7 @@ vi.mock('../lib/files', async (importOriginal) => {
     importTabSet: mocks.importTabSet,
     openShellContextMenu: mocks.openShellContextMenu,
     openShellOpenWith: mocks.openShellOpenWith,
+    openInEditor: mocks.openInEditor,
     currentPlatform: mocks.currentPlatform,
     treeChildren: mocks.treeChildren,
   };
@@ -3454,5 +3456,122 @@ describe('история каталогов в панели (TC 3.10)', () => {
     const tabs = onTabsChange.mock.calls.at(-1)?.[1] as { path: string; visits?: Visit[] }[];
     expect(tabs.map((tab) => tab.path)).toEqual(['/tmp/b']);
     expect(tabs[0].visits).toEqual([{ path: '/tmp/a', visits: 1 }, { path: '/tmp/b', visits: 1 }]);
+  });
+});
+
+describe('правка файла под курсором (TC 3.3, шаг 1)', () => {
+  const edit = (token: number): PanelCommand => ({ side: 'left', kind: 'edit', token });
+  const rows = (items: FileEntry[]): DirectoryPage => ({
+    entries: items,
+    total: items.length,
+    offset: 0,
+    limit: 200,
+  });
+
+  beforeEach(() => {
+    mocks.openInEditor.mockReset().mockResolvedValue(undefined);
+  });
+
+  it('команда edit отдаёт редактору файл под курсором', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+    rerender(<FilePanel {...props} panelCommand={edit(1)} />);
+    await waitFor(() => expect(mocks.openInEditor).toHaveBeenCalledWith('/tmp/home/file-0'));
+    expect(props.onLog).toHaveBeenCalledWith('Правка: file-0', 'success');
+  });
+
+  it('правка берёт строку под курсором, а не выделение', async () => {
+    mocks.listDirectory.mockImplementation(async () =>
+      rows([entry('а.txt'), entry('б.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'ArrowDown' });
+    rerender(<FilePanel {...props} panelCommand={edit(1)} />);
+    await waitFor(() => expect(mocks.openInEditor).toHaveBeenCalledWith('/tmp/home/б.txt'));
+    expect(props.onLog).toHaveBeenCalledWith('Правка: б.txt', 'success');
+  });
+
+  it('пустой каталог отвечает подсказкой, а не падением', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+    // Курсор без строк — то, что видит пользователь в пустом каталоге: править
+    // нечего, и обращение к строке не должно уронить панель. Загрузка снята
+    // вместе со строками, поэтому дальше говорит только охрана пустого списка.
+    mocks.listDirectory.mockImplementation(async () => rows([]));
+    fireEvent.click(screen.getByRole('button', { name: 'Обновить' }));
+    await waitFor(() => expect(screen.queryByText('file-0')).toBeNull());
+
+    rerender(<FilePanel {...props} panelCommand={edit(1)} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mocks.openInEditor, 'в пустом каталоге файла под курсором нет').not.toHaveBeenCalled();
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: правка — нужен файл под курсором',
+      'warning',
+    );
+  });
+
+  it('каталог под курсором остаётся без редактора с подсказкой', async () => {
+    mocks.listDirectory.mockImplementation(async () =>
+      rows([{ ...entry('ветка'), isDir: true }]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('ветка');
+    rerender(<FilePanel {...props} panelCommand={edit(1)} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mocks.openInEditor, 'у каталога нет текста для правки').not.toHaveBeenCalled();
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: ветка — каталог, править нечего',
+      'warning',
+    );
+  });
+
+  it('удалённая строка правку не получает', async () => {
+    mocks.listDirectory.mockImplementation(async () =>
+      rows([{ ...entry('remote.bin'), path: 'macmini:/srv/remote.bin' }]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('remote.bin');
+    rerender(<FilePanel {...props} panelCommand={edit(1)} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mocks.openInEditor, 'SFTP-правка — отдельная строка плана').not.toHaveBeenCalled();
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: remote.bin — удалённый файл, правка не реализована',
+      'warning',
+    );
+  });
+
+  it('отказ редактора уходит в журнал ошибкой', async () => {
+    mocks.openInEditor.mockRejectedValue(new Error('не удалось открыть редактор: spawn failed'));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+    rerender(<FilePanel {...props} panelCommand={edit(1)} />);
+    await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(
+      'Правка: не удалось открыть редактор: spawn failed',
+      'error',
+    ));
+  });
+
+  it('во время загрузки каталога правка не запускается', async () => {
+    let release: (value: DirectoryPage) => void = () => {};
+    mocks.listDirectory.mockImplementation(
+      () => new Promise<DirectoryPage>((resolve) => {
+        release = resolve;
+      }),
+    );
+    const { rerender, props } = renderPanel();
+    rerender(<FilePanel {...props} panelCommand={edit(1)} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mocks.openInEditor, 'курсор ещё не знает ни одной строки').not.toHaveBeenCalled();
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: дождитесь завершения загрузки каталога',
+      'warning',
+    );
+    release(page());
   });
 });

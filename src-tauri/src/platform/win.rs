@@ -89,6 +89,12 @@ pub fn terminal_command(path: &str) -> ExternalCommand {
     }
 }
 
+/// Штатный текстовый редактор Windows — Блокнот: он есть в каждой установке, и
+/// именно в нём TC правит файл, когда `Editor=` в `wincmd.ini` не задан.
+pub fn editor_command(path: &str) -> ExternalCommand {
+    ExternalCommand::new("Правка", "notepad.exe", &[path])
+}
+
 /// `fc /b` сравнивает файлы попобаточно и сообщает о различии кодом 1 (2 — файл
 /// не открыт, 3 — прочая ошибка утилиты). `/b` обязателен: без него `fc`
 /// сравнивает текст и не замечает разницы в кодировке и переводах строк.
@@ -850,6 +856,14 @@ mod tests {
         assert!(File::open(source.join("same-metadata.txt")).is_ok());
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn editor_uses_notepad_with_the_literal_path() {
+        let command = editor_command("D:\\a b.txt");
+        assert_eq!(command.label, "Правка");
+        assert_eq!(command.program, "notepad.exe");
+        assert_eq!(command.args, vec!["D:\\a b.txt"]);
     }
 
     #[test]

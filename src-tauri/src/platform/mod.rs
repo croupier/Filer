@@ -271,6 +271,42 @@ pub fn open_terminal(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+pub async fn open_editor(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || edit_file(&path))
+        .await
+        .map_err(|error| format!("Запуск редактора прерван: {error}"))?
+}
+
+/// Отдаёт файл штатному текстовому редактору ОС и сразу возвращает управление:
+/// редактор живёт дольше запроса, а его ожидание заняло бы единственный слот
+/// очереди файловых задач (так же устроен запуск терминала).
+pub fn edit_file(path: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("Правка: путь пуст".to_string());
+    }
+    if let crate::sync::Endpoint::Remote { host, path: _ } = crate::sync::Endpoint::parse(path) {
+        return Err(format!(
+            "Правка: {host} — удалённый файл, редактор умеет только локальные"
+        ));
+    }
+    let command = match std::env::consts::OS {
+        "windows" => win::editor_command(path),
+        "macos" => mac::editor_command(path),
+        _ => linux::editor_command(path),
+    };
+    let mut child = Command::new(&command.program);
+    child.args(&command.args);
+    child
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    child
+        .spawn()
+        .map_err(|error| format!("не удалось открыть редактор: {error}"))?;
+    Ok(())
+}
+
 /// Разбирает SSH-путь для терминала. Хост уже прошёл валидацию Endpoint, а путь
 /// возвращается отдельно, чтобы каждая площадка могла применить свои кавычки.
 pub fn remote_terminal_parts(path: &str) -> Option<(String, String)> {
@@ -963,6 +999,16 @@ pub fn posix_touch(path: &str, update_existing: bool) -> ExternalCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_refuses_remote_and_empty_paths_before_spawning() {
+        let remote = edit_file("user@host:/tmp/a.txt")
+            .expect_err("редактор умеет только локальные файлы");
+        assert!(remote.contains("user@host"), "{remote}");
+
+        let empty = edit_file("  ").expect_err("пустое значение — не путь");
+        assert!(empty.contains("пуст"), "{empty}");
+    }
 
     fn pair(from: &str, to: &str, case_only: bool) -> RenamePair {
         RenamePair {

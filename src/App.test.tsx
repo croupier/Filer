@@ -185,6 +185,7 @@ vi.mock('./components/MenuBar', () => ({
         'view.sideBySide',
         // Справка вызывается только пунктом меню: клавиатурного входа у неё нет,
         // поэтому строки «Горячих клавиш» наблюдаемы через этот же список.
+        'help.keys.files',
         'help.keys.navigation',
       ].map(
         (action) => (
@@ -647,7 +648,8 @@ describe('App selection scope', () => {
     mocks.prepareCreate.mockResolvedValue({ exists: true, compatible: true });
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
-    fireEvent.keyDown(window, { key: 'F4' });
+    // `F4` теперь правка, окно создания — на `Shift+F4` (TC 3.3, шаг 1).
+    fireEvent.keyDown(window, { key: 'F4', shiftKey: true });
     await screen.findByRole('dialog', { name: 'Новый файл' });
 
     submitPrompt('Новый файл', 'a.txt');
@@ -707,15 +709,20 @@ describe('App selection scope', () => {
     window.dispatchEvent(event);
     expect(event.defaultPrevented, 'Ctrl+F8 не гасит стандартное действие клавиши').toBe(true);
   });
-  it('Shift+F4 подставляет имя текстового файла без запроса', async () => {
+  it('F4 отдаёт панели команду правки, Shift+F4 открывает окно нового файла', async () => {
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
-    fireEvent.keyDown(window, { key: 'F4', shiftKey: true });
+    const left = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
+    fireEvent.keyDown(window, { key: 'F4' });
+    await waitFor(() => expect(left()).toContain('left:edit:'));
+    const token = Number(left()!.split(':')[2]);
 
+    // Окно создания остаётся за `App`: цель правки знает только панель, а имя
+    // файла донор спрашивает, поэтому предзаполнение — обычный `новый.txt`.
+    fireEvent.keyDown(window, { key: 'F4', shiftKey: true });
     const dialog = await screen.findByRole('dialog', { name: 'Новый файл' });
-    // TC создаёт `untitled.txt`: диалог остаётся (имя можно поправить), но поле
-    // уже заполнено готовым именем, а не вариантом «новый.txt».
-    expect(within(dialog).getByRole('textbox')).toHaveValue('untitled.txt');
+    expect(within(dialog).getByRole('textbox')).toHaveValue('новый.txt');
+    expect(left(), 'Shift+F4 не должен отдавать панели команду правки').toBe(`left:edit:${token}`);
   });
 
   it('пересчитывает план зеркала и запускает удаление только после подтверждения', async () => {
@@ -1097,6 +1104,21 @@ describe('справка про дерево каталогов (TC 2.9)', () =>
 
     const row = within(dialog).getByText('Ctrl+F8').parentElement;
     expect(row?.textContent).toContain('Дерево каталогов вместо списка активной панели');
+  });
+});
+
+describe('правка файла во внешнем редакторе в справке (TC 3.3, шаг 1)', () => {
+  // Раздел «Файлы» — единственный способ узнать о клавише из приложения, поэтому
+  // перенос строки в другой раздел или возврат `F4` к созданию файла эту проверку
+  // ломает намеренно.
+  it('раздел файлов перечисляет правку и создание нового файла', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.files' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+
+    expect(within(dialog).getByText('F4').parentElement?.textContent).toContain('файл под курсором');
+    expect(within(dialog).getByText('Shift+F4').parentElement?.textContent).toContain('Новый файл');
   });
 });
 

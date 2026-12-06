@@ -118,6 +118,7 @@ pub fn run() {
             jobs::finish_current_file,
             jobs::set_transfer_limits,
             platform::open_system_terminal,
+            platform::open_editor,
         ])
         .run(tauri::generate_context!())
         .expect("Не удалось запустить Filer");

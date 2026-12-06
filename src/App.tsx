@@ -1158,10 +1158,9 @@ export default function App() {
   }, [activePanel, addLog, deleteRenameTemplate, renameTemplates, resolveSelection, saveRenameTemplate, selections, startTask]);
 
   /// Создание объекта. `target` — в панели-приёмнике (`Shift+F7`, как в TC), а не
-  /// в активной; `name` — готовое имя для `Shift+F4`, где TC создаёт текстовый
-  /// файл, не спрашивая имени.
+  /// в активной. Имя всегда спрашивается: `F4` у донора правит, а не создаёт.
   const askCreate = useCallback(
-    (directory: boolean, options: { target?: boolean; name?: string } = {}) => {
+    (directory: boolean, options: { target?: boolean } = {}) => {
       const inTarget = options.target === true;
       if (inTarget && singlePanel) {
         addLog('Создание: включите две панели', 'warning');
@@ -1182,7 +1181,7 @@ export default function App() {
         kind: 'prompt',
         title,
         label: 'Имя',
-        initial: options.name ?? (directory ? 'Новый каталог' : 'новый.txt'),
+        initial: directory ? 'Новый каталог' : 'новый.txt',
         submitLabel: 'Создать',
         closeOnSubmit: false,
         onSubmit: async (name) => {
@@ -1312,8 +1311,8 @@ export default function App() {
           { label: 'F6', value: 'Переместить' },
           { label: 'F7', value: 'Новый каталог' },
           { label: 'Shift+F7', value: 'Новый каталог в панели-приёмнике' },
-          { label: 'F4', value: 'Новый файл' },
-          { label: 'Shift+F4', value: 'Новый текстовый файл untitled.txt' },
+          { label: 'F4', value: 'Правка в текстовом редакторе ОС (файл под курсором)' },
+          { label: 'Shift+F4', value: 'Новый файл (имя спрашивается)' },
           { label: 'Delete', value: 'В корзину' },
           { label: 'Shift+Delete', value: 'Удалить безвозвратно' },
           { label: 'Alt+Enter', value: 'Свойства' },
@@ -1471,8 +1470,11 @@ export default function App() {
           break;
         case 'F4':
           event.preventDefault();
-          // Shift+F4 (TC): сразу текстовый файл `untitled.txt`, имя не спрашиваем.
-          askCreate(false, event.shiftKey ? { name: 'untitled.txt' } : {});
+          // У донора `F4` правит файл под курсором, а новый файл создаётся по
+          // `Shift+F4`. Цель правки известна только панели, поэтому она уходит
+          // командой; окно создания остаётся в `App`.
+          if (event.shiftKey) askCreate(false, {});
+          else runPanelCommand('edit');
           break;
         case 'F5':
           event.preventDefault();

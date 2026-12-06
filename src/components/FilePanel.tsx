@@ -57,6 +57,7 @@ import {
   isTauri,
   joinPath,
   listDirectory,
+  openInEditor,
   openShellContextMenu,
   openShellOpenWith,
   parentDirectory,
@@ -1534,6 +1535,35 @@ export function FilePanel({
     setSelectionScope(null);
   }, [loading, onLog, panelName, visibleEntries]);
 
+  /// TC `F4`: правится файл под курсором, а не выделение — донор отметки для
+  /// правки не учитывает. Каталог и удалённый путь получают подсказку, а не
+  /// молчание: локального редактора каталога не существует, а SFTP-правка
+  /// («скачать → изменить → загрузить») — отдельная строка плана WINSCP.
+  const editUnderCursor = useCallback(() => {
+    if (loading) {
+      onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
+      return;
+    }
+    const entry = visibleEntries[Math.min(cursor, Math.max(0, visibleEntries.length - 1))];
+    if (!entry) {
+      onLog(`${panelName}: правка — нужен файл под курсором`, 'warning');
+      return;
+    }
+    if (entry.isDir) {
+      onLog(`${panelName}: ${entry.name} — каталог, править нечего`, 'warning');
+      return;
+    }
+    if (isRemotePath(entry.path)) {
+      onLog(`${panelName}: ${entry.name} — удалённый файл, правка не реализована`, 'warning');
+      return;
+    }
+    void openInEditor(entry.path)
+      .then(() => onLog(`Правка: ${entry.name}`, 'success'))
+      .catch((error: unknown) => {
+        onLog(`Правка: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      });
+  }, [cursor, loading, onLog, panelName, visibleEntries]);
+
   /// «Выделить по расширению» (TC): к выделению добавляются все файлы страницы с
   /// тем же расширением, что у целевой строки. Каталог — отдельная группа, файлы
   /// без точки попадают в группу `extension === null`.
@@ -2029,8 +2059,10 @@ export function FilePanel({
       // TC 3.10: окно открывается на активном журнале вкладки. Удалённая панель
       // тоже участвует — список строится по уже показанным путям, обхода нет.
       openHistoryDialog(command.kind === 'history-recent' ? 'recent' : 'frequent');
+    } else if (command.kind === 'edit') {
+      editUnderCursor();
     }
-  }, [goUp, loadDirectory, moveInHistory, onLog, openHistoryDialog, panelName, side, toggleTabLock, treeOn]);
+  }, [editUnderCursor, goUp, loadDirectory, moveInHistory, onLog, openHistoryDialog, panelName, side, toggleTabLock, treeOn]);
 
   // Диалог «Расширенный поиск» открыт из `App`: панель применяет условия как их
   // задал пользователь, включая список каталогов.
