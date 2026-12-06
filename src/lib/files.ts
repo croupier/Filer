@@ -82,9 +82,12 @@ export async function openTerminal(path: string) {
   await invoke('open_system_terminal', { path });
 }
 
-export async function openInEditor(path: string) {
+/// Правка файла: `program` — своя программа из настроек (TC 3.5, шаг 1). Пустое
+/// значение уходит как `null`, и редактор выбирает сама ОС: Блокнот, `open -t`,
+/// `$VISUAL`/`$EDITOR`, иначе `xdg-open`.
+export async function openInEditor(path: string, program = '') {
   if (!isTauri()) throw new Error('В демо-режиме редактор недоступен');
-  await invoke('open_editor', { path });
+  await invoke('open_editor', { path, program: program.trim() || null });
 }
 
 /// Снимок одного объекта с диска: размер и время нужно панели, чтобы узнать,

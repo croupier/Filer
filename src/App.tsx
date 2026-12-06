@@ -39,6 +39,12 @@ import {
 } from './lib/workspace';
 import { layoutClasses, loadOrientation, nextOrientation, orientationLabel, saveOrientation, type PanelOrientation } from './lib/layout';
 import { limitsAreDefault, limitsSummary, loadLimits, pushLimits, saveLimits, type TransferLimits } from './lib/jobLimits';
+import {
+  loadSettings,
+  saveSettings,
+  settingsSummary,
+  type AppSettings,
+} from './lib/settings';
 import type { Bookmark, CompareOutcome, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity, TransferName } from './types';
 import type { RenameRule } from './lib/multiRename';
 import {
@@ -146,6 +152,10 @@ export default function App() {
   // TC 2.8: лимиты относятся к очереди целиком, а не к задаче. Задача держит то,
   // что ей обещано при постановке, поэтому настройка меняет только новые.
   const [limits, setLimits] = useState<TransferLimits>(() => loadLimits());
+  // TC 3.5, шаг 1: своя программа для правки. Настройки читаются один раз при
+  // старте и пишутся окном настроек; лимиты держатся отдельным состоянием,
+  // потому что они уходят ещё и в очереди задач (`pushLimits`).
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [reloadToken, setReloadToken] = useState(0);
   const [selectionCommand, setSelectionCommand] = useState<{
     side: PanelSide;
@@ -234,6 +244,20 @@ export default function App() {
     (next: TransferLimits) => {
       setLimits(next);
       addLog(`Передача: ${limitsSummary(next)}`);
+    },
+    [addLog],
+  );
+
+  /// Настройка применяется тем значением, которое отдало окно, и сразу пишется в
+  /// хранилище: иначе перезапущенное приложение вернулось бы к штатной программе,
+  /// показывая в подсказке введённую. Вычищает значение само окно
+  /// (`parseSettings` в `SettingsPanel`), второй слой в `App` мутант
+  /// «состояние получает сырой ввод» сделал бы неотличимым.
+  const applySettings = useCallback(
+    (next: AppSettings) => {
+      setSettings(next);
+      saveSettings(next);
+      addLog(`Настройки: ${settingsSummary(next)}`);
     },
     [addLog],
   );
@@ -1311,7 +1335,7 @@ export default function App() {
           { label: 'F6', value: 'Переместить' },
           { label: 'F7', value: 'Новый каталог' },
           { label: 'Shift+F7', value: 'Новый каталог в панели-приёмнике' },
-          { label: 'F4', value: 'Правка в текстовом редакторе ОС (файл под курсором, строка обновляется по возврату)' },
+          { label: 'F4', value: 'Правка файла под курсором: своя программа из настроек, иначе редактор ОС; строка обновляется по возврату' },
           { label: 'Shift+F4', value: 'Новый файл (имя спрашивается)' },
           { label: 'Delete', value: 'В корзину' },
           { label: 'Shift+Delete', value: 'Удалить безвозвратно' },
@@ -1921,10 +1945,17 @@ export default function App() {
           </button>
           <button
             type="button"
-            title="Лимиты передачи"
+            title={settings.editor ? `Настройки — правка: ${settings.editor}` : 'Настройки'}
             aria-label="Настройки"
             onClick={() =>
-              setDialog({ kind: 'limits', title: 'Лимиты передачи', limits, onApply: applyTransferLimits })
+              setDialog({
+                kind: 'settings',
+                title: 'Настройки',
+                settings,
+                limits,
+                onApplySettings: applySettings,
+                onApplyLimits: applyTransferLimits,
+              })
             }
             className="text-slate-500 transition-colors hover:text-slate-200"
           >
@@ -1956,6 +1987,7 @@ export default function App() {
           panelCommand={panelCommand}
           onMenuAction={handleMenuAction}
           clipboardFilled={fileClipboard !== null}
+          editorProgram={settings.editor}
           searchCommand={searchCommand ?? undefined}
           searchPatch={searchPatch ?? undefined}
           compare={compareLeft}
@@ -1996,6 +2028,7 @@ export default function App() {
           panelCommand={panelCommand}
           onMenuAction={handleMenuAction}
           clipboardFilled={fileClipboard !== null}
+          editorProgram={settings.editor}
           searchCommand={searchCommand ?? undefined}
           searchPatch={searchPatch ?? undefined}
           compare={compareRight}

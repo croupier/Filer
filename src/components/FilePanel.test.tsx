@@ -121,6 +121,7 @@ function renderPanel(options: {
   onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean) => void;
   onMenuAction?: (action: string, path: string[]) => void;
   clipboardFilled?: boolean;
+  editorProgram?: string;
   searchCommand?: { side: 'left' | 'right'; request: SearchRequest; token: number };
   panelCommand?: PanelCommand;
   showHidden?: boolean;
@@ -3482,7 +3483,7 @@ describe('правка файла под курсором (TC 3.3, шаг 1)', (
     const { rerender, props } = renderPanel();
     await screen.findByText('file-0');
     rerender(<FilePanel {...props} panelCommand={edit(1)} />);
-    await waitFor(() => expect(mocks.openInEditor).toHaveBeenCalledWith('/tmp/home/file-0'));
+    await waitFor(() => expect(mocks.openInEditor).toHaveBeenCalledWith('/tmp/home/file-0', ''));
     expect(props.onLog).toHaveBeenCalledWith('Правка: file-0', 'success');
   });
 
@@ -3493,8 +3494,30 @@ describe('правка файла под курсором (TC 3.3, шаг 1)', (
     await screen.findByText('а.txt');
     fireEvent.keyDown(screen.getByRole('listbox'), { key: 'ArrowDown' });
     rerender(<FilePanel {...props} panelCommand={edit(1)} />);
-    await waitFor(() => expect(mocks.openInEditor).toHaveBeenCalledWith('/tmp/home/б.txt'));
+    await waitFor(() => expect(mocks.openInEditor).toHaveBeenCalledWith('/tmp/home/б.txt', ''));
     expect(props.onLog).toHaveBeenCalledWith('Правка: б.txt', 'success');
+  });
+
+  it('правка отдаёт редактору сохранённую программу из настроек', async () => {
+    const { rerender, props } = renderPanel({ editorProgram: 'notepad2.exe' });
+    await screen.findByText('file-0');
+    rerender(<FilePanel {...props} panelCommand={edit(1)} />);
+    await waitFor(() =>
+      expect(mocks.openInEditor).toHaveBeenCalledWith('/tmp/home/file-0', 'notepad2.exe'),
+    );
+  });
+
+  it('правка берёт программу, действующую на момент нажатия', async () => {
+    const { rerender, props } = renderPanel({ editorProgram: 'a.exe' });
+    await screen.findByText('file-0');
+    rerender(<FilePanel {...props} panelCommand={edit(1)} />);
+    await waitFor(() => expect(mocks.openInEditor).toHaveBeenCalledWith('/tmp/home/file-0', 'a.exe'));
+    mocks.openInEditor.mockClear();
+
+    // Настройка меняется, не пересоздавая панель: старый обработчик клавиши
+    // вернул бы прежнюю программу, и пользователь правил бы не тем редактором.
+    rerender(<FilePanel {...props} editorProgram="micro" panelCommand={edit(2)} />);
+    await waitFor(() => expect(mocks.openInEditor).toHaveBeenCalledWith('/tmp/home/file-0', 'micro'));
   });
 
   it('пустой каталог отвечает подсказкой, а не падением', async () => {

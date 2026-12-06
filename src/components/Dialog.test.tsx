@@ -169,24 +169,37 @@ describe('Dialog', () => {
   });
 });
 
-describe('Dialog limits', () => {
-  it('рисует панель лимитов и не применяет её по Escape', () => {
-    const onApply = vi.fn();
+describe('Dialog settings', () => {
+  it('рисует окно настроек с лимитами на странице «Передача» и не применяет их по Escape', () => {
+    const onApplySettings = vi.fn();
+    const onApplyLimits = vi.fn();
     const onClose = vi.fn();
     const request: DialogRequest = {
-      kind: 'limits',
-      title: 'Лимиты передачи',
+      kind: 'settings',
+      title: 'Настройки',
+      settings: { editor: 'notepad2.exe' },
       limits: { kibPerSec: 1024, priority: null },
-      onApply,
+      onApplySettings,
+      onApplyLimits,
     };
     render(<Dialog request={request} onClose={onClose} />);
 
-    const dialog = screen.getByRole('dialog', { name: 'Лимиты передачи' });
+    const dialog = screen.getByRole('dialog', { name: 'Настройки' });
+    // Стартовая страница — «Правка»: сохранённое значение видно в поле, а лимиты
+    // появляются только на своей странице.
+    expect(
+      within(dialog).getByRole('textbox', { name: 'Своя программа для правки' }),
+    ).toHaveValue('notepad2.exe');
+    // Кнопки принадлежат панели: диалог не добавляет к её «Отмена» второй набор.
+    expect(within(dialog).getAllByRole('button', { name: 'Отмена' })).toHaveLength(1);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Передача' }));
     expect(within(dialog).getByRole('button', { name: '1 МБ/с' })).toHaveAttribute('aria-pressed', 'true');
     fireEvent.click(within(dialog).getByRole('button', { name: '2 МБ/с' }));
     fireEvent.keyDown(window, { key: 'Escape' });
 
-    expect(onApply).not.toHaveBeenCalled();
+    expect(onApplyLimits).not.toHaveBeenCalled();
+    expect(onApplySettings).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalledOnce();
   });
 });

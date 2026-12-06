@@ -90,9 +90,14 @@ pub fn terminal_command(path: &str) -> ExternalCommand {
 }
 
 /// Штатный текстовый редактор Windows — Блокнот: он есть в каждой установке, и
-/// именно в нём TC правит файл, когда `Editor=` в `wincmd.ini` не задан.
-pub fn editor_command(path: &str) -> ExternalCommand {
-    ExternalCommand::new("Правка", "notepad.exe", &[path])
+/// именно в нём TC правит файл, когда `Editor=` в `wincmd.ini` не задан. Своя
+/// программа из настроек (TC 3.5, шаг 1) идёт тоже без оболочки: argv, поэтому
+/// путь с пробелами и кавычками не разбирается второй раз.
+pub fn editor_command(path: &str, program: Option<&str>) -> ExternalCommand {
+    match program {
+        Some(value) => ExternalCommand::new("Правка", value, &[path]),
+        None => ExternalCommand::new("Правка", "notepad.exe", &[path]),
+    }
 }
 
 /// `fc /b` сравнивает файлы попобаточно и сообщает о различии кодом 1 (2 — файл
@@ -860,9 +865,19 @@ mod tests {
 
     #[test]
     fn editor_uses_notepad_with_the_literal_path() {
-        let command = editor_command("D:\\a b.txt");
+        let command = editor_command("D:\\a b.txt", None);
         assert_eq!(command.label, "Правка");
         assert_eq!(command.program, "notepad.exe");
+        assert_eq!(command.args, vec!["D:\\a b.txt"]);
+    }
+
+    /// Своя программа из настроек (TC 3.5, шаг 1): имя идёт вместо Блокнота, путь
+    /// остаётся единственным аргументом и остаётся литеральным.
+    #[test]
+    fn editor_prefers_the_user_program() {
+        let command = editor_command("D:\\a b.txt", Some("notepad2.exe"));
+        assert_eq!(command.label, "Правка");
+        assert_eq!(command.program, "notepad2.exe");
         assert_eq!(command.args, vec!["D:\\a b.txt"]);
     }
 

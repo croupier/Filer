@@ -99,7 +99,14 @@ pub fn terminal_command(path: &str) -> ExternalCommand {
 /// программа, назначенная для типа (`xdg-open`). Переменные читает `sh`, а не мы:
 /// пользователь задал их в профиле, который видит только его оболочка. Имя
 /// раскрывается без кавычек намеренно — `EDITOR="code -w"` тоже план.
-pub fn editor_command(path: &str) -> ExternalCommand {
+///
+/// Своя программа из настроек (TC 3.5, шаг 1) идёт мимо оболочки и без аргументов:
+/// путь — единственный параметр. Значение с пробелом внутри стало бы именем
+/// файла, а не командой, и это честный отказ запуска, а не разбор команды.
+pub fn editor_command(path: &str, program: Option<&str>) -> ExternalCommand {
+    if let Some(editor) = program {
+        return ExternalCommand::new("Правка", editor, &[path]);
+    }
     let quoted = crate::sync::sh_quote(path);
     let script = format!(
         "editor=\"${{VISUAL:-${{EDITOR:-}}}}\"; if [ -n \"$editor\" ]; then \
@@ -138,13 +145,22 @@ mod tests {
 
     #[test]
     fn editor_prefers_visual_then_editor_then_xdg_open() {
-        let command = editor_command("/tmp/a b");
+        let command = editor_command("/tmp/a b", None);
         assert_eq!(command.program, "sh");
         assert_eq!(command.args[0], "-c");
         let script = &command.args[1];
         assert!(script.contains("${VISUAL:-${EDITOR:-}}"), "{script}");
         assert!(script.contains("exec $editor '/tmp/a b'"), "{script}");
         assert!(script.contains("else exec xdg-open '/tmp/a b'"), "{script}");
+    }
+
+    /// Своя программа (TC 3.5, шаг 1) обходит и оболочку, и `$EDITOR`: запускается
+    /// названная программа, путь — единственный аргумент.
+    #[test]
+    fn editor_uses_the_user_program_without_a_shell() {
+        let command = editor_command("/tmp/a b", Some("/usr/bin/micro"));
+        assert_eq!(command.program, "/usr/bin/micro");
+        assert_eq!(command.args, vec!["/tmp/a b"]);
     }
 
     #[test]

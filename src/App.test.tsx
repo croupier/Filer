@@ -4,6 +4,7 @@ import App from './App';
 import { WORKSPACE_KEY } from './lib/workspace';
 import { LAYOUT_KEY } from './lib/layout';
 import { LIMITS_KEY } from './lib/jobLimits';
+import { SETTINGS_KEY } from './lib/settings';
 
 const mocks = vi.hoisted(() => ({
   expandSelection: vi.fn(),
@@ -48,7 +49,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, onTabsChange }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, onTabsChange }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -56,6 +57,7 @@ vi.mock('./components/FilePanel', () => ({
     compare?: { data: { root: string }; token: number; deep: boolean; hideSame: boolean };
     panelCommand?: { side: 'left' | 'right'; kind: string; token: number };
     initialVisits?: ({ path: string; visits: number }[] | null)[];
+    editorProgram?: string;
     onTabsChange?: (
       side: 'left' | 'right',
       tabs: { path: string; active: boolean; visits?: { path: string; visits: number }[] }[],
@@ -66,6 +68,7 @@ vi.mock('./components/FilePanel', () => ({
       data-file-panel={side}
       data-active={String(active)}
       data-hidden={String(Boolean(hidden))}
+      data-editor-program={editorProgram ?? null}
       data-initial-visits={initialVisits ? JSON.stringify(initialVisits) : undefined}
       data-command={panelCommand ? `${panelCommand.side}:${panelCommand.kind}:${panelCommand.token}` : undefined}
       data-compare={compare ? `${compare.token}:${compare.data.root}` : undefined}
@@ -1117,7 +1120,7 @@ describe('правка файла во внешнем редакторе в сп
     fireEvent.click(screen.getByRole('button', { name: 'help.keys.files' }));
     const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
 
-    expect(within(dialog).getByText('F4').parentElement?.textContent).toContain('файл под курсором');
+    expect(within(dialog).getByText('F4').parentElement?.textContent).toContain('под курсором');
     expect(within(dialog).getByText('Shift+F4').parentElement?.textContent).toContain('Новый файл');
   });
 
@@ -1130,6 +1133,17 @@ describe('правка файла во внешнем редакторе в сп
     const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
 
     expect(within(dialog).getByText('F4').parentElement?.textContent).toContain('по возврату');
+  });
+
+  // Шаг 1 настроек (TC 3.5): о своей программе для правки пользователь иначе узнаёт
+  // только из самого окна, а справка обязана называть источник значения.
+  it('справка указывает свою программу правки в настройках', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.files' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+
+    expect(within(dialog).getByText('F4').parentElement?.textContent).toContain('своя программа из настроек');
   });
 });
 
@@ -1270,7 +1284,8 @@ describe('App transfer limits', () => {
     expect(localStorage.getItem(LIMITS_KEY)).toBe('{"kibPerSec":null,"priority":null}');
 
     fireEvent.click(screen.getByRole('button', { name: 'Настройки' }));
-    const dialog = screen.getByRole('dialog', { name: 'Лимиты передачи' });
+    const dialog = screen.getByRole('dialog', { name: 'Настройки' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Передача' }));
     fireEvent.click(within(dialog).getByRole('button', { name: '10 МБ/с' }));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
 
@@ -1291,7 +1306,63 @@ describe('App transfer limits', () => {
 
     expect(document.querySelector('[data-transfer-limits]')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Настройки' }));
-    const dialog = screen.getByRole('dialog', { name: 'Лимиты передачи' });
+    const dialog = screen.getByRole('dialog', { name: 'Настройки' });
+    // Стартовая страница — «Правка»: chips лимитов появляются только после перехода.
+    expect(within(dialog).queryByRole('button', { name: 'Без ограничения' })).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Передача' }));
     expect(within(dialog).getByRole('button', { name: 'Без ограничения' })).toHaveAttribute('aria-pressed', 'true');
+  });
+});
+
+describe('App editor settings', () => {
+  const programInPanels = () =>
+    ['left', 'right'].map((side) =>
+      document.querySelector(`[data-panel="${side}"]`)?.getAttribute('data-editor-program'),
+    );
+  const gear = () => screen.getByRole('button', { name: 'Настройки' });
+
+  it('отдаёт пустую программу панелям, пока настройка не задана', () => {
+    render(<App />);
+
+    // Пустая строка, а не отсутствующий атрибут: панели всегда получают значение,
+    // и штатная программа ОС остаётся видима как явный выбор по умолчанию.
+    expect(programInPanels()).toEqual(['', '']);
+    expect(gear().getAttribute('title')).toBe('Настройки');
+  });
+
+  it('применяет программу правки в панели и в хранилище', () => {
+    render(<App />);
+
+    fireEvent.click(gear());
+    const dialog = screen.getByRole('dialog', { name: 'Настройки' });
+    fireEvent.change(within(dialog).getByRole('textbox', { name: 'Своя программа для правки' }), {
+      target: { value: '  notepad2.exe  ' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
+
+    expect(programInPanels()).toEqual(['notepad2.exe', 'notepad2.exe']);
+    expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}')).toEqual({ editor: 'notepad2.exe' });
+    expect(gear().getAttribute('title')).toBe('Настройки — правка: notepad2.exe');
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('восстанавливает программу правки из хранилища при запуске', () => {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ editor: 'micro' }));
+    render(<App />);
+
+    expect(programInPanels()).toEqual(['micro', 'micro']);
+    expect(gear().getAttribute('title')).toBe('Настройки — правка: micro');
+  });
+
+  it('штатной программой отвечает на испорченное хранилище настроек', () => {
+    localStorage.setItem(SETTINGS_KEY, '{"editor": {"вложено": 1}}');
+    render(<App />);
+
+    expect(programInPanels()).toEqual(['', '']);
+    fireEvent.click(gear());
+    const dialog = screen.getByRole('dialog', { name: 'Настройки' });
+    expect(
+      within(dialog).getByRole('textbox', { name: 'Своя программа для правки' }),
+    ).toHaveValue('');
   });
 });

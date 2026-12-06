@@ -195,6 +195,10 @@ interface FilePanelProps {
   onMenuAction?: (action: string, path: string[]) => void;
   /** Внутренний буфер заполнен: без него «Вставить» гасится, а не скрывается. */
   clipboardFilled?: boolean;
+  /** Своя программа для правки (TC 3.5, шаг 1): пусто — редактор выбирает ОС.
+   *  Значение приходит из настроек `App`: панель не читает хранилище сама, иначе
+   *  две панели правили бы один ключ независимо. */
+  editorProgram?: string;
   /** Команда «Расширенный поиск» (TC 2.5): условия собирает диалог в `App`, а
    *  обход запускает панель — там живут результат и счётчики. */
   searchCommand?: { side: PanelSide; request: SearchRequest; token: number };
@@ -415,6 +419,7 @@ export function FilePanel({
   dropActive = false,
   onMenuAction,
   clipboardFilled = false,
+  editorProgram = '',
   searchCommand,
   searchPatch,
   compare,
@@ -1569,7 +1574,7 @@ export function FilePanel({
       onLog(`${panelName}: ${entry.name} — удалённый файл, правка не реализована`, 'warning');
       return;
     }
-    void openInEditor(entry.path)
+    void openInEditor(entry.path, editorProgram)
       .then(() => {
         // TC 3.3, шаг 2 (#247 (а)): редактор живёт дольше запроса, и строка
         // панели остаётся снимком на момент листинга. Запоминаем показанные
@@ -1587,7 +1592,7 @@ export function FilePanel({
       .catch((error: unknown) => {
         onLog(`Правка: ${error instanceof Error ? error.message : String(error)}`, 'error');
       });
-  }, [cursor, loading, onLog, panelName, visibleEntries]);
+  }, [cursor, editorProgram, loading, onLog, panelName, visibleEntries]);
 
   /// Возврат из редактора: сверка стоит одного `stat`, а не перечитки каталога.
   /// Страницу перезаписываем только когда файл реально изменился или исчез —

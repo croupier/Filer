@@ -6,8 +6,9 @@ import type { RenameTemplate } from '../lib/renameTemplates';
 import { MultiRenamePanel } from './MultiRenameDialog';
 import { ConflictPanel, type ConflictDecision } from './ConflictDialog';
 import { SearchPanel } from './SearchDialog';
-import { LimitsPanel } from './LimitsDialog';
+import { SettingsPanel } from './SettingsDialog';
 import type { TransferLimits } from '../lib/jobLimits';
+import type { AppSettings } from '../lib/settings';
 import type { SearchRequest } from '../lib/files';
 import type { SearchDraft } from '../lib/searchFilter';
 import { formatBytes } from '../lib/format';
@@ -84,11 +85,13 @@ export type DialogRequest =
       onSubmit: (request: SearchRequest) => void;
     }
   | {
-      /** Лимиты передачи (TC 2.8): скорость и приоритет процессов для новых задач. */
-      kind: 'limits';
+      /** Настройки (TC 3.5, шаг 1): своя программа правки и лимиты передачи. */
+      kind: 'settings';
       title: string;
+      settings: AppSettings;
       limits: TransferLimits;
-      onApply: (limits: TransferLimits) => void;
+      onApplySettings: (settings: AppSettings) => void;
+      onApplyLimits: (limits: TransferLimits) => void;
     };
 
 const ACTION_LABELS: Record<SyncPlan['entries'][number]['action'], { label: string; tone: string }> =
@@ -159,7 +162,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
     request.kind === 'rename_many' ||
     request.kind === 'conflict' ||
     request.kind === 'search' ||
-    request.kind === 'limits';
+    request.kind === 'settings';
 
   return (
     <div
@@ -222,8 +225,14 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
             }}
             onClose={onClose}
           />
-        ) : request.kind === 'limits' ? (
-          <LimitsPanel initial={request.limits} onApply={request.onApply} onClose={onClose} />
+        ) : request.kind === 'settings' ? (
+          <SettingsPanel
+            initialSettings={request.settings}
+            initialLimits={request.limits}
+            onApplySettings={request.onApplySettings}
+            onApplyLimits={request.onApplyLimits}
+            onClose={onClose}
+          />
         ) : request.kind === 'prompt' ? (
           <label className="block text-[11px] text-slate-400">
             {request.label}

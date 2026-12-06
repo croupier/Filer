@@ -6,6 +6,7 @@ import {
   hostOnlyEntry,
   leftoverSummary,
   listDirectory,
+  openInEditor,
   remoteHomePath,
   refreshObject,
   searchDirectory,
@@ -255,6 +256,50 @@ describe('дерево каталогов через IPC (TC 2.9)', () => {
   it('без Tauri дерево отказывает, а не возвращает пустой список', async () => {
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     await expect(treeChildren('/tmp/дерево', false)).rejects.toThrow('дерево каталогов недоступно');
+    expect(invoked).not.toHaveBeenCalled();
+  });
+});
+
+describe('запуск редактора с своей программой, TC 3.5 шаг 1', () => {
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invoked.mockReset().mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('своя программа уходит командой вместе с путём', async () => {
+    await openInEditor('/tmp/home/а.txt', 'notepad2.exe');
+    expect(invoked).toHaveBeenCalledWith('open_editor', {
+      path: '/tmp/home/а.txt',
+      program: 'notepad2.exe',
+    });
+  });
+
+  it('пустое и пробельное значение оставляют выбор редакции самой ОС', async () => {
+    await openInEditor('/tmp/home/а.txt');
+    await openInEditor('/tmp/home/б.txt', '   ');
+    expect(invoked.mock.calls.map((call) => call[1])).toEqual([
+      { path: '/tmp/home/а.txt', program: null },
+      { path: '/tmp/home/б.txt', program: null },
+    ]);
+  });
+
+  it('обёртка чистит значение, а не отправляет его как есть', async () => {
+    await openInEditor('/tmp/home/в.txt', '  micro  ');
+    expect(invoked).toHaveBeenCalledWith('open_editor', {
+      path: '/tmp/home/в.txt',
+      program: 'micro',
+    });
+  });
+
+  it('без Tauri правка отказывает, не дёргая IPC', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(openInEditor('/tmp/home/а.txt', 'micro')).rejects.toThrow(
+      'В демо-режиме редактор недоступен',
+    );
     expect(invoked).not.toHaveBeenCalled();
   });
 });

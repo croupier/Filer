@@ -98,9 +98,18 @@ pub fn terminal_command(path: &str) -> ExternalCommand {
 
 /// Штатный текстовый редактор macOS: `open -t` отдаёт файл программе,
 /// назначенной системой для его типа, — тот же смысл, что у донорской «правка не
-/// своей программой». Проверка «не каталог» остаётся за панелью.
-pub fn editor_command(path: &str) -> ExternalCommand {
-    ExternalCommand::new("Правка", "open", &["-t", path])
+/// своей программой». Проверка «не каталог» остаётся за панелью. Своя программа
+/// (TC 3.5, шаг 1) запускается напрямую: так доезжает и `code` из PATH, и
+/// абсолютный путь к исполняемому файлу. Бандл `.app` напрямую не запускается
+/// вовсе, поэтому он уходит в `open -a`.
+pub fn editor_command(path: &str, program: Option<&str>) -> ExternalCommand {
+    match program {
+        Some(value) if value.to_lowercase().ends_with(".app") => {
+            ExternalCommand::new("Правка", "open", &["-a", value, path])
+        }
+        Some(value) => ExternalCommand::new("Правка", value, &[path]),
+        None => ExternalCommand::new("Правка", "open", &["-t", path]),
+    }
 }
 
 fn applescript_quote(value: &str) -> String {
@@ -235,9 +244,34 @@ mod tests {
 
     #[test]
     fn editor_asks_the_default_text_app_for_the_type() {
-        let command = editor_command("/tmp/a b.txt");
+        let command = editor_command("/tmp/a b.txt", None);
         assert_eq!(command.program, "open");
         assert_eq!(command.args, vec!["-t", "/tmp/a b.txt"]);
+    }
+
+    /// Своя программа (TC 3.5, шаг 1): исполняемый файл из PATH или абсолютный
+    /// путь запускается напрямую, бандл `.app` — только через `open -a`.
+    #[test]
+    fn editor_runs_custom_program_and_bundle_differently() {
+        let direct = editor_command("/tmp/a b.txt", Some("code"));
+        assert_eq!(direct.program, "code");
+        assert_eq!(direct.args, vec!["/tmp/a b.txt"]);
+
+        let bundle = editor_command("/tmp/a b.txt", Some("/Applications/TextEdit.app"));
+        assert_eq!(bundle.program, "open");
+        assert_eq!(
+            bundle.args,
+            vec!["-a", "/Applications/TextEdit.app", "/tmp/a b.txt"]
+        );
+
+        // Регистр расширения человек не контролирует: `.APP` — тот же бандл, и
+        // прямое имя приложения ответило бы отказом запуска.
+        let upper = editor_command("/tmp/a b.txt", Some("/Applications/TextEdit.APP"));
+        assert_eq!(upper.program, "open");
+        assert_eq!(
+            upper.args,
+            vec!["-a", "/Applications/TextEdit.APP", "/tmp/a b.txt"]
+        );
     }
 
     #[test]

@@ -272,16 +272,28 @@ pub fn open_terminal(path: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn open_editor(path: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || edit_file(&path))
+pub async fn open_editor(path: String, program: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || edit_file(&path, program.as_deref()))
         .await
         .map_err(|error| format!("Запуск редактора прерван: {error}"))?
+}
+
+/// Значение поля «своя программа» (TC 3.5, шаг 1). Пустое и пробельное означают
+/// «штатная программа площадки»: фронтенд обязан прислать им `null`, но поле
+/// правится человеком, поэтому пробелы срезаются и здесь.
+pub(crate) fn editor_program(program: Option<&str>) -> Option<&str> {
+    let value = program?.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
 }
 
 /// Отдаёт файл штатному текстовому редактору ОС и сразу возвращает управление:
 /// редактор живёт дольше запроса, а его ожидание заняло бы единственный слот
 /// очереди файловых задач (так же устроен запуск терминала).
-pub fn edit_file(path: &str) -> Result<(), String> {
+pub fn edit_file(path: &str, program: Option<&str>) -> Result<(), String> {
     if path.trim().is_empty() {
         return Err("Правка: путь пуст".to_string());
     }
@@ -290,10 +302,11 @@ pub fn edit_file(path: &str) -> Result<(), String> {
             "Правка: {host} — удалённый файл, редактор умеет только локальные"
         ));
     }
+    let editor = editor_program(program);
     let command = match std::env::consts::OS {
-        "windows" => win::editor_command(path),
-        "macos" => mac::editor_command(path),
-        _ => linux::editor_command(path),
+        "windows" => win::editor_command(path, editor),
+        "macos" => mac::editor_command(path, editor),
+        _ => linux::editor_command(path, editor),
     };
     let mut child = Command::new(&command.program);
     child.args(&command.args);
@@ -1002,12 +1015,22 @@ mod tests {
 
     #[test]
     fn editor_refuses_remote_and_empty_paths_before_spawning() {
-        let remote = edit_file("user@host:/tmp/a.txt")
+        let remote = edit_file("user@host:/tmp/a.txt", None)
             .expect_err("редактор умеет только локальные файлы");
         assert!(remote.contains("user@host"), "{remote}");
 
-        let empty = edit_file("  ").expect_err("пустое значение — не путь");
+        let empty = edit_file("  ", Some("code")).expect_err("пустое значение — не путь");
         assert!(empty.contains("пуст"), "{empty}");
+    }
+
+    /// Поле «своя программа» (TC 3.5, шаг 1) правится человеком: пробелы и пустая
+    /// строка означают штатную программу площадки, а не команду из пробела.
+    #[test]
+    fn editor_program_treats_blank_value_as_default() {
+        assert_eq!(editor_program(None), None);
+        assert_eq!(editor_program(Some("")), None);
+        assert_eq!(editor_program(Some("   ")), None);
+        assert_eq!(editor_program(Some(" notepad2.exe ")), Some("notepad2.exe"));
     }
 
     fn pair(from: &str, to: &str, case_only: bool) -> RenamePair {

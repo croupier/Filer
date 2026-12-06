@@ -30,6 +30,7 @@ mod tests {
                 crate::remote::remote_parent_directory,
                 crate::sync::sync_plan,
                 crate::tree::tree_children,
+                crate::platform::open_editor,
             ])
             .build(mock_context(noop_assets()))
             .expect("мок-приложение не собралось")
@@ -176,6 +177,60 @@ mod tests {
         let empty = invoke("refresh_object", json!({ "path": "  " }));
         assert!(empty.is_err(), "пустой путь принят: {empty:?}");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Своя программа правки (TC 3.5, шаг 1) приходит плоским ключом `program`.
+    /// Имя аргумента проверяется настоящим IPC: разошедшись, оно дало бы отказ
+    /// разбора аргументов вместо доменной ошибки команды, и увидел бы это только
+    /// живой GUI. Оба ответа — отказы охраны путей, редактор не запускается.
+    #[test]
+    fn open_editor_reads_the_program_argument_by_name() {
+        let blank = invoke("open_editor", json!({ "path": "  ", "program": "micro" }))
+            .expect_err("пустой путь — отказ, а не запуск редактора");
+        let text = blank
+            .as_str()
+            .unwrap_or_else(|| panic!("ошибка не строкой: {blank}"));
+        assert!(text.contains("пуст"), "{text}");
+
+        let remote = invoke(
+            "open_editor",
+            json!({ "path": "macmini:/tmp/файл.txt", "program": null }),
+        )
+        .expect_err("удалённый путь редактору недоступен");
+        let text = remote
+            .as_str()
+            .unwrap_or_else(|| panic!("ошибка не строкой: {remote}"));
+        assert!(text.contains("macmini"), "{text}");
+    }
+
+    /// Связка имён «`program` во фронтенде → параметр команды» проверяется
+    /// запуском: своей программе даётся файл без бита исполнения, поэтому базовая
+    /// ветка обязана отказаться. Если имя параметра в команде разойдётся с именем
+    /// в теле запроса, `program` доедет как `None`, файл уйдёт штатной программе
+    /// площадки и вызов вернётся успешно — отказа проверка не увидит.
+    #[test]
+    fn open_editor_launches_the_program_it_received() {
+        let root = crate::test_sandbox("ipc-editor");
+        fs::create_dir_all(&root).expect("песочница проверки не создана");
+        let target = root.join("объект.txt");
+        fs::write(&target, "текст").expect("объект правки не создан");
+        let not_a_program = root.join("не-программа.txt");
+        fs::write(&not_a_program, "данные").expect("файл без бита исполнения не создан");
+
+        let error = invoke(
+            "open_editor",
+            json!({
+                "path": target.to_string_lossy(),
+                "program": not_a_program.to_string_lossy(),
+            }),
+        )
+        .expect_err("файл без бита исполнения не может запуститься редактором");
+        let text = error
+            .as_str()
+            .unwrap_or_else(|| panic!("ошибка не строкой: {error}"));
+        assert!(text.contains("редактор"), "{text}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
