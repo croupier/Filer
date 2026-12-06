@@ -4146,7 +4146,7 @@ describe('режим «только выделенные» в панели (TC 1
   });
 
   it('список результатов поиска режим не прячет и плашку не показывает', async () => {
-    renderPanel({ selectedOnly: true });
+    const panel = renderPanel({ selectedOnly: true });
     await waitFor(() => expect(document.querySelector('[data-selected-only]')).toBeTruthy());
     const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
 
@@ -4158,6 +4158,14 @@ describe('режим «только выделенные» в панели (TC 1
     // иначе результат обхода исчезал бы молча.
     expect(document.querySelectorAll('[data-search-hit-path]')).toHaveLength(2);
     expect(document.querySelector('[data-selected-only]')).toBeNull();
+
+    // Строка под курсором остаётся каталожной: при сокрытии поверх находок правка
+    // ушла бы в отмеченную строку списка, а не в ту, что пользователь видит.
+    mocks.openInEditor.mockReset().mockResolvedValue(undefined);
+    panel.rerender(
+      <FilePanel {...panel.props} panelCommand={{ side: 'left', kind: 'edit', token: 1 }} />,
+    );
+    await waitFor(() => expect(mocks.openInEditor).toHaveBeenCalledWith('/tmp/home/file-0', ''));
   });
 
   it('выделенный весь каталог не даёт режиму спрятать страницу', async () => {

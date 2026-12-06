@@ -149,12 +149,13 @@ describe('MenuBar', () => {
 
   // TC 1.6: донорская опция меню Show стоит без сочетания клавиш
   // (.sandbox/tc-help/only_selected.htm), поэтому пункт обязан быть единственным
-  // входом — подсказка клавиш в нём означала бы выдуманное сочетание.
+  // входом — подсказка клавиш в нём означала бы выдуманное сочетание. Подпись
+  // сверяется целиком: по ней пользователь узнаёт привычный пункт меню.
   it('пункт «Только выделенные» шлёт своё действие и держит флажок у состояния', () => {
     const onAction = vi.fn();
     const first = render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
     fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
-    const item = first.getByRole('menuitem', { name: /Только выделенные/ });
+    const item = first.getByRole('menuitem', { name: 'Только выделенные' });
     expect(item.textContent).not.toContain('Ctrl');
     expect(checkedMark(item)).toBe(false);
 
@@ -164,6 +165,6 @@ describe('MenuBar', () => {
 
     const second = render(<MenuBar onAction={onAction} showHidden bookmarks={[]} selectedOnly />);
     fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
-    expect(checkedMark(second.getByRole('menuitem', { name: /Только выделенные/ }))).toBe(true);
+    expect(checkedMark(second.getByRole('menuitem', { name: 'Только выделенные' }))).toBe(true);
   });
 });
