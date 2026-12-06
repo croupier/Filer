@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   canGoBack,
   canGoForward,
+  countVisit,
   createNavigationHistory,
+  historyList,
   navigationTarget,
   pushNavigation,
 } from './navigationHistory';
@@ -45,5 +47,59 @@ describe('navigationHistory', () => {
     history = { ...history, index: 0 };
     expect(canGoBack(history)).toBe(false);
     expect(navigationTarget(history, 'back')).toBeNull();
+  });
+
+  it('повторный вход поднимает счётчик и свежесть, не плодя запись', () => {
+    let log = countVisit([], '/work/src');
+    log = countVisit(log, '/work/docs');
+    log = countVisit(log, '/work/src');
+    expect(log).toEqual([
+      { path: '/work/docs', visits: 1 },
+      { path: '/work/src', visits: 2 },
+    ]);
+  });
+
+  it('ограничивает журнал посещений 100 путями, сбрасывая древнейший', () => {
+    let log = countVisit([], '/x/0');
+    for (let index = 1; index <= 120; index += 1) log = countVisit(log, `/x/${index}`);
+    expect(log).toHaveLength(100);
+    expect(log[0].path).toBe('/x/21');
+    expect(log.at(-1)?.path).toBe('/x/120');
+  });
+
+  it('список «недавние» идёт от свежего входа к старому', () => {
+    let log = countVisit([], '/a');
+    log = countVisit(log, '/b');
+    log = countVisit(log, '/a');
+    expect(historyList(log, 'recent', '').map((visit) => visit.path)).toEqual(['/a', '/b']);
+  });
+
+  it('список «часто используемые» ставит частоту выше свежести', () => {
+    let log = countVisit([], '/a');
+    log = countVisit(log, '/b');
+    log = countVisit(log, '/b');
+    log = countVisit(log, '/c');
+    expect(historyList(log, 'frequent', '').map((visit) => visit.path)).toEqual(['/b', '/c', '/a']);
+  });
+
+  it('в равной частоте «часто используемые» решаются последним входом', () => {
+    let log = countVisit([], '/a');
+    log = countVisit(log, '/b');
+    log = countVisit(log, '/c');
+    log = countVisit(log, '/c');
+    log = countVisit(log, '/a');
+    log = countVisit(log, '/b');
+    expect(historyList(log, 'frequent', '').map((visit) => visit.path)).toEqual(['/b', '/a', '/c']);
+  });
+
+  it('поиск нечувствителен к регистру, отрезает пробелы и не трогает порядок', () => {
+    let log = countVisit([], '/Work/Src');
+    log = countVisit(log, '/work/docs');
+    log = countVisit(log, '/tmp');
+    expect(historyList(log, 'recent', '  WORK/  ').map((visit) => visit.path)).toEqual([
+      '/work/docs',
+      '/Work/Src',
+    ]);
+    expect(historyList([], 'frequent', '')).toEqual([]);
   });
 });
