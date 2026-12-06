@@ -1,18 +1,16 @@
-import { useEffect, useMemo, useRef, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, type KeyboardEvent, type UIEvent } from 'react';
 import { ChevronLeft, ChevronRight, FileText, RefreshCw, X } from 'lucide-react';
 import {
   decodePreview,
   PREVIEW_ENCODING_CHOICES,
+  previewLoadLimitNotice,
+  previewNearBodyEnd,
   previewTruncationNotice,
   type PreviewDecoded,
   type PreviewEncoding,
+  type PreviewView,
 } from '../lib/preview';
 import { formatBytes } from '../lib/format';
-
-export type PreviewView =
-  | { status: 'loading' }
-  | { status: 'error'; message: string }
-  | { status: 'ready'; bytes: Uint8Array };
 
 /// Режим разбора: `auto` — признаки из слоя, остальное — страница, выбранная пользователем.
 export type PreviewMode = PreviewEncoding | 'auto';
@@ -46,6 +44,9 @@ export interface PreviewDialogProps {
   /// `Alt+←`/`Alt+→`), и пользователь обязан видеть, сколько шагов ему осталось.
   index: number;
   total: number;
+  /// Догрузка (TC 3.1, #253 (б) шаг 2): окно ничего не читает само и ничего не решает —
+  /// состояние тела (`endReached`, `loadingMore`, `loadError`) приходит вместе с байтами,
+  /// а окно только просит следующее окно и называет то, что тело не цело.
   view: PreviewView;
   /// Выбранный режим разбора. Окно держит его само: байты уже прочитаны, и смена
   /// кодировки обязана быть перерисовкой, а не новым обращением к диску.
@@ -54,6 +55,8 @@ export interface PreviewDialogProps {
   onPrev: () => void;
   onReload: () => void;
   onMode: (mode: PreviewMode) => void;
+  /// Зовётся, когда нижняя кромка видимой части тела дошла до запаса прокрутки.
+  onLoadMore: () => void;
   onClose: () => void;
 }
 
@@ -83,8 +86,10 @@ function encodingLabel(decoded: PreviewDecoded) {
 /// страницу, а `0` возвращает автоопределение. Ручной режим окно держит и при шаге
 /// по списку: каталог в чужой странице читают подряд. Выбор живёт, пока открыто окно.
 ///
-/// hex, догрузка при прокрутке и картинки остаются за этой границей (#253), поэтому
-/// подсказка внизу обещает перебор, перечитку, кодировку и закрытие.
+/// Догрузка при прокрутке закрыта шагом 2 (#253 (б)): тело копится в панели, окно только
+/// просит следующее окно байт и называет то, что тело не цело. hex и картинки остаются за
+/// этой границей, поэтому подсказка внизу обещает перебор, перечитку, кодировку, догрузку
+/// и закрытие.
 ///
 /// Байты в окно приходят целиком: разделение «слой чтения / окно» осталось с Этапа
 /// 146, и здесь оно нужно — декодирование обязано быть перерисовкой, а не новым
@@ -103,6 +108,7 @@ export function PreviewDialog({
   onPrev,
   onReload,
   onMode,
+  onLoadMore,
   onClose,
 }: PreviewDialogProps) {
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -167,6 +173,21 @@ export function PreviewDialog({
 
   const truncation =
     decoded && view.status === 'ready' ? previewTruncationNotice(view.bytes.length, entry.size ?? view.bytes.length) : null;
+  const loadLimit = view.status === 'ready' ? previewLoadLimitNotice(view.bytes.length, entry.size) : null;
+  // Флаги догрузки — часть состояния тела, а не отдельные аргументы: второе решение о том,
+  // что читается и чем оборвалось, разошлось бы с первым при любой перечитке.
+  const endReached = view.status === 'ready' && view.endReached === true;
+  const loadingMore = view.status === 'ready' && view.loadingMore === true;
+  const loadError = view.status === 'ready' ? view.loadError ?? null : null;
+  // Плашка обрыва обязана назвать показанное: тело у готового состояния, а `loadError`
+  // само по себе typescript не сужает — отсюда отдельная величина, а не второй `status` в JSX.
+  const shownBytes = view.status === 'ready' ? view.bytes.length : 0;
+
+  const onScrollBody = (event: UIEvent<HTMLDivElement>) => {
+    const el = event.currentTarget;
+    if (!previewNearBodyEnd(el.scrollTop, el.clientHeight, el.scrollHeight)) return;
+    onLoadMore();
+  };
 
   return (
     <div
@@ -266,7 +287,11 @@ export function PreviewDialog({
           {decoded?.tailCut && <span data-preview-tailcut>обрезок символа в конце снят</span>}
         </div>
 
-        <div className="min-h-0 flex-1 overflow-auto bg-[#0e1219] p-3">
+        <div
+          onScroll={onScrollBody}
+          data-preview-body
+          className="min-h-0 flex-1 overflow-auto bg-[#0e1219] p-3"
+        >
           {view.status === 'loading' && (
             <p className="text-slate-400" data-preview-loading>
               Читаю файл…
@@ -295,12 +320,26 @@ export function PreviewDialog({
               {decoded.text}
             </pre>
           )}
+          {loadingMore && (
+            <p className="mt-2 text-slate-400" data-preview-loading-more>
+              Догружаю…
+            </p>
+          )}
+          {loadError && (
+            <p className="mt-2 text-amber-300" data-preview-load-error>
+              {`Догрузка оборвалась: ${loadError}. Показано ${formatBytes(shownBytes)}.`}
+            </p>
+          )}
+          {loadLimit && (
+            <p className="mt-2 text-slate-400" data-preview-load-limit>
+              {loadLimit}
+            </p>
+          )}
         </div>
 
         <p className="shrink-0 border-t border-white/8 px-3 py-1.5 text-[11px] text-slate-500">
           Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать ·
-          0 и цифры — кодировка. Догрузка при прокрутке, hex и картинки — следующие шаги
-          просмотрщика (#253).
+          0 и цифры — кодировка · прокрутка вниз — догрузить. {endReached && !loadError ? 'Файл прочитан до конца.' : 'hex и картинки — следующие шаги просмотрщика (#253).'}
         </p>
       </div>
     </div>

@@ -115,7 +115,7 @@ import { TabListDialog } from './TabListDialog';
 import { HistoryDialog } from './HistoryDialog';
 import { CmdHistoryDialog } from './CmdHistoryDialog';
 import { CmdOutputDialog } from './CmdOutputDialog';
-import { PreviewDialog, type PreviewMode, type PreviewView } from './PreviewDialog';
+import { PreviewDialog, type PreviewMode } from './PreviewDialog';
 import type { MenuNode } from './MenuSurface';
 import { SearchResults, type SearchState } from './SearchResults';
 import { DirTree } from './DirTree';
@@ -128,6 +128,7 @@ import {
   type DirectorySessionCache,
 } from '../lib/directoryCache';
 import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from '../lib/format';
+import { appendPreviewBytes, previewMoreRequest, previewWindowReachedEnd, type PreviewView } from '../lib/preview';
 import {
   clearSearchSelection,
   filterSearchHits,
@@ -1733,6 +1734,55 @@ export function FilePanel({
         });
       });
   }, []);
+
+  /// Догрузка при прокрутке (TC 3.1, #253 (б) шаг 2): окно просит следующее окно байт
+  /// и копит тело, а не перечитывает файл заново. Окно само ничего не решает — план и
+  /// накопление живут в `preview.ts`, поэтому потолок `PREVIEW_LOADED_LIMIT_BYTES`
+  /// проверяется до запроса, а не после ответа.
+  const loadMorePreview = useCallback(() => {
+    if (!previewDialog) return;
+    const view = previewDialog.view;
+    // Сужение нужно типам: тело есть только у готового состояния, а отказ слой
+    // формулирует сам (ниже) — двух решений об одном состоянии здесь нет.
+    if (view.status !== 'ready') return;
+    const target = previewDialog.files[previewDialog.index];
+    // Слой отказывает сам — на загрузке, при идущем ответе, после обрыва, у конца
+    // файла и у потолка окна: два решения об одном состоянии означали бы разнобой.
+    const plan = previewMoreRequest(view, target.size);
+    if (!plan) return;
+    const token = previewTokenRef.current;
+    setPreviewDialog({ ...previewDialog, view: { ...view, loadingMore: true } });
+    void readPreviewBytes(target.path, plan.maxBytes, plan.offset)
+      .then((chunk) => {
+        if (previewTokenRef.current !== token) return;
+        setPreviewDialog((current) => {
+          if (!current || current.files[current.index]?.path !== target.path) return current;
+          if (current.view.status !== 'ready') return current;
+          return {
+            ...current,
+            view: {
+              ...current.view,
+              bytes: appendPreviewBytes(current.view.bytes, chunk),
+              endReached: previewWindowReachedEnd(chunk.length, plan.maxBytes),
+              loadingMore: false,
+            },
+          };
+        });
+      })
+      .catch((error: unknown) => {
+        if (previewTokenRef.current !== token) return;
+        setPreviewDialog((current) => {
+          if (!current || current.files[current.index]?.path !== target.path) return current;
+          if (current.view.status !== 'ready') return current;
+          // `endReached` не трогаем: «файл кончился» и «чтение оборвалось» — разные
+          // плашки, и первая из них обязана оставаться правдой.
+          return {
+            ...current,
+            view: { ...current.view, loadingMore: false, loadError: error instanceof Error ? error.message : String(error) },
+          };
+        });
+      });
+  }, [previewDialog]);
 
   /// TC `F3`: окно просмотрщика над файлом под курсором. Отметки и курсор не
   /// меняются — донор в Lister оставляет панель на той же строке. Каталог
@@ -3951,6 +4001,7 @@ export function FilePanel({
           view={previewDialog.view}
           mode={previewMode}
           onMode={setPreviewMode}
+          onLoadMore={loadMorePreview}
           onNext={() => stepPreview(1)}
           onPrev={() => stepPreview(-1)}
           onReload={reloadPreview}

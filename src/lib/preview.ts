@@ -140,6 +140,44 @@ export function previewLoadLimitNotice(loaded: number, size: number | null): str
   return `окно догружает до ${formatBytes(PREVIEW_LOADED_LIMIT_BYTES)} — показано ${formatBytes(loaded)} из ${formatBytes(size)}`;
 }
 
+/// Сколько пикселей тела остаётся до конца, чтобы попросить следующее окно. Запас нужен:
+/// колесо мыши идёт рывками, и без него пользователь каждый раз ждал бы новый ответ
+/// посреди экрана. 240 px — примерно 15 строк тела при высоте строки 16 px.
+export const PREVIEW_LOAD_AHEAD_PX = 240;
+
+/// Дошёл ли прокрут до конца тела. Тело, которое целиком видно без прокрутки, считается
+/// дошедшим: отдельного способа листать его нет, а следующий запрос слой всё равно
+/// отклоняет, когда файл прочитан.
+export function previewNearBodyEnd(scrollTop: number, clientHeight: number, scrollHeight: number): boolean {
+  return scrollHeight - (scrollTop + clientHeight) <= PREVIEW_LOAD_AHEAD_PX;
+}
+
+/// Состояние тела окна: что читается, а что уже нельзя. `ready` держит байты и три флага
+/// догрузки; отсутствие флага читается как «не дочитано, не грузится, без ошибки», поэтому
+/// первое чтение не обязано выдумывать их значения.
+export type PreviewView =
+  | { status: 'loading' }
+  | { status: 'error'; message: string }
+  | {
+    status: 'ready';
+    bytes: Uint8Array;
+    /// Ответ был короче запрошенного или окно упёрлось в потолок: байтов больше нет.
+    endReached?: boolean;
+    /// В пути ответ за следующим окном.
+    loadingMore?: boolean;
+    /// Догрузка оборвалась; показанное тело при этом остаётся.
+    loadError?: string | null;
+  };
+
+/// Просить ли следующее окно для текущего состояния тела. Здесь собраны все отказы,
+/// иначе окно и панель решали бы одно по-разному: окно не знает потолка накопленного,
+/// а панель не знает, что ответ ещё в пути.
+export function previewMoreRequest(view: PreviewView, size: number | null): PreviewWindowRequest | null {
+  if (view.status !== 'ready') return null;
+  if (view.loadingMore || view.loadError) return null;
+  return previewNextWindow(view.bytes.length, size, view.endReached ?? false);
+}
+
 export function decodePreview(bytes: Uint8Array, mode: PreviewEncoding | 'auto' = 'auto'): PreviewDecoded {
   if (bytes.length === 0) {
     // Пустой файл не имеет признаков, но назван обязан быть выбранной страницей:
