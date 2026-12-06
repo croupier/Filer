@@ -4737,6 +4737,132 @@ describe('hex-форма окна просмотра (TC 3.1, #253 (в) шаг 1
     expect(logTexts(props.onLog)).toContain('Левая панель: буфер обмена ОС недоступен');
   });
 });
+describe('показ HTML без тегов в панели (TC 3.1, #253 (д) шаг 1)', () => {
+  const preview = (token: number): PanelCommand => ({ side: 'left', kind: 'preview', token });
+  const rows = (items: FileEntry[]): DirectoryPage => ({
+    entries: items,
+    total: items.length,
+    offset: 0,
+    limit: 200,
+  });
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+  };
+  const htmlBody = () => document.querySelector('[data-preview-html-body]');
+  const hexRows = () => document.querySelectorAll('[data-hex-row]');
+  const htmlToggle = () =>
+    screen.getByRole('button', { name: 'Показать HTML без тегов' }) as HTMLElement;
+  const hexToggle = () => document.querySelector('[data-preview-hex-toggle]') as HTMLElement;
+  const link = (name: string) =>
+    screen.getByRole('button', { name: `Ссылка (файл): ${name}` }) as HTMLElement;
+  const pathPlate = () => document.querySelector('[data-preview-path]')?.textContent;
+  // Тело с разметкой: по нему видно и снятие тегов, и переход по ссылке.
+  const markup = '<h1>За</h1><p>Смотри <a href="б.txt">сюда</a>.</p>';
+  const stripped = 'За\nСмотри сюда.';
+
+  beforeEach(() => {
+    mocks.readPreviewBytes.mockReset();
+    mocks.readPreviewBytes.mockImplementation(async () => new TextEncoder().encode(markup));
+    mocks.listDirectory.mockImplementation(async () =>
+      rows([entry('а.txt'), entry('б.txt'), entry('в.txt')]));
+  });
+
+  it('HTML-форма окна появляется по кнопке заголовка', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(htmlBody()).toBeNull();
+    // Пока режим выключен, окно показывает исходную разметку, как обычный текст.
+    expect(previewText()).toBe(markup);
+    fireEvent.click(htmlToggle());
+    expect(htmlBody()?.textContent).toBe(stripped);
+    const onButton = screen.getByRole('button', { name: 'Вернуть обычный показ' });
+    expect(onButton.getAttribute('aria-pressed')).toBe('true');
+    expect(onButton.textContent).toBe('Текст');
+  });
+
+  it('режимы переключаются по очереди, а не показываются двумя формами', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(htmlToggle());
+    expect(hexRows()).toHaveLength(0);
+    fireEvent.click(hexToggle());
+    expect(htmlBody()).toBeNull();
+    expect(hexRows().length).toBeGreaterThan(0);
+    fireEvent.click(htmlToggle());
+    expect(hexRows()).toHaveLength(0);
+    expect(htmlBody()?.textContent).toBe(stripped);
+  });
+
+  it('ссылка показывает связанный файл того же списка', async () => {
+    // Первый файл остаётся со ссылкой, у остальных тело известно заранее: по нему
+    // видно, какое именно окно списка поднял переход.
+    mocks.readPreviewBytes.mockImplementation(async (path: string) =>
+      path.endsWith('а.txt')
+        ? new TextEncoder().encode(markup)
+        : new TextEncoder().encode(`<p>из ${path.split('/').at(-1)}</p>`));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(htmlToggle());
+    fireEvent.click(link('б.txt'));
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/б.txt');
+    expect(htmlBody()?.textContent).toBe('из б.txt');
+    expect(previewShell().getAttribute('aria-label')).toBe('Просмотр б.txt');
+    // Список перебора обязан остаться каталожным: иначе шаг `n` ушёл бы в никуда
+    // после первого же перехода по ссылке.
+    expect(document.querySelector('[data-preview-position]')?.textContent).toBe('файл 2 из 3');
+    fireEvent.keyDown(previewShell(), { key: 'n' });
+    await flush();
+    expect(htmlBody()?.textContent).toBe('из в.txt');
+  });
+
+  it('ссылка на файл вне списка показывается одной строкой', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt')]));
+    mocks.readPreviewBytes.mockImplementation(async (path: string) =>
+      path.endsWith('чужой.txt')
+        ? new TextEncoder().encode('<p>далеко</p>')
+        : new TextEncoder().encode('<p><a href="чужой.txt">туда</a></p>'));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(htmlToggle());
+    fireEvent.click(link('чужой.txt'));
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/чужой.txt');
+    expect(htmlBody()?.textContent).toBe('далеко');
+    expect(pathPlate()).toBe('/tmp/home/чужой.txt');
+    // Одна строка вместо каталожного списка: плашка положения не обещает перебор,
+    // которого панель не выдумывала.
+    expect(document.querySelector('[data-preview-position]')).toBeNull();
+  });
+
+  it('Ctrl+M из окна проходит через панель, закрытие снимает форму', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.keyDown(previewShell(), { key: 'm', ctrlKey: true });
+    expect(htmlBody()?.textContent).toBe(stripped);
+    fireEvent.keyDown(previewShell(), { key: 'Escape' });
+    rerender(<FilePanel {...props} panelCommand={preview(2)} />);
+    await flush();
+    expect(htmlBody()).toBeNull();
+    expect(previewText()).toBe(markup);
+  });
+});
+
 describe('пользовательский набор колонок панели (TC 3.6 шаг 1)', () => {
 
   const header = () => document.querySelector('[data-column-set]');

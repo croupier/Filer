@@ -537,6 +537,10 @@ export function FilePanel({
   /// двоичные файлы смотрят подряд, и сброс на каждом шаге списка заставил бы
   /// переключать форму заново.
   const [previewHex, setPreviewHex] = useState(false);
+  /// Показ HTML без тегов (TC 3.1, #253 (д) шаг 1). Тот же срок жизни, что у hex-формы:
+  /// страницы каталога смотрят подряд. Формы «текст», «hex» и «HTML» включаются по одной —
+  /// переключатели ниже снимают соседнюю, иначе окно спорило бы с самим собой о теле.
+  const [previewHtml, setPreviewHtml] = useState(false);
   /// Строка панели (TC 3.7, шаг 1): набранное и факт запуска. Текст принадлежит
   /// панели и переживает вход в другой каталог — как у донора, где строка висит
   /// под списком и не чистится при навигации.
@@ -1861,6 +1865,31 @@ export function FilePanel({
       });
   }, []);
 
+  /// «текст», «hex» и «HTML» включаются по одной: окно показывает одно тело, и две формы
+  /// сразу спорили бы о том, что рисовать.
+  const togglePreviewHex = useCallback(() => {
+    setPreviewHex((current) => !current);
+    setPreviewHtml(false);
+  }, []);
+  const togglePreviewHtml = useCallback(() => {
+    setPreviewHtml((current) => !current);
+    setPreviewHex(false);
+  }, []);
+
+  /// Переход по относительной ссылке показанного HTML (TC 3.1, #253 (д) шаг 1): у донора
+  /// связанная открывается в том же окне («Relative links will open lister with the linked
+  /// file»). Файл из списка перебора остаётся в списке — шаг `n`/`p` обязан идти по тому же
+  /// каталогу; вне списка показывается один объект, выдумывать соседний список панель не вправе.
+  const openPreviewLink = useCallback((path: string) => {
+    const files = previewFilesOf(visibleEntries);
+    const index = files.findIndex((file) => file.path === path);
+    if (index >= 0) {
+      readPreviewTarget(files, index);
+      return;
+    }
+    readPreviewTarget([{ name: baseName(path), path, size: null }], 0);
+  }, [readPreviewTarget, visibleEntries]);
+
   /// Догрузка при прокрутке (TC 3.1, #253 (б) шаг 2): окно просит следующее окно байт
   /// и копит тело, а не перечитывает файл заново. Окно само ничего не решает — план и
   /// накопление живут в `preview.ts`, поэтому потолок `PREVIEW_LOADED_LIMIT_BYTES`
@@ -1967,13 +1996,14 @@ export function FilePanel({
 
   /// Закрытие снимает токен: идущее чтение иначе подняло бы окно обратно после
   /// `Esc` — пользователь нажал закрыть, а не открыл просмотр заново. Ручная
-  /// кодировка и hex-форма снимаются тем же шагом: новый просмотр начинается с
+  /// кодировка, hex-форма и HTML-показ снимаются тем же шагом: новый просмотр начинается с
   /// автоопределения и текстового показа, как у донора при открытии файла.
   const closePreview = useCallback(() => {
     previewTokenRef.current += 1;
     setPreviewDialog(null);
     setPreviewMode('auto');
     setPreviewHex(false);
+    setPreviewHtml(false);
   }, []);
 
   /// Возврат из редактора: сверка стоит одного `stat`, а не перечитки каталога.
@@ -4223,7 +4253,10 @@ export function FilePanel({
           mode={previewMode}
           onMode={setPreviewMode}
           hex={previewHex}
-          onHex={() => setPreviewHex((current) => !current)}
+          onHex={togglePreviewHex}
+          html={previewHtml}
+          onHtml={togglePreviewHtml}
+          onOpenLink={openPreviewLink}
           onCopyHex={copyPreviewHex}
           onLoadMore={loadMorePreview}
           onNext={() => stepPreview(1)}

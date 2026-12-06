@@ -21,6 +21,8 @@ function renderDialog(over: Partial<ComponentProps<typeof PreviewDialog>> = {}) 
   const onReload = vi.fn();
   const onMode = vi.fn();
   const onHex = vi.fn();
+  const onHtml = vi.fn();
+  const onOpenLink = vi.fn();
   const onCopyHex = vi.fn().mockResolvedValue(true);
   const onLoadMore = vi.fn();
   const props: ComponentProps<typeof PreviewDialog> = {
@@ -30,17 +32,37 @@ function renderDialog(over: Partial<ComponentProps<typeof PreviewDialog>> = {}) 
     view: readyView(),
     mode: 'auto',
     hex: false,
+    html: false,
     onNext,
     onPrev,
     onReload,
     onMode,
     onHex,
+    onHtml,
+    onOpenLink,
     onCopyHex,
     onLoadMore,
     onClose,
   };
   const result = render(<PreviewDialog {...props} {...over} />);
-  return { ...result, onClose, onNext, onPrev, onReload, onMode, onHex, onCopyHex, onLoadMore };
+  /// Перерисовка с сохранением базовых пропсов: иначе тест смены файла обязан был бы
+  /// перечислять весь список и молча потерять новый пропс при его добавлении.
+  const rerenderProps = (next: Partial<ComponentProps<typeof PreviewDialog>> = {}) =>
+    result.rerender(<PreviewDialog {...props} {...over} {...next} />);
+  return {
+    ...result,
+    rerenderProps,
+    onClose,
+    onNext,
+    onPrev,
+    onReload,
+    onMode,
+    onHex,
+    onHtml,
+    onOpenLink,
+    onCopyHex,
+    onLoadMore,
+  };
 }
 
 const shell = () => screen.getByRole('dialog', { name: 'Просмотр notes.txt' });
@@ -168,7 +190,10 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
           view={{ status: 'ready', bytes: utf8.encode('текст') }}
           mode="auto"
           hex={false}
+          html={false}
           onHex={vi.fn()}
+          onHtml={vi.fn()}
+          onOpenLink={vi.fn()}
           onCopyHex={async () => true}
           onNext={vi.fn()}
           onPrev={vi.fn()}
@@ -254,25 +279,32 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
-  it('подсказка обещает перебор, перечитку, цифры кодировки, hex и догрузку', () => {
+  it('подсказка обещает перебор, перечитку, цифры кодировки, hex, HTML и догрузку', () => {
     renderDialog();
     expect(hint()).toBe(
       'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать ·'
-        + ' 0 и цифры — кодировка · Ctrl+H — hex-форма · прокрутка вниз — догрузить.'
-        + ' HTML и мультимедиа — следующие шаги просмотрщика (#253).',
+        + ' 0 и цифры — кодировка · Ctrl+H — hex-форма · Ctrl+M — HTML без тегов · прокрутка вниз — догрузить.'
+        + ' Мультимедиа — следующий шаг просмотрщика (#253).',
     );
+  });
+
+  it('включённый HTML-показ меняет подсказку: возврат тегов и клик по ссылке', () => {
+    renderDialog({ html: true });
+    expect(hint()).toContain('Ctrl+M — вернуть теги');
+    expect(hint()).toContain('клик по подчёркнутому — открыть связанный файл');
+    expect(hint()).not.toContain('Ctrl+H — hex-форма');
   });
 
   it('дочитанный файл называется прочитанным до конца, а не следующим шагом', () => {
     renderDialog({ view: readyView('привет\nworld', { endReached: true }) });
     expect(hint()).toContain('Файл прочитан до конца.');
-    expect(hint()).not.toContain('следующие шаги');
+    expect(hint()).not.toContain('следующий шаг');
   });
 
   it('оборванная догрузка не объявляет файл прочитанным до конца', () => {
     renderDialog({ view: readyView('привет\nworld', { endReached: true, loadError: 'файл занят другой программой' }) });
     expect(hint()).not.toContain('Файл прочитан до конца.');
-    expect(hint()).toContain('следующие шаги');
+    expect(hint()).toContain('следующий шаг');
   });
 });
 
@@ -447,7 +479,10 @@ describe('выбор кодировки в окне просмотра (TC 3.1, 
           view={{ status: 'ready', bytes: utf8.encode('текст') }}
           mode="auto"
           hex={false}
+          html={false}
           onHex={vi.fn()}
+          onHtml={vi.fn()}
+          onOpenLink={vi.fn()}
           onCopyHex={async () => true}
           onNext={vi.fn()}
           onPrev={vi.fn()}
@@ -516,7 +551,10 @@ describe('hex-форма тела и копирование выделения (
           view={{ status: 'ready', bytes: utf8.encode('текст') }}
           mode="auto"
           hex={false}
+          html={false}
           onHex={onHex}
+          onHtml={vi.fn()}
+          onOpenLink={vi.fn()}
           onCopyHex={async () => true}
           onNext={vi.fn()}
           onPrev={vi.fn()}
@@ -541,6 +579,7 @@ describe('hex-форма тела и копирование выделения (
   it('двоичное тело в hex получает строки байт, а не плашку отказа', () => {
     renderDialog({
       hex: true,
+      html: false,
       view: { status: 'ready', bytes: Uint8Array.from([0x00, 0x01, 0x41]) },
     });
     expect(document.querySelector('[data-preview-binary]')).toBeNull();
@@ -636,11 +675,14 @@ describe('hex-форма тела и копирование выделения (
       view: { status: 'ready' as const, bytes: utf8.encode('AB') },
       mode: 'auto' as const,
       hex: true,
+      html: false,
       onNext: vi.fn(),
       onPrev: vi.fn(),
       onReload: vi.fn(),
       onMode: vi.fn(),
       onHex: vi.fn(),
+      onHtml: vi.fn(),
+      onOpenLink: vi.fn(),
       onCopyHex: async () => true,
       onLoadMore: vi.fn(),
       onClose: vi.fn(),
@@ -679,6 +721,7 @@ describe('hex-форма тела и копирование выделения (
   it('отказ буфера обмена называется, а не скрывается', async () => {
     renderDialog({
       hex: true,
+      html: false,
       view: { status: 'ready', bytes: utf8.encode('ABCD') },
       onCopyHex: async () => false,
     });
@@ -697,11 +740,14 @@ describe('hex-форма тела и копирование выделения (
       view: { status: 'ready' as const, bytes: utf8.encode('AB') },
       mode: 'auto' as const,
       hex: true,
+      html: false,
       onNext: vi.fn(),
       onPrev: vi.fn(),
       onReload: vi.fn(),
       onMode: vi.fn(),
       onHex: vi.fn(),
+      onHtml: vi.fn(),
+      onOpenLink: vi.fn(),
       onCopyHex: async () => true,
       onLoadMore: vi.fn(),
       onClose: vi.fn(),
@@ -849,11 +895,14 @@ describe('клавиатурное выделение hex-тела (TC 3.1, #253
       view: bodyOf('ABCD'),
       mode: 'auto' as const,
       hex: true,
+      html: false,
       onNext: vi.fn(),
       onPrev: vi.fn(),
       onReload: vi.fn(),
       onMode: vi.fn(),
       onHex: vi.fn(),
+      onHtml: vi.fn(),
+      onOpenLink: vi.fn(),
       onCopyHex: async () => true,
       onLoadMore: vi.fn(),
       onClose: vi.fn(),
@@ -879,11 +928,14 @@ describe('клавиатурное выделение hex-тела (TC 3.1, #253
       view: bodyOf('ABCD'),
       mode: 'auto' as const,
       hex: true,
+      html: false,
       onNext: vi.fn(),
       onPrev: vi.fn(),
       onReload: vi.fn(),
       onMode: vi.fn(),
       onHex: vi.fn(),
+      onHtml: vi.fn(),
+      onOpenLink: vi.fn(),
       onCopyHex: vi.fn().mockResolvedValue(true),
       onLoadMore: vi.fn(),
       onClose: vi.fn(),
@@ -973,11 +1025,14 @@ describe('растровые картинки и зум (TC 3.1, #253 (г) ша�
       view: shot.view,
       mode: 'auto' as const,
       hex: false,
+      html: false,
       onNext: vi.fn(),
       onPrev: vi.fn(),
       onReload: vi.fn(),
       onMode: vi.fn(),
       onHex: vi.fn(),
+      onHtml: vi.fn(),
+      onOpenLink: vi.fn(),
       onCopyHex: vi.fn().mockResolvedValue(true),
       onLoadMore: vi.fn(),
       onClose: vi.fn(),
@@ -1222,6 +1277,164 @@ describe('растровые картинки и зум (TC 3.1, #253 (г) ша�
     expect(hintOf(container)).toContain('+ и − — зум по донорской лестнице');
     const plainShot = renderDialog();
     expect(hintOf(plainShot.container)).not.toContain('зум по донорской');
-    expect(hintOf(plainShot.container)).toContain('HTML и мультимедиа');
+    expect(hintOf(plainShot.container)).toContain('Ctrl+M — HTML без тегов');
+  });
+});
+
+describe('показ HTML без тегов (TC 3.1, #253 (д) шаг 1)', () => {
+  const markup = '<p>Смотри <a href="b.html">сюда</a> и <a href="https://e.ru/x">сайт</a>.</p>';
+  const htmlBody = () => document.querySelector('[data-preview-html-body]')?.textContent;
+  const htmlPlate = () => document.querySelector('[data-preview-html]')?.textContent;
+  const charsetPlate = () => document.querySelector('[data-preview-html-charset]')?.textContent;
+  const notice = () => document.querySelector('[data-preview-html-notice]')?.textContent;
+
+  it('выключенный режим показывает теги и не плодит плашек', () => {
+    renderDialog({ view: readyView(markup) });
+    expect(text()).toBe(markup);
+    expect(htmlBody()).toBeUndefined();
+    expect(htmlPlate()).toBeUndefined();
+  });
+
+  it('кнопка режима имеет доступное имя, состояние и зовёт onHtml', () => {
+    const { onHtml } = renderDialog({ view: readyView(markup) });
+    const button = screen.getByRole('button', { name: 'Показать HTML без тегов' });
+    expect(button.getAttribute('aria-pressed')).toBe('false');
+    expect(button.getAttribute('title')).toBe('HTML без тегов (Ctrl+M)');
+    fireEvent.click(button);
+    expect(onHtml).toHaveBeenCalledTimes(1);
+  });
+
+  it('включённый режим показывает снятый текст и держит ссылки кликабельными', () => {
+    renderDialog({ view: readyView(markup), html: true });
+    expect(htmlBody()).toBe('Смотри сюда и сайт.');
+    expect(document.querySelector('[data-preview-text]')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Ссылка (файл): b.html' }).textContent).toBe('сюда');
+    expect(screen.getByRole('button', { name: 'Ссылка (сайт): https://e.ru/x' }).textContent).toBe('сайт');
+  });
+
+  it('плашка режима считает снятые теги и ссылки', () => {
+    renderDialog({ view: readyView(markup), html: true });
+    expect(htmlPlate()).toContain('снято 6 тегов');
+    expect(htmlPlate()).toContain('ссылок 2');
+  });
+
+  it('Ctrl+M принадлежит окну и зовёт onHtml, а не onHex', () => {
+    const { onHtml, onHex } = renderDialog({ view: readyView(markup) });
+    fireEvent.keyDown(shell(), { key: 'm', ctrlKey: true });
+    expect(onHtml).toHaveBeenCalledTimes(1);
+    expect(onHex).not.toHaveBeenCalled();
+  });
+
+  it('hex и HTML не показываются одновременно: план считается только над текстом', () => {
+    renderDialog({ view: readyView(markup), html: true, hex: true });
+    expect(htmlBody()).toBeUndefined();
+    expect(htmlPlate()).toBeUndefined();
+    expect(document.querySelector('[data-preview-hex]')).not.toBeNull();
+  });
+
+  it('текст без разметки остаётся обычным показом с названной причиной', () => {
+    renderDialog({ view: readyView('обычный текст'), html: true });
+    expect(text()).toBe('обычный текст');
+    expect(htmlBody()).toBeUndefined();
+    expect(htmlPlate()).toContain('разметки в показанном теле нет');
+  });
+
+  it('двоичное тело остаётся плашкой двоичного файла, а не HTML-показом', () => {
+    const bytes = new Uint8Array([...utf8.encode('<p>а</p>'), 0, ...utf8.encode('<b>в</b>')]);
+    renderDialog({ view: { status: 'ready', bytes }, html: true });
+    expect(document.querySelector('[data-preview-binary]')).not.toBeNull();
+    expect(htmlBody()).toBeUndefined();
+    expect(htmlPlate()).toBeUndefined();
+  });
+
+  it('клик по файловой ссылке отдаёт панели разрешённый путь и не оставляет плашки', () => {
+    const { onOpenLink } = renderDialog({ view: readyView(markup), html: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (файл): b.html' }));
+    expect(onOpenLink).toHaveBeenCalledTimes(1);
+    expect(onOpenLink).toHaveBeenCalledWith('D:\\notes\\b.html');
+    expect(notice()).toBeUndefined();
+  });
+
+  it('внешняя ссылка не зовёт панель и названа адресом с причиной', () => {
+    const { onOpenLink } = renderDialog({ view: readyView(markup), html: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (сайт): https://e.ru/x' }));
+    expect(onOpenLink).not.toHaveBeenCalled();
+    expect(notice()).toContain('https://e.ru/x');
+    expect(notice()).toContain('браузере');
+  });
+
+  it('якорь, почта и схема называются каждая своим текстом', () => {
+    const page = '<a href="#top">я</a> <a href="mailto:a@b.c">п</a> <a href="javascript:x">с</a> <a href="/z">к</a>';
+    renderDialog({ view: readyView(page), html: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (якорь): #top' }));
+    expect(notice()).toContain('Якорь #top');
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (почта): mailto:a@b.c' }));
+    expect(notice()).toContain('ведёт на почту');
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (иное): javascript:x' }));
+    expect(notice()).toContain('Схема javascript:');
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (иное): /z' }));
+    expect(notice()).toContain('от корня сайта');
+  });
+
+  it('плашка отказа снимается кликом по файловой ссылке и сменой файла', () => {
+    const { onOpenLink, rerenderProps } = renderDialog({ view: readyView(markup), html: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (сайт): https://e.ru/x' }));
+    expect(notice()).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (файл): b.html' }));
+    expect(onOpenLink).toHaveBeenCalledTimes(1);
+    expect(notice()).toBeUndefined();
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (сайт): https://e.ru/x' }));
+    expect(notice()).toBeTruthy();
+    rerenderProps({ entry: { name: 'other.html', path: 'D:\\notes\\other.html', size: 40 } });
+    expect(notice()).toBeUndefined();
+  });
+
+  // Ответ ссылки относится к форме, а не к файлу: вернуться в неё — значит увидеть тело,
+  // а не прошлый отказ. Эффект сброса висит на флагах режима, и это его проверка.
+  it('плашка отказа не возвращается при повторном включении HTML-формы и hex', () => {
+    const { rerenderProps } = renderDialog({ view: readyView(markup), html: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (сайт): https://e.ru/x' }));
+    expect(notice()).toBeTruthy();
+    rerenderProps({ html: false });
+    rerenderProps({ html: true });
+    expect(notice()).toBeUndefined();
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (сайт): https://e.ru/x' }));
+    expect(notice()).toBeTruthy();
+    rerenderProps({ hex: true });
+    rerenderProps({ hex: false });
+    expect(notice()).toBeUndefined();
+  });
+
+  it('кодировка из meta называется и предлагается кнопкой, если страница есть в списке', () => {
+    const { onMode } = renderDialog({
+      view: readyView('<html><head><meta charset="cp1251"></head><body><p>Текст</p></body></html>'),
+      html: true,
+      mode: 'utf-8',
+    });
+    expect(charsetPlate()).toContain('декодировано иначе');
+    fireEvent.click(screen.getByRole('button', { name: 'Показать тело в кодировке из разметки: windows-1251' }));
+    expect(onMode).toHaveBeenCalledWith('windows-1251');
+  });
+
+  it('совпавшая с показом кодировка не предлагает кнопку', () => {
+    renderDialog({ view: readyView('<meta charset="utf-8"><p>Текст</p>'), html: true, mode: 'utf-8' });
+    expect(charsetPlate()).toContain('Кодировка из разметки: utf-8');
+    expect(document.querySelector('[data-preview-html-charset-apply]')).toBeNull();
+  });
+
+  it('чужая страница названа, но переключения не предлагается', () => {
+    renderDialog({ view: readyView('<meta charset="iso-8859-1"><p>Текст</p>'), html: true });
+    expect(charsetPlate()).toContain('такой страницы в списке окна нет');
+    expect(document.querySelector('[data-preview-html-charset-apply]')).toBeNull();
+  });
+
+  it('в HTML-показе прокрутка к концу тела продолжает догрузку', () => {
+    const { onLoadMore } = renderDialog({ view: readyView(markup), html: true });
+    const body = document.querySelector('[data-preview-body]') as HTMLElement;
+    Object.defineProperty(body, 'scrollTop', { configurable: true, value: 100 });
+    Object.defineProperty(body, 'clientHeight', { configurable: true, value: 400 });
+    Object.defineProperty(body, 'scrollHeight', { configurable: true, value: 420 });
+    fireEvent.scroll(body);
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
   });
 });

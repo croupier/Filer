@@ -17,6 +17,16 @@ import {
   type HexSel,
 } from '../lib/hexdump';
 import {
+  htmlCharsetNotice,
+  htmlCharsetToPreview,
+  htmlLinkNotice,
+  htmlPlanNotice,
+  htmlToggleHint,
+  htmlToggleLabel,
+  type HtmlLink,
+  planHtmlPreview,
+} from '../lib/htmlPreview';
+import {
   formatZoomLabel,
   planImagePreview,
   rasterLabel,
@@ -81,6 +91,9 @@ export interface PreviewDialogProps {
   /// Hex-форма тела (TC 3.1, #253 (в) шаг 1). Живёт в панели, как и кодировка: шаг по
   /// списку обязан оставить тот же показ, а закрытие окна — снять его.
   hex: boolean;
+  /// Показ HTML без тегов (TC 3.1, #253 (д) шаг 1). Тоже живёт в панели: «текст», «hex» и
+  /// «HTML» — три вида одного тела, включённых по одному за раз.
+  html: boolean;
   onNext: () => void;
   onPrev: () => void;
   onReload: () => void;
@@ -88,6 +101,12 @@ export interface PreviewDialogProps {
   /// Переключение hex-формы: окно знает показ, а решение о том, жить ли ему при шаге по
   /// списку и при закрытии, принимает панель — там же, где и кодировка.
   onHex: () => void;
+  /// Переключение HTML-показа — зеркало `onHex`: совместность форм решает панель.
+  onHtml: () => void;
+  /// Переход по относительной ссылке: у донора она «will open lister with the linked file»
+  /// (`.sandbox/tc-help/lister_menuoptions.htm`), поэтому окно отдаёт разрешённый путь, а
+  /// читает его панель — там же живут токен идущих ответов и список перебора.
+  onOpenLink: (path: string) => void;
   /// Копирование выделения из hex-тела. Буфер обмена ОС — сторона панели: окно отдаёт
   /// готовый текст и получает ответ удалось ли, чтобы не сообщать об успехе наугад.
   onCopyHex: (text: string) => Promise<boolean>;
@@ -125,9 +144,10 @@ function encodingLabel(decoded: PreviewDecoded) {
 /// Догрузка при прокрутке закрыта шагом 2 (#253 (б)): тело копится в панели, окно только
 /// просит следующее окно байт и называет то, что тело не цело. Шаг 3 (#253 (в)) добавил
 /// hex-форму: `Ctrl+H` переключает показ, тело остаётся тем же, и догрузка в hex не идёт,
-/// потому что окно рисует только первые `HEX_MAX_BYTES` и обязана назвать срез. Картинки,
-/// зум и HTML остаются за этой границей, поэтому подсказка внизу перечисляет перебор,
-/// перечитку, кодировку, hex, копирование и закрытие.
+/// потому что окно рисует только первые `HEX_MAX_BYTES` и обязана назвать срез. Шаг (г) дал
+/// растровые картинки с зумом, шаг (д) — показ HTML без тегов (`Ctrl+M`): обе формы живут
+/// над тем же телом, а не вместо него, поэтому подсказка внизу перечисляет перебор,
+/// перечитку, кодировку, hex, HTML, копирование и закрытие.
 ///
 /// Копирование выделения у донора живёт в меню правой кнопки («the right-click context
 /// menu can be used to copy the selection as text or hexadecimal characters»,
@@ -159,11 +179,14 @@ export function PreviewDialog({
   view,
   mode,
   hex,
+  html,
   onNext,
   onPrev,
   onReload,
   onMode,
   onHex,
+  onHtml,
+  onOpenLink,
   onCopyHex,
   onLoadMore,
   onClose,
@@ -249,6 +272,36 @@ export function PreviewDialog({
     node.addEventListener('wheel', onWheel, { passive: false });
     return () => node.removeEventListener('wheel', onWheel);
   }, [imageShown]);
+
+  // Показ HTML без тегов (TC 3.1, #253 (д) шаг 1): план снимает слой, окно решает только
+  // «показывать ли его». На двоичном теле и в hex-форме плана нет: там показанные байты
+  // важнее разметки, и плашка другой формы уже названа.
+  const htmlPlan = useMemo(
+    () => (html && !hex && decoded && !decoded.binary ? planHtmlPreview(decoded.text, entry.path) : null),
+    [html, hex, decoded, entry.path],
+  );
+  const htmlShown = htmlPlan !== null && htmlPlan.markup;
+  // Страница из `<meta>`, которую окно умеет показать и которая отличается от выбранной:
+  // только для неё кнопка переключения имеет смысл.
+  const htmlCharsetTarget = htmlPlan?.charset ? htmlCharsetToPreview(htmlPlan.charset) : null;
+  const htmlCharsetSwitch = htmlCharsetTarget !== null && decoded !== null && htmlCharsetTarget !== decoded.encoding;
+  const [htmlNotice, setHtmlNotice] = useState<string | null>(null);
+  // Ответ ссылки живёт до следующего клика, смены файла и выхода из режима: висящее
+  // «открываю…» над другим файлом было бы вторым показом про прежнюю ссылку.
+  useEffect(() => {
+    setHtmlNotice(null);
+  }, [entry.path, html, hex]);
+
+  /// Клик по ссылке: файловая уходит панели, остальные называются словами — молчаливая
+  /// ссылка выглядела бы сломанной, а не ограниченная версиями окна.
+  const openHtmlLink = (link: HtmlLink) => {
+    if (link.kind === 'file' && link.path !== null) {
+      setHtmlNotice(null);
+      onOpenLink(link.path);
+      return;
+    }
+    setHtmlNotice(htmlLinkNotice(link));
+  };
 
   /// Общая часть обеих форм: буфер обмена ОС даёт панель, и ответ «удалось» нужен именно
   /// оттуда, чтобы не сообщать об успехе наугад.
@@ -360,6 +413,14 @@ export function PreviewDialog({
     if (event.ctrlKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 'h') {
       event.preventDefault();
       onHex();
+      return;
+    }
+    // `Ctrl+M` — переключатель HTML-показа. У донора режим «HTML-Text (strip tags)» сидит в
+    // меню View as и на кнопке панели, клавиши у него нет (`.sandbox/tc-help/lister_menuoptions.htm`),
+    // поэтому клавиша наша: `M` от markup, рядом с `H` от hex.
+    if (event.ctrlKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 'm') {
+      event.preventDefault();
+      onHtml();
       return;
     }
     // `Ctrl+A` — донорский «Select all: Selects the whole file for copying to the clipboard.
@@ -480,6 +541,17 @@ export function PreviewDialog({
           </button>
           <button
             type="button"
+            data-preview-html-toggle
+            aria-label={htmlToggleLabel(html)}
+            aria-pressed={html}
+            title={htmlToggleHint(html)}
+            onClick={onHtml}
+            className="shrink-0 rounded-md border border-white/12 px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-white/6 hover:text-slate-200"
+          >
+            {html ? 'Текст' : 'HTML'}
+          </button>
+          <button
+            type="button"
             aria-label="Прежний файл"
             title="Прежний файл списка (p, Alt+←)"
             onClick={onPrev}
@@ -526,6 +598,29 @@ export function PreviewDialog({
           )}
           {decoded && !hex && (
             <span data-preview-encoding>{`кодировка: ${encodingLabel(decoded)}`}</span>
+          )}
+          {/* Плашки HTML-режима: что снято и что разметка сказала о кодировке. Вторая может
+              предлагать переключение — страница из `<meta>` есть в списке окна, но тело
+              декодировано иначе. */}
+          {htmlPlan !== null && (
+            <span data-preview-html>{htmlPlanNotice(htmlPlan)}</span>
+          )}
+          {htmlPlan !== null && decoded && htmlCharsetNotice(htmlPlan.charset, decoded.encoding) && (
+            <span data-preview-html-charset>
+              {htmlCharsetNotice(htmlPlan.charset, decoded.encoding)}
+              {htmlCharsetSwitch && htmlCharsetTarget !== null && (
+                <button
+                  type="button"
+                  data-preview-html-charset-apply
+                  aria-label={`Показать тело в кодировке из разметки: ${htmlCharsetTarget}`}
+                  title="Пересчитать текст в кодировке из meta"
+                  onClick={() => onMode(htmlCharsetTarget)}
+                  className="ml-1 rounded-md border border-white/12 px-1 py-0.5 text-[11px] text-slate-300 hover:bg-white/6"
+                >
+                  показать в ней
+                </button>
+              )}
+            </span>
           )}
           {decoded && hex && (
             <span data-preview-format>
@@ -644,6 +739,40 @@ export function PreviewDialog({
               {imagePlan.notice}
             </p>
           )}
+          {/* Показ HTML без тегов (#253 (д) шаг 1): тело — снятый текст слоя, ссылки
+              остаются кликабельными и подписаны адресом, а не только словом пользователя. */}
+          {view.status === 'ready' && htmlShown && htmlPlan !== null && (
+            <>
+              <pre
+                data-preview-html-body
+                className="whitespace-pre-wrap break-words font-mono text-[11px] leading-4 text-slate-200"
+              >
+                {htmlPlan.segments.map((segment, position) => {
+                  const link = segment.link;
+                  if (link === null) return <span key={position}>{segment.value}</span>;
+                  return (
+                    <button
+                      key={position}
+                      type="button"
+                      data-preview-html-link
+                      data-href={link.href}
+                      onClick={() => openHtmlLink(link)}
+                      aria-label={`Ссылка (${link.label}): ${link.href}`}
+                      title={`${link.label}: ${link.href}`}
+                      className="text-sky-300 underline decoration-dotted underline-offset-2 hover:text-sky-200"
+                    >
+                      {segment.value}
+                    </button>
+                  );
+                })}
+              </pre>
+              {htmlNotice !== null && (
+                <p className="mt-2 text-amber-300" data-preview-html-notice>
+                  {htmlNotice}
+                </p>
+              )}
+            </>
+          )}
           {view.status === 'ready' && !hex && decoded?.binary && imagePlan === null && (
             <p className="text-amber-300" data-preview-binary>
               Двоичный файл: текст не показываем, {formatBytes(view.bytes.length)} прочитано.
@@ -688,7 +817,8 @@ export function PreviewDialog({
               Файл пуст.
             </p>
           )}
-          {view.status === 'ready' && !hex && decoded && !decoded.binary && view.bytes.length > 0 && imagePlan === null && (
+          {view.status === 'ready' && !hex && decoded && !decoded.binary && view.bytes.length > 0
+            && imagePlan === null && !htmlShown && (
             <pre
               data-preview-text
               className="whitespace-pre font-mono text-[11px] leading-4 text-slate-200"
@@ -718,12 +848,16 @@ export function PreviewDialog({
             ? 'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать · Ctrl+H — обратно в текст · '
               + 'Ctrl+A — выделить всё тело, Shift+стрелки и Home/End — тянуть выделение · '
               + 'Ctrl+C — копировать выделение текстом, Ctrl+Shift+C — шестнадцатеричными символами. '
-            : 'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать · '
-              + '0 и цифры — кодировка · Ctrl+H — hex-форма · прокрутка вниз — догрузить. '}
+            : html
+              ? 'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать · '
+                + '0 и цифры — кодировка · Ctrl+M — вернуть теги · клик по подчёркнутому — открыть связанный файл · '
+                + 'прокрутка вниз — догрузить. '
+              : 'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать · '
+                + '0 и цифры — кодировка · Ctrl+H — hex-форма · Ctrl+M — HTML без тегов · прокрутка вниз — догрузить. '}
           {imageShown
             ? '+ и − — зум по донорской лестнице · Ctrl+колесо — тот же зум · Ctrl+0 — вернуть 100 %. '
             : ''}
-          {endReached && !loadError ? 'Файл прочитан до конца.' : 'HTML и мультимедиа — следующие шаги просмотрщика (#253).'}
+          {endReached && !loadError ? 'Файл прочитан до конца.' : 'Мультимедиа — следующий шаг просмотрщика (#253).'}
         </p>
       </div>
     </div>
