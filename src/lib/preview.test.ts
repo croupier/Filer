@@ -49,6 +49,8 @@ describe('decodePreview', () => {
     const decoded = decodePreview(bytes);
     expect(decoded.text).toBe('закат');
     expect(decoded.encoding).toBe('utf-8');
+    // Тот же BOM снимается и при явном выборе: его читает декодер, а не слой разбора.
+    expect(decodePreview(bytes, 'utf-8').text).toBe('закат');
   });
 
   it('UTF-16 LE и BE определяются по BOM', () => {
@@ -58,6 +60,12 @@ describe('decodePreview', () => {
     expect(decodePreview(be)).toMatchObject({ text: 'абв', encoding: 'utf-16be', binary: false });
     // Файл из одного BOM — не «любые два байта»: окно показывает пустой текст UTF-16 LE.
     expect(decodePreview(new Uint8Array([0xff, 0xfe]))).toMatchObject({ text: '', encoding: 'utf-16le' });
+    // Латиница в UTF-16 несёт ноль в каждом втором байте: BOM обязан разбираться раньше
+    // правила про двоичное тело, иначе окно показало бы «двоичный файл» вместо текста.
+    const leLatin = new Uint8Array([0xff, 0xfe, 0x61, 0x00, 0x62, 0x00, 0x63, 0x00]);
+    const beLatin = new Uint8Array([0xfe, 0xff, 0x00, 0x61, 0x00, 0x62, 0x00, 0x63]);
+    expect(decodePreview(leLatin)).toMatchObject({ text: 'abc', encoding: 'utf-16le', binary: false });
+    expect(decodePreview(beLatin)).toMatchObject({ text: 'abc', encoding: 'utf-16be', binary: false });
   });
 
   // Донор сам не перебирает однобайтные страницы: без BOM и без валидного UTF-8 он
@@ -128,6 +136,13 @@ describe('decodePreview', () => {
     expect(decoded.text).toBe('ab');
   });
 
+  // Файл целиком из оборванного символа: доля управляющих считается по пустому тексту,
+  // и она обязана быть нулевой, иначе окно показало бы «двоичный файл» вместо пустого.
+  it('файл из одного оборванного символа — пустой текст, а не двоичный', () => {
+    const decoded = decodePreview(Uint8Array.from([0xf0, 0x9f]));
+    expect(decoded).toEqual({ text: '', encoding: 'utf-8', auto: true, binary: false, tailCut: true });
+  });
+
   it('ноль в начале — двоичный файл, а не пустой текст', () => {
     const decoded = decodePreview(new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01, 0x02]));
     expect(decoded.binary).toBe(true);
@@ -145,13 +160,28 @@ describe('decodePreview', () => {
     expect(decodePreview(bytes).binary).toBe(true);
   });
 
+  // Нюх смотрит на начало файла: ноль в глубине длинного лога не должен переводить его
+  // в «двоичный» — иначе окно отказывало бы там, где донор показывает текст.
+  it('ноль за пределами окна нюха остаётся текстом', () => {
+    const bytes = new TextEncoder().encode('step '.repeat(1250));
+    bytes[4500] = 0x00;
+    const decoded = decodePreview(bytes);
+    expect(decoded.binary).toBe(false);
+    expect(decoded.encoding).toBe('utf-8');
+    expect(decoded.text.length).toBe(6250);
+  });
+
   // Порог живёт на реальных логах: без печатных исключаций файл из строк уехал бы в
   // «двоичный», а без самого порога поток управляющих байтов показали бы как текст.
+  // Разделители берутся по одному образцу на тип: в смеси с текстом доля одного перевода
+  // строки не переходит порог, и мутант «перестать исключать CR» выживает.
   it('переводы строк и табуляция печатные: лог остаётся текстом', () => {
-    const line = 'section\tfirst\nsecond\nthird\r\n';
-    const decoded = decodePreview(new TextEncoder().encode(line));
-    expect(decoded.binary).toBe(false);
-    expect(decoded.text).toContain('second');
+    const samples = ['шаг\n'.repeat(24), 'шаг\r\n'.repeat(24), 'а\tб\tв\tг\tд\tе\n'.repeat(12)];
+    for (const sample of samples) {
+      const decoded = decodePreview(new TextEncoder().encode(sample));
+      expect(decoded.binary, JSON.stringify(sample.slice(0, 6))).toBe(false);
+      expect(decoded.text.length, JSON.stringify(sample.slice(0, 6))).toBe([...sample].length);
+    }
   });
 
   it('текст с частыми пробелами остаётся текстом: пробел печатный', () => {
