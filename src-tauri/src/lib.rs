@@ -1,4 +1,5 @@
 mod capacity;
+mod cmdline;
 mod compare;
 mod content;
 mod files;
@@ -111,6 +112,7 @@ pub fn run() {
             content::cancel_content_search,
             tree::tree_children,
             preview::preview_object,
+            cmdline::run_command_line,
             shell_menu::shell_context_menu,
             shell_menu::shell_open_with,
             jobs::run_task,
