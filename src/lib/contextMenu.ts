@@ -11,6 +11,7 @@ import {
   FolderOpen,
   FolderPlus,
   Hash,
+  History,
   Info,
   ListChecks,
   MonitorCog,
@@ -23,6 +24,7 @@ import {
   Search,
   Settings2,
   SquareTerminal,
+  Star,
   Trash,
   Upload,
   X,
@@ -294,6 +296,10 @@ function emptyAreaMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     DIVIDER,
     { label: 'Обновить', shortcut: 'Ctrl+R', action: 'panel.refresh', icon: RefreshCw },
     { label: 'Поиск', shortcut: 'Ctrl+F', action: 'panel.search', icon: Search },
+    // #246 (б): окно истории вызывается и мышью. Журнал принадлежит активной
+    // вкладке, поэтому пункты стоят в меню панели, а не в меню строки.
+    { label: 'История каталогов', shortcut: 'Alt+Shift+Down', action: 'panel.history-recent', icon: History },
+    { label: 'Часто используемые каталоги', shortcut: 'Alt+Shift+Up', action: 'panel.history-frequent', icon: Star },
     // Пусто и из-за маски: «Все файлы» снимает фильтр, не трогая каталог.
     { ...filterSubmenu(), icon: Filter },
     // SSH-путь не существует для локальной оболочки: ни проводника, ни терминала.

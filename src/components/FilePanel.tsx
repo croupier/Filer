@@ -29,6 +29,7 @@ import {
   FolderOpen,
   FolderUp,
   HardDrive,
+  History,
   Image as ImageIcon,
   LoaderCircle,
   List,
@@ -2595,6 +2596,12 @@ export function FilePanel({
       case 'panel.refresh':
         void loadDirectory(currentPathRef.current, undefined, { keepSelection: true, force: true });
         break;
+      case 'panel.history-recent':
+        openHistoryDialog('recent');
+        break;
+      case 'panel.history-frequent':
+        openHistoryDialog('frequent');
+        break;
       case 'tab.refresh':
         if (tab) {
           if (tab.id === activeTabId) void loadDirectory(tab.path, tab.id, { keepSelection: true, force: true });
@@ -2749,6 +2756,12 @@ export function FilePanel({
         </button>
         <button type="button" title="Наверх" aria-label="Наверх" onClick={() => void goUp()} className="panel-icon-button">
           <ArrowUp size={15} />
+        </button>
+        {/* #246 (б): у донора список посещённых каталогов вызывается и мышью, а не
+            только `Alt+Shift+↓`. Кнопка ведёт в «недавние», «часто используемые»
+            достаются `Tab` внутри окна. */}
+        <button type="button" title="История каталогов (Alt+Shift+Down)" aria-label="История каталогов" onClick={() => openHistoryDialog('recent')} className="panel-icon-button">
+          <History size={15} />
         </button>
         <button type="button" title="Обновить" aria-label="Обновить" onClick={() => void loadDirectory(currentPath, undefined, { keepSelection: true, force: true })} className="panel-icon-button">
           <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />

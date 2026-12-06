@@ -160,6 +160,18 @@ describe('контекстное меню пустого списка', () => {
     expect(found).toEqual(expect.arrayContaining(['new.folder', 'new.file', 'selection.all', 'selection.none', 'selection.invert', 'panel.refresh', 'panel.search']));
   });
 
+  it('оба списка истории вызываются мышью с теми же клавишами, что и в App (TC 3.10, #246 (б))', () => {
+    const items = build(empty);
+    expect(actions(items)).toEqual(expect.arrayContaining(['panel.history-recent', 'panel.history-frequent']));
+    const of = (action: string) => items.find((item) => item.action === action);
+    expect(of('panel.history-recent')?.label).toBe('История каталогов');
+    expect(of('panel.history-recent')?.shortcut).toBe('Alt+Shift+Down');
+    expect(of('panel.history-frequent')?.label).toBe('Часто используемые каталоги');
+    expect(of('panel.history-frequent')?.shortcut).toBe('Alt+Shift+Up');
+    // Журнал принадлежит вкладке, а не строке: в меню файла этих пунктов нет.
+    expect(actions(build())).not.toContain('panel.history-recent');
+  });
+
   it('на SSH-панели подменю «Система» отсутствует', () => {
     expect(build({ ...empty, localPanel: false }).some((item) => item.label === 'Система')).toBe(false);
     expect(build(empty).some((item) => item.label === 'Система')).toBe(true);

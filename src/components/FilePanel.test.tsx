@@ -3363,4 +3363,34 @@ describe('история каталогов в панели (TC 3.10)', () => {
     expect(rows()).toContain('/tmp/a');
     expect(rows()).not.toContain('/tmp/c');
   });
+
+  it('кнопка в шапке пути открывает журнал без клавиш (#246 (б))', async () => {
+    renderPanel({ initialPaths: ['/tmp/a'] });
+    await screen.findByRole('button', { name: 'a' });
+    await enter('/tmp/b');
+
+    fireEvent.click(screen.getByRole('button', { name: 'История каталогов' }));
+    const dialog = await screen.findByRole('dialog', { name: 'История каталогов' });
+    expect(rows()).toEqual(['/tmp/b', '/tmp/a']);
+    expect(dialog.getAttribute('data-cursor-path')).toBe('/tmp/b');
+  });
+
+  it('пункты меню панели открывают каждый свой список (#246 (б))', async () => {
+    renderPanel({ initialPaths: ['/tmp/a'] });
+    await screen.findByRole('button', { name: 'a' });
+    await enter('/tmp/b');
+
+    rightClick(document.querySelector('[data-panel-menu="list"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^История каталогов/ }));
+    const recent = await screen.findByRole('dialog', { name: 'История каталогов' });
+    expect(recent.getAttribute('data-cursor-path')).toBe('/tmp/b');
+    expect(recent.textContent).toContain('/tmp/a');
+    fireEvent.click(screen.getByRole('button', { name: 'Закрыть История каталогов' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    rightClick(document.querySelector('[data-panel-menu="list"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Часто используемые каталоги/ }));
+    await screen.findByRole('dialog', { name: 'Часто используемые каталоги' });
+    expect(rows()).toEqual(['/tmp/b', '/tmp/a']);
+  });
 });
