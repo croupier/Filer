@@ -169,6 +169,9 @@ vi.mock('./components/MenuBar', () => ({
         'view.single',
         'view.stacked',
         'view.sideBySide',
+        // Справка вызывается только пунктом меню: клавиатурного входа у неё нет,
+        // поэтому строки «Горячих клавиш» наблюдаемы через этот же список.
+        'help.keys.navigation',
       ].map(
         (action) => (
           <button key={action} type="button" onClick={() => onAction(action, ['Меню', action])}>
@@ -1020,6 +1023,21 @@ describe('окно списка вкладок (TC 2.7)', () => {
     expect(main?.className).not.toContain('46px');
     expect(document.querySelector('[data-rail]')?.className).toBe('hidden');
     expect(document.querySelector('[data-layout-summary]')?.textContent).toContain('1 панель');
+  });
+});
+
+describe('справка про дерево каталогов (TC 2.9)', () => {
+  // Пункт меню — единственный вход в «Горячие клавиши»: у строки нет собственной
+  // кнопки, а вложенный список ОС-меню из jsdom недоступен. Раздел указан явно,
+  // поэтому перенос строки в «Файлы» или «Быстрый старт» эту проверку ломает.
+  it('раздел навигации перечисляет Ctrl+F8 вместе с описанием', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.navigation' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+
+    const row = within(dialog).getByText('Ctrl+F8').parentElement;
+    expect(row?.textContent).toContain('Дерево каталогов вместо списка активной панели');
   });
 });
 

@@ -1342,6 +1342,7 @@ export default function App() {
             { label: 'Ctrl+Shift+A', value: 'Список вкладок активной панели' },
             { label: 'Ctrl+Shift+O', value: 'Панели: рядом ↔ одна над другой' },
             { label: 'Ctrl+Shift+L', value: 'Закрепить вкладку: вход в другой каталог уйдёт в новую' },
+            { label: 'Ctrl+F8', value: 'Дерево каталогов вместо списка активной панели' },
             { label: 'Alt+S', value: 'Синхронизация' },
             { label: 'Esc', value: 'Отменить задачу' },
           ]
