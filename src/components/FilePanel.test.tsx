@@ -4068,6 +4068,184 @@ describe('окно просмотра в панели (TC 3.1, шаг 2)', () =>
   });
 });
 
+describe('перебор файлов в окне просмотра (TC 3.1, шаг 3)', () => {
+  const preview = (token: number, side: 'left' | 'right' = 'left'): PanelCommand => ({
+    side,
+    kind: 'preview',
+    token,
+  });
+  const rows = (items: FileEntry[]): DirectoryPage => ({
+    entries: items,
+    total: items.length,
+    offset: 0,
+    limit: 200,
+  });
+  // Два прохода: ответ чтения попадает в состояние через микросвязку после
+  // разрешённого промиса, один `act` его не догоняет.
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+  };
+  const position = () => document.querySelector('[data-preview-position]')?.textContent;
+
+  beforeEach(() => {
+    mocks.readPreviewBytes.mockReset();
+    // Ответ = имя файла: по тексту видно, какой именно строке списка принадлежит
+    // показанное содержимое, а не только то, что чтение случилось.
+    mocks.readPreviewBytes.mockImplementation(async (path: string) =>
+      new TextEncoder().encode(path.split('/').at(-1) ?? ''));
+  });
+
+  it('n читает следующий файл списка и двигает плашку положения', async () => {
+    mocks.listDirectory.mockImplementation(async () =>
+      rows([entry('а.txt'), entry('б.txt'), entry('в.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(previewText()).toBe('а.txt');
+    expect(position()).toBe('файл 1 из 3');
+    fireEvent.keyDown(previewShell(), { key: 'n' });
+    expect(previewStatus()).toBe('loading');
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/б.txt');
+    expect(previewText()).toBe('б.txt');
+    expect(position()).toBe('файл 2 из 3');
+    expect(props.onLog, 'шаг по списку не обязан ничего сообщать').not.toHaveBeenCalledWith(
+      'Левая панель: в списке больше нет файлов для просмотра',
+      'warning',
+    );
+  });
+
+  it('p с первой строки уходит в конец списка, а не молчит', async () => {
+    mocks.listDirectory.mockImplementation(async () =>
+      rows([entry('а.txt'), entry('б.txt'), entry('в.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.keyDown(previewShell(), { key: 'p' });
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/в.txt');
+    expect(previewText()).toBe('в.txt');
+    expect(position()).toBe('файл 3 из 3');
+    // Донор за краем молчит — здесь край обязан быть виден, поэтому цикл, а не
+    // тихий отказ или зависшая плашка.
+    expect(previewStatus()).toBe('ready');
+    expect(props.onLog).not.toHaveBeenCalledWith(
+      'Левая панель: в списке больше нет файлов для просмотра',
+      'warning',
+    );
+  });
+
+  it('каталоги и удалённые строки из перебора исключены', async () => {
+    mocks.listDirectory.mockImplementation(async () =>
+      rows([
+        { ...entry('ветка'), isDir: true },
+        entry('а.txt'),
+        { ...entry('remote.bin'), path: 'macmini:/srv/remote.bin' },
+        entry('б.txt'),
+      ]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'ArrowDown' });
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(previewText()).toBe('а.txt');
+    expect(position()).toBe('файл 1 из 2');
+    fireEvent.keyDown(previewShell(), { key: 'n' });
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/б.txt');
+    expect(previewText()).toBe('б.txt');
+    // Шаг по списку не должен сообщать про удалённую строку: её в переборе нет.
+    expect(props.onLog).not.toHaveBeenCalledWith(
+      'Левая панель: remote.bin — удалённый файл, просмотр не реализован',
+      'warning',
+    );
+  });
+
+  it('один файл в списке шага не даёт и отвечает подсказкой', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    mocks.readPreviewBytes.mockClear();
+    fireEvent.keyDown(previewShell(), { key: 'n' });
+    fireEvent.keyDown(previewShell(), { key: 'p' });
+    expect(mocks.readPreviewBytes, 'ходить некуда — нового чтения быть не должно').not.toHaveBeenCalled();
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: в списке больше нет файлов для просмотра',
+      'warning',
+    );
+    // Окно остаётся: подсказка объясняет отказ, а не закрывает просмотр.
+    expect(previewStatus()).toBe('ready');
+    expect(position()).toBeUndefined();
+  });
+
+  it('F2 перечитывает тот же файл через состояние загрузки', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt'), entry('б.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(previewText()).toBe('а.txt');
+    let release: (bytes: Uint8Array) => void = () => {};
+    mocks.readPreviewBytes.mockImplementation(
+      () => new Promise<Uint8Array>((resolve) => { release = resolve; }),
+    );
+    fireEvent.keyDown(previewShell(), { key: 'F2' });
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/а.txt');
+    // Правка легла на диск между ответами: окно обязано показать ожидание, иначе
+    // пользователь увидит прежний текст и решит, что перечитки не было.
+    expect(previewStatus()).toBe('loading');
+    expect(previewText()).toBeUndefined();
+    release(new TextEncoder().encode('правку видно'));
+    await flush();
+    expect(previewText()).toBe('правку видно');
+  });
+
+  it('список перебора — снимок на момент открытия', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt'), entry('б.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    // Панель перелисталась и показала другой набор: окно не имеет права на следующий
+    // шаг взять строку из нового списка — пользователь листает то, что видел.
+    mocks.listDirectory.mockImplementation(async () => rows([entry('г.txt'), entry('д.txt')]));
+    fireEvent.click(screen.getByRole('button', { name: 'Обновить' }));
+    await screen.findByText('г.txt');
+    fireEvent.keyDown(previewShell(), { key: 'n' });
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/б.txt');
+    expect(previewText()).toBe('б.txt');
+    expect(position()).toBe('файл 2 из 2');
+  });
+
+  it('поздний ответ прежнего файла новый шаг не подменяет', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt'), entry('б.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    let releaseFirst: (bytes: Uint8Array) => void = () => {};
+    mocks.readPreviewBytes.mockImplementationOnce(
+      () => new Promise<Uint8Array>((resolve) => { releaseFirst = resolve; }),
+    );
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    expect(previewStatus()).toBe('loading');
+    fireEvent.keyDown(previewShell(), { key: 'n' });
+    await flush();
+    expect(previewText()).toBe('б.txt');
+    releaseFirst(new TextEncoder().encode('прежний файл'));
+    await flush();
+    expect(previewText()).toBe('б.txt');
+    expect(position()).toBe('файл 2 из 2');
+  });
+});
+
 describe('пользовательский набор колонок панели (TC 3.6 шаг 1)', () => {
 
   const header = () => document.querySelector('[data-column-set]');

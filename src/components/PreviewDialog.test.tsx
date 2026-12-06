@@ -7,21 +7,30 @@ const utf8 = new TextEncoder();
 
 function renderDialog(over: Partial<ComponentProps<typeof PreviewDialog>> = {}) {
   const onClose = vi.fn();
+  const onNext = vi.fn();
+  const onPrev = vi.fn();
+  const onReload = vi.fn();
   const props: ComponentProps<typeof PreviewDialog> = {
     entry: { name: 'notes.txt', path: 'D:\\notes\\notes.txt', size: 12 },
+    index: 1,
+    total: 3,
     view: { status: 'ready', bytes: utf8.encode('привет\nworld') },
+    onNext,
+    onPrev,
+    onReload,
     onClose,
   };
   const result = render(<PreviewDialog {...props} {...over} />);
-  return { ...result, onClose };
+  return { ...result, onClose, onNext, onPrev, onReload };
 }
 
 const shell = () => screen.getByRole('dialog', { name: 'Просмотр notes.txt' });
 const status = () => shell().getAttribute('data-preview-status');
 const text = () => document.querySelector('[data-preview-text]')?.textContent;
 const encoding = () => document.querySelector('[data-preview-encoding]')?.textContent;
+const position = () => document.querySelector('[data-preview-position]')?.textContent;
 
-describe('окно «Просмотр» (TC 3.1, шаг 2)', () => {
+describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
   it('показывает имя, путь и размер строки и берёт фокус на себя', () => {
     renderDialog();
     expect(shell().textContent).toContain('notes.txt');
@@ -131,7 +140,12 @@ describe('окно «Просмотр» (TC 3.1, шаг 2)', () => {
       <div onKeyDown={() => { leaked += 1; }}>
         <PreviewDialog
           entry={{ name: 'notes.txt', path: 'D:\\notes\\notes.txt', size: 12 }}
+          index={0}
+          total={2}
           view={{ status: 'ready', bytes: utf8.encode('текст') }}
+          onNext={vi.fn()}
+          onPrev={vi.fn()}
+          onReload={vi.fn()}
           onClose={vi.fn()}
         />
       </div>,
@@ -140,6 +154,65 @@ describe('окно «Просмотр» (TC 3.1, шаг 2)', () => {
     fireEvent.keyDown(shell(), { key: 'Insert' });
     fireEvent.keyDown(shell(), { key: 'Enter' });
     expect(leaked).toBe(0);
+  });
+
+  it('плашка положения считает от единицы и прячется при одном файле', () => {
+    const first = renderDialog();
+    expect(position()).toBe('файл 2 из 3');
+    first.unmount();
+    renderDialog({ index: 0, total: 1 });
+    expect(position()).toBeUndefined();
+  });
+
+  it('n и p идут по списку, с Ctrl и Alt остаются своими клавишами', () => {
+    const { onNext, onPrev } = renderDialog();
+    fireEvent.keyDown(shell(), { key: 'n' });
+    expect(onNext).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(shell(), { key: 'P', shiftKey: true });
+    expect(onPrev).toHaveBeenCalledTimes(1);
+    // Alt+буква — чужая связка (у панели Alt+стрелки заняты историей каталогов),
+    // `Ctrl+n` — своя клавиша панели; окно не имеет права их подменять.
+    fireEvent.keyDown(shell(), { key: 'n', ctrlKey: true });
+    fireEvent.keyDown(shell(), { key: 'n', altKey: true });
+    expect(onNext).toHaveBeenCalledTimes(1);
+    expect(onPrev).toHaveBeenCalledTimes(1);
+  });
+
+  it('Alt+← и Alt+→ дают прежний и следующий файл', () => {
+    const { onNext, onPrev } = renderDialog();
+    fireEvent.keyDown(shell(), { key: 'ArrowRight', altKey: true });
+    expect(onNext).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(shell(), { key: 'ArrowLeft', altKey: true });
+    expect(onPrev).toHaveBeenCalledTimes(1);
+    // Голые стрелки — движение по списку панели: окно их не перехватывает.
+    fireEvent.keyDown(shell(), { key: 'ArrowRight' });
+    expect(onNext).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(shell(), { key: 'ArrowLeft' });
+    expect(onPrev).toHaveBeenCalledTimes(1);
+  });
+
+  it('F2 перечитывает файл вместо переименования панели', () => {
+    const { onReload } = renderDialog();
+    fireEvent.keyDown(shell(), { key: 'F2' });
+    expect(onReload).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(shell(), { key: 'F2', ctrlKey: true });
+    expect(onReload).toHaveBeenCalledTimes(1);
+  });
+
+  it('кнопки шага в шапке работают и выключаются при одном файле', () => {
+    const first = renderDialog();
+    fireEvent.click(screen.getByRole('button', { name: 'Следующий файл' }));
+    expect(first.onNext).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Прежний файл' }));
+    expect(first.onPrev).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Перечитать файл' }));
+    expect(first.onReload).toHaveBeenCalledTimes(1);
+    first.unmount();
+    renderDialog({ total: 1 });
+    expect((screen.getByRole('button', { name: 'Следующий файл' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Прежний файл' }) as HTMLButtonElement).disabled).toBe(true);
+    // Перечитка доступна и когда идти некуда: файл на диске мог измениться.
+    expect((screen.getByRole('button', { name: 'Перечитать файл' }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('крестик и клик по подложке закрывают окно, клик внутри — нет', () => {
@@ -152,11 +225,12 @@ describe('окно «Просмотр» (TC 3.1, шаг 2)', () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
-  it('подсказка обещает только закрытие: перебор файлов и перечитка — следующие шаги', () => {
+  it('подсказка обещает перебор и перечитку и не обещает кодировку с hex', () => {
     renderDialog();
     const hint = Array.from(document.querySelectorAll('p')).find((node) => node.textContent?.startsWith('Esc или q'));
     expect(hint?.textContent).toBe(
-      'Esc или q — закрыть окно. Перебор файлов, перечитка, выбор кодировки и hex — следующие шаги просмотрщика (#253).',
+      'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать.'
+        + ' Выбор кодировки, догрузка при прокрутке, hex и картинки — следующие шаги просмотрщика (#253).',
     );
   });
 });

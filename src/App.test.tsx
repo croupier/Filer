@@ -1215,13 +1215,16 @@ describe('окно просмотра файла под курсором (TC 3.1
     expect(left()).toBe('right:preview:1');
   });
 
-  it('раздел файлов перечисляет просмотр и его закрытие', async () => {
+  it('раздел файлов перечисляет просмотр, его закрытие и перебор', async () => {
     render(<App />);
 
     fireEvent.click(screen.getByRole('button', { name: 'help.keys.files' }));
     const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
 
     expect(within(dialog).getByText('F3').parentElement?.textContent).toContain('Просмотр файла под курсором');
+    // Шаг 3 добавил перебор: список клавиш обязан называть `n`/`p`, иначе пользователь
+    // узнает о них только из подсказки внутри окна.
+    expect(within(dialog).getByText('F3').parentElement?.textContent).toContain('соседние файлы — n и p');
     expect(within(dialog).getByText('F3').parentElement?.textContent).toContain('Esc или q');
   });
 });
