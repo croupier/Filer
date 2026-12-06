@@ -57,9 +57,10 @@ pub struct TreeDir {
     pub path: String,
     pub hidden: bool,
     /// Реальный путь цели для симлинка на каталог (`fs::canonicalize`), `None` для
-    /// обычного каталога. Нужен фронтенду, чтобы отличить петлю: путь симлинка
-    /// никогда не совпадает со путём предка, и по строке пути цикла не увидеть
-    /// (замер живого GUI на Linux 06.12.2026 — узел-петля получил треугольник).
+    /// обычного каталога. Нужен фронтенду, чтобы отличить петлю: путь симлинка не
+    /// совпадает с путём предка, и по строке пути цикла не увидеть (замер живого
+    /// GUI на Linux 06.12.2026 — узел-петля получил треугольник). Вербатим-префикс
+    /// Windows снят, см. `without_verbatim`.
     pub canonical: Option<String>,
 }
 
@@ -149,7 +150,7 @@ pub(crate) fn read_tree_level_with_limit(
         // уровня ради поля, которое фронтенд всё равно сравнивает со своим путём.
         let canonical = symlinked.then(|| {
             fs::canonicalize(&child)
-                .map(|target| target.to_string_lossy().into_owned())
+                .map(|target| without_verbatim(target.to_string_lossy().into_owned()))
                 // Отказ `canonicalize` у уже прочитанной цели маловероятен, но путь
                 // из него полезнее молчания: цель остаётся неизвестной, и узел
                 // ведёт себя как обычный каталог.
@@ -174,13 +175,26 @@ pub(crate) fn read_tree_level_with_limit(
     Ok(TreeLevel {
         path: path.to_string(),
         canonical: fs::canonicalize(&directory)
-            .map(|target| target.to_string_lossy().into_owned())
+            .map(|target| without_verbatim(target.to_string_lossy().into_owned()))
             .unwrap_or_else(|_| path.to_string()),
         dirs,
         truncated,
         total,
         hidden_skipped,
     })
+}
+
+/// Снимает вербатим-префикс, который Windows добавляет к результату
+/// `fs::canonicalize`: `\\?\C:\…` и `\\?\UNC\сервер\шара\…` (тот же приём в
+/// `capacity::filesystem_id`). Без этого цель симлинка не совпадает с путём
+/// панели (`C:\…` против `\\?\C:\…`), и петля через ссылку на предка остаётся
+/// невидимой именно там, где она опаснее всего — на сетевых путях.
+/// На Unix строка проходит без изменений.
+fn without_verbatim(text: String) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    text.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(text)
 }
 
 #[cfg(test)]
@@ -435,6 +449,21 @@ mod tests {
 
         let _ = fs::remove_file(&wrapper);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Форма цели на Windows: `fs::canonicalize` отдаёт вербатим-путь, и он не
+    /// совпадёт с путём панели. Проверка чисто строковая — живого Windows-слоя у
+    /// неё нет (#245), но именно она держит снятие префикса.
+    #[test]
+    fn a_windows_verbatim_target_is_named_like_a_panel_path() {
+        assert_eq!(without_verbatim(r"\\?\C:\_Dev\ветка".to_string()), r"C:\_Dev\ветка");
+        assert_eq!(
+            without_verbatim(r"\\?\UNC\server\share\дир\x".to_string()),
+            r"\\server\share\дир\x"
+        );
+        // Обычные написания не меняются: ни unix, ни буква тома без префикса.
+        assert_eq!(without_verbatim("/tmp/дерево".to_string()), "/tmp/дерево");
+        assert_eq!(without_verbatim(r"D:\дерево".to_string()), r"D:\дерево");
     }
 
     fn tree_dir<'a>(level: &'a TreeLevel, name: &str) -> &'a TreeDir {
