@@ -10,18 +10,21 @@ function renderDialog(over: Partial<ComponentProps<typeof PreviewDialog>> = {}) 
   const onNext = vi.fn();
   const onPrev = vi.fn();
   const onReload = vi.fn();
+  const onMode = vi.fn();
   const props: ComponentProps<typeof PreviewDialog> = {
     entry: { name: 'notes.txt', path: 'D:\\notes\\notes.txt', size: 12 },
     index: 1,
     total: 3,
     view: { status: 'ready', bytes: utf8.encode('привет\nworld') },
+    mode: 'auto',
     onNext,
     onPrev,
     onReload,
+    onMode,
     onClose,
   };
   const result = render(<PreviewDialog {...props} {...over} />);
-  return { ...result, onClose, onNext, onPrev, onReload };
+  return { ...result, onClose, onNext, onPrev, onReload, onMode };
 }
 
 const shell = () => screen.getByRole('dialog', { name: 'Просмотр notes.txt' });
@@ -29,6 +32,8 @@ const status = () => shell().getAttribute('data-preview-status');
 const text = () => document.querySelector('[data-preview-text]')?.textContent;
 const encoding = () => document.querySelector('[data-preview-encoding]')?.textContent;
 const position = () => document.querySelector('[data-preview-position]')?.textContent;
+const modeSelect = () => document.querySelector('[data-preview-encoding-select]') as HTMLSelectElement;
+const replacement = () => document.querySelector('[data-preview-replacement]')?.textContent;
 
 describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
   it('показывает имя, путь и размер строки и берёт фокус на себя', () => {
@@ -143,9 +148,11 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
           index={0}
           total={2}
           view={{ status: 'ready', bytes: utf8.encode('текст') }}
+          mode="auto"
           onNext={vi.fn()}
           onPrev={vi.fn()}
           onReload={vi.fn()}
+          onMode={vi.fn()}
           onClose={vi.fn()}
         />
       </div>,
@@ -225,12 +232,117 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
-  it('подсказка обещает перебор и перечитку и не обещает кодировку с hex', () => {
+  it('подсказка обещает перебор, перечитку и цифры кодировки, но не hex', () => {
     renderDialog();
     const hint = Array.from(document.querySelectorAll('p')).find((node) => node.textContent?.startsWith('Esc или q'));
     expect(hint?.textContent).toBe(
-      'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать.'
-        + ' Выбор кодировки, догрузка при прокрутке, hex и картинки — следующие шаги просмотрщика (#253).',
+      'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать ·'
+        + ' 0 и цифры — кодировка. Догрузка при прокрутке, hex и картинки — следующие шаги просмотрщика (#253).',
     );
+  });
+});
+
+describe('выбор кодировки в окне просмотра (TC 3.1, шаг 4)', () => {
+  const repl = String.fromCodePoint(0xfffd);
+  // «привет» в UTF-8: восемь байт, которые страница 1251 читает двумя буквами на байт.
+  const utf8Hello = new TextEncoder().encode('привет');
+
+  it('ручной режим перебивает автоопределение и снимает пометку авто', () => {
+    renderDialog({ mode: 'windows-1251', view: { status: 'ready', bytes: utf8Hello } });
+    expect(encoding()).toBe('кодировка: ANSI (1251)');
+    // Ручная страница читает байты как есть: восемь байт UTF-8 дают восемь символов, а не шесть.
+    const shown = text() ?? '';
+    expect(shown).not.toBe('привет');
+    expect(shown.length).toBe(utf8Hello.length);
+  });
+
+  it('автоопределение остаётся подписанным, пока режим не выбран', () => {
+    renderDialog({ view: { status: 'ready', bytes: utf8Hello } });
+    expect(encoding()).toBe('кодировка: UTF-8 · авто');
+    expect(text()).toBe('привет');
+  });
+
+  it('селект держит текущий режим и называет пункты их цифрами', () => {
+    renderDialog({ mode: 'koi8-r' });
+    expect(modeSelect().value).toBe('koi8-r');
+    const labels = Array.from(modeSelect().options).map((option) => option.textContent);
+    expect(labels[0]).toBe('авто (0)');
+    expect(labels).toContain('KOI8-R (3)');
+    expect(labels).toContain('UTF-16 BE (6)');
+  });
+
+  it('смена пункта отдаёт выбор панели, а не читает файл заново', () => {
+    const { onMode, onReload } = renderDialog();
+    fireEvent.change(modeSelect(), { target: { value: 'ibm866' } });
+    expect(onMode).toHaveBeenCalledTimes(1);
+    expect(onMode).toHaveBeenCalledWith('ibm866');
+    expect(onReload).not.toHaveBeenCalled();
+  });
+
+  it('цифры выбирают страницу, 0 возвращает автоопределение', () => {
+    const { onMode } = renderDialog();
+    fireEvent.keyDown(shell(), { key: '3' });
+    expect(onMode).toHaveBeenLastCalledWith('koi8-r');
+    fireEvent.keyDown(shell(), { key: '0' });
+    expect(onMode).toHaveBeenLastCalledWith('auto');
+    fireEvent.keyDown(shell(), { key: '1' });
+    expect(onMode).toHaveBeenLastCalledWith('windows-1251');
+    expect(onMode).toHaveBeenCalledTimes(3);
+  });
+
+  it('цифра вне списка и связка с Ctrl кодировку не меняют', () => {
+    const { onMode } = renderDialog();
+    fireEvent.keyDown(shell(), { key: '7' });
+    fireEvent.keyDown(shell(), { key: '9', ctrlKey: true });
+    fireEvent.keyDown(shell(), { key: '2', altKey: true });
+    expect(onMode).not.toHaveBeenCalled();
+  });
+
+  it('байты вне выбранной страницы показаны заменителем — окно говорит об этом', () => {
+    // 0xff не начинает ни один символ UTF-8: декодер ставит U+FFFD, и молчать об этом
+    // нельзя — пользователь видит квадратик и не понимает, что страница выбрана чужая.
+    renderDialog({ mode: 'utf-8', view: { status: 'ready', bytes: new Uint8Array([0xff, 0x41]) } });
+    expect(text()).toBe(`${repl}A`);
+    expect(replacement()).toBe(
+      'байты вне выбранной страницы показаны заменителем — попробуйте другую кодировку',
+    );
+  });
+
+  it('читаемый текст плашки про заменитель не получает', () => {
+    renderDialog({ view: { status: 'ready', bytes: utf8Hello } });
+    expect(replacement()).toBeUndefined();
+  });
+
+  it('двоичное тело в ручном режиме плашки про заменитель не получает', () => {
+    renderDialog({ mode: 'koi8-r', view: { status: 'ready', bytes: new Uint8Array([0x4d, 0x5a, 0x00, 0x01]) } });
+    expect(replacement()).toBeUndefined();
+  });
+
+  it('пустой файл в ручном режиме называет выбранную страницу', () => {
+    renderDialog({ mode: 'utf-16be', view: { status: 'ready', bytes: new Uint8Array(0) } });
+    expect(screen.getByText('Файл пуст.')).toBeTruthy();
+    expect(encoding()).toBe('кодировка: UTF-16 BE');
+  });
+
+  it('клавиши кодировки панель под окном не получают', () => {
+    let leaked = 0;
+    render(
+      <div onKeyDown={() => { leaked += 1; }}>
+        <PreviewDialog
+          entry={{ name: 'notes.txt', path: 'D:\\notes\\notes.txt', size: 12 }}
+          index={0}
+          total={2}
+          view={{ status: 'ready', bytes: utf8.encode('текст') }}
+          mode="auto"
+          onNext={vi.fn()}
+          onPrev={vi.fn()}
+          onReload={vi.fn()}
+          onMode={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </div>,
+    );
+    fireEvent.keyDown(shell(), { key: '4' });
+    expect(leaked).toBe(0);
   });
 });

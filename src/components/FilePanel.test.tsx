@@ -4265,6 +4265,94 @@ describe('перебор файлов в окне просмотра (TC 3.1, ш
   });
 });
 
+describe('выбор кодировки в окне просмотра (TC 3.1, шаг 4)', () => {
+  const preview = (token: number, side: 'left' | 'right' = 'left'): PanelCommand => ({
+    side,
+    kind: 'preview',
+    token,
+  });
+  const rows = (items: FileEntry[]): DirectoryPage => ({
+    entries: items,
+    total: items.length,
+    offset: 0,
+    limit: 200,
+  });
+  // Два прохода: ответ чтения попадает в состояние через микросвязку после
+  // разрешённого промиса, один act его не догоняет.
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+  };
+  const modeSelect = () =>
+    document.querySelector('[data-preview-encoding-select]') as HTMLSelectElement;
+  const encoding = () => document.querySelector('[data-preview-encoding]')?.textContent;
+
+  beforeEach(() => {
+    mocks.readPreviewBytes.mockReset();
+    // Ответ = имя файла: по тексту видно, какой строке списка принадлежит показанное
+    // содержимое; ASCII читается одинаково в любой странице, поэтому смену кодировки
+    // наблюдают по плашке и по селектору, а не по буквам.
+    mocks.readPreviewBytes.mockImplementation(async (path: string) =>
+      new TextEncoder().encode(path.split('/').at(-1) ?? ''));
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt'), entry('б.txt')]));
+  });
+
+  it('выбранная страница называется в шапке вместо автоопределения', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(encoding()).toBe('кодировка: UTF-8 · авто');
+    fireEvent.keyDown(previewShell(), { key: '2' });
+    expect(modeSelect().value).toBe('ibm866');
+    expect(encoding()).toBe('кодировка: OEM (866)');
+  });
+
+  it('смена кодировки не читает файл заново', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    mocks.readPreviewBytes.mockClear();
+    fireEvent.change(modeSelect(), { target: { value: 'koi8-r' } });
+    expect(mocks.readPreviewBytes, 'байты уже в окне — диск трогать не нужно').not.toHaveBeenCalled();
+    expect(encoding()).toBe('кодировка: KOI8-R');
+  });
+
+  it('ручная кодировка доживает до шага по списку', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.keyDown(previewShell(), { key: '3' });
+    fireEvent.keyDown(previewShell(), { key: 'n' });
+    await flush();
+    // «б.txt» в UTF-8 — это байты D0 B1..., и в KOI8-R они читаются как «п╠.txt»:
+    // ручной режим обязан остаться в силе и для нового файла, иначе переключатель
+    // живёт только до первой стрелки.
+    expect(previewText()).toBe('п╠.txt');
+    expect(modeSelect().value).toBe('koi8-r');
+    expect(encoding()).toBe('кодировка: KOI8-R');
+  });
+
+  it('закрытие окна возвращает автоопределение', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.keyDown(previewShell(), { key: '2' });
+    expect(modeSelect().value).toBe('ibm866');
+    fireEvent.keyDown(previewShell(), { key: 'Escape' });
+    rerender(<FilePanel {...props} panelCommand={preview(2)} />);
+    await flush();
+    expect(modeSelect().value).toBe('auto');
+    expect(encoding()).toBe('кодировка: UTF-8 · авто');
+  });
+});
 describe('пользовательский набор колонок панели (TC 3.6 шаг 1)', () => {
 
   const header = () => document.querySelector('[data-column-set]');

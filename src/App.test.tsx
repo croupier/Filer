@@ -1225,6 +1225,7 @@ describe('окно просмотра файла под курсором (TC 3.1
     // Шаг 3 добавил перебор: список клавиш обязан называть `n`/`p`, иначе пользователь
     // узнает о них только из подсказки внутри окна.
     expect(within(dialog).getByText('F3').parentElement?.textContent).toContain('соседние файлы — n и p');
+    expect(within(dialog).getByText('F3').parentElement?.textContent).toContain('кодировка — цифры');
     expect(within(dialog).getByText('F3').parentElement?.textContent).toContain('Esc или q');
   });
 });
