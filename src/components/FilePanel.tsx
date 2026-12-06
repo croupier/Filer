@@ -222,6 +222,12 @@ interface FilePanelProps {
   onCompareClear?: () => void;
   /** Кнопка сводки: включить/выключить режим «скрыть одинаковые». */
   onCompareHideSame?: (next: boolean) => void;
+  /** Режим «только выделенные» (TC 1.6): панель показывает строки с отметкой.
+   *  Флаг живёт в `App` по одному на сторону — у донора опция меню Show относится
+   *  к панели, а не к списку, и переключается она на активной панели. */
+  selectedOnly?: boolean;
+  /** Кнопка плашки: выйти из режима «только выделенные» для своей стороны. */
+  onSelectedOnlyChange?: (next: boolean) => void;
   /** Открыть диалог расширенного поиска с этими условиями — кнопка в заголовке
    *  результата. Модалку рисует не панель, а общий слой `Dialog` в `App`. */
   onAdvancedSearch?: (prefill: SearchRequest) => void;
@@ -432,6 +438,8 @@ export function FilePanel({
   compare,
   onCompareClear,
   onCompareHideSame,
+  selectedOnly = false,
+  onSelectedOnlyChange,
   onAdvancedSearch,
 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
@@ -1438,9 +1446,19 @@ export function FilePanel({
     () => (compareLive?.hideSame ? hiddenSamePaths(compareLive.data) : NO_PATHS),
     [compareLive],
   );
-  const visibleEntries = compareHidden.size > 0
+  // TC 1.6 «Only selected files»: «This option hides all files which aren't currently
+  // selected» (.sandbox/tc-help/only_selected.htm). Сокрытие — вид, а не событие, как
+  // у «скрыть одинаковые»: список пересобирается на каждый рендер, поэтому и курсор,
+  // и `aria-posinset`, и высота виртуализации считаются уже по фильтрованному списку.
+  // Backend-скоуп «выделен весь каталог» сокрытие пропускает: отметка тогда живёт вне
+  // загруженной страницы, и на второй странице скрылись бы все строки (#254).
+  const selectedOnlyLive = !search && selectedOnly && !selectionScope;
+  const shownEntries = compareHidden.size > 0
     ? entries.filter((entry) => !compareHidden.has(entry.path))
     : entries;
+  const visibleEntries = selectedOnlyLive
+    ? shownEntries.filter((entry) => selectedPaths.has(entry.path))
+    : shownEntries;
 
   // Индекс курсора живёт в списке, а список страничный: чтобы фоновая сверка
   // вернула подсветку на тот же объект, путь под курсором запоминаем на каждом
@@ -1798,6 +1816,11 @@ export function FilePanel({
       const from = Math.min(anchorRef.current, index, visibleEntries.length - 1);
       const to = Math.max(anchorRef.current, index);
       setSelectedPaths(new Set(visibleEntries.slice(from, to + 1).map((item) => item.path)));
+    } else if (selectedOnlyLive) {
+      // TC 1.6: в режиме «только выделенные» обычный сброс отметок на курсорную
+      // строку спрятал бы весь список под ногами — стрелки двигают курсор, а
+      // набранное выделение остаётся (у донора курсор и отметка разведены).
+      anchorRef.current = index;
     } else {
       anchorRef.current = index;
       setSelectedPaths(new Set([entry.path]));
@@ -3122,7 +3145,13 @@ export function FilePanel({
         {visibleEntries.length === 0 && !loading && !error && !parentPath ? (
           <div className="flex h-full min-h-36 flex-col items-center justify-center gap-3 text-slate-600">
             <FolderOpen size={34} strokeWidth={1.3} />
-            <span className="text-[13px]">{query ? 'Ничего не найдено' : 'Папка пуста'}</span>
+            {/* Пустой каталог обязан называться пустым и при включённом режиме:
+                списку нечего прятать, и винить в этом фильтр было бы обманом. */}
+            <span className="text-[13px]">
+              {selectedOnlyLive && shownEntries.length > 0
+                ? 'Нет выделенных объектов'
+                : query ? 'Ничего не найдено' : 'Папка пуста'}
+            </span>
           </div>
         ) : (
           <div className="py-1">
@@ -3359,6 +3388,36 @@ export function FilePanel({
               снять
             </button>
           </span>
+        </div>
+      )}
+
+      {selectedOnly && !search && (
+        // Плашка режима: без неё список выглядел бы обрезанным молча. Кнопка — тот
+        // же выход, что и пункт меню «Вид»: у донора сочетания клавиш у опции нет.
+        <div
+          data-selected-only
+          className="flex h-7 shrink-0 items-center gap-2 border-t border-white/7 bg-[#121720] px-3 text-[10px] text-slate-400"
+        >
+          <span
+            className="truncate text-slate-300"
+            title={selectionScope
+              ? 'Отметка всего каталога живёт вне загруженной страницы: какие строки скрывать — неизвестно (#254)'
+              : 'Скрыты строки без отметки; отметку ставят мышь, Insert или «выделить всё»'}
+          >
+            {selectionScope
+              ? 'Только выделенные · выделен весь каталог — список не меняем'
+              : `Только выделенные · ${formatNumber(visibleEntries.length)} из ${formatNumber(entries.length)} на странице`}
+          </span>
+          <button
+            type="button"
+            aria-label="Показать все объекты"
+            title="Вернуть строки без отметки"
+            onClick={() => onSelectedOnlyChange?.(false)}
+            className="ml-auto flex h-5 shrink-0 items-center gap-1 rounded px-1.5 text-sky-300 hover:bg-white/5"
+          >
+            <X size={11} />
+            показать все
+          </button>
         </div>
       )}
 

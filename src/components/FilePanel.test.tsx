@@ -132,6 +132,8 @@ function renderPanel(options: {
   compare?: { data: CompareSide; deep: boolean; hideSame: boolean; token: number };
   onCompareClear?: () => void;
   onCompareHideSame?: (next: boolean) => void;
+  selectedOnly?: boolean;
+  onSelectedOnlyChange?: (next: boolean) => void;
 } = {}) {
   const props = {
     side: 'left' as const,
@@ -4044,5 +4046,155 @@ describe('вход в свой набор колонок (TC 3.6 шаг 2)', () 
     await screen.findByText('file-0');
     shiftF1();
     expect(columnSet()).toBe('detail');
+  });
+});
+
+// TC 1.6: «Only selected files» из меню Show. Донор — «This option hides all files
+// which aren't currently selected» (.sandbox/tc-help/only_selected.htm), и у опции нет
+// своей клавиши, поэтому здесь проверяется только слой панели: маршрутом пункта
+// меню занимается App.test.tsx, а живой вход остаётся за GUI-контуром.
+describe('режим «только выделенные» в панели (TC 1.6)', () => {
+  const fourFiles = async (_path: string, query: { offset?: number }) => ({
+    entries: ['a.txt', 'b.txt', 'c.txt', 'd.txt'].map((name) => entry(name)),
+    total: 4,
+    offset: query.offset ?? 0,
+    limit: 200,
+  });
+
+  const shownPaths = () =>
+    Array.from(document.querySelectorAll('[data-entry-path]'), (node) => node.getAttribute('data-entry-path'));
+  const cursorPath = () =>
+    document.querySelector('[data-cursor]')?.getAttribute('data-entry-path') ?? null;
+  const strip = () => document.querySelector('[data-selected-only]')?.textContent ?? '';
+  const row = (name: string) => document.querySelector(`[data-entry-path="/tmp/home/${name}"]`);
+
+  it('режим оставляет в списке только отмеченные строки', async () => {
+    mocks.listDirectory.mockImplementation(fourFiles);
+    const panel = renderPanel();
+    await screen.findByText('c.txt');
+
+    fireEvent.click(row('c.txt')!);
+    panel.rerender(<FilePanel {...panel.props} selectedOnly />);
+
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/c.txt']));
+    expect(row('c.txt')?.getAttribute('aria-selected')).toBe('true');
+    // Числа в плашке на месте: без них «обрезанный» список неотличим от
+    // усечённого ответа бэкенда.
+    expect(strip()).toContain('1 из 4 на странице');
+  });
+
+  it('кнопка плашки выходит из режима, потому что своей клавиши у него нет', async () => {
+    const onSelectedOnlyChange = vi.fn();
+    mocks.listDirectory.mockImplementation(fourFiles);
+    renderPanel({ onSelectedOnlyChange, selectedOnly: true });
+    // Строки скрыты до отметок, поэтому ждать приходится плашку, а не имя файла.
+    await waitFor(() => expect(strip()).toContain('0 из 4 на странице'));
+
+    expect(shownPaths()).toEqual([]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Показать все объекты' }));
+    expect(onSelectedOnlyChange).toHaveBeenCalledWith(false);
+  });
+
+  it('стрелки ходят по видимым строкам и не сбрасывают набранные отметки', async () => {
+    mocks.listDirectory.mockImplementation(fourFiles);
+    const panel = renderPanel();
+    await screen.findByText('d.txt');
+
+    fireEvent.click(row('a.txt')!);
+    fireEvent.click(row('c.txt')!, { ctrlKey: true });
+    panel.rerender(<FilePanel {...panel.props} selectedOnly />);
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/a.txt', '/tmp/home/c.txt']));
+
+    // Курсор был на индексе 2 полного списка: в фильтрованном он обрезан до
+    // последней видимой строки, а не уехал в начало каталога.
+    expect(cursorPath()).toBe('/tmp/home/c.txt');
+    expect(row('c.txt')?.getAttribute('aria-posinset')).toBe('2');
+    const list = screen.getByRole('listbox');
+
+    fireEvent.keyDown(list, { key: 'ArrowUp' });
+    expect(cursorPath()).toBe('/tmp/home/a.txt');
+    // Вне режима обычная стрелка оставляет в выделении одну строку. Здесь тот же
+    // сброс спрятал бы весь список под курсором, поэтому отметки держатся.
+    expect(shownPaths()).toEqual(['/tmp/home/a.txt', '/tmp/home/c.txt']);
+    expect(strip()).toContain('2 из 4 на странице');
+
+    fireEvent.keyDown(list, { key: 'ArrowDown' });
+    expect(cursorPath()).toBe('/tmp/home/c.txt');
+  });
+
+  it('снятие отметки по `Insert` прячет строку обратно', async () => {
+    mocks.listDirectory.mockImplementation(fourFiles);
+    const panel = renderPanel();
+    await screen.findByText('d.txt');
+
+    fireEvent.click(row('a.txt')!);
+    fireEvent.click(row('c.txt')!, { ctrlKey: true });
+    panel.rerender(<FilePanel {...panel.props} selectedOnly />);
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/a.txt', '/tmp/home/c.txt']));
+    const list = screen.getByRole('listbox');
+
+    fireEvent.keyDown(list, { key: 'Insert' });
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/a.txt']));
+    expect(strip()).toContain('1 из 4 на странице');
+
+    // Второй `Insert` на единственной видимой строке — то же правило, что сняло
+    // отметку с кликнутого файла (#209): строка остаётся помеченной.
+    fireEvent.keyDown(list, { key: 'Insert' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(shownPaths()).toEqual(['/tmp/home/a.txt']);
+  });
+
+  it('список результатов поиска режим не прячет и плашку не показывает', async () => {
+    renderPanel({ selectedOnly: true });
+    await waitFor(() => expect(document.querySelector('[data-selected-only]')).toBeTruthy());
+    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
+
+    fireEvent.change(input, { target: { value: 'main' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await screen.findByText('main.rs');
+
+    // Находки живут своим списком: отметок каталога на них не распространяют,
+    // иначе результат обхода исчезал бы молча.
+    expect(document.querySelectorAll('[data-search-hit-path]')).toHaveLength(2);
+    expect(document.querySelector('[data-selected-only]')).toBeNull();
+  });
+
+  it('выделенный весь каталог не даёт режиму спрятать страницу', async () => {
+    mocks.listDirectory.mockImplementation(fourFiles);
+    const panel = renderPanel();
+    await screen.findByText('d.txt');
+
+    fireEvent.click(row('a.txt')!);
+    panel.rerender(<FilePanel {...panel.props} selectedOnly />);
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/a.txt']));
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() => expect(shownPaths()).toHaveLength(4));
+    // Скоуп «весь каталог» описывает отметки вне страницы: сокрытие по нему
+    // обнулило бы следующую страницу, поэтому список остаётся и объясняется.
+    expect(strip()).toContain('выделен весь каталог — список не меняем');
+    expect(panel.props.onSelectionChange).toHaveBeenLastCalledWith(
+      'left',
+      expect.objectContaining({ scope: { query: '', showHidden: true, total: 4 } }),
+    );
+  });
+
+  it('пустой каталог при включённом режиме остаётся пустым', async () => {
+    mocks.parentDirectory.mockResolvedValue('');
+    mocks.listDirectory.mockResolvedValue({ entries: [], total: 0, offset: 0, limit: 200 });
+    renderPanel({ selectedOnly: true });
+
+    // Прятать нечего: режим не должен присваивать себе чужую пустоту.
+    expect(await screen.findByText('Папка пуста')).toBeTruthy();
+    expect(screen.queryByText('Нет выделенных объектов')).toBeNull();
+  });
+
+  it('каталог без отметок объясняет пустой список режимом', async () => {
+    mocks.parentDirectory.mockResolvedValue('');
+    mocks.listDirectory.mockImplementation(fourFiles);
+    renderPanel({ selectedOnly: true });
+
+    await waitFor(() => expect(screen.getByText('Нет выделенных объектов')).toBeTruthy());
   });
 });
