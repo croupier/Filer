@@ -2,6 +2,7 @@ import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-l
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import type {
+  CommandOutcome,
   ContentBatch,
   ContentHit,
   ContentQuery,
@@ -28,6 +29,7 @@ const mocks = vi.hoisted(() => ({
   isTauri: vi.fn(),
   cancelRemoteListing: vi.fn(),
   remoteHomePath: vi.fn(),
+  runCommandLine: vi.fn(),
   subscribeToListingProgress: vi.fn(),
   searchDirectory: vi.fn(),
   searchContent: vi.fn(),
@@ -55,6 +57,7 @@ vi.mock('../lib/files', async (importOriginal) => {
     isTauri: mocks.isTauri,
     cancelRemoteListing: mocks.cancelRemoteListing,
     remoteHomePath: mocks.remoteHomePath,
+    runCommandLine: mocks.runCommandLine,
     subscribeToListingProgress: mocks.subscribeToListingProgress,
     searchDirectory: mocks.searchDirectory,
     searchContent: mocks.searchContent,
@@ -196,6 +199,17 @@ beforeEach(() => {
   // Возврат из редактора: по умолчанию сверять нечего — ответ `null` означает
   // демо-режим, иначе проверка зависла бы на незапрошенном stat.
   mocks.refreshObject.mockReset().mockResolvedValue(null);
+  // Строка панели (TC 3.7): по умолчанию команда завершается успешно и без
+  // вывода — проверки подменяют ответ, когда им важно содержимое.
+  mocks.runCommandLine.mockReset().mockResolvedValue({
+    exit: 0,
+    output: '',
+    truncated: false,
+    timedOut: false,
+    lossy: false,
+    durationMs: 5,
+    directory: null,
+  });
   // Тесты идут на зеркале macOS, а состав меню зависит от платформы: признак
   // подменяется явно, иначе проверка «Стандартного меню ОС» зависела бы от хоста.
   mocks.currentPlatform.mockReset().mockReturnValue('windows');
@@ -4799,5 +4813,253 @@ describe('режим «только выделенные» в панели (TC 1
     // иначе отметка возвращала бы строку, которую пользователь только что убрал.
     await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/c.txt']));
     expect(strip()).toContain('1 из 4 на странице');
+  });
+});
+
+
+describe('командная строка панели (TC 3.7, шаг 1)', () => {
+  const rows = (items: FileEntry[]): DirectoryPage => ({
+    entries: items,
+    total: items.length,
+    offset: 0,
+    limit: 200,
+  });
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+  const cmd = () => document.querySelector<HTMLInputElement>('[data-cmdline="left"]');
+  const list = () => document.querySelector('[data-panel-focus]');
+  const logTexts = (onLog: unknown) =>
+    ((onLog as { mock: { calls: unknown[][] } }).mock.calls ?? []).map((call) => String(call[0]));
+
+  /// Набор строк вывода: ответ бэкенда с указанными полями.
+  const answer = (patch: Partial<CommandOutcome> = {}) => ({
+    exit: 0,
+    output: '',
+    truncated: false,
+    timedOut: false,
+    lossy: false,
+    durationMs: 5,
+    directory: null,
+    ...patch,
+  });
+
+  it('поле показывает каталог панели, пока пустое', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    expect(cmd()?.getAttribute('placeholder')).toBe('/tmp/home');
+    expect(cmd()?.getAttribute('aria-label')).toBe('Командная строка');
+    expect(cmd()?.disabled).toBe(false);
+  });
+
+  it('Enter запускает команду в каталоге панели и перечитывает список', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    mocks.listDirectory.mockClear();
+
+    fireEvent.change(cmd()!, { target: { value: 'ls -l' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+
+    expect(mocks.runCommandLine).toHaveBeenCalledWith('/tmp/home', 'ls -l');
+    // Команда могла создать или удалить файлы: список обязан сойтись с диском.
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledWith(
+      '/tmp/home',
+      expect.objectContaining({ offset: 0 }),
+      '',
+    ));
+    expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('команда «ls -l» запускается в /tmp/home'));
+    expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('код 0'), 'success');
+  });
+
+  it('вывод уходит в журнал построчно', async () => {
+    mocks.runCommandLine.mockResolvedValue(answer({ output: 'раз\nдва' }));
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.change(cmd()!, { target: { value: 'dir' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+
+    const logs = logTexts(props.onLog);
+    expect(logs).toContain('Левая панель: раз');
+    expect(logs).toContain('Левая панель: два');
+    expect(logs.some((line) => line.includes('раз\nдва'))).toBe(false);
+  });
+
+  it('ненулевой код помечен предупреждением, усечение — названо', async () => {
+    mocks.runCommandLine.mockResolvedValue(answer({ exit: 2, output: 'a', truncated: true }));
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.change(cmd()!, { target: { value: 'fc a b' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+
+    expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('байт больше потолка — вывод обрезан'),
+      'warning',
+    );
+    expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('код 2'), 'warning');
+  });
+
+  it('внутренний cd переводит панель без обновления прежнего каталога', async () => {
+    mocks.runCommandLine.mockResolvedValue(
+      answer({ exit: null, output: '/tmp/home/src', directory: '/tmp/home/src' }),
+    );
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    mocks.listDirectory.mockClear();
+
+    fireEvent.change(cmd()!, { target: { value: 'cd src' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledWith(
+      '/tmp/home/src',
+      expect.objectContaining({ offset: 0 }),
+      '',
+    ));
+    expect(mocks.listDirectory.mock.calls.filter((call) => call[0] === '/tmp/home')).toHaveLength(0);
+    expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('выполнена внутри'), 'success');
+  });
+
+  it('SSH-панель отказывает, не запуская локальную оболочку', async () => {
+    const { props } = renderPanel({ initialPaths: ['macmini:/tmp/filer-x-check'] });
+    await screen.findByText('file-0');
+
+    fireEvent.change(cmd()!, { target: { value: 'ls' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+
+    expect(mocks.runCommandLine).not.toHaveBeenCalled();
+    expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('работает с локальным каталогом — macmini недоступен'),
+      'warning',
+    );
+  });
+
+  it('пустой Enter открывает объект под курсором', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('readme.txt')]));
+    const { props } = renderPanel();
+    await screen.findByText('readme.txt');
+
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+
+    expect(mocks.runCommandLine).not.toHaveBeenCalled();
+    expect(props.onOpenEntry).toHaveBeenCalledWith(expect.objectContaining({ name: 'readme.txt' }));
+    // Донор: «put cursor back in file window» — фокус возвращается в список.
+    expect(document.activeElement).toBe(list());
+  });
+
+  it('Esc очищает строку и возвращает фокус списку', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    fireEvent.change(cmd()!, { target: { value: 'dir /s' } });
+    cmd()!.focus();
+    expect(cmd()?.value).toBe('dir /s');
+
+    fireEvent.keyDown(cmd()!, { key: 'Escape' });
+
+    expect(cmd()?.value).toBe('');
+    expect(document.activeElement).toBe(list());
+    expect(mocks.runCommandLine).not.toHaveBeenCalled();
+  });
+
+  it('Tab остаётся в списке этой панели, а не уходит на соседнюю', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    cmd()!.focus();
+
+    fireEvent.keyDown(cmd()!, { key: 'Tab' });
+
+    expect(document.activeElement).toBe(list());
+    expect(props.onActivate).not.toHaveBeenCalledWith('right');
+  });
+
+  it('вторая команда во время запуска не стартует', async () => {
+    const sink: { release?: (value: CommandOutcome) => void } = {};
+    mocks.runCommandLine.mockImplementation(
+      () => new Promise<CommandOutcome>((resolve) => { sink.release = resolve; }),
+    );
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.change(cmd()!, { target: { value: 'ping host' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+    fireEvent.change(cmd()!, { target: { value: 'dir' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+
+    expect(mocks.runCommandLine).toHaveBeenCalledTimes(1);
+    expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('предыдущая команда ещё выполняется'),
+      'warning',
+    );
+    // Строка обязана называть ожидание числом: без плашки «зависло» и «работает»
+    // выглядят для пользователя одинаково.
+    // Узел держится, а не ищется заново: снятый атрибут выводит плашку из-
+    // под селектора, и повторный поиск вернул бы undefined вместо ответа.
+    const badge = document.querySelector('[data-cmdline-state]');
+    expect(badge?.getAttribute('data-cmdline-state')).toBe('running');
+    expect(badge?.textContent).toContain('выполняется до 60 с');
+    act(() => sink.release?.(answer()));
+    await flush();
+    expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('код 0'), 'success');
+    // Снятая команда возвращает обычную подпись строки: иначе плашка осталась бы
+    // висеть после ответа.
+    expect(badge?.getAttribute('data-cmdline-state')).toBeNull();
+    expect(badge?.textContent).toContain('Локально');
+  });
+
+  it('ответ позднего запуска не двигает панель и не перечитывает каталог', async () => {
+    const sink: { release?: (value: CommandOutcome) => void } = {};
+    mocks.runCommandLine.mockImplementation(
+      () => new Promise<CommandOutcome>((resolve) => { sink.release = resolve; }),
+    );
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.change(cmd()!, { target: { value: 'cd src' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+    // Пока команда шла, панель ушла наверх: применять ответ прежнего каталога нельзя.
+    fireEvent.click(screen.getByRole('button', { name: 'Наверх' }));
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledWith(
+      '/tmp',
+      expect.objectContaining({ offset: 0 }),
+      '',
+    ));
+    mocks.listDirectory.mockClear();
+
+    act(() => sink.release?.(answer({ exit: null, output: '/tmp/home/src', directory: '/tmp/home/src' })));
+    await flush();
+
+    expect(mocks.listDirectory.mock.calls.filter((call) => call[0] === '/tmp/home/src')).toHaveLength(0);
+    expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('результат команды не применяется'),
+      'warning',
+    );
+  });
+
+  it('снятая команда помечена в журнале, а не показана нулевым кодом', async () => {
+    mocks.runCommandLine.mockResolvedValue(answer({ exit: null, timedOut: true }));
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.change(cmd()!, { target: { value: 'net share' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+
+    expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('не уложилась в 60 с и снята'),
+      'warning',
+    );
+    expect(logTexts(props.onLog).some((line) => line.includes('код 0'))).toBe(false);
   });
 });

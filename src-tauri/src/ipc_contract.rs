@@ -32,6 +32,7 @@ mod tests {
                 crate::tree::tree_children,
                 crate::platform::open_editor,
                 crate::preview::preview_object,
+                crate::cmdline::run_command_line,
             ])
             .build(mock_context(noop_assets()))
             .expect("мок-приложение не собралось")
@@ -280,6 +281,60 @@ mod tests {
     /// ветка обязана отказаться. Если имя параметра в команде разойдётся с именем
     /// в теле запроса, `program` доедет как `None`, файл уйдёт штатной программе
     /// площадки и вызов вернётся успешно — отказа проверка не увидит.
+    /// Имена аргументов команды проверяются её собственными отказами:
+    /// расхождение имён дало бы системный «missing required key» вместо нашего
+    /// текста, и проверка отличила бы один отказ от другого.
+    #[test]
+    fn run_command_line_reads_the_dir_and_line_arguments_by_name() {
+        let root = crate::test_sandbox("ipc-cmdline");
+        fs::create_dir_all(&root).expect("песочница команды не создана");
+        let path = root.to_string_lossy().to_string();
+
+        let blank = invoke("run_command_line", json!({ "dir": path, "line": "   " }))
+            .expect_err("пустая строка — отказ");
+        let blank = blank.as_str().unwrap_or_else(|| panic!("ошибка не строкой: {blank}"));
+        assert!(blank.contains("пуста"), "{blank}");
+
+        let missing = invoke(
+            "run_command_line",
+            json!({ "dir": "/нет-такого-каталога-151-ipc", "line": "echo x" }),
+        )
+        .expect_err("каталога нет — отказ");
+        let missing = missing.as_str().unwrap_or_else(|| panic!("ошибка не строкой: {missing}"));
+        assert!(missing.contains("нет-такого-каталога-151-ipc"), "{missing}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Форма ответа — та, что читает фронтенд (`src/lib/files.ts`): camelCase для
+    /// `durationMs` и `timedOut`, отсутствие кода как `null`, а не как пропуск поля.
+    #[test]
+    fn run_command_line_answers_with_the_outcome_shape() {
+        let root = crate::test_sandbox("ipc-cmdline-shape");
+        fs::create_dir_all(&root).expect("песочница формы не создана");
+        let value = invoke(
+            "run_command_line",
+            json!({ "dir": root.to_string_lossy(), "line": "exit 3" }),
+        )
+        .expect("run_command_line должен ответить");
+        for key in [
+            "exit",
+            "output",
+            "truncated",
+            "timedOut",
+            "lossy",
+            "durationMs",
+            "directory",
+        ] {
+            assert!(value.get(key).is_some(), "в CommandOutcome нет поля {key}: {value}");
+        }
+        assert_eq!(value["exit"], 3, "код возврата потерялся: {value}");
+        assert_eq!(value["truncated"], false);
+        assert_eq!(value["timedOut"], false);
+        assert_eq!(value["lossy"], false);
+        assert!(value["directory"].is_null(), "у процесса нет каталога перехода: {value}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn open_editor_launches_the_program_it_received() {
         let root = crate::test_sandbox("ipc-editor");

@@ -1167,6 +1167,22 @@ describe('правка файла во внешнем редакторе в сп
   });
 });
 
+describe('строка панели в справке (TC 3.7, шаг 1)', () => {
+  // У поля нет собственной клавиши: про него пользователь узнаёт из справки, и
+  // перенос строки в другой раздел ломает проверку намеренно.
+  it('раздел навигации перечисляет строку панели и её клавиши', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.navigation' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+
+    const row = within(dialog).getByText('Строка панели').parentElement;
+    expect(row?.textContent).toContain('команда в каталоге панели');
+    expect(row?.textContent).toContain('объект под курсором');
+    expect(row?.textContent).toContain('вернуться в список');
+  });
+});
+
 describe('окно просмотра файла под курсором (TC 3.1, шаг 2)', () => {
   const left = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
   const right = () => document.querySelector('[data-panel="right"]')?.getAttribute('data-command');
