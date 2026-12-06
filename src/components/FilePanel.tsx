@@ -61,6 +61,7 @@ import {
   openShellContextMenu,
   openShellOpenWith,
   parentDirectory,
+  readPreviewBytes,
   refreshObject,
   remoteHomePath,
   searchContent,
@@ -100,6 +101,7 @@ import {
 import { ContextMenu } from './ContextMenu';
 import { TabListDialog } from './TabListDialog';
 import { HistoryDialog } from './HistoryDialog';
+import { PreviewDialog, type PreviewView } from './PreviewDialog';
 import type { MenuNode } from './MenuSurface';
 import { SearchResults, type SearchState } from './SearchResults';
 import { DirTree } from './DirTree';
@@ -454,6 +456,14 @@ export function FilePanel({
   // поэтому журнал за время его жизни не меняется, а читать ref в рендере —
   // значит рисовать состояние, которого React не видит.
   const [historyDialog, setHistoryDialog] = useState<{ kind: HistoryListKind; visits: Visit[] } | null>(null);
+  // Окно внутреннего просмотрщика (`F3`, TC 3.1 шаг 2). Строка снимается в момент
+  // открытия, как журнал истории: модальное окно не переживает движение по списку.
+  // Ответ чтения приходит позже закрытия и позже нового открытия — его отличает
+  // токен запроса (`previewTokenRef`), поэтому окно хранит и состояние загрузки.
+  const [previewDialog, setPreviewDialog] = useState<{
+    entry: { name: string; path: string; size: number | null };
+    view: PreviewView;
+  } | null>(null);
   // Дерево каталогов вместо списка (`Ctrl+F8`, TC 2.9): режим просмотра панели.
   // Само дерево и его узлы живут в `DirTree`, здесь только включение и выключение.
   const [treeOn, setTreeOn] = useState(false);
@@ -553,6 +563,9 @@ export function FilePanel({
     modified: number | null;
     directory: string;
   } | null>(null);
+  // Номер открытого окна просмотрщика: `F3` нажимается подряд по разным файлам,
+  // и ответ медленного чтения обязан уходить в то окно, ради которого был начат.
+  const previewTokenRef = useRef(0);
 
   const tabCachesRef = useRef(new Map<string, DirectorySessionCache>());
   const tabSessionsRef = useRef(new Map<string, string>());
@@ -1633,6 +1646,55 @@ export function FilePanel({
       });
   }, [cursor, editorProgram, loading, onLog, panelName, visibleEntries]);
 
+  /// TC `F3`: окно просмотрщика над файлом под курсором. Отметки и курсор не
+  /// меняются — донор в Lister оставляет панель на той же строке. Каталог
+  /// показывать нечем, а удалённый читается через SSH («скачать → показать») —
+  /// это строка плана WINSCP, поэтому оба случая дают подсказку, а не молчание.
+  const previewUnderCursor = useCallback(() => {
+    if (loading) {
+      onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
+      return;
+    }
+    const entry = visibleEntries[Math.min(cursor, Math.max(0, visibleEntries.length - 1))];
+    if (!entry) {
+      onLog(`${panelName}: просмотр — нужен файл под курсором`, 'warning');
+      return;
+    }
+    if (entry.isDir) {
+      onLog(`${panelName}: ${entry.name} — каталог, показывать нечего`, 'warning');
+      return;
+    }
+    if (isRemotePath(entry.path)) {
+      onLog(`${panelName}: ${entry.name} — удалённый файл, просмотр не реализован`, 'warning');
+      return;
+    }
+    const target = { name: entry.name, path: entry.path, size: entry.size ?? null };
+    const token = previewTokenRef.current + 1;
+    previewTokenRef.current = token;
+    setPreviewDialog({ entry: target, view: { status: 'loading' } });
+    void readPreviewBytes(target.path)
+      .then((bytes) => {
+        // Окно уже закрыто или открыто над другим файлом: поздний ответ старого
+        // чтения не должен возвращать закрытое окно и не должен подменять новый файл.
+        if (previewTokenRef.current !== token) return;
+        setPreviewDialog({ entry: target, view: { status: 'ready', bytes } });
+      })
+      .catch((error: unknown) => {
+        if (previewTokenRef.current !== token) return;
+        setPreviewDialog({
+          entry: target,
+          view: { status: 'error', message: error instanceof Error ? error.message : String(error) },
+        });
+      });
+  }, [cursor, loading, onLog, panelName, visibleEntries]);
+
+  /// Закрытие снимает токен: идущее чтение иначе подняло бы окно обратно после
+  /// `Esc` — пользователь нажал закрыть, а не открыл просмотр заново.
+  const closePreview = useCallback(() => {
+    previewTokenRef.current += 1;
+    setPreviewDialog(null);
+  }, []);
+
   /// Возврат из редактора: сверка стоит одного `stat`, а не перечитки каталога.
   /// Страницу перезаписываем только когда файл реально изменился или исчез —
   /// иначе каждое переключение окна дёргало бы диск, а на сетевой шаре ещё и
@@ -2199,10 +2261,13 @@ export function FilePanel({
       openHistoryDialog(command.kind === 'history-recent' ? 'recent' : 'frequent');
     } else if (command.kind === 'edit') {
       editUnderCursor();
+    } else if (command.kind === 'preview') {
+      // TC 3.1 шаг 2: цель чтения — строка под курсором, её знает только панель.
+      previewUnderCursor();
     } else if (command.kind === 'columns-custom') {
       toggleCustomColumns();
     }
-  }, [editUnderCursor, goUp, loadDirectory, moveInHistory, onLog, openHistoryDialog, panelName, side, toggleCustomColumns, toggleTabLock, treeOn]);
+  }, [editUnderCursor, goUp, loadDirectory, moveInHistory, onLog, openHistoryDialog, panelName, previewUnderCursor, side, toggleCustomColumns, toggleTabLock, treeOn]);
 
   // Диалог «Расширенный поиск» открыт из `App`: панель применяет условия как их
   // задал пользователь, включая список каталогов.
@@ -3488,6 +3553,9 @@ export function FilePanel({
           onSwitch={(kind) => setHistoryDialog((current) => (current ? { ...current, kind } : current))}
           onClose={() => setHistoryDialog(null)}
         />
+      )}
+      {previewDialog && (
+        <PreviewDialog entry={previewDialog.entry} view={previewDialog.view} onClose={closePreview} />
       )}
     </section>
   );
