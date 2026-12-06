@@ -364,6 +364,18 @@ function hitFromListEntry(entry: FileEntry): SearchHit {
 const ROW_HEIGHT = 30;
 const VIRTUAL_OVERSCAN = 6;
 
+/// Строка, которую умеет показать просмотрщик: имя, путь и показанный размер.
+type PreviewTarget = { name: string; path: string; size: number | null };
+
+/// Список перебора для окна просмотрщика (TC 3.1 шаг 3): только локальные файлы.
+/// Каталог показывать нечем, а удалённый читается через SSH — это строка плана
+/// WINSCP, и листатель не должен наступать на отказ чтения.
+function previewFilesOf(items: FileEntry[]): PreviewTarget[] {
+  return items
+    .filter((item) => !item.isDir && !isRemotePath(item.path))
+    .map((item) => ({ name: item.name, path: item.path, size: item.size ?? null }));
+}
+
 function createId() {
   return typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
@@ -456,12 +468,14 @@ export function FilePanel({
   // поэтому журнал за время его жизни не меняется, а читать ref в рендере —
   // значит рисовать состояние, которого React не видит.
   const [historyDialog, setHistoryDialog] = useState<{ kind: HistoryListKind; visits: Visit[] } | null>(null);
-  // Окно внутреннего просмотрщика (`F3`, TC 3.1 шаг 2). Строка снимается в момент
-  // открытия, как журнал истории: модальное окно не переживает движение по списку.
-  // Ответ чтения приходит позже закрытия и позже нового открытия — его отличает
-  // токен запроса (`previewTokenRef`), поэтому окно хранит и состояние загрузки.
+  // Окно внутреннего просмотрщика (`F3`, TC 3.1 шаги 2–3). Список файлов снимается
+  // в момент открытия, как журнал истории: модальное окно не переживает движение
+  // по списку, и `n`/`p` не уводят на строку, которой было под курсором. Ответ
+  // чтения приходит позже закрытия и позже нового шага — его отличает токен
+  // запроса (`previewTokenRef`), поэтому окно хранит и состояние загрузки.
   const [previewDialog, setPreviewDialog] = useState<{
-    entry: { name: string; path: string; size: number | null };
+    files: PreviewTarget[];
+    index: number;
     view: PreviewView;
   } | null>(null);
   // Дерево каталогов вместо списка (`Ctrl+F8`, TC 2.9): режим просмотра панели.
@@ -1646,6 +1660,29 @@ export function FilePanel({
       });
   }, [cursor, editorProgram, loading, onLog, panelName, visibleEntries]);
 
+  /// Чтение строки перебора: токен поднимается до запроса, поэтому поздний ответ
+  /// старого файла не подменяет новый и не поднимает закрытое окно.
+  const readPreviewTarget = useCallback((files: PreviewTarget[], index: number) => {
+    const token = previewTokenRef.current + 1;
+    previewTokenRef.current = token;
+    setPreviewDialog({ files, index, view: { status: 'loading' } });
+    void readPreviewBytes(files[index].path)
+      .then((bytes) => {
+        // Окно уже закрыто или открыто над другим файлом: идущее чтение иначе
+        // вернуло бы закрытое окно и показало бы текст прежнего файла.
+        if (previewTokenRef.current !== token) return;
+        setPreviewDialog({ files, index, view: { status: 'ready', bytes } });
+      })
+      .catch((error: unknown) => {
+        if (previewTokenRef.current !== token) return;
+        setPreviewDialog({
+          files,
+          index,
+          view: { status: 'error', message: error instanceof Error ? error.message : String(error) },
+        });
+      });
+  }, []);
+
   /// TC `F3`: окно просмотрщика над файлом под курсором. Отметки и курсор не
   /// меняются — донор в Lister оставляет панель на той же строке. Каталог
   /// показывать нечем, а удалённый читается через SSH («скачать → показать») —
@@ -1668,25 +1705,37 @@ export function FilePanel({
       onLog(`${panelName}: ${entry.name} — удалённый файл, просмотр не реализован`, 'warning');
       return;
     }
-    const target = { name: entry.name, path: entry.path, size: entry.size ?? null };
-    const token = previewTokenRef.current + 1;
-    previewTokenRef.current = token;
-    setPreviewDialog({ entry: target, view: { status: 'loading' } });
-    void readPreviewBytes(target.path)
-      .then((bytes) => {
-        // Окно уже закрыто или открыто над другим файлом: поздний ответ старого
-        // чтения не должен возвращать закрытое окно и не должен подменять новый файл.
-        if (previewTokenRef.current !== token) return;
-        setPreviewDialog({ entry: target, view: { status: 'ready', bytes } });
-      })
-      .catch((error: unknown) => {
-        if (previewTokenRef.current !== token) return;
-        setPreviewDialog({
-          entry: target,
-          view: { status: 'error', message: error instanceof Error ? error.message : String(error) },
-        });
-      });
-  }, [cursor, loading, onLog, panelName, visibleEntries]);
+    // Строка под курсором заведомо попадает в перебор (она не каталог и не сеть),
+    // поэтому позиция находится всегда.
+    const files = previewFilesOf(visibleEntries);
+    readPreviewTarget(files, files.findIndex((item) => item.path === entry.path));
+  }, [cursor, loading, onLog, panelName, readPreviewTarget, visibleEntries]);
+
+  /// Шаг перебора (`n`/`p`, `Alt+→`/`Alt+←`). Донор за краем списка молчит, а
+  /// молчание — то самое неочевидное поведение, которое ловим на этапе реализации:
+  /// здесь шаг циклический, поэтому край виден, а не угадывается. Один файл в
+  /// списке даёт подсказку — окно остаётся, и пользователь понимает, почему ничего
+  /// не произошло.
+  const stepPreview = useCallback(
+    (delta: number) => {
+      if (!previewDialog) return;
+      const files = previewDialog.files;
+      if (files.length < 2) {
+        onLog(`${panelName}: в списке больше нет файлов для просмотра`, 'warning');
+        return;
+      }
+      const next = (previewDialog.index + delta + files.length) % files.length;
+      readPreviewTarget(files, next);
+    },
+    [onLog, panelName, previewDialog, readPreviewTarget],
+  );
+
+  /// TC «Re-read» (`F2`): перечитать тот же файл, не закрывая окно, чтобы увидеть
+  /// правку из редактора. Панель при этом не перелистываем — вид остаётся тот же.
+  const reloadPreview = useCallback(() => {
+    if (!previewDialog) return;
+    readPreviewTarget(previewDialog.files, previewDialog.index);
+  }, [previewDialog, readPreviewTarget]);
 
   /// Закрытие снимает токен: идущее чтение иначе подняло бы окно обратно после
   /// `Esc` — пользователь нажал закрыть, а не открыл просмотр заново.
@@ -3555,7 +3604,16 @@ export function FilePanel({
         />
       )}
       {previewDialog && (
-        <PreviewDialog entry={previewDialog.entry} view={previewDialog.view} onClose={closePreview} />
+        <PreviewDialog
+          entry={previewDialog.files[previewDialog.index]}
+          index={previewDialog.index}
+          total={previewDialog.files.length}
+          view={previewDialog.view}
+          onNext={() => stepPreview(1)}
+          onPrev={() => stepPreview(-1)}
+          onReload={reloadPreview}
+          onClose={closePreview}
+        />
       )}
     </section>
   );
