@@ -246,15 +246,17 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
     expect(onApplySettings).not.toHaveBeenCalled();
   });
 
-  it('порядок колонок не зависит от порядка переключений', () => {
+  it('снятая и возвращённая колонка встаёт в конец набора, остальные не сдвигаются', () => {
     renderPanel('', both(['name', 'size', 'modified', 'extension']));
     fireEvent.click(screen.getByRole('button', { name: 'Колонки' }));
 
     fireEvent.click(box('Размер'));
     fireEvent.click(box('Размер'));
 
+    // Клик по галочке касается одной стороны: правая остаётся на сохранённом
+    // порядке, каким он пришёл из настройки.
     expect(summary()).toBe(
-      'правка: штатная программа ОС · колонки: левая — Имя · Размер · Изменён · Расширение, правая — Имя · Размер · Изменён · Расширение',
+      'правка: штатная программа ОС · колонки: левая — Имя · Изменён · Расширение · Размер, правая — Имя · Размер · Изменён · Расширение',
     );
   });
 
@@ -302,5 +304,101 @@ describe('SettingsPanel: страница при открытии (TC 3.6 шаг
 
     expect(page()).toBe('editor');
     expect(field()).toHaveValue('vi');
+  });
+});
+
+describe('порядок колонок в окне настроек (TC 3.6 шаг 5, #252 (в))', () => {
+  const dative = (side: PanelSide) => (side === 'left' ? 'левой панели' : 'правой панели');
+  const orderOf = (side: PanelSide = 'left') =>
+    document.querySelector(`[data-columns-panel="${side}"]`)?.getAttribute('data-columns-order');
+  const rowsOf = (side: PanelSide = 'left') =>
+    Array.from(document.querySelectorAll(`[data-columns-panel="${side}"] [data-column-row]`)).map((node) =>
+      node.getAttribute('data-column-row'),
+    );
+  const up = (label: string, side: PanelSide = 'left') =>
+    screen.getByRole('button', { name: `Выше: колонка ${label} в ${dative(side)}` });
+  const down = (label: string, side: PanelSide = 'left') =>
+    screen.getByRole('button', { name: `Ниже: колонка ${label} в ${dative(side)}` });
+
+  it('строки идут в сохранённом порядке, снятые колонки — после набора', () => {
+    renderPanel('', { left: ['name', 'extension', 'size'], right: null });
+    fireEvent.click(screen.getByRole('button', { name: 'Колонки' }));
+
+    expect(orderOf('left')).toBe('name extension size');
+    expect(rowsOf('left')).toEqual(['name', 'extension', 'size', 'modified']);
+  });
+
+  it('стрелка двигает колонку только в своей панели', () => {
+    renderPanel('', { left: ['name', 'extension', 'size'], right: ['name', 'size', 'modified'] });
+    fireEvent.click(screen.getByRole('button', { name: 'Колонки' }));
+
+    fireEvent.click(down('Расширение', 'left'));
+
+    expect(orderOf('left')).toBe('name size extension');
+    expect(orderOf('right')).toBe('name size modified');
+
+    fireEvent.click(down('Размер', 'right'));
+
+    expect(orderOf('right')).toBe('name modified size');
+    expect(orderOf('left')).toBe('name size extension');
+  });
+
+  it('стрелки двигают колонку в обе стороны', () => {
+    renderPanel('', { left: ['name', 'extension', 'size'], right: null });
+    fireEvent.click(screen.getByRole('button', { name: 'Колонки' }));
+
+    fireEvent.click(down('Расширение'));
+    expect(orderOf('left')).toBe('name size extension');
+
+    fireEvent.click(up('Расширение'));
+    expect(orderOf('left')).toBe('name extension size');
+  });
+
+  it('у имени стрелок нет, и первая колонка не поднимается выше него', () => {
+    renderPanel('', both(['name', 'size', 'modified']));
+    fireEvent.click(screen.getByRole('button', { name: 'Колонки' }));
+
+    expect(rowsOf('left')[0]).toBe('name');
+    expect(screen.queryByRole('button', { name: 'Выше: колонка Имя в левой панели' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Ниже: колонка Имя в левой панели' })).toBeNull();
+    expect(up('Размер')).toBeDisabled();
+    fireEvent.click(up('Размер'));
+    expect(orderOf()).toBe('name size modified');
+  });
+
+  it('за конец списка колонка не уходит', () => {
+    renderPanel('', both(['name', 'size', 'modified']));
+    fireEvent.click(screen.getByRole('button', { name: 'Колонки' }));
+
+    expect(down('Изменён')).toBeDisabled();
+    fireEvent.click(down('Изменён'));
+    expect(orderOf()).toBe('name size modified');
+  });
+
+  it('применение отдаёт порядок как часть настройки', () => {
+    const { onApplySettings } = renderPanel('', { left: ['name', 'size', 'modified'], right: null });
+    fireEvent.click(screen.getByRole('button', { name: 'Колонки' }));
+
+    fireEvent.click(down('Размер'));
+
+    expect(summary()).toBe('правка: штатная программа ОС · колонки: левая — Имя · Изменён · Размер, правая — штатный набор');
+    fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
+
+    expect(onApplySettings).toHaveBeenCalledWith({
+      editor: '',
+      columns: { left: ['name', 'modified', 'size'], right: null },
+      columnWidths: NO_WIDTHS,
+    });
+  });
+
+  it('сброс снимает порядок вместе со своим набором', () => {
+    renderPanel('', { left: ['name', 'extension', 'size'], right: null });
+    fireEvent.click(screen.getByRole('button', { name: 'Колонки' }));
+
+    fireEvent.click(down('Расширение'));
+    fireEvent.click(screen.getByRole('button', { name: 'Сбросить' }));
+
+    expect(orderOf()).toBe('name size modified');
+    expect(columnsState()).toBe('preset');
   });
 });

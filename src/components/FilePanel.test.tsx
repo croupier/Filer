@@ -6814,3 +6814,61 @@ describe('перетаскивание границы колонки (TC 3.6 ш�
     expect(header()).toBeInTheDocument();
   });
 });
+
+describe('порядок колонок в панели (TC 3.6 шаг 5, #252 (в))', () => {
+  // jsdom приводит `minmax(0, 1fr)` к `minmax(0px, 1fr)` внутри style.
+  const elastic = 'minmax(0px, 1fr)';
+  const header = () => document.querySelector('[data-column-set]');
+  const template = () => (header() as HTMLElement | null)?.style.gridTemplateColumns ?? '';
+  const cellKeys = () =>
+    Array.from(document.querySelectorAll('[data-column-cell]')).map((node) => node.getAttribute('data-column-cell'));
+  const rowCells = () =>
+    Array.from((screen.getAllByRole('option')[0] as HTMLElement).children).map((node) => (node.textContent ?? '').trim());
+
+  it('шапка идёт в сохранённом порядке набора', async () => {
+    renderPanel({ columnKeys: ['name', 'extension', 'size'] });
+    await screen.findByText('file-0');
+
+    expect(cellKeys()).toEqual(['name', 'extension', 'size']);
+    expect(template()).toBe(`${elastic} 110px 92px`);
+  });
+
+  it('строки рисуются тем же списком: размер встаёт последней ячейкой', async () => {
+    renderPanel({ columnKeys: ['name', 'modified', 'size'] });
+    await screen.findByText('file-0');
+
+    const cells = rowCells();
+    expect(cells[0]).toBe('file-0');
+    expect(cells[2]).toBe('1 Б');
+    expect(cells[1]).not.toBe('1 Б');
+  });
+
+  it('в обратном порядке тот же объект стоит второй ячейкой', async () => {
+    renderPanel({ columnKeys: ['name', 'size', 'modified'] });
+    await screen.findByText('file-0');
+
+    expect(template()).toBe(`${elastic} 92px 138px`);
+    expect(rowCells()[1]).toBe('1 Б');
+    expect(rowCells()[2]).not.toBe('1 Б');
+  });
+
+  it('перестановка не снимает сортируемость и не делает её у статичной колонки', async () => {
+    renderPanel({ columnKeys: ['name', 'extension', 'size'] });
+    await screen.findByText('file-0');
+
+    expect(screen.getByRole('button', { name: 'Размер' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Имя' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Расширение' })).toBeNull();
+  });
+
+  it('границы ширинок остаются у своих колонок после перестановки', async () => {
+    renderPanel({ columnKeys: ['name', 'extension', 'size'] });
+    await screen.findByText('file-0');
+
+    expect(Array.from(header()?.querySelectorAll('[data-column-resize]') ?? []).map((node) => node.getAttribute('data-column-resize'))).toEqual([
+      'extension',
+      'size',
+    ]);
+    expect(header()?.querySelector('[data-column-resize="name"]')).toBeNull();
+  });
+});

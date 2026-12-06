@@ -15,9 +15,11 @@ import {
   LOCKED_COLUMN,
   MAX_COLUMN_WIDTH,
   MIN_COLUMN_WIDTH,
+  moveColumn,
   normalizeColumns,
   parseColumnWidths,
   widthsLabel,
+  type ColumnKey,
 } from '../lib/columns';
 
 const file = {
@@ -80,7 +82,9 @@ describe('пользовательский набор колонок (TC 3.6 ш�
 
   it('разбор набора: только справочник, без повторов, имя всегда первой', () => {
     expect(normalizeColumns(['size'])).toEqual(['name', 'size']);
-    expect(normalizeColumns(['extension', 'size'])).toEqual(['name', 'size', 'extension']);
+    // TC 3.6 шаг 5: порядок — часть настройки, поэтому сохранённый список
+    // доходит до панели как сохранённый, а не пересобирается по справочнику.
+    expect(normalizeColumns(['extension', 'size'])).toEqual(['name', 'extension', 'size']);
     expect(normalizeColumns(['size', 'size'])).toEqual(['name', 'size']);
     expect(normalizeColumns(['modified', 'нет-такой', 7, null, 'name'])).toEqual(['name', 'modified']);
     expect(normalizeColumns([])).toEqual(['name']);
@@ -224,5 +228,36 @@ describe('сохранённые ширины колонок (TC 3.6 шаг 4, #
     expect(widthsLabel({ size: 120 })).toBe('Размер 120 px');
     // Порядок — справочника колонок, а не порядок ключей объекта.
     expect(widthsLabel({ modified: 160, size: 120 })).toBe('Размер 120 px · Изменён 160 px');
+  });
+});
+
+describe('порядок колонок в составе (TC 3.6 шаг 5, #252 (в))', () => {
+  it('разбор держит сохранённый порядок и всё равно ставит имя первым', () => {
+    // Строка панели рисует имя фиксированной первой ячейкой, поэтому разбор
+    // обязан вернуть его первым даже для перевёрнутого хранилища.
+    expect(normalizeColumns(['size', 'name', 'modified'])).toEqual(['name', 'size', 'modified']);
+    expect(normalizeColumns(['extension', 'name', 'size'])).toEqual(['name', 'extension', 'size']);
+  });
+
+  it('стрелки двигают колонку внутри состава', () => {
+    const order: ColumnKey[] = ['name', 'size', 'modified', 'extension'];
+    expect(moveColumn(order, 'extension', -1)).toEqual(['name', 'size', 'extension', 'modified']);
+    expect(moveColumn(order, 'size', 1)).toEqual(['name', 'modified', 'size', 'extension']);
+    expect(moveColumn(order, 'size', -2)).toEqual(['name', 'size', 'modified', 'extension']);
+  });
+
+  it('имя не двигается, а на границах возвращается тот же список', () => {
+    const order: ColumnKey[] = ['name', 'size', 'modified'];
+    expect(moveColumn(order, 'name', 1)).toBe(order);
+    expect(moveColumn(order, 'size', -1)).toBe(order);
+    expect(moveColumn(order, 'modified', 1)).toBe(order);
+    expect(moveColumn(order, 'нет-такой' as ColumnKey, 1)).toBe(order);
+    // Возврат того же массива — не косметика: по нему окно определяет, что
+    // черновик не менялся, и не пишет лишнюю строку в сводку настройки.
+    expect(order).toEqual(['name', 'size', 'modified']);
+  });
+
+  it('подпись состава пересказывает сохранённый порядок', () => {
+    expect(columnsLabel(['name', 'extension', 'size'])).toBe('Имя · Расширение · Размер');
   });
 });

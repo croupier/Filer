@@ -2012,3 +2012,40 @@ describe('ширина колонки через настройки прилож
     expect(stored().columnWidths).toEqual({ left: {}, right: {} });
   });
 });
+
+describe('порядок колонок доходит до панели (TC 3.6 шаг 5, #252 (в))', () => {
+  const keysOf = (side: string) =>
+    document.querySelector(`[data-panel="${side}"]`)?.getAttribute('data-column-keys');
+  const stored = () => JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}');
+
+  it('сохранённый порядок возвращается панелями без пересборки', () => {
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ editor: '', columns: { left: ['name', 'extension', 'size'], right: ['name', 'size', 'extension'] } }),
+    );
+    render(<App />);
+
+    expect(keysOf('left')).toBe(JSON.stringify(['name', 'extension', 'size']));
+    expect(keysOf('right')).toBe(JSON.stringify(['name', 'size', 'extension']));
+  });
+
+  it('стрелки в окне пишут порядок и в состояние, и в хранилище', () => {
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ editor: '', columns: { left: ['name', 'size', 'modified'], right: null } }),
+    );
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Настройки' }));
+    const dialog = screen.getByRole('dialog', { name: 'Настройки' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Колонки' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Ниже: колонка Размер в левой панели' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
+
+    expect(keysOf('left')).toBe(JSON.stringify(['name', 'modified', 'size']));
+    expect(stored().columns).toEqual({
+      left: ['name', 'modified', 'size'],
+      right: null,
+    });
+  });
+});

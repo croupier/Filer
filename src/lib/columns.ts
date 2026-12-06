@@ -35,9 +35,10 @@ export const COLUMN_LIBRARY: Record<ColumnKey, ColumnSpec> = {
   extension: { key: 'extension', label: 'Расширение', width: '110px', align: 'left', sortable: false },
 };
 
-/// Порядок колонок в диалоге состава — он же порядок в наборе: набор хранит
-/// ключи, а не позиции, поэтому колонок не может быть больше, чем в справочнике,
-/// и случайная вставка не расширяет состав.
+/// Справочник колонок и их штатный порядок: он же порядок строк в окне
+/// настроек для снятых колонок и место новой колонки, когда своего порядка ещё
+/// нет. Сам набор хранит позиции (TC 3.6, шаг 5), поэтому колонок не может быть
+/// больше, чем в справочнике, и случайная вставка не расширяет состав.
 export const COLUMN_CHOICES: ColumnKey[] = ['name', 'size', 'modified', 'extension'];
 
 /// Колонка имени не снимается: у донора список без имени не существует, а строка
@@ -117,15 +118,42 @@ export function widthsLabel(widths: ColumnWidths): string | null {
   return parts.length === 0 ? null : parts.join(' · ');
 }
 
-/// Разбор сохранённого состава: наружу выходит только то, что есть в
-/// справочнике, и всегда в порядке справочника. Повторы схлопываются одним
-/// проходом, незнакомые ключи (колонку сняли с другой версии) отбрасываются,
-/// `null` и не-массив означают «своего набора нет» — панель остаётся на
-/// пресете. Отдельного потолка длины нет: его задаёт `COLUMN_CHOICES`.
+/// Разбор сохранённого состава: наружу выходят только колонки из справочника,
+/// без повторов и в том порядке, в котором их сохранили (TC 3.6, шаг 5,
+/// #252 (в)). Порядок — часть настройки, а не косметика: шапка рисует колонки
+/// по этому списку, и перестановка в окне должна доходить до панели.
+/// Исключение одно: имя всегда первое. Строка панели держит имя фиксированной
+/// первой ячейкой (иконка, обрезка, замок), поэтому шапка с другой колонкой
+/// впереди разъехалась бы со строками. Незнакомые ключи (колонку сняли с
+/// другой версии) отбрасываются, `null` и не-массив означают «своего набора
+/// нет» — панель остаётся на пресете. Потолка длины нет: его задаёт
+/// `COLUMN_CHOICES`.
 export function normalizeColumns(value: unknown): ColumnKey[] | null {
   if (!Array.isArray(value)) return null;
-  const raw = value as unknown[];
-  return COLUMN_CHOICES.filter((key) => key === LOCKED_COLUMN || raw.includes(key));
+  const order: ColumnKey[] = [];
+  for (const item of value as unknown[]) {
+    if (typeof item !== 'string' || !COLUMN_CHOICES.includes(item as ColumnKey)) continue;
+    const key = item as ColumnKey;
+    if (key === LOCKED_COLUMN || order.includes(key)) continue;
+    order.push(key);
+  }
+  return [LOCKED_COLUMN, ...order];
+}
+
+/// Сдвиг колонки внутри состава (TC 3.6, шаг 5, #252 (в)): `delta` — минус
+/// одна вверх, плюс одна вниз. Границы — единица и конец списка: имя
+/// не двигается вовсе, а остальным некуда уходить за первую позицию. Чужая
+/// колонка и отсутствующая возвращают тот же список, потому что кнопка
+/// не имеет права ни переписать состав, ни оставить его без имени.
+export function moveColumn(columns: ColumnKey[], key: ColumnKey, delta: number): ColumnKey[] {
+  if (key === LOCKED_COLUMN) return columns;
+  const from = columns.indexOf(key);
+  if (from < 0) return columns;
+  const to = Math.min(Math.max(from + Math.trunc(delta), 1), columns.length - 1);
+  if (to === from) return columns;
+  const next = columns.filter((item) => item !== key);
+  next.splice(to, 0, key);
+  return next;
 }
 
 /// Подписи состава для журнала и сводки: пользователь должен видеть, что именно

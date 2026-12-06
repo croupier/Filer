@@ -2,7 +2,15 @@ import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { LimitsPanel } from './LimitsDialog';
 import { DEFAULT_SETTINGS, PANEL_SIDES, parseSettings, settingsSummary, type AppSettings, type PanelSide } from '../lib/settings';
-import { COLUMN_CHOICES, COLUMN_LIBRARY, COLUMN_SETS, DEFAULT_COLUMN_SET, LOCKED_COLUMN, type ColumnKey } from '../lib/columns';
+import {
+  COLUMN_CHOICES,
+  COLUMN_LIBRARY,
+  COLUMN_SETS,
+  DEFAULT_COLUMN_SET,
+  LOCKED_COLUMN,
+  moveColumn,
+  type ColumnKey,
+} from '../lib/columns';
 import type { TransferLimits } from '../lib/jobLimits';
 
 export type SettingsPage = 'editor' | 'columns' | 'transfer';
@@ -59,11 +67,34 @@ export function SettingsPanel({
   const shownColumns = (side: PanelSide): ColumnKey[] =>
     draft.columns[side] ?? COLUMN_SETS[DEFAULT_COLUMN_SET];
 
+  /// Снятая колонка уходит из порядка, включённая встаёт в конец списка: так же
+  /// донор добавляет новую колонку в редакторе — справа от остальных.
   const toggleColumn = (side: PanelSide, key: ColumnKey, checked: boolean) => {
-    const next = new Set<ColumnKey>(shownColumns(side));
-    if (checked) next.add(key);
-    else next.delete(key);
-    setDraft({ ...draft, columns: { ...draft.columns, [side]: COLUMN_CHOICES.filter((choice) => next.has(choice)) } });
+    const order = shownColumns(side);
+    const next = checked
+      ? (order.includes(key) ? order : [...order, key])
+      : order.filter((item) => item !== key || item === LOCKED_COLUMN);
+    if (next === order) return;
+    setDraft({ ...draft, columns: { ...draft.columns, [side]: next } });
+  };
+
+  /// Стрелки порядка (TC 3.6, шаг 5, #252 (в)): сдвиг считается по сохранённому
+  /// списку, а не по нарисованному — снятые колонки стоят после набора и в
+  /// порядок панели не входят.
+  const moveColumnInDraft = (side: PanelSide, key: ColumnKey, delta: number) => {
+    const order = shownColumns(side);
+    const next = moveColumn(order, key, delta);
+    if (next === order) return;
+    setDraft({ ...draft, columns: { ...draft.columns, [side]: next } });
+  };
+
+  /// Строки страницы: сначала колонки набора в их порядке, затем снятые —
+  /// справочником. Отдельного списка «что добавить» нет: галочка на снятой
+  /// колонке и есть способ вернуть её в набор.
+  const listRows = (side: PanelSide): { key: ColumnKey; orderIndex: number }[] => {
+    const order = shownColumns(side);
+    const off = COLUMN_CHOICES.filter((choice) => !order.includes(choice));
+    return [...order.map((key, orderIndex) => ({ key, orderIndex })), ...off.map((key) => ({ key, orderIndex: -1 }))];
   };
 
   return (
@@ -117,26 +148,62 @@ export function SettingsPanel({
                   className="space-y-1"
                   data-columns-panel={side}
                   data-columns-state={draft.columns[side] === null ? 'preset' : 'custom'}
+                  data-columns-order={shownColumns(side).join(' ')}
                 >
                   <span className="block text-[11px] font-medium text-slate-300">
                     {PANEL_TITLES[side]}
                   </span>
-                  {COLUMN_CHOICES.map((key) => (
-                    <label key={key} className="flex items-center gap-2 text-[12px] text-slate-200">
-                      <input
-                        type="checkbox"
-                        checked={shownColumns(side).includes(key)}
-                        disabled={key === LOCKED_COLUMN}
-                        aria-label={`Колонка ${COLUMN_LIBRARY[key].label} в ${PANEL_DATIVE[side]}`}
-                        onChange={(event) => toggleColumn(side, key, event.target.checked)}
-                        className="h-3.5 w-3.5 accent-blue-500 disabled:opacity-45"
-                      />
-                      {COLUMN_LIBRARY[key].label}
-                      {key === LOCKED_COLUMN && (
-                        <span className="text-[10px] text-slate-500">обязательная</span>
-                      )}
-                    </label>
-                  ))}
+                  {listRows(side).map(({ key, orderIndex }) => {
+                    const inSet = orderIndex >= 0;
+                    const last = shownColumns(side).length - 1;
+                    return (
+                      <div
+                        key={key}
+                        className="flex items-center gap-2 text-[12px] text-slate-200"
+                        data-column-row={key}
+                        data-column-order={inSet ? orderIndex : undefined}
+                      >
+                        <label className="flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={inSet}
+                            disabled={key === LOCKED_COLUMN}
+                            aria-label={`Колонка ${COLUMN_LIBRARY[key].label} в ${PANEL_DATIVE[side]}`}
+                            onChange={(event) => toggleColumn(side, key, event.target.checked)}
+                            className="h-3.5 w-3.5 accent-blue-500 disabled:opacity-45"
+                          />
+                          {COLUMN_LIBRARY[key].label}
+                          {key === LOCKED_COLUMN && (
+                            <span className="text-[10px] text-slate-500">обязательная</span>
+                          )}
+                        </label>
+                        {inSet && key !== LOCKED_COLUMN && (
+                          <span className="flex gap-1">
+                            <button
+                              type="button"
+                              title="Поднять колонку в порядке списка"
+                              disabled={orderIndex <= 1}
+                              aria-label={`Выше: колонка ${COLUMN_LIBRARY[key].label} в ${PANEL_DATIVE[side]}`}
+                              onClick={() => moveColumnInDraft(side, key, -1)}
+                              className="rounded border border-white/10 px-1.5 text-[10px] text-slate-400 transition-colors hover:bg-white/5 hover:text-slate-200 disabled:opacity-35 disabled:hover:bg-transparent"
+                            >
+                              Выше
+                            </button>
+                            <button
+                              type="button"
+                              title="Опустить колонку в порядке списка"
+                              disabled={orderIndex >= last}
+                              aria-label={`Ниже: колонка ${COLUMN_LIBRARY[key].label} в ${PANEL_DATIVE[side]}`}
+                              onClick={() => moveColumnInDraft(side, key, 1)}
+                              className="rounded border border-white/10 px-1.5 text-[10px] text-slate-400 transition-colors hover:bg-white/5 hover:text-slate-200 disabled:opacity-35 disabled:hover:bg-transparent"
+                            >
+                              Ниже
+                            </button>
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               ))}
               <p className="text-[10px] leading-4 text-slate-500">
@@ -145,7 +212,9 @@ export function SettingsPanel({
                 наборы, Shift+F1 переводит её между своим набором и подробным. Ширину
                 колонки меняет перетаскивание границы в шапке: значение сохраняется для
                 этой панели и переживает смену набора, двойной щелчок по границе
-                возвращает штатную ширину.
+                возвращает штатную ширину. Порядок колонок задают стрелки «Выше» и
+                «Ниже»: колонка имени остаётся первой, остальное панель рисует в
+                сохранённом порядке, и у панелей порядок свой.
               </p>
             </div>
           )}

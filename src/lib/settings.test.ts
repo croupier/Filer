@@ -150,12 +150,16 @@ describe('наборы колонок по панелям в настройка�
     });
   });
 
-  it('порядок набора задаёт справочник, а не хранилище', () => {
-    // Иначе сохранённый список мог бы поставить «Размер» раньше «Имени» и столбец
-    // с галочками в окне рисовал бы не то, что видит панель.
+  it('порядок набора хранится, а имя остаётся первым', () => {
+    // TC 3.6 шаг 5: порядок — данные настройки. Разбор сохраняет его как есть,
+    // кроме имени: строка панели рисует его фиксированной первой ячейкой.
     expect(parseSettings({ columns: { left: ['extension', 'size'] } })).toEqual({
       ...DEFAULT_SETTINGS,
-      columns: { left: ['name', 'size', 'extension'], right: null },
+      columns: { left: ['name', 'extension', 'size'], right: null },
+    });
+    expect(parseSettings({ columns: { left: ['size', 'name'] } })).toEqual({
+      ...DEFAULT_SETTINGS,
+      columns: { left: ['name', 'size'], right: null },
     });
   });
 
@@ -332,5 +336,25 @@ describe('ширины колонок по панелям в настройка�
       columns: { left: ['name', 'size'], right: null },
       columnWidths: NO_WIDTHS,
     });
+  });
+});
+
+describe('порядок набора в хранилище (TC 3.6 шаг 5, #252 (в))', () => {
+  it('сохранённый порядок возвращается без изменений', () => {
+    saveSettings({
+      editor: '',
+      columns: { left: ['name', 'extension', 'size'], right: null },
+      columnWidths: NO_WIDTHS,
+    });
+    expect(localStorage.getItem(SETTINGS_KEY)).toBe(
+      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}}}',
+    );
+    expect(loadSettings().columns.left).toEqual(['name', 'extension', 'size']);
+  });
+
+  it('сводка называет колонки в сохранённом порядке', () => {
+    expect(settingsSummary(parseSettings({ columns: { left: ['extension', 'size'], right: null } }))).toBe(
+      'правка: штатная программа ОС · колонки: левая — Имя · Расширение · Размер, правая — штатный набор',
+    );
   });
 });
