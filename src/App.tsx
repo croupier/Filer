@@ -1362,6 +1362,7 @@ export default function App() {
           { label: 'F6', value: 'Переместить' },
           { label: 'F7', value: 'Новый каталог' },
           { label: 'Shift+F7', value: 'Новый каталог в панели-приёмнике' },
+          { label: 'F3', value: 'Просмотр файла под курсором во внутреннем окне; закрытие — Esc или q' },
           { label: 'F4', value: 'Правка файла под курсором: своя программа из настроек, иначе редактор ОС; строка обновляется по возврату' },
           { label: 'Shift+F4', value: 'Новый файл (имя спрашивается)' },
           { label: 'Delete', value: 'В корзину' },
@@ -1519,6 +1520,13 @@ export default function App() {
           // остаётся переименование — донор разводит эти команды именно так.
           if (event.shiftKey) void compareFlowRef.current(false);
           else askRename();
+          break;
+        case 'F3':
+          event.preventDefault();
+          // У донора `F3` открывает Lister для строки под курсором, а не для
+          // выделения; отметки при этом сохраняются. Цель чтения знает только
+          // панель, поэтому клавиша уходит ей командой, как `F4`.
+          if (!event.shiftKey) runPanelCommand('preview');
           break;
         case 'F4':
           event.preventDefault();
