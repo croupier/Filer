@@ -1603,24 +1603,27 @@ export function FilePanel({
 
   const selectedSize = selectedEntries.reduce((total, entry) => total + (entry.size ?? 0), 0);
 
+  // #254 (б): «выделить всё» относится к странице каталога, а не к показанному
+  // списку. Под сокрытием `visibleEntries` — это уже отмеченные строки, и команда
+  // не добавляла ни одного объекта, но объявляла весь каталог выделенным.
   const selectAll = useCallback(() => {
     if (loading) {
       onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
       return;
     }
-    setSelectedPaths(new Set(visibleEntries.map((entry) => entry.path)));
+    setSelectedPaths(new Set(entries.map((entry) => entry.path)));
     setSelectionScope({
       query: queryRef.current,
       showHidden: showHiddenRef.current,
       total: totalEntries,
     });
-    if (totalEntries > visibleEntries.length) {
+    if (totalEntries > entries.length) {
       onLog(
-        `${panelName}: выделен весь каталог — ${formatCount(totalEntries)} объектов; пути будут развёрнуты при операции`,
+        `${panelName}: выделен весь каталог — ${formatCount(totalEntries)}; пути будут развёрнуты при операции`,
         'info',
       );
     }
-  }, [loading, onLog, panelName, totalEntries, visibleEntries]);
+  }, [entries, loading, onLog, panelName, totalEntries]);
 
   /// «Выделить всё» для списка результатов: строки виртуализированы, поэтому
   /// порядок берётся из всех найденных объектов, а не из нарисованных.
@@ -1662,9 +1665,11 @@ export function FilePanel({
     publishSelection();
   }, [currentPath, publishSelection]);
 
-  /// Инверсия выделения по загруженной странице. Объекты вне видимого списка
-  /// (backend-скоуп «весь каталог») сбрасываются: инвертировать их нельзя, пока
-  /// пути не развёрнуты, поэтому скоуп снимается — как при обычном выделении.
+  /// Инверсия относится к загруженной странице каталога, а не к показанному списку
+  /// (#254 (б)): под сокрытием каждая видимая строка уже отмечена, и инверсия по
+  /// показанному обнулила бы выделение — скрытые неотмеченные строки не стали бы
+  /// отмеченными. Объекты вне загруженной страницы (backend-скоуп «весь каталог»)
+  /// сбрасываются: инвертировать их нельзя, пока пути не развёрнуты.
   const invertSelection = useCallback(() => {
     if (loading) {
       onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
@@ -1672,13 +1677,13 @@ export function FilePanel({
     }
     setSelectedPaths((current) => {
       const next = new Set<string>();
-      visibleEntries.forEach((item) => {
+      entries.forEach((item) => {
         if (!current.has(item.path)) next.add(item.path);
       });
       return next;
     });
     setSelectionScope(null);
-  }, [loading, onLog, panelName, visibleEntries]);
+  }, [entries, loading, onLog, panelName]);
 
   /// TC `F4`: правится файл под курсором, а не выделение — донор отметки для
   /// правки не учитывает. Каталог и удалённый путь получают подсказку, а не
@@ -1915,7 +1920,9 @@ export function FilePanel({
 
   /// «Выделить по расширению» (TC): к выделению добавляются все файлы страницы с
   /// тем же расширением, что у целевой строки. Каталог — отдельная группа, файлы
-  /// без точки попадают в группу `extension === null`.
+  /// без точки попадают в группу `extension === null`. Группа берётся из страницы
+  /// каталога, а не из показанного списка (#254 (б)): под сокрытием иначе
+  /// добавлялись только уже отмеченные строки, и команда молчала.
   const selectByExtension = useCallback(
     (targetPath?: string) => {
       if (loading) {
@@ -1928,14 +1935,14 @@ export function FilePanel({
       const extension = source?.extension ?? null;
       setSelectedPaths((current) => {
         const next = new Set(current);
-        visibleEntries.forEach((item) => {
+        entries.forEach((item) => {
           if (!item.isDir && (item.extension ?? null) === extension) next.add(item.path);
         });
         return next;
       });
       setSelectionScope(null);
     },
-    [cursor, loading, onLog, panelName, visibleEntries],
+    [cursor, entries, loading, onLog, panelName, visibleEntries],
   );
 
   /// Пресет фильтра (TC 1.4): маска ложится в поле фильтра, перезагрузку списка

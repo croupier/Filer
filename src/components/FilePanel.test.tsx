@@ -4977,19 +4977,30 @@ describe('режим «только выделенные» в панели (TC 1
     await waitFor(() => expect(screen.getByText('Нет выделенных объектов')).toBeTruthy());
   });
 
-  it('«выделить всё» из пустого режима возвращает список', async () => {
+  it('«выделить всё» из пустого режима отмечает страницу, а не только объявляет каталог', async () => {
     mocks.parentDirectory.mockResolvedValue('');
     mocks.listDirectory.mockImplementation(fourFiles);
     const panel = renderPanel({ selectedOnly: true });
     await waitFor(() => expect(strip()).toContain('0 из 4 на странице'));
     expect(shownPaths()).toEqual([]);
 
-    // Второй выход, кроме кнопки плашки: «выделить всё» ставит скоуп «весь каталог»,
-    // сокрытие по нему молчит, и строки возвращаются сами.
+    // Режим прячет всё, поэтому показанный список пуст: команда обязана брать
+    // страницу каталога, иначе она не отметила бы ни строки, но объявила бы весь
+    // каталог выделенным, и следующая операция ушла бы по нему (#254 (б)).
     fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
 
     await waitFor(() => expect(shownPaths()).toHaveLength(4));
+    expect(lastSelection(panel.props.onSelectionChange).map((item) => item.name))
+      .toEqual(['a.txt', 'b.txt', 'c.txt', 'd.txt']);
+    // Скоуп «весь каталог» плашка показывает и после отметки: страница здесь равна
+    // каталогу, и выход из режима остаётся кнопкой, а не числом строк.
     expect(strip()).toContain('выделен весь каталог — список не меняем');
+    // Порог развёртывания считается по странице каталога, а не по показанному:
+    // здесь разворачивать нечего, и журнал не должен обещать развёртку путей.
+    expect(panel.props.onLog).not.toHaveBeenCalledWith(
+      expect.stringContaining('пути будут развёрнуты'),
+      'info',
+    );
   });
 
   /// Сравнение и режим живут в одном списке: сопоставляются отметки с вердиктами,
@@ -5052,6 +5063,137 @@ describe('режим «только выделенные» в панели (TC 1
     // иначе отметка возвращала бы строку, которую пользователь только что убрал.
     await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/c.txt']));
     expect(strip()).toContain('1 из 4 на странице');
+  });
+
+  it('под режимом на неполной странице «выделить всё» обещает развёртку путей', async () => {
+    mocks.parentDirectory.mockResolvedValue('');
+    mocks.listDirectory.mockImplementation(async (_path: string, query: { offset?: number }) => ({
+      entries: [entry('a.txt'), entry('b.txt'), entry('c.txt'), entry('d.txt')],
+      total: 9,
+      offset: query.offset ?? 0,
+      limit: 200,
+    }));
+    const panel = renderPanel({ selectedOnly: true });
+    await screen.findByText('Нет выделенных объектов');
+    expect(shownPaths()).toEqual([]);
+
+    // Страница неполная (4 из 9): журнал обязан пообещать, что под операцией
+    // развёрнутся пути всех страниц. На полной странице этого обещания нет, и
+    // без него порог и уровень `info` можно убрать молча.
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() => expect(shownPaths()).toHaveLength(4));
+    expect(lastSelection(panel.props.onSelectionChange).map((item) => item.name))
+      .toEqual(['a.txt', 'b.txt', 'c.txt', 'd.txt']);
+    expect(panel.props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('выделен весь каталог — 9 объектов; пути будут развёрнуты'),
+      'info',
+    );
+  });
+
+  it('под режимом «выделить всё» отмечает и скрытые строки страницы', async () => {
+    mocks.parentDirectory.mockResolvedValue('');
+    mocks.listDirectory.mockImplementation(fourFiles);
+    const panel = renderPanel();
+    await screen.findByText('d.txt');
+
+    fireEvent.click(row('a.txt')!);
+    fireEvent.click(row('c.txt')!, { ctrlKey: true });
+    panel.rerender(<FilePanel {...panel.props} selectedOnly />);
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/a.txt', '/tmp/home/c.txt']));
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+
+    // Вне режима команда ничего не меняла бы: показанный список равен странице.
+    // Под сокрытием две показанные строки уже отмечены, и «выделить всё» по ним
+    // не добавила бы ни одного объекта (#254 (б)).
+    await waitFor(() =>
+      expect(lastSelection(panel.props.onSelectionChange).map((item) => item.name))
+        .toEqual(['a.txt', 'b.txt', 'c.txt', 'd.txt']));
+    expect(shownPaths()).toHaveLength(4);
+  });
+
+  it('под режимом инверсия меняет отметки, а не стирает их', async () => {
+    mocks.listDirectory.mockImplementation(fourFiles);
+    const panel = renderPanel();
+    await screen.findByText('d.txt');
+
+    fireEvent.click(row('a.txt')!);
+    fireEvent.click(row('c.txt')!, { ctrlKey: true });
+    panel.rerender(<FilePanel {...panel.props} selectedOnly />);
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/a.txt', '/tmp/home/c.txt']));
+
+    rightClick(row('a.txt'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Инвертировать выделение/ }));
+
+    // Инверсия по показанному списку дала бы пустой набор: каждая видимая строка
+    // под режимом уже отмечена. Скрытые строки страницы становятся отмеченными,
+    // и список перестраивается на них.
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/b.txt', '/tmp/home/d.txt']));
+    expect(lastSelection(panel.props.onSelectionChange).map((item) => item.name))
+      .toEqual(['b.txt', 'd.txt']);
+    expect(strip()).toContain('2 из 4 на странице');
+  });
+
+  it('под режимом «выделить по расширению» берёт и скрытые строки группы', async () => {
+    const withExt = (name: string, extension: string): FileEntry => ({ ...entry(name), extension });
+    mocks.listDirectory.mockImplementation(async (_path: string, query: { offset?: number }) => ({
+      entries: [withExt('a.txt', 'txt'), withExt('b.log', 'log'), withExt('c.txt', 'txt')],
+      total: 3,
+      offset: query.offset ?? 0,
+      limit: 200,
+    }));
+    const panel = renderPanel();
+    await screen.findByText('c.txt');
+
+    fireEvent.click(row('a.txt')!);
+    panel.rerender(<FilePanel {...panel.props} selectedOnly />);
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/a.txt']));
+
+    rightClick(row('a.txt'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Выделить по расширению/ }));
+
+    // Группа считается по странице: `c.txt` под режимом скрыт, потому что не
+    // отмечен, — по показанному списку команда не добавила бы ничего.
+    await waitFor(() =>
+      expect(lastSelection(panel.props.onSelectionChange).map((item) => item.name))
+        .toEqual(['a.txt', 'c.txt']));
+    expect(shownPaths()).toEqual(['/tmp/home/a.txt', '/tmp/home/c.txt']);
+    expect(strip()).toContain('2 из 3 на странице');
+  });
+
+  it('под «скрыть одинаковые» инверсия тоже считает страницу каталога', async () => {
+    mocks.listDirectory.mockImplementation(fourFiles);
+    const panel = renderPanel();
+    await screen.findByText('d.txt');
+
+    fireEvent.click(row('c.txt')!);
+    panel.rerender(
+      <FilePanel
+        {...panel.props}
+        compare={{
+          data: compareSide([
+            ['a.txt', 'same'],
+            ['b.txt', 'same'],
+            ['c.txt', 'newer'],
+            ['d.txt', 'size_only'],
+          ]),
+          deep: false,
+          hideSame: true,
+          token: 7,
+        }}
+      />,
+    );
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/c.txt', '/tmp/home/d.txt']));
+
+    rightClick(row('c.txt'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Инвертировать выделение/ }));
+
+    // Показанное здесь не различает две семантики: без режима список режет только
+    // сравнение, поэтому отмеченные строки видны ровно в зеркале выделения.
+    await waitFor(() =>
+      expect(lastSelection(panel.props.onSelectionChange).map((item) => item.name))
+        .toEqual(['a.txt', 'b.txt', 'd.txt']));
+    expect(shownPaths()).toEqual(['/tmp/home/c.txt', '/tmp/home/d.txt']);
   });
 });
 
