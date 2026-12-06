@@ -3973,17 +3973,31 @@ describe('окно просмотра в панели (TC 3.1, шаг 2)', () =>
   });
 
   it('идущая загрузка каталога просмотр не открывает', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+    // Список уже на экране, а перечитка идёт: снятую охрану обязан выдать именно
+    // запрос чтения, а не молчание или чужая подсказка про пустой список.
     let releaseRows: (value: DirectoryPage) => void = () => {};
     mocks.listDirectory.mockImplementation(
       () => new Promise<DirectoryPage>((resolve) => { releaseRows = resolve; }),
     );
-    const { rerender, props } = renderPanel();
+    fireEvent.click(screen.getByRole('button', { name: 'Обновить' }));
+    await flush();
+    mocks.readPreviewBytes.mockClear();
     rerender(<FilePanel {...props} panelCommand={preview(1)} />);
     await flush();
-    expect(mocks.readPreviewBytes, 'строк списка ещё нет').not.toHaveBeenCalled();
     expect(props.onLog).toHaveBeenCalledWith('Левая панель: дождитесь завершения загрузки каталога', 'warning');
+    expect(props.onLog, 'отвечает охрана загрузки, а не поиск строки').not.toHaveBeenCalledWith(
+      'Левая панель: просмотр — нужен файл под курсором',
+      'warning',
+    );
+    expect(mocks.readPreviewBytes, 'пока листинг не закончился, читать нельзя').not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog', { name: /Просмотр / })).toBeNull();
     releaseRows(rows([entry('дождался.txt')]));
+    await flush();
+    // Команда не встаёт в очередь: `F3` нажат во время загрузки, а не тогда, когда
+    // строки появятся. Иначе окно поднялось бы само, без нового нажатия.
+    expect(screen.queryByRole('dialog', { name: /Просмотр / })).toBeNull();
   });
 
   it('отказ чтения показан в окне, а не в молчании', async () => {
