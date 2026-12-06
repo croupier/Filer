@@ -58,7 +58,10 @@ export interface PanelSelection {
 /// знает только панель, поэтому команда уходит ей, а не разбирается в `App`.
 /// `preview` — окно внутреннего просмотрщика (`F3`, TC 3.1 шаг 2): тот же повод —
 /// файл под курсором и его строка живут в панели, `App` передаёт только команду.
-export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab' | 'tree' | 'history-recent' | 'history-frequent' | 'edit' | 'preview' | 'columns-custom';
+/// `cmd-history` — окно истории команд строки панели (`Alt+F8`, TC 3.7, #255 (а)
+/// шаг 2): список общий и живёт в `App`, но подставить строку может только та
+/// панель, у которой поле.
+export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab' | 'tree' | 'history-recent' | 'history-frequent' | 'cmd-history' | 'edit' | 'preview' | 'columns-custom';
 
 export interface PanelCommand {
   side: PanelSide;

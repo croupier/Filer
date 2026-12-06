@@ -109,6 +109,7 @@ import {
 import { ContextMenu } from './ContextMenu';
 import { TabListDialog } from './TabListDialog';
 import { HistoryDialog } from './HistoryDialog';
+import { CmdHistoryDialog } from './CmdHistoryDialog';
 import { PreviewDialog, type PreviewMode, type PreviewView } from './PreviewDialog';
 import type { MenuNode } from './MenuSurface';
 import { SearchResults, type SearchState } from './SearchResults';
@@ -248,6 +249,10 @@ interface FilePanelProps {
   /** Запуск ушёл в оболочку: панель просит `App` добавить строку. Сама панель
    *  список не хранит — иначе вторая панель не увидела бы первую половину. */
   onCommandHistory: (line: string) => void;
+  /** Shift+Del в окне истории: снять запись по её хронологическому индексу.
+   *  Панель список не правит — он общий, и устаревший индекс окна не должен
+   *  удалить соседнюю строку (слой на это проверяет границу). */
+  onCommandHistoryDrop: (at: number) => void;
 }
 
 /// Открытое контекстное меню панели. `targets` — цели на момент раскрытия: их
@@ -472,6 +477,7 @@ export function FilePanel({
   onAdvancedSearch,
   cmdHistory,
   onCommandHistory,
+  onCommandHistoryDrop,
 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
   // Переименование живёт на одном ярлыке: id вкладки и её черновик. Esc обязан
@@ -507,6 +513,9 @@ export function FilePanel({
   /// состояние, а не вывод из `cmdLine`: ту же команду бывает и набрать
   /// вручную, и вызвать стрелкой, а стрелка вниз обязана эти случаи различать.
   const [cmdNavAt, setCmdNavAt] = useState<number | null>(null);
+  /// Окно истории команд (`Alt+F8`, `Ctrl+↓`): список держит `App`, окно только
+  /// показывает его и передаёт выбор и удаление.
+  const [cmdDialog, setCmdDialog] = useState(false);
 
   // Дерево каталогов вместо списка (`Ctrl+F8`, TC 2.9): режим просмотра панели.
   // Само дерево и его узлы живут в `DirTree`, здесь только включение и выключение.
@@ -2338,6 +2347,10 @@ export function FilePanel({
         setTreeOn(next);
         onLog(`${panelName}: ${next ? 'дерево каталогов' : 'список файлов'}`, 'info');
       }
+    } else if (command.kind === 'cmd-history') {
+      // TC 3.7, #255 (а) шаг 2: `Alt+F8` из `App` доходит до активной панели —
+      // окно знает её поле, а журнал команд держит `App`.
+      setCmdDialog(true);
     } else if (command.kind === 'history-recent' || command.kind === 'history-frequent') {
       // TC 3.10: окно открывается на активном журнале вкладки. Удалённая панель
       // тоже участвует — список строится по уже показанным путям, обхода нет.
@@ -2629,6 +2642,24 @@ export function FilePanel({
   /// она нужна подсказке, а не содержимому списка.
   const cmdRows = useMemo(() => [...cmdHistory].reverse(), [cmdHistory]);
   const cmdRecalled = cmdNavAt !== null && cmdHistory[cmdNavAt] === cmdLine;
+
+  /// Выбор из окна истории: строка встаёт в поле, навигация стрелок — на её
+  /// индекс, чтобы листать дальше от неё, а не с конца. Окно закрывается, фокус
+  /// возвращается в поле: подставленное правят сразу, и Enter в списке под окном
+  /// отреагировал бы как открытие файла.
+  const applyHistoryLine = (line: string, at: number) => {
+    setCmdDialog(false);
+    setCmdLine(line);
+    setCmdNavAt(at);
+    document.querySelector<HTMLInputElement>(`[data-cmdline="${side}"]`)?.focus();
+  };
+
+  /// Строка под курсором окна обязана оставаться доступной стрелкам после
+  /// Shift+Del: список укорачивается, и хронологический индекс смещается.
+  const dropHistoryLine = (at: number) => {
+    onCommandHistoryDrop(at);
+    setCmdNavAt((current) => (current === null ? null : current > at ? current - 1 : current));
+  };
 
   const onListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     // Ctrl+Shift+A открывает окно списка вкладок, и оно не должно ещё и
@@ -3687,8 +3718,10 @@ export function FilePanel({
         {/* Родительский `list` даёт штатную стрелку раскрытия: свои кнопки
             рисовать нечем, WebView2 показывает этот список нативно. */}
         <datalist id={`bmf-cmd-history-${side}`}>
-          {cmdRows.map((row) => (
-            <option key={row} value={row} />
+          {cmdRows.map((row, index) => (
+            // Ключ по позиции: повтор не подряд — это две строки списка, и
+            // одинаковый ключ слил бы их в один узел.
+            <option key={`cmd-${index}-${row}`} value={row} />
           ))}
         </datalist>
         <input
@@ -3713,6 +3746,33 @@ export function FilePanel({
               event.preventDefault();
               setCmdLine('');
               listRef.current?.focus();
+              return;
+            }
+            if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === 'ArrowDown') {
+              // Донор: `Ctrl+↓` в командной строке раскрывает список истории.
+              // Стрелка без модификатора — навигация по записям (ветка ниже),
+              // поэтому ветка окна стоит выше неё.
+              event.preventDefault();
+              setCmdDialog(true);
+              return;
+            }
+            if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === 'F8') {
+              // `Alt+F8` ловится и здесь, и в `App`: обработчик `App` пропускает
+              // события из полей ввода, а у донора клавиша работает, даже когда
+              // каретка стоит в строке. Сдвиг отсекается там и здесь одинаково.
+              event.preventDefault();
+              setCmdDialog(true);
+              return;
+            }
+            if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'e') {
+              // Донор: `Ctrl+E` возвращает последнюю выполненную команду. Тот же
+              // шаг, что стрелка вверх с пустого поля, — список один, и правила
+              // считает слой.
+              const step = stepHistory(cmdHistory, null, -1);
+              if (!step) return;
+              event.preventDefault();
+              setCmdLine(step.value);
+              setCmdNavAt(step.at);
               return;
             }
             if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
@@ -3741,7 +3801,7 @@ export function FilePanel({
           aria-label="Командная строка"
           data-cmd-history={cmdHistory.length}
           data-cmd-recalled={cmdRecalled ? 'true' : undefined}
-          title={`Командная строка (TC 3.7): Enter — выполнить в каталоге панели, пустой Enter — запустить объект под курсором, Esc — очистить и вернуться в список, Tab — вернуться в список. Стрелки над пустым полем листают историю (${COMMAND_HISTORY_LIMIT} последних команд). Выполняет оболочка ОС (cmd.exe, zsh, sh); cd выполняется внутри и меняет каталог панели.`}
+          title={`Командная строка (TC 3.7): Enter — выполнить в каталоге панели, пустой Enter — запустить объект под курсором, Esc — очистить и вернуться в список, Tab — вернуться в список. Стрелки над пустым полем листают историю (${COMMAND_HISTORY_LIMIT} последних команд), Ctrl+↓ и Alt+F8 открывают её окном, Ctrl+E подставляет последнюю команду. Выполняет оболочка ОС (cmd.exe, zsh, sh); cd выполняется внутри и меняет каталог панели.`}
           spellCheck={false}
           autoComplete="off"
           disabled={!currentPath}
@@ -3754,6 +3814,19 @@ export function FilePanel({
             ? `выполняется до ${COMMAND_CEILING_SECONDS} с`
             : remoteHost ? `SSH · ${remoteHost}` : 'Локально · UTF-8'}
         </span>
+        {/* Кликовый вход в окно истории: у донора есть только клавиша, и без
+            кнопки список остаётся возможностью, о которой не догадаться. */}
+        <button
+          type="button"
+          title="История команд (Alt+F8, Ctrl+Down)"
+          aria-label="История команд"
+          data-cmd-open={side}
+          disabled={cmdHistory.length === 0}
+          onClick={() => setCmdDialog(true)}
+          className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-500 hover:bg-white/6 hover:text-slate-200 disabled:text-slate-700"
+        >
+          <History size={11} />
+        </button>
       </div>
 
       {menu && (
@@ -3780,6 +3853,14 @@ export function FilePanel({
           onSaveSet={(file) => void saveTabSet(file)}
           onLoadSet={(file) => void loadTabSet(file)}
           onClose={() => setTabsDialog(false)}
+        />
+      )}
+      {cmdDialog && (
+        <CmdHistoryDialog
+          commands={cmdHistory}
+          onPick={applyHistoryLine}
+          onDrop={dropHistoryLine}
+          onClose={() => setCmdDialog(false)}
         />
       )}
       {historyDialog && (

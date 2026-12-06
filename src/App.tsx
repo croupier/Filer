@@ -46,7 +46,7 @@ import {
   settingsSummary,
   type AppSettings,
 } from './lib/settings';
-import { pushHistory } from './lib/cmdHistory';
+import { dropHistory, pushHistory } from './lib/cmdHistory';
 import type { Bookmark, CompareOutcome, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity, TransferName } from './types';
 import type { RenameRule } from './lib/multiRename';
 import {
@@ -165,6 +165,9 @@ export default function App() {
   /// слой (`pushHistory`): пустое и повтор подряд.
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const rememberCommand = (line: string) => setCmdHistory((prev) => pushHistory(prev, line));
+  /// Shift+Del в окне истории: индекс, пришедший из окна, мог устареть (потолок
+  /// снял запись, пока окно открыто), границу проверяет слой `dropHistory`.
+  const forgetCommand = (at: number) => setCmdHistory((prev) => dropHistory(prev, at));
   const [reloadToken, setReloadToken] = useState(0);
   const [selectionCommand, setSelectionCommand] = useState<{
     side: PanelSide;
@@ -1394,6 +1397,9 @@ export default function App() {
             { label: 'Tab', value: 'Сменить активную панель' },
             { label: 'Строка панели', value: 'Enter — команда в каталоге панели, пустая строка — объект под курсором; cd — переход внутри панели; Esc — очистить, Tab — вернуться в список' },
             { label: 'Стрелки в строке панели', value: 'История команд: вверх — старее, вниз — новее; начинается с пустого поля, на набранном тексте стрелка остаётся кареткой' },
+            { label: 'Alt+F8', value: 'История команд строки панели: Enter подставляет в поле (не запускает), Shift+Del убирает строку из списка' },
+            { label: 'Ctrl+Down в строке панели', value: 'Открыть окно истории команд' },
+            { label: 'Ctrl+E в строке панели', value: 'Подставить последнюю выполненную команду' },
             { label: 'Ctrl+A', value: 'Выделить все объекты каталога с учётом поиска' },
             { label: 'Ctrl+F', value: 'Поиск в панели' },
             { label: 'Ctrl+R', value: 'Обновить' },
@@ -1491,6 +1497,14 @@ export default function App() {
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowRight') {
         event.preventDefault();
         runPanelCommand('forward');
+        return;
+      }
+      if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === 'F8') {
+        // Alt+F8 (TC 3.7, #255 (а) шаг 2): окно истории команд активной панели.
+        // Обработчик пропускает события из полей ввода, поэтому то же окно
+        // открывает ветка в поле строки — у донора клавиша живёт там же.
+        event.preventDefault();
+        runPanelCommand('cmd-history');
         return;
       }
       // Alt+↓/↑ (TC 3.10): донор ведёт историю каталогов этими клавишами, а со
@@ -2064,6 +2078,7 @@ export default function App() {
           onAdvancedSearch={askAdvancedSearch}
           cmdHistory={cmdHistory}
           onCommandHistory={rememberCommand}
+          onCommandHistoryDrop={forgetCommand}
         />
 
         <div className={layout.rail} data-rail={orientation}>
@@ -2110,6 +2125,7 @@ export default function App() {
           onAdvancedSearch={askAdvancedSearch}
           cmdHistory={cmdHistory}
           onCommandHistory={rememberCommand}
+          onCommandHistoryDrop={forgetCommand}
         />
       </main>
 
