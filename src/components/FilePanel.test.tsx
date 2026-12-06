@@ -3261,3 +3261,106 @@ describe('дерево каталогов в панели (TC 2.9, провод�
     expect(mocks.treeChildren).not.toHaveBeenCalled();
   });
 });
+
+describe('история каталогов в панели (TC 3.10)', () => {
+  // Повторный вход отдаётся из кэша каталога, поэтому ждать вызова
+  // `listDirectory` нельзя: он молчит. Дождаться надо видимого состояния —
+  // метки активной вкладки, которая меняется вместе с применённой страницей.
+  const activeLabel = () => Array.from(document.querySelectorAll('[data-tab-id]'))
+    .find((node) => node.getAttribute('data-active') === 'true')
+    ?.textContent ?? '';
+  const enter = async (path: string) => {
+    const field = screen.getByRole('textbox', { name: 'Путь' });
+    fireEvent.change(field, { target: { value: path } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    const leaf = path.split('/').filter(Boolean).at(-1) ?? path;
+    await waitFor(() => expect(activeLabel()).toContain(leaf));
+  };
+  const rows = () => Array.from(document.querySelectorAll('[data-history-row]')).map((node) => node.getAttribute('data-history-row'));
+  const visitsOf = (path: string) => document.querySelector(`[data-history-row="${path}"] [data-history-visits]`)?.textContent;
+
+  it('команда history-recent показывает посещённые каталоги от свежего входа', async () => {
+    const { props, rerender } = renderPanel({ initialPaths: ['/tmp/a'] });
+    await screen.findByRole('button', { name: 'a' });
+    await enter('/tmp/b');
+    await enter('/tmp/a');
+    rerender(<FilePanel {...props} panelCommand={{ side: 'left', kind: 'history-recent', token: 1 }} />);
+    await screen.findByRole('dialog', { name: 'История каталогов' });
+    expect(rows()).toEqual(['/tmp/a', '/tmp/b']);
+    expect(visitsOf('/tmp/a')).toBe('2');
+    expect(visitsOf('/tmp/b')).toBe('1');
+  });
+
+  it('history-frequent ставит число входов выше свежести', async () => {
+    const { props, rerender } = renderPanel({ initialPaths: ['/tmp/a'] });
+    await screen.findByRole('button', { name: 'a' });
+    await enter('/tmp/b');
+    await enter('/tmp/a');
+    fireEvent.click(screen.getByTitle('На уровень вверх'));
+    await waitFor(() => expect(activeLabel()).toBe('tmp'));
+
+    rerender(<FilePanel {...props} panelCommand={{ side: 'left', kind: 'history-frequent', token: 1 }} />);
+    await screen.findByRole('dialog', { name: 'Часто используемые каталоги' });
+    // Входы: /tmp/a — два, /tmp/b и /tmp — по одному. «Недавние» начали бы со
+    // свежего /tmp; здесь первым стоит /tmp/a, а ничья частот решается
+    // последним входом: /tmp свеж, чем /tmp/b.
+    expect(rows()).toEqual(['/tmp/a', '/tmp', '/tmp/b']);
+  });
+
+  it('Tab в окне переключает список, журнал остаётся тем же', async () => {
+    const { props, rerender } = renderPanel({ initialPaths: ['/tmp/a'] });
+    await screen.findByRole('button', { name: 'a' });
+    await enter('/tmp/b');
+    rerender(<FilePanel {...props} panelCommand={{ side: 'left', kind: 'history-recent', token: 1 }} />);
+    const dialog = await screen.findByRole('dialog', { name: 'История каталогов' });
+
+    fireEvent.keyDown(dialog, { key: 'Tab' });
+    await screen.findByRole('dialog', { name: 'Часто используемые каталоги' });
+    // Равная частота (по одному входу) решается последним входом: /tmp/b свеж.
+    expect(rows()).toEqual(['/tmp/b', '/tmp/a']);
+    expect(dialog.getAttribute('data-cursor-path')).toBe('/tmp/b');
+  });
+
+  it('Enter в окне ведёт в каталог под курсором и закрывает окно', async () => {
+    const onTabsChange = vi.fn();
+    const { props, rerender } = renderPanel({ initialPaths: ['/tmp/a'], onTabsChange });
+    await screen.findByRole('button', { name: 'a' });
+    await enter('/tmp/b');
+    await enter('/tmp/a');
+    rerender(<FilePanel {...props} panelCommand={{ side: 'left', kind: 'history-recent', token: 1 }} />);
+    const dialog = await screen.findByRole('dialog', { name: 'История каталогов' });
+
+    fireEvent.keyDown(dialog, { key: 'ArrowDown' });
+    expect(dialog.getAttribute('data-cursor-path')).toBe('/tmp/b');
+    fireEvent.keyDown(dialog, { key: 'Enter' });
+
+    await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [{ path: '/tmp/b', active: true }]));
+    expect(screen.queryByRole('dialog', { name: 'История каталогов' })).toBeNull();
+  });
+
+  it('журнал принадлежит вкладке: каждая вкладка видит свои каталоги', async () => {
+    const { props, rerender } = renderPanel({ initialPaths: ['/tmp/a'] });
+    await screen.findByRole('button', { name: 'a' });
+    await enter('/tmp/b');
+    // `Ctrl+T` донора: та же папка во второй вкладке, журнал начинается с нуля.
+    fireEvent.click(screen.getByRole('button', { name: 'Новая вкладка' }));
+    await screen.findByRole('button', { name: 'b (2)' });
+    await enter('/tmp/c');
+
+    rerender(<FilePanel {...props} panelCommand={{ side: 'left', kind: 'history-recent', token: 1 }} />);
+    await screen.findByRole('dialog', { name: 'История каталогов' });
+    expect(rows()[0]).toBe('/tmp/c');
+    expect(rows()).not.toContain('/tmp/a');
+    fireEvent.click(screen.getByRole('button', { name: 'Закрыть История каталогов' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Переключение — по внутренней кнопке ярлыка: сам `div[data-tab-id]`
+    // обработчика не имеет.
+    fireEvent.click(document.querySelector('[data-tab-id] button') as HTMLElement);
+    await waitFor(() => expect(activeLabel()).toBe('b'));
+    rerender(<FilePanel {...props} panelCommand={{ side: 'left', kind: 'history-recent', token: 2 }} />);
+    await screen.findByRole('dialog', { name: 'История каталогов' });
+    expect(rows()).toContain('/tmp/a');
+    expect(rows()).not.toContain('/tmp/c');
+  });
+});

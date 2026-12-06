@@ -52,7 +52,9 @@ export interface PanelSelection {
 /// `lock-tab` — закрепление активной вкладки (`Ctrl+Shift+L`, TC 2.7, #229 (а)).
 /// `tree` — дерево каталогов вместо списка активной панели (`Ctrl+F8`, TC 2.9).
 /// Отдельная колонка дерева (`Ctrl+Shift+F8`) — шаг 4 той же строки плана.
-export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab' | 'tree';
+/// `history-recent`/`history-frequent` — окно истории каталогов активной панели
+/// (`Alt+Shift+↓`/`Alt+Shift+↑`, TC 3.10): список считается по журналу входов.
+export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab' | 'tree' | 'history-recent' | 'history-frequent';
 
 export interface PanelCommand {
   side: PanelSide;

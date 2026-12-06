@@ -96,6 +96,7 @@ import {
 } from '../lib/contextMenu';
 import { ContextMenu } from './ContextMenu';
 import { TabListDialog } from './TabListDialog';
+import { HistoryDialog } from './HistoryDialog';
 import type { MenuNode } from './MenuSurface';
 import { SearchResults, type SearchState } from './SearchResults';
 import { DirTree } from './DirTree';
@@ -143,7 +144,10 @@ import {
   createNavigationHistory,
   navigationTarget,
   pushNavigation,
+  recordVisit,
+  type HistoryListKind,
   type NavigationHistory,
+  type Visit,
 } from '../lib/navigationHistory';
 import type {
   CompareSide,
@@ -418,6 +422,11 @@ export function FilePanel({
   const [renameDraft, setRenameDraft] = useState('');
   // Окно `Ctrl+Shift+A` и переключатель «путь вместо имени каталога» (TC 2.7).
   const [tabsDialog, setTabsDialog] = useState(false);
+  // Окно истории каталогов (TC 3.10, `Alt+Shift+↓`/`Alt+Shift+↑`). Список
+  // снимается в момент открытия: модальное окно не переживает вход в каталог,
+  // поэтому журнал за время его жизни не меняется, а читать ref в рендере —
+  // значит рисовать состояние, которого React не видит.
+  const [historyDialog, setHistoryDialog] = useState<{ kind: HistoryListKind; visits: Visit[] } | null>(null);
   // Дерево каталогов вместо списка (`Ctrl+F8`, TC 2.9): режим просмотра панели.
   // Само дерево и его узлы живут в `DirTree`, здесь только включение и выключение.
   const [treeOn, setTreeOn] = useState(false);
@@ -572,6 +581,7 @@ export function FilePanel({
     if (mode === 'push') next = pushNavigation(next, path);
     else if (mode === 'back') next = { ...next, index: Math.max(0, next.index - 1) };
     else if (mode === 'forward') next = { ...next, index: Math.min(next.paths.length - 1, next.index + 1) };
+    next = recordVisit(next, path);
     navigationHistoryRef.current.set(tabId, next);
     refreshNavigationAvailability(tabId);
   }, [refreshNavigationAvailability]);
@@ -1155,6 +1165,11 @@ export function FilePanel({
     const target = navigationTarget(navigationHistoryRef.current.get(tabId), direction);
     if (target) void loadDirectory(target, undefined, { navigation: direction });
   }, [loadDirectory]);
+
+  const openHistoryDialog = useCallback((kind: HistoryListKind) => {
+    const log = navigationHistoryRef.current.get(activeTabIdRef.current)?.visits ?? [];
+    setHistoryDialog({ kind, visits: log });
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -1979,8 +1994,12 @@ export function FilePanel({
         setTreeOn(next);
         onLog(`${panelName}: ${next ? 'дерево каталогов' : 'список файлов'}`, 'info');
       }
+    } else if (command.kind === 'history-recent' || command.kind === 'history-frequent') {
+      // TC 3.10: окно открывается на активном журнале вкладки. Удалённая панель
+      // тоже участвует — список строится по уже показанным путям, обхода нет.
+      openHistoryDialog(command.kind === 'history-recent' ? 'recent' : 'frequent');
     }
-  }, [goUp, loadDirectory, moveInHistory, onLog, panelName, side, toggleTabLock, treeOn]);
+  }, [goUp, loadDirectory, moveInHistory, onLog, openHistoryDialog, panelName, side, toggleTabLock, treeOn]);
 
   // Диалог «Расширенный поиск» открыт из `App`: панель применяет условия как их
   // задал пользователь, включая список каталогов.
@@ -3187,6 +3206,19 @@ export function FilePanel({
           onSaveSet={(file) => void saveTabSet(file)}
           onLoadSet={(file) => void loadTabSet(file)}
           onClose={() => setTabsDialog(false)}
+        />
+      )}
+      {historyDialog && (
+        <HistoryDialog
+          kind={historyDialog.kind}
+          visits={historyDialog.visits}
+          currentPath={currentPath}
+          onPick={(path) => {
+            setHistoryDialog(null);
+            void loadDirectory(path);
+          }}
+          onSwitch={(kind) => setHistoryDialog((current) => (current ? { ...current, kind } : current))}
+          onClose={() => setHistoryDialog(null)}
         />
       )}
     </section>

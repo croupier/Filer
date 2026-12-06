@@ -1327,8 +1327,10 @@ export default function App() {
         ? [
             { label: 'Enter', value: 'Открыть' },
             { label: 'Backspace', value: 'На уровень вверх' },
-            { label: 'Alt+Left', value: 'Назад по истории' },
-            { label: 'Alt+Right', value: 'Вперёд по истории' },
+            { label: 'Alt+Left', value: 'Назад по истории (или Alt+Down)' },
+            { label: 'Alt+Right', value: 'Вперёд по истории (или Alt+Up)' },
+            { label: 'Alt+Shift+Down', value: 'История каталогов с поиском' },
+            { label: 'Alt+Shift+Up', value: 'Часто используемые каталоги' },
             { label: 'Tab', value: 'Сменить активную панель' },
             { label: 'Ctrl+A', value: 'Выделить все объекты каталога с учётом поиска' },
             { label: 'Ctrl+F', value: 'Поиск в панели' },
@@ -1427,6 +1429,18 @@ export default function App() {
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowRight') {
         event.preventDefault();
         runPanelCommand('forward');
+        return;
+      }
+      // Alt+↓/↑ (TC 3.10): донор ведёт историю каталогов этими клавишами, а со
+      // сдвигом открывает окно списка. Оба варианта — про активную панель.
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowDown') {
+        event.preventDefault();
+        runPanelCommand(event.shiftKey ? 'history-recent' : 'back');
+        return;
+      }
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowUp') {
+        event.preventDefault();
+        runPanelCommand(event.shiftKey ? 'history-frequent' : 'forward');
         return;
       }
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyS') {

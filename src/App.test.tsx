@@ -1041,6 +1041,52 @@ describe('справка про дерево каталогов (TC 2.9)', () =>
   });
 });
 
+describe('история каталогов (TC 3.10)', () => {
+  const command = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
+
+  it('Alt+Shift+↓ и Alt+Shift+↑ отдают активной панели два разных списка', async () => {
+    render(<App />);
+    expect(command()).toBe('left:refresh:0');
+
+    fireEvent.keyDown(window, { key: 'ArrowDown', altKey: true, shiftKey: true });
+    await waitFor(() => expect(command()).toBe('left:history-recent:1'));
+
+    fireEvent.keyDown(window, { key: 'ArrowUp', altKey: true, shiftKey: true });
+    await waitFor(() => expect(command()).toBe('left:history-frequent:2'));
+  });
+
+  it('Alt+↓ и Alt+↑ без сдвига остаются назад и вперёд по истории', async () => {
+    render(<App />);
+
+    fireEvent.keyDown(window, { key: 'ArrowDown', altKey: true });
+    await waitFor(() => expect(command()).toBe('left:back:1'));
+
+    fireEvent.keyDown(window, { key: 'ArrowUp', altKey: true });
+    await waitFor(() => expect(command()).toBe('left:forward:2'));
+  });
+
+  it('стрелки с Ctrl историю не открывают', async () => {
+    render(<App />);
+
+    // `Ctrl+Alt+↓` — связка оконного менеджера; приложение не имеет права
+    // превращать её в команду панели.
+    fireEvent.keyDown(window, { key: 'ArrowDown', ctrlKey: true, altKey: true, shiftKey: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(command()).toBe('left:refresh:0');
+  });
+
+  it('раздел навигации перечисляет оба списка истории', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.navigation' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+
+    expect(within(dialog).getByText('Alt+Shift+Down').parentElement?.textContent).toContain('История каталогов с поиском');
+    expect(within(dialog).getByText('Alt+Shift+Up').parentElement?.textContent).toContain('Часто используемые каталоги');
+    expect(within(dialog).getByText('Alt+Left').parentElement?.textContent).toContain('или Alt+Down');
+  });
+});
+
 describe('ориентация не меняет маршрутизацию (TC 2.10)', () => {
   const left = () => document.querySelector('[data-panel="left"]');
   const right = () => document.querySelector('[data-panel="right"]');

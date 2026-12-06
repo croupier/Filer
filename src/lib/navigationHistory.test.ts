@@ -7,6 +7,7 @@ import {
   historyList,
   navigationTarget,
   pushNavigation,
+  recordVisit,
 } from './navigationHistory';
 
 describe('navigationHistory', () => {
@@ -21,7 +22,16 @@ describe('navigationHistory', () => {
     history = pushNavigation(history, '/c');
     history = { ...history, index: 1 };
     history = pushNavigation(history, '/d');
-    expect(history).toEqual({ paths: ['/a', '/b', '/d'], index: 2 });
+    expect(history).toEqual({ paths: ['/a', '/b', '/d'], index: 2, visits: [] });
+  });
+
+  it('запись входа обновляет журнал, не трогая стек', () => {
+    let history = createNavigationHistory('/a');
+    history = pushNavigation(history, '/b');
+    history = recordVisit(history, '/b');
+    history = recordVisit(history, '/b');
+    expect(history.paths).toEqual(['/a', '/b']);
+    expect(history.visits).toEqual([{ path: '/b', visits: 2 }]);
   });
 
   it('ограничивает историю 100 путями', () => {
