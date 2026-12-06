@@ -1,9 +1,10 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { SettingsPanel } from './SettingsDialog';
+import type { SettingsPage } from './SettingsDialog';
 import type { ColumnKey } from '../lib/columns';
 
-function renderPanel(editor = '', columns: ColumnKey[] | null = null) {
+function renderPanel(editor = '', columns: ColumnKey[] | null = null, initialPage?: SettingsPage) {
   const onApplySettings = vi.fn();
   const onApplyLimits = vi.fn();
   const onClose = vi.fn();
@@ -11,6 +12,7 @@ function renderPanel(editor = '', columns: ColumnKey[] | null = null) {
     <SettingsPanel
       initialSettings={{ editor, columns }}
       initialLimits={{ kibPerSec: 1024, priority: null }}
+      initialPage={initialPage}
       onApplySettings={onApplySettings}
       onApplyLimits={onApplyLimits}
       onClose={onClose}
@@ -196,5 +198,39 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
 
     expect(box('Изменён')).not.toBeChecked();
     expect(onApplySettings).not.toHaveBeenCalled();
+  });
+});
+
+describe('SettingsPanel: страница при открытии (TC 3.6 шаг 2)', () => {
+  it('вход из пункта меню открывается на странице «Колонки»', () => {
+    renderPanel('', null, 'columns');
+
+    expect(page()).toBe('columns');
+    expect(screen.getByRole('button', { name: 'Колонки' })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('button', { name: 'Правка' })).not.toHaveAttribute('aria-current');
+    expect(screen.queryByRole('textbox', { name: 'Своя программа для правки' })).toBeNull();
+  });
+
+  it('со своим набором страница показывает его без перехода по вкладкам', () => {
+    renderPanel('', ['name', 'extension'], 'columns');
+
+    expect(columnsState()).toBe('custom');
+    expect(box('Расширение')).toBeChecked();
+    expect(box('Изменён')).not.toBeChecked();
+  });
+
+  it('страница передачи открывается тем же параметром', () => {
+    renderPanel('', null, 'transfer');
+
+    expect(page()).toBe('transfer');
+    expect(screen.getByRole('button', { name: '1 МБ/с' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('после открытия на колонках страницы переключаются обычно', () => {
+    renderPanel('vi', null, 'columns');
+    fireEvent.click(screen.getByRole('button', { name: 'Правка' }));
+
+    expect(page()).toBe('editor');
+    expect(field()).toHaveValue('vi');
   });
 });

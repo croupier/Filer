@@ -132,6 +132,10 @@ const menus: MenuDefinition[] = [
       },
       { label: 'Показывать скрытые', icon: File, checked: true, action: 'view.hidden' },
       { label: 'Крупные значки', icon: LayoutPanelTop, checked: false, action: 'view.icons', disabled: true },
+      // TC 3.6, шаг 2: первый пункт переключает активную панель, второй открывает
+      // окно настроек сразу на странице «Колонки».
+      { label: 'Свой набор колонок', icon: Columns3, shortcut: 'Shift+F1', action: 'panel.columns-custom' },
+      { label: 'Настроить колонки…', icon: Settings2, action: 'settings.columns' },
       { separator: true },
       { label: 'Тёмная тема', icon: SquareTerminal, checked: true, action: 'view.dark', disabled: true },
       { label: 'Полноэкранный режим', icon: MonitorCog, shortcut: 'F11', action: 'view.fullscreen', disabled: true },

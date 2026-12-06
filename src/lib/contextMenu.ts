@@ -2,6 +2,7 @@ import {
   ClipboardCopy,
   ClipboardPaste,
   Check,
+  Columns3,
   Copy,
   CopyX,
   ExternalLink,
@@ -300,6 +301,11 @@ function emptyAreaMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     // вкладке, поэтому пункты стоят в меню панели, а не в меню строки.
     { label: 'История каталогов', shortcut: 'Alt+Shift+Down', action: 'panel.history-recent', icon: History },
     { label: 'Часто используемые каталоги', shortcut: 'Alt+Shift+Up', action: 'panel.history-frequent', icon: Star },
+    // TC 3.6, шаг 2: состав задаётся в окне настроек, а `Shift+F1` переключает
+    // панель между своим набором и подробным. Оба входа стоят в меню, чтобы их
+    // находили без справки.
+    { label: 'Свой набор колонок', shortcut: 'Shift+F1', action: 'panel.columns-custom', icon: Columns3 },
+    { label: 'Настроить колонки…', icon: Settings2, action: 'settings.columns' },
     // Пусто и из-за маски: «Все файлы» снимает фильтр, не трогая каталог.
     { ...filterSubmenu(), icon: Filter },
     // SSH-путь не существует для локальной оболочки: ни проводника, ни терминала.

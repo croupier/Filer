@@ -6,7 +6,7 @@ import type { RenameTemplate } from '../lib/renameTemplates';
 import { MultiRenamePanel } from './MultiRenameDialog';
 import { ConflictPanel, type ConflictDecision } from './ConflictDialog';
 import { SearchPanel } from './SearchDialog';
-import { SettingsPanel } from './SettingsDialog';
+import { SettingsPanel, type SettingsPage } from './SettingsDialog';
 import type { TransferLimits } from '../lib/jobLimits';
 import type { AppSettings } from '../lib/settings';
 import type { SearchRequest } from '../lib/files';
@@ -85,11 +85,12 @@ export type DialogRequest =
       onSubmit: (request: SearchRequest) => void;
     }
   | {
-      /** Настройки (TC 3.5, шаг 1): своя программа правки и лимиты передачи. */
+      /** Настройки (TC 3.5, шаг 1, и TC 3.6): правка, набор колонок, лимиты. */
       kind: 'settings';
       title: string;
       settings: AppSettings;
       limits: TransferLimits;
+      initialPage?: SettingsPage;
       onApplySettings: (settings: AppSettings) => void;
       onApplyLimits: (limits: TransferLimits) => void;
     };
@@ -229,6 +230,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
           <SettingsPanel
             initialSettings={request.settings}
             initialLimits={request.limits}
+            initialPage={request.initialPage}
             onApplySettings={request.onApplySettings}
             onApplyLimits={request.onApplyLimits}
             onClose={onClose}

@@ -25,17 +25,21 @@ const PAGES: { id: SettingsPage; label: string }[] = [
 export function SettingsPanel({
   initialSettings,
   initialLimits,
+  initialPage,
   onApplySettings,
   onApplyLimits,
   onClose,
 }: {
   initialSettings: AppSettings;
   initialLimits: TransferLimits;
+  /** Страница при открытии: кнопка шапки приходит с «Правка», пункт меню
+   *  «Настроить колонки…» — с «Колонки». Без значения окно остаётся на правке. */
+  initialPage?: SettingsPage;
   onApplySettings: (settings: AppSettings) => void;
   onApplyLimits: (limits: TransferLimits) => void;
   onClose: () => void;
 }) {
-  const [page, setPage] = useState<SettingsPage>('editor');
+  const [page, setPage] = useState<SettingsPage>(initialPage ?? 'editor');
   const [draft, setDraft] = useState<AppSettings>(initialSettings);
 
   const apply = () => {
@@ -119,8 +123,8 @@ export function SettingsPanel({
               ))}
               <p className="text-[10px] leading-4 text-slate-500">
                 Свой набор включается сразу для обеих панелей и переживает перезапуск. Клавиши
-                Ctrl+F1 и Ctrl+F2 переключают панели на штатные наборы: свой набор возвращается
-                вместе с сохранённой настройкой.
+                Ctrl+F1 и Ctrl+F2 переключают панель на штатные наборы, Shift+F1 переводит её
+                между своим набором и подробным.
               </p>
             </div>
           )}

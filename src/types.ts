@@ -56,7 +56,7 @@ export interface PanelSelection {
 /// (`Alt+Shift+↓`/`Alt+Shift+↑`, TC 3.10): список считается по журналу входов.
 /// `edit` — правка файла под курсором во внешнем редакторе (`F4`, TC 3.3): цель
 /// знает только панель, поэтому команда уходит ей, а не разбирается в `App`.
-export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab' | 'tree' | 'history-recent' | 'history-frequent' | 'edit';
+export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab' | 'tree' | 'history-recent' | 'history-frequent' | 'edit' | 'columns-custom';
 
 export interface PanelCommand {
   side: PanelSide;

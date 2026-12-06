@@ -3953,3 +3953,96 @@ describe('пользовательский набор колонок панел�
     expect(row.style.gridTemplateColumns).toBe(template());
   });
 });
+
+describe('вход в свой набор колонок (TC 3.6 шаг 2)', () => {
+  const header = () => document.querySelector('[data-column-set]');
+  const columnSet = () => header()?.getAttribute('data-column-set');
+  const shiftF1 = () => fireEvent.keyDown(screen.getByRole('listbox'), { key: 'F1', shiftKey: true });
+
+  it('Shift+F1 переключает панель между своим набором и подробным', async () => {
+    renderPanel({ columnKeys: ['name', 'size'] });
+    await screen.findByText('file-0');
+    expect(columnSet()).toBe('custom');
+
+    shiftF1();
+    expect(columnSet()).toBe('detail');
+    expect(screen.getByText('Изменён')).toBeInTheDocument();
+
+    shiftF1();
+    expect(columnSet()).toBe('custom');
+    expect(screen.queryByText('Изменён')).not.toBeInTheDocument();
+  });
+
+  it('без своего набора клавиша оставляет список как был и говорит, где набор задать', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    shiftF1();
+    expect(columnSet()).toBe('detail');
+    expect(props.onLog).toHaveBeenCalledWith(
+      expect.stringContaining('своего набора колонок нет'),
+      'warning',
+    );
+  });
+
+  it('связки с другими модификаторами остаются свободными', async () => {
+    renderPanel({ columnKeys: ['name', 'size'] });
+    await screen.findByText('file-0');
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'F1', shiftKey: true, ctrlKey: true });
+    expect(columnSet()).toBe('custom');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'F1', shiftKey: true, altKey: true });
+    expect(columnSet()).toBe('custom');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'F1', shiftKey: true, metaKey: true });
+    expect(columnSet()).toBe('custom');
+  });
+
+  it('команда панели переключает набор без клавиатуры', async () => {
+    const { rerender, props } = renderPanel({ columnKeys: ['name', 'size'] });
+    await screen.findByText('file-0');
+
+    rerender(<FilePanel {...props} panelCommand={{ side: 'left', kind: 'columns-custom', token: 1 }} />);
+    expect(columnSet()).toBe('detail');
+  });
+
+  it('пункт меню панели переключает свою панель, а не активную', async () => {
+    const onMenuAction = vi.fn();
+    renderPanel({ columnKeys: ['name', 'size'], onMenuAction });
+    await screen.findByText('file-0');
+
+    rightClick(document.querySelector('[data-panel-menu="list"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Свой набор колонок/ }));
+
+    expect(columnSet()).toBe('detail');
+    // Меню панели не должно уходить в App: переключение живёт в самой панели.
+    expect(onMenuAction).not.toHaveBeenCalledWith('panel.columns-custom', expect.anything());
+  });
+
+  it('пункт «Настроить колонки…» уходит в App, а не в список', async () => {
+    const onMenuAction = vi.fn();
+    const { props } = renderPanel({ columnKeys: ['name', 'size'], onMenuAction });
+    await screen.findByText('file-0');
+
+    rightClick(document.querySelector('[data-panel-menu="list"]'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Настроить колонки…/ }));
+
+    expect(onMenuAction).toHaveBeenCalledWith('settings.columns', expect.anything());
+    expect(props.onLog).not.toHaveBeenCalledWith(expect.stringContaining('своего набора'), 'warning');
+  });
+
+  it('свой набор включается обратно после перехода на пресет', async () => {
+    const { rerender, props } = renderPanel({ columnKeys: ['name', 'size'] });
+    await screen.findByText('file-0');
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'F1', ctrlKey: true });
+    expect(columnSet()).toBe('brief');
+
+    shiftF1();
+    expect(columnSet()).toBe('custom');
+
+    rerender(<FilePanel {...props} columnKeys={null} />);
+    await screen.findByText('file-0');
+    shiftF1();
+    expect(columnSet()).toBe('detail');
+  });
+});

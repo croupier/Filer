@@ -172,6 +172,18 @@ describe('контекстное меню пустого списка', () => {
     expect(actions(build())).not.toContain('panel.history-recent');
   });
 
+  it('состав колонок вызывается мышью: переключение и вход в настройки (TC 3.6, шаг 2)', () => {
+    const items = build(empty);
+    expect(actions(items)).toEqual(expect.arrayContaining(['panel.columns-custom', 'settings.columns']));
+    const of = (action: string) => items.find((item) => item.action === action);
+    expect(of('panel.columns-custom')?.label).toBe('Свой набор колонок');
+    expect(of('panel.columns-custom')?.shortcut).toBe('Shift+F1');
+    expect(of('settings.columns')?.label).toBe('Настроить колонки…');
+    // Пункты принадлежат панели: в меню файла их нет.
+    expect(actions(build())).not.toContain('panel.columns-custom');
+    expect(actions(build())).not.toContain('settings.columns');
+  });
+
   it('на SSH-панели подменю «Система» отсутствует', () => {
     expect(build({ ...empty, localPanel: false }).some((item) => item.label === 'Система')).toBe(false);
     expect(build(empty).some((item) => item.label === 'Система')).toBe(true);

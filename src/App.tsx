@@ -16,6 +16,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { BottomDock } from './components/BottomDock';
 import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
+import type { SettingsPage } from './components/SettingsDialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
 import { checkTransferCapacity, compareDirectories, currentPlatform, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer, type SearchRequest } from './lib/files';
@@ -1314,6 +1315,24 @@ export default function App() {
     setDialog({ kind: 'info', title: 'Свойства', rows });
   }, [activePanel, addLog, resolveSelection, selections]);
 
+  /// Окно «Настройки» открывается с двух входов: кнопка в шапке — со страницы
+  /// «Правка», пункт меню «Настроить колонки…» — со страницы «Колонки». Форма
+  /// запроса одна, поэтому она собрана здесь.
+  const openSettings = useCallback(
+    (page?: SettingsPage) => {
+      setDialog({
+        kind: 'settings',
+        title: 'Настройки',
+        settings,
+        limits,
+        initialPage: page,
+        onApplySettings: applySettings,
+        onApplyLimits: applyTransferLimits,
+      });
+    },
+    [settings, limits, applySettings, applyTransferLimits],
+  );
+
   const showHelp = useCallback((kind: 'start' | 'files' | 'navigation' | 'about') => {
     if (kind === 'about') {
       setDialog({
@@ -1342,6 +1361,7 @@ export default function App() {
           { label: 'Alt+Enter', value: 'Свойства' },
           { label: 'Ctrl+F1', value: 'Краткий список колонок (Имя · Расширение)' },
           { label: 'Ctrl+F2', value: 'Подробный список колонок (Имя · Размер · Изменён)' },
+          { label: 'Shift+F1', value: 'Свой набор колонок: панель переключается между сохранённым набором и подробным' },
           { label: 'Ctrl+F10', value: 'Фильтр: снять маску' },
           { label: 'Ctrl+F11', value: 'Фильтр: программы' },
           { label: 'Ctrl+F12', value: 'Фильтр: только с расширением (*.*)' },
@@ -1698,6 +1718,12 @@ export default function App() {
         case 'view.hidden':
           setShowHidden((current) => !current);
           break;
+        case 'panel.columns-custom':
+          runPanelCommand('columns-custom');
+          break;
+        case 'settings.columns':
+          openSettings('columns');
+          break;
         case 'view.equal':
           setSinglePanel(false);
           break;
@@ -1712,7 +1738,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, compareState, openKnownDirectory, openPanelTerminal, orientation, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, showHelp, toggleCompareHideSame, transfer],
+    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, compareState, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, showHelp, toggleCompareHideSame, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -1947,16 +1973,7 @@ export default function App() {
             type="button"
             title={settings.editor ? `Настройки — правка: ${settings.editor}` : 'Настройки'}
             aria-label="Настройки"
-            onClick={() =>
-              setDialog({
-                kind: 'settings',
-                title: 'Настройки',
-                settings,
-                limits,
-                onApplySettings: applySettings,
-                onApplyLimits: applyTransferLimits,
-              })
-            }
+            onClick={() => openSettings()}
             className="text-slate-500 transition-colors hover:text-slate-200"
           >
             <Settings size={15} />

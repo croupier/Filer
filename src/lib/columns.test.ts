@@ -8,6 +8,7 @@ import {
   columnsLabel,
   DEFAULT_COLUMN_SET,
   gridColumnTemplate,
+  isCustomColumnsKey,
   LOCKED_COLUMN,
   normalizeColumns,
 } from '../lib/columns';
@@ -115,6 +116,23 @@ describe('пользовательский набор колонок (TC 3.6 ш�
     expect(columnsLabel(null)).toBe('штатный набор');
     expect(columnsLabel(['name'])).toBe('Имя');
     expect(columnsLabel(['name', 'modified', 'size'])).toBe('Имя · Изменён · Размер');
+  });
+
+  it('Shift+F1 — единственный вход своего набора', () => {
+    const press = (over: { key?: string; ctrl?: boolean; meta?: boolean; alt?: boolean; shift?: boolean } = {}) => ({
+      key: over.key ?? 'F1',
+      ctrlKey: over.ctrl ?? false,
+      metaKey: over.meta ?? false,
+      altKey: over.alt ?? false,
+      shiftKey: over.shift ?? false,
+    });
+    expect(isCustomColumnsKey(press({ shift: true }))).toBe(true);
+    expect(isCustomColumnsKey(press())).toBe(false);
+    expect(isCustomColumnsKey(press({ shift: true, ctrl: true }))).toBe(false);
+    expect(isCustomColumnsKey(press({ shift: true, meta: true }))).toBe(false);
+    expect(isCustomColumnsKey(press({ shift: true, alt: true }))).toBe(false);
+    expect(isCustomColumnsKey(press({ key: 'F2', shift: true }))).toBe(false);
+    expect(isCustomColumnsKey(press({ key: 'f1', shift: true }))).toBe(false);
   });
 
   it('клавиши пресетов свой набор не включают', () => {

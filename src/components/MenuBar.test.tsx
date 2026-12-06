@@ -133,4 +133,17 @@ describe('MenuBar', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
     expect(checkedMark(third.getByRole('menuitem', { name: /Показывать скрытые/ }))).toBe(false);
   });
+
+  it('свой набор и настройка состава шлют свои действия (TC 3.6 шаг 2)', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Свой набор колонок/ }));
+    expect(onAction).toHaveBeenCalledWith('panel.columns-custom', ['Вид', 'Свой набор колонок']);
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Настроить колонки…/ }));
+    expect(onAction).toHaveBeenCalledWith('settings.columns', ['Вид', 'Настроить колонки…']);
+  });
 });

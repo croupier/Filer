@@ -86,12 +86,26 @@ export function gridColumnTemplate(set: ColumnSetId, columns: ColumnKey[] | null
 }
 
 /// Переключатель `Ctrl+F1`/`Ctrl+F2`: какой пресет соответствует функциональной
-/// клавише (в TC это короткие имена колонок). Свой набор клавишей не включается:
-/// он приходит из настроек, а переключается входом строки 3.6, шаг 2.
+/// клавише (в TC это короткие имена колонок). Свой набор этими клавишами не
+/// включается: у него свой вход — `Shift+F1` ниже.
 export function columnSetForKey(key: string): PresetId | null {
   if (key === 'F1') return 'brief';
   if (key === 'F2') return 'detail';
   return null;
+}
+
+/// Вход строки 3.6, шаг 2: `Shift+F1` переключает панель между своим набором и
+/// штатным подробным. Модификаторы проверяются целиком — `Ctrl+Shift+F1` и
+/// `Alt+Shift+F1` остаются свободными, а не отъедают чужие связки. Форма события,
+/// а не само событие: хватает ключа и четырёх флагов модификаторов.
+export function isCustomColumnsKey(event: {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+}): boolean {
+  return event.key === 'F1' && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
 }
 
 export interface CellEntry {

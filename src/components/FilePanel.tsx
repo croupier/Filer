@@ -126,6 +126,7 @@ import {
   columnSpecs,
   DEFAULT_COLUMN_SET,
   gridColumnTemplate,
+  isCustomColumnsKey,
   type ColumnKey,
   type ColumnSetId,
 } from '../lib/columns';
@@ -2110,6 +2111,17 @@ export function FilePanel({
     else if (currentPath) onLog(`${panelName}: уже открыт корневой каталог`);
   }, [currentPath, loadDirectory, onLog, panelName, parentPath]);
 
+  /// Вход строки 3.6, шаг 2: `Shift+F1` и пункт меню переключают панель между
+  /// сохранённым набором и штатным подробным. Без сохранённого набора переключать
+  /// нечего: панель остаётся на своём и говорит, где набор задаётся.
+  const toggleCustomColumns = useCallback(() => {
+    if (columnKeys === null) {
+      onLog(`${panelName}: своего набора колонок нет — задайте его в «Настройки» на странице «Колонки»`, 'warning');
+      return;
+    }
+    setColumnSet((current) => (current === 'custom' ? DEFAULT_COLUMN_SET : 'custom'));
+  }, [columnKeys, onLog, panelName]);
+
   const openEntry = (entry: FileEntry) => {
     if (entry.isDir) void loadDirectory(entry.path);
     else onOpenEntry(entry);
@@ -2161,8 +2173,10 @@ export function FilePanel({
       openHistoryDialog(command.kind === 'history-recent' ? 'recent' : 'frequent');
     } else if (command.kind === 'edit') {
       editUnderCursor();
+    } else if (command.kind === 'columns-custom') {
+      toggleCustomColumns();
     }
-  }, [editUnderCursor, goUp, loadDirectory, moveInHistory, onLog, openHistoryDialog, panelName, side, toggleTabLock, treeOn]);
+  }, [editUnderCursor, goUp, loadDirectory, moveInHistory, onLog, openHistoryDialog, panelName, side, toggleCustomColumns, toggleTabLock, treeOn]);
 
   // Диалог «Расширенный поиск» открыт из `App`: панель применяет условия как их
   // задал пользователь, включая список каталогов.
@@ -2359,6 +2373,12 @@ export function FilePanel({
     if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'a') {
       event.preventDefault();
       selectAll();
+      return;
+    }
+    // TC 3.6, шаг 2: Shift+F1 — свой набор колонок, повтор возвращает подробный.
+    if (isCustomColumnsKey(event)) {
+      event.preventDefault();
+      toggleCustomColumns();
       return;
     }
     // Наборы колонок (TC 1.9): Ctrl+F1 — краткий, Ctrl+F2 — подробный.
@@ -2763,6 +2783,11 @@ export function FilePanel({
         break;
       case 'panel.history-frequent':
         openHistoryDialog('frequent');
+        break;
+      case 'panel.columns-custom':
+        // Меню принадлежит этой панели, а активная может быть другой: набор
+        // переключает та панель, у которой открыли пункт.
+        toggleCustomColumns();
         break;
       case 'tab.refresh':
         if (tab) {

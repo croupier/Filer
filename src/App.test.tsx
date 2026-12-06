@@ -193,6 +193,9 @@ vi.mock('./components/MenuBar', () => ({
         // поэтому строки «Горячих клавиш» наблюдаемы через этот же список.
         'help.keys.files',
         'help.keys.navigation',
+        // TC 3.6, шаг 2: оба входа в свой набор живут в меню «Вид».
+        'panel.columns-custom',
+        'settings.columns',
       ].map(
         (action) => (
           <button key={action} type="button" onClick={() => onAction(action, ['Меню', action])}>
@@ -1437,5 +1440,72 @@ describe('App column set (TC 3.6 шаг 1)', () => {
 
     expect(keysInPanels()).toEqual(['', '']);
     expect(stored().columns).toBeNull();
+  });
+});
+
+describe('вход в свой набор колонок (TC 3.6 шаг 2)', () => {
+  const command = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
+  const gear = () => screen.getByRole('button', { name: 'Настройки' });
+  const page = () => document.querySelector('[data-settings-page]')?.getAttribute('data-settings-page');
+  const keysInPanels = () =>
+    ['left', 'right'].map((side) =>
+      document.querySelector('[data-panel="' + side + '"]')?.getAttribute('data-column-keys'),
+    );
+
+  it('пункт меню отдаёт активной панели команду своего набора', async () => {
+    render(<App />);
+    expect(command()).toBe('left:refresh:0');
+
+    fireEvent.click(screen.getByRole('button', { name: 'panel.columns-custom' }));
+    await waitFor(() => expect(command()).toBe('left:columns-custom:1'));
+  });
+
+  it('пункт «Настроить колонки…» открывает окно сразу на странице колонок', () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.columns' }));
+    const dialog = screen.getByRole('dialog', { name: 'Настройки' });
+
+    expect(page()).toBe('columns');
+    expect(within(dialog).getByRole('button', { name: 'Колонки' })).toHaveAttribute('aria-current', 'page');
+    expect(within(dialog).queryByRole('textbox', { name: 'Своя программа для правки' })).toBeNull();
+  });
+
+  it('кнопка в шапке остаётся на странице правки', () => {
+    render(<App />);
+
+    fireEvent.click(gear());
+
+    expect(page()).toBe('editor');
+    expect(screen.getByRole('textbox', { name: 'Своя программа для правки' })).toHaveValue('');
+  });
+
+  it('состав из окна, открытого меню, уходит панелям и в хранилище', () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.columns' }));
+    const dialog = screen.getByRole('dialog', { name: 'Настройки' });
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Колонка Расширение' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
+
+    expect(keysInPanels()).toEqual([
+      JSON.stringify(['name', 'size', 'modified', 'extension']),
+      JSON.stringify(['name', 'size', 'modified', 'extension']),
+    ]);
+    expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}').columns).toEqual([
+      'name',
+      'size',
+      'modified',
+      'extension',
+    ]);
+  });
+
+  it('раздел файлов справки перечисляет Shift+F1', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.files' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+
+    expect(within(dialog).getByText('Shift+F1').parentElement?.textContent).toContain('Свой набор колонок');
   });
 });
