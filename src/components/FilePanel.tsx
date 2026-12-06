@@ -2958,6 +2958,14 @@ export function FilePanel({
   );
   const renderedEntries = visibleEntries.slice(virtualStart, virtualEnd);
 
+  // #254 (в): под фильтром позиция и размер обязаны описывать один и тот же набор —
+  // тот, который экранный читатель реально листает. `pageOffset` и `totalEntries`
+  // считают скрытые строки, поэтому их пара объявляла объекты, которых на экране нет:
+  // «2 из 4» при двух показанных строках.
+  const rowsHidden = visibleEntries.length < entries.length;
+  const ariaSetSize = rowsHidden ? visibleEntries.length : totalEntries;
+  const ariaShift = rowsHidden ? 0 : pageOffset;
+
   // ── Контекстное меню панели (Этап 106, docs/CONTEXT_MENU.md) ───────────────
   const [menu, setMenu] = useState<PanelMenu | null>(null);
   // Нужен обработчику действия: пункт выбирается другим событием, и к этому
@@ -3601,8 +3609,8 @@ export function FilePanel({
                     }}
                     role="option"
                     aria-selected={selected}
-                    aria-posinset={pageOffset + index + 1}
-                    aria-setsize={totalEntries}
+                    aria-posinset={ariaShift + index + 1}
+                    aria-setsize={ariaSetSize}
                     data-cursor={isCursor || undefined}
                     data-entry-path={entry.path}
                     data-compare={verdict}

@@ -970,6 +970,27 @@ describe('FilePanel', () => {
     expect(mocks.listDirectory).toHaveBeenLastCalledWith('/tmp/home', expect.objectContaining({ offset: 200 }), '');
   });
 
+  it('без фильтра позиция и размер остаются по каталогу со смещением страницы', async () => {
+    mocks.listDirectory.mockImplementation(async (_path, query) => {
+      const offset = query.offset ?? 0;
+      return {
+        ...page(offset, 401),
+        entries: [entry(`file-${offset}`), entry(`file-${offset + 1}`)],
+      };
+    });
+    renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Следующая страница' }));
+    await screen.findByText('file-201');
+
+    // Со скрытием строк пара сжимается до показанного набора, без него — держит
+    // глобальную позицию и размер каталога (#254 (в)).
+    expect(screen.getByRole('option', { name: /file-200/ })).toHaveAttribute('aria-posinset', '201');
+    expect(screen.getByRole('option', { name: /file-200/ })).toHaveAttribute('aria-setsize', '401');
+    expect(screen.getByRole('option', { name: /file-201/ })).toHaveAttribute('aria-posinset', '202');
+  });
+
   it('Ctrl+A создаёт backend-скоуп всего каталога, а не только страницы', async () => {
     const { props } = renderPanel();
     await screen.findByText('file-0');
@@ -2687,6 +2708,37 @@ describe('сравнение каталогов в панели (TC 2.11)', () =
       '/tmp/home/two.txt',
       '/tmp/home/four.txt',
     ]);
+  });
+
+  it('под «скрыть одинаковые» позиция и размер тоже по показанным строкам', async () => {
+    mocks.listDirectory.mockImplementation(threeFiles);
+    const panel = renderPanel();
+    await screen.findByText('three.txt');
+
+    // Скрыта средняя строка: позиция обязана считаться по показанному списку, а
+    // размер — по его длине, иначе читатель объявляет третий объект каталога
+    // четвёркой (#254 (в)).
+    panel.rerender(
+      <FilePanel
+        {...panel.props}
+        compare={{
+          data: sideData([
+            compareRow('one.txt', 'newer'),
+            compareRow('two.txt', 'same'),
+            compareRow('three.txt', 'size_only'),
+          ]),
+          deep: false,
+          hideSame: true,
+          token: 11,
+        }}
+      />,
+    );
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/one.txt', '/tmp/home/three.txt']));
+
+    expect(screen.getByRole('option', { name: /one\.txt/ })).toHaveAttribute('aria-posinset', '1');
+    expect(screen.getByRole('option', { name: /one\.txt/ })).toHaveAttribute('aria-setsize', '2');
+    expect(screen.getByRole('option', { name: /three\.txt/ })).toHaveAttribute('aria-posinset', '2');
+    expect(screen.getByRole('option', { name: /three\.txt/ })).toHaveAttribute('aria-setsize', '2');
   });
 
   it('снятие сравнения убирает свои отметки и оставляет ручное выделение', async () => {
@@ -4782,6 +4834,54 @@ describe('режим «только выделенные» в панели (TC 1
 
     fireEvent.keyDown(list, { key: 'ArrowDown' });
     expect(cursorPath()).toBe('/tmp/home/c.txt');
+  });
+
+  it('под режимом экранный читатель слышит показанные строки, а не каталог', async () => {
+    mocks.listDirectory.mockImplementation(fourFiles);
+    const panel = renderPanel();
+    await screen.findByText('d.txt');
+
+    fireEvent.click(row('a.txt')!);
+    fireEvent.click(row('c.txt')!, { ctrlKey: true });
+    panel.rerender(<FilePanel {...panel.props} selectedOnly />);
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/a.txt', '/tmp/home/c.txt']));
+
+    // Пара `aria-posinset`/`aria-setsize` обязана описывать тот набор, который
+    // реально листается: пара «2 из 4» при двух строках объявляет объекты, которых
+    // на экране нет (#254 (в)).
+    expect(row('a.txt')?.getAttribute('aria-posinset')).toBe('1');
+    expect(row('a.txt')?.getAttribute('aria-setsize')).toBe('2');
+    expect(row('c.txt')?.getAttribute('aria-posinset')).toBe('2');
+    expect(row('c.txt')?.getAttribute('aria-setsize')).toBe('2');
+  });
+
+  it('под режимом на второй странице смещение не смешивается с фильтром', async () => {
+    mocks.listDirectory.mockImplementation(async (_path, query) => {
+      const offset = query.offset ?? 0;
+      return {
+        entries: [entry(`file-${offset}`), entry(`file-${offset + 1}`), entry(`file-${offset + 2}`)],
+        total: 401,
+        offset,
+        limit: 200,
+      };
+    });
+    const panel = renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Следующая страница' }));
+    await screen.findByText('file-201');
+    // Третья строка остаётся неотмеченной: иначе сокрытию нечего прятать, и
+    // счётчик продолжил бы показывать каталог — проверка прошла бы молча.
+    fireEvent.click(row('file-200')!);
+    fireEvent.click(row('file-201')!, { ctrlKey: true });
+    panel.rerender(<FilePanel {...panel.props} selectedOnly />);
+    await waitFor(() => expect(shownPaths()).toEqual(['/tmp/home/file-200', '/tmp/home/file-201']));
+
+    // Смещение страницы (200) относится к полному списку: под сокрытием оно даёт
+    // позиции 201 и 202 при двух показанных строках — читатель ушёл бы за край.
+    expect(row('file-200')?.getAttribute('aria-posinset')).toBe('1');
+    expect(row('file-200')?.getAttribute('aria-setsize')).toBe('2');
+    expect(row('file-201')?.getAttribute('aria-posinset')).toBe('2');
   });
 
   it('снятие отметки по `Insert` прячет строку обратно', async () => {
