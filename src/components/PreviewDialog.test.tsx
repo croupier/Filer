@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import { PreviewDialog } from './PreviewDialog';
@@ -20,6 +20,8 @@ function renderDialog(over: Partial<ComponentProps<typeof PreviewDialog>> = {}) 
   const onPrev = vi.fn();
   const onReload = vi.fn();
   const onMode = vi.fn();
+  const onHex = vi.fn();
+  const onCopyHex = vi.fn().mockResolvedValue(true);
   const onLoadMore = vi.fn();
   const props: ComponentProps<typeof PreviewDialog> = {
     entry: { name: 'notes.txt', path: 'D:\\notes\\notes.txt', size: 12 },
@@ -27,15 +29,18 @@ function renderDialog(over: Partial<ComponentProps<typeof PreviewDialog>> = {}) 
     total: 3,
     view: readyView(),
     mode: 'auto',
+    hex: false,
     onNext,
     onPrev,
     onReload,
     onMode,
+    onHex,
+    onCopyHex,
     onLoadMore,
     onClose,
   };
   const result = render(<PreviewDialog {...props} {...over} />);
-  return { ...result, onClose, onNext, onPrev, onReload, onMode, onLoadMore };
+  return { ...result, onClose, onNext, onPrev, onReload, onMode, onHex, onCopyHex, onLoadMore };
 }
 
 const shell = () => screen.getByRole('dialog', { name: 'Просмотр notes.txt' });
@@ -162,6 +167,8 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
           total={2}
           view={{ status: 'ready', bytes: utf8.encode('текст') }}
           mode="auto"
+          hex={false}
+          onCopyHex={async () => true}
           onNext={vi.fn()}
           onPrev={vi.fn()}
           onReload={vi.fn()}
@@ -246,11 +253,12 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
-  it('подсказка обещает перебор, перечитку, цифры кодировки и догрузку, но не hex', () => {
+  it('подсказка обещает перебор, перечитку, цифры кодировки, hex и догрузку', () => {
     renderDialog();
     expect(hint()).toBe(
       'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать ·'
-        + ' 0 и цифры — кодировка · прокрутка вниз — догрузить. hex и картинки — следующие шаги просмотрщика (#253).',
+        + ' 0 и цифры — кодировка · Ctrl+H — hex-форма · прокрутка вниз — догрузить.'
+        + ' Картинки, зум и HTML — следующие шаги просмотрщика (#253).',
     );
   });
 
@@ -437,6 +445,8 @@ describe('выбор кодировки в окне просмотра (TC 3.1, 
           total={2}
           view={{ status: 'ready', bytes: utf8.encode('текст') }}
           mode="auto"
+          hex={false}
+          onCopyHex={async () => true}
           onNext={vi.fn()}
           onPrev={vi.fn()}
           onReload={vi.fn()}
@@ -448,5 +458,204 @@ describe('выбор кодировки в окне просмотра (TC 3.1, 
     );
     fireEvent.keyDown(shell(), { key: '4' });
     expect(leaked).toBe(0);
+  });
+});
+
+/// `window.getSelection` в jsdom нет, поэтому тест подставляет выделение сам: текст и
+/// узел-якорь. Окно берёт из DOM только номер строки (`data-hex-row`), а сопоставление
+/// знаков с байтами делает слой — оно и проверяется здесь на тех же строках, что в юзите.
+function mockSelection(sel: string, row: number | null) {
+  const host = row === null ? null : document.querySelector(`[data-hex-row="${row}"]`);
+  const value = { toString: () => sel, anchorNode: host?.firstChild ?? null };
+  Object.defineProperty(window, 'getSelection', { value: () => value, configurable: true });
+}
+
+const hexRows = () => document.querySelectorAll('[data-hex-row]');
+const hexNotice = () => document.querySelector('[data-preview-hex-notice]')?.textContent;
+const hexCopyPlate = () => document.querySelector('[data-preview-hex-copy]');
+const formatPlate = () => document.querySelector('[data-preview-format]')?.textContent;
+const bodyEl = () => document.querySelector('[data-preview-body]') as HTMLElement;
+/// Строка двух байт: колонка пар всегда полной ширины (47 знаков), поэтому между `41 42`
+/// и текстовой колонкой 42 пробела.
+const AB_LINE = `00000000  41 42${' '.repeat(42)}  AB`;
+
+describe('hex-форма тела и копирование выделения (TC 3.1, #253 (в) шаг 1)', () => {
+  it('переключатель рисует строки донорской формы вместо расшифрованного текста', () => {
+    renderDialog({ hex: true, view: { status: 'ready', bytes: utf8.encode('AB') } });
+    expect(text()).toBeUndefined();
+    expect(hexRows()).toHaveLength(1);
+    expect(hexRows()[0].textContent).toBe(AB_LINE);
+  });
+
+  it('кнопка формы называется текущим действием, а не режимом', () => {
+    const { onHex } = renderDialog();
+    const toggle = screen.getByRole('button', { name: 'Показать шестнадцатеричные байты' });
+    expect(toggle.textContent).toBe('HEX');
+    fireEvent.click(toggle);
+    expect(onHex).toHaveBeenCalledTimes(1);
+  });
+
+  it('в hex-форме та же кнопка предлагает вернуть текст', () => {
+    renderDialog({ hex: true });
+    const toggle = screen.getByRole('button', { name: 'Вернуть текстовый показ' });
+    expect(toggle.textContent).toBe('Текст');
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('Ctrl+H переключает форму и не уходит панели под окном', () => {
+    let leaked = 0;
+    const onHex = vi.fn();
+    render(
+      <div onKeyDown={() => { leaked += 1; }}>
+        <PreviewDialog
+          entry={{ name: 'notes.txt', path: 'D:\\notes\\notes.txt', size: 12 }}
+          index={0}
+          total={2}
+          view={{ status: 'ready', bytes: utf8.encode('текст') }}
+          mode="auto"
+          hex={false}
+          onHex={onHex}
+          onCopyHex={async () => true}
+          onNext={vi.fn()}
+          onPrev={vi.fn()}
+          onReload={vi.fn()}
+          onMode={vi.fn()}
+          onLoadMore={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </div>,
+    );
+    fireEvent.keyDown(shell(), { key: 'h', ctrlKey: true });
+    expect(onHex).toHaveBeenCalledTimes(1);
+    expect(leaked).toBe(0);
+  });
+
+  it('плашка кодировки уступает место плашке формата', () => {
+    renderDialog({ hex: true });
+    expect(encoding()).toBeUndefined();
+    expect(formatPlate()).toContain('формат: hex');
+  });
+
+  it('двоичное тело в hex получает строки байт, а не плашку отказа', () => {
+    renderDialog({
+      hex: true,
+      view: { status: 'ready', bytes: Uint8Array.from([0x00, 0x01, 0x41]) },
+    });
+    expect(document.querySelector('[data-preview-binary]')).toBeNull();
+    expect(hexRows()[0].textContent).toBe(`00000000  00 01 41${' '.repeat(39)}  ..A`);
+  });
+
+  it('окно hex ограничено 64 КиБ и называет срез', () => {
+    renderDialog({ hex: true, view: { status: 'ready', bytes: new Uint8Array(65_552) } });
+    expect(hexRows()).toHaveLength(4096);
+    expect(hexNotice()).toBe(
+      'hex показывает первые 64.00 КиБ из 64.02 КиБ — остальные байты догружаются в текстовом режиме',
+    );
+  });
+
+  it('прокрутка в hex не просит следующее окно байт', () => {
+    const { onLoadMore } = renderDialog({ hex: true });
+    fireEvent.scroll(bodyEl());
+    expect(onLoadMore).not.toHaveBeenCalled();
+  });
+
+  it('кнопки копирования появляются только в hex-форме', () => {
+    renderDialog();
+    expect(screen.queryByRole('button', { name: 'Скопировать выделение как текст' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Скопировать выделение как шестнадцатеричные символы' })).toBeNull();
+  });
+
+  it('обе донорские формы копирования доступны кнопкой', async () => {
+    const { onCopyHex } = renderDialog({ hex: true, view: { status: 'ready', bytes: utf8.encode('ABCD') } });
+    mockSelection('41 42', 0);
+    fireEvent.click(screen.getByRole('button', { name: 'Скопировать выделение как шестнадцатеричные символы' }));
+    await waitFor(() => expect(onCopyHex).toHaveBeenCalledWith('41 42'));
+    mockSelection('AB', 0);
+    fireEvent.click(screen.getByRole('button', { name: 'Скопировать выделение как текст' }));
+    await waitFor(() => expect(onCopyHex).toHaveBeenLastCalledWith('AB'));
+  });
+
+  it('Ctrl+C копирует выделение текстом, Ctrl+Shift+C — шестнадцатеричными символами', async () => {
+    const { onCopyHex } = renderDialog({ hex: true, view: { status: 'ready', bytes: utf8.encode('ABCD') } });
+    mockSelection('41 42', 0);
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    await waitFor(() => expect(onCopyHex).toHaveBeenCalledWith('AB'));
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(onCopyHex).toHaveBeenLastCalledWith('41 42'));
+  });
+
+  it('успешное копирование названо числом байт и формой', async () => {
+    renderDialog({ hex: true, view: { status: 'ready', bytes: utf8.encode('ABCD') } });
+    mockSelection('41 42', 0);
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(hexCopyPlate()?.textContent).toBeTruthy());
+    expect(hexCopyPlate()?.getAttribute('data-preview-hex-copy')).toBe('ok');
+    expect(hexCopyPlate()?.textContent).toBe(
+      'в буфер обмена ОС скопировано 2 Б — шестнадцатеричными символами',
+    );
+  });
+
+  it('пустое выделение не копируется и называется отказом', async () => {
+    const { onCopyHex } = renderDialog({ hex: true, view: { status: 'ready', bytes: utf8.encode('ABCD') } });
+    mockSelection('', 0);
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    await waitFor(() => expect(hexCopyPlate()?.textContent).toBeTruthy());
+    expect(onCopyHex).not.toHaveBeenCalled();
+    expect(hexCopyPlate()?.getAttribute('data-preview-hex-copy')).toBe('fail');
+    expect(hexCopyPlate()?.textContent).toBe('Ничего не выделено: в буфер обмена ничего не пошло');
+  });
+
+  it('выделение не из hex-тела не копируется', async () => {
+    const { onCopyHex } = renderDialog({ hex: true, view: { status: 'ready', bytes: utf8.encode('ABCD') } });
+    mockSelection('ZZ ZZ', 0);
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    await waitFor(() => expect(hexCopyPlate()?.textContent).toBeTruthy());
+    expect(onCopyHex).not.toHaveBeenCalled();
+    expect(hexCopyPlate()?.textContent).toContain('копировать нечего');
+  });
+
+  it('отказ буфера обмена называется, а не скрывается', async () => {
+    renderDialog({
+      hex: true,
+      view: { status: 'ready', bytes: utf8.encode('ABCD') },
+      onCopyHex: async () => false,
+    });
+    mockSelection('41 42', 0);
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    await waitFor(() => expect(hexCopyPlate()?.textContent).toBeTruthy());
+    expect(hexCopyPlate()?.getAttribute('data-preview-hex-copy')).toBe('fail');
+    expect(hexCopyPlate()?.textContent).toBe('Буфер обмена ОС недоступен: копирование не удалось');
+  });
+
+  it('плашка копирования снимается при шаге по списку файлов', async () => {
+    const props = {
+      entry: { name: 'notes.txt', path: 'D:\\notes\\a.txt', size: 2 },
+      index: 0,
+      total: 2,
+      view: { status: 'ready' as const, bytes: utf8.encode('AB') },
+      mode: 'auto' as const,
+      hex: true,
+      onNext: vi.fn(),
+      onPrev: vi.fn(),
+      onReload: vi.fn(),
+      onMode: vi.fn(),
+      onHex: vi.fn(),
+      onCopyHex: async () => true,
+      onLoadMore: vi.fn(),
+      onClose: vi.fn(),
+    };
+    const { rerender } = render(<PreviewDialog {...props} />);
+    mockSelection('41 42', 0);
+    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    await waitFor(() => expect(hexCopyPlate()?.textContent).toBeTruthy());
+    rerender(<PreviewDialog {...props} entry={{ ...props.entry, path: 'D:\\notes\\b.txt' }} />);
+    expect(hexCopyPlate()).toBeNull();
+  });
+
+  it('подсказка внизу называет клавиши hex-формы', () => {
+    renderDialog({ hex: true });
+    expect(hint()).toContain('Ctrl+H — обратно в текст');
+    expect(hint()).toContain('Ctrl+Shift+C');
+    expect(hint()).not.toContain('прокрутка вниз — догрузить');
   });
 });

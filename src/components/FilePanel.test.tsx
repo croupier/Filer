@@ -4379,6 +4379,118 @@ describe('выбор кодировки в окне просмотра (TC 3.1, 
     expect(encoding()).toBe('кодировка: UTF-8 · авто');
   });
 });
+
+describe('hex-форма окна просмотра (TC 3.1, #253 (в) шаг 1)', () => {
+  const preview = (token: number): PanelCommand => ({ side: 'left', kind: 'preview', token });
+  const rows = (items: FileEntry[]): DirectoryPage => ({
+    entries: items,
+    total: items.length,
+    offset: 0,
+    limit: 200,
+  });
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+  };
+  const hexRows = () => document.querySelectorAll('[data-hex-row]');
+  const toggle = () => document.querySelector('[data-preview-hex-toggle]') as HTMLElement;
+  const format = () => document.querySelector('[data-preview-format]')?.textContent;
+  const logTexts = (onLog: unknown) =>
+    ((onLog as { mock: { calls: unknown[][] } }).mock.calls ?? []).map((call) => String(call[0]));
+
+  beforeEach(() => {
+    mocks.readPreviewBytes.mockReset();
+    // Фикстура — два печатных байта: их hex-пара известна заранее, и копирование
+    // проверяется на ней же, на какой проверяется показ.
+    mocks.readPreviewBytes.mockImplementation(async () => new TextEncoder().encode('AB'));
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt'), entry('б.txt')]));
+  });
+
+  it('переключатель окна меняет форму тела на строки байт', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    expect(previewText()).toBe('AB');
+    fireEvent.click(toggle());
+    await flush();
+    expect(previewText()).toBeUndefined();
+    expect(hexRows()).toHaveLength(1);
+    expect(hexRows()[0].textContent).toBe(`00000000  41 42${' '.repeat(42)}  AB`);
+    expect(format()).toContain('формат: hex');
+  });
+
+  it('hex-форма доживает до шага по списку файлов', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(toggle());
+    fireEvent.keyDown(previewShell(), { key: 'n' });
+    await flush();
+    expect(hexRows()).toHaveLength(1);
+    expect(document.querySelector('[data-preview-position]')?.textContent).toBe('файл 2 из 2');
+  });
+
+  it('закрытие окна снимает hex-форму', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(toggle());
+    expect(hexRows()).toHaveLength(1);
+    fireEvent.keyDown(previewShell(), { key: 'Escape' });
+    rerender(<FilePanel {...props} panelCommand={preview(2)} />);
+    await flush();
+    expect(hexRows()).toHaveLength(0);
+    expect(previewText()).toBe('AB');
+  });
+
+  it('панель пишет hex-выделение в буфер обмена ОС и называет это в журнале', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    Object.defineProperty(window, 'getSelection', {
+      value: () => ({ toString: () => '41 42', anchorNode: hexRows()[0].firstChild }),
+      configurable: true,
+    });
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByRole('button', { name: 'Скопировать выделение как шестнадцатеричные символы' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('41 42'));
+    expect(logTexts(props.onLog)).toContain(
+      'Левая панель: в буфер обмена ОС скопировано выделение окна просмотра — 5 знаков',
+    );
+  });
+
+  it('отказ буфера обмена не объявляет копирование удавшимся', async () => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: vi.fn().mockRejectedValue(new Error('занято')) },
+      configurable: true,
+    });
+    Object.defineProperty(window, 'getSelection', {
+      value: () => ({ toString: () => '41 42', anchorNode: hexRows()[0].firstChild }),
+      configurable: true,
+    });
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByRole('button', { name: 'Скопировать выделение как текст' }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-preview-hex-copy="fail"]')?.textContent).toBeTruthy(),
+    );
+    expect(document.querySelector('[data-preview-hex-copy="ok"]')).toBeNull();
+    expect(logTexts(props.onLog)).toContain('Левая панель: буфер обмена ОС недоступен');
+  });
+});
 describe('пользовательский набор колонок панели (TC 3.6 шаг 1)', () => {
 
   const header = () => document.querySelector('[data-column-set]');
