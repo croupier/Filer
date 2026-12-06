@@ -1205,6 +1205,19 @@ describe('строка панели в справке (TC 3.7, шаг 1)', () =>
     expect(within(dialog).getByText('Ctrl+Down в строке панели').parentElement?.textContent).toContain('окно истории команд');
     expect(within(dialog).getByText('Ctrl+E в строке панели').parentElement?.textContent).toContain('последнюю выполненную команду');
   });
+
+  it('раздел навигации перечисляет клавишу окна полного вывода', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.navigation' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+
+    // Окно вывода своё, не донорское: без строки в справке пользователь решит,
+    // что обрезок в журнале и есть весь вывод команды.
+    const row = within(dialog).getByText('Ctrl+Up в строке панели').parentElement;
+    expect(row?.textContent).toContain('весь вывод последней команды');
+    expect(row?.textContent).toContain('прокруткой');
+  });
 });
 
 describe('окно просмотра файла под курсором (TC 3.1, шаг 2)', () => {

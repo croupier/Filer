@@ -5425,3 +5425,193 @@ describe('окно истории команд строки панели (TC 3.7
   });
 });
 
+
+describe('окно полного вывода команды (TC 3.7, #255 (б), шаг 1)', () => {
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+  const cmd = () => document.querySelector<HTMLInputElement>('[data-cmdline="left"]');
+  const outBtn = () => document.querySelector<HTMLButtonElement>('[data-cmd-out="left"]');
+  const outShell = () => screen.queryByRole('dialog', { name: 'Вывод команды' });
+  const outText = () => document.querySelector('[data-cmdout-text]')?.textContent ?? null;
+  const logTexts = (onLog: unknown) =>
+    ((onLog as { mock: { calls: unknown[][] } }).mock.calls ?? []).map((call) => String(call[0]));
+  const answer = (patch: Partial<CommandOutcome> = {}) => ({
+    exit: 0,
+    output: '',
+    truncated: false,
+    timedOut: false,
+    lossy: false,
+    durationMs: 5,
+    directory: null,
+    ...patch,
+  });
+  /// Тело за журнальным пределом: 25 строк, из них в журнале 20.
+  const many = Array.from({ length: 25 }, (_, index) => `строка ${index + 1}`).join('\n');
+  const run = async (line: string) => {
+    fireEvent.change(cmd()!, { target: { value: line } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+  };
+
+  it('кнопка вывода выключена, пока ни одна команда не ответила', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    expect(outBtn()?.disabled).toBe(true);
+    expect(outBtn()?.title).toContain('Вывода ещё не было');
+
+    fireEvent.keyDown(cmd()!, { key: 'ArrowUp', ctrlKey: true });
+    expect(outShell()).toBeNull();
+  });
+
+  it('кнопка становится активной после команды и называет её в подсказке', async () => {
+    mocks.runCommandLine.mockResolvedValue(answer({ output: 'раз\nдва' }));
+    renderPanel();
+    await screen.findByText('file-0');
+    await run('dir');
+
+    expect(outBtn()?.disabled).toBe(false);
+    expect(outBtn()?.title).toContain('dir');
+    // Все строки влезли в журнал — счётчик скрытых не рисуется.
+    expect(document.querySelector('[data-cmd-out-hidden]')).toBeNull();
+  });
+
+  it('число строк за журналом видно на кнопке', async () => {
+    mocks.runCommandLine.mockResolvedValue(answer({ output: many }));
+    renderPanel();
+    await screen.findByText('file-0');
+    await run('dir /s');
+
+    expect(outBtn()?.querySelector('[data-cmd-out-hidden]')?.textContent).toBe('5');
+  });
+
+  it('Ctrl+Up открывает окно с телом целиком', async () => {
+    mocks.runCommandLine.mockResolvedValue(answer({ output: many }));
+    renderPanel();
+    await screen.findByText('file-0');
+    await run('dir /s');
+
+    // Клавиша гасится: без `preventDefault` стрелка ушла бы в ветку навигации
+    // истории, которая стоит ниже.
+    expect(fireEvent.keyDown(cmd()!, { key: 'ArrowUp', ctrlKey: true })).toBe(false);
+    const shell = await screen.findByRole('dialog', { name: 'Вывод команды' });
+    expect(shell.getAttribute('data-cmdout-rows')).toBe('25');
+    expect(shell.getAttribute('data-cmdout-hidden')).toBe('5');
+    expect(outText()).toContain('строка 25');
+  });
+
+  it('стрелка вверх без Ctrl окно не открывает', async () => {
+    mocks.runCommandLine.mockResolvedValue(answer({ output: 'раз' }));
+    renderPanel();
+    await screen.findByText('file-0');
+    await run('dir');
+    expect(fireEvent.keyDown(cmd()!, { key: 'ArrowUp' })).toBe(true);
+    expect(outShell()).toBeNull();
+  });
+
+  it('кнопка в плашке открывает то же окно', async () => {
+    mocks.runCommandLine.mockResolvedValue(answer({ output: 'раз\nдва' }));
+    renderPanel();
+    await screen.findByText('file-0');
+    await run('dir');
+
+    fireEvent.click(outBtn()!);
+    expect(await screen.findByRole('dialog', { name: 'Вывод команды' })).toBeTruthy();
+    expect(outText()).toBe('раз\nдва');
+  });
+
+  it('окно показывает вывод последней команды, а не первой', async () => {
+    mocks.runCommandLine.mockResolvedValueOnce(answer({ output: 'старое' }));
+    renderPanel();
+    await screen.findByText('file-0');
+    await run('dir');
+    mocks.runCommandLine.mockResolvedValueOnce(answer({ output: 'новое' }));
+    await run('type a.txt');
+
+    fireEvent.click(outBtn()!);
+    await screen.findByRole('dialog', { name: 'Вывод команды' });
+    expect(outText()).toBe('новое');
+  });
+
+  it('пустой вывод называется пустым, окно всё равно открывается', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    await run('mkdir tmp');
+
+    fireEvent.click(outBtn()!);
+    await screen.findByRole('dialog', { name: 'Вывод команды' });
+    expect(screen.getByText('Команда ничего не вывела.')).toBeTruthy();
+  });
+
+  it('окно держит каталог запуска, даже когда панель уже ушла', async () => {
+    mocks.runCommandLine.mockResolvedValue(answer({ output: 'готово', directory: '/tmp/home/src' }));
+    renderPanel();
+    await screen.findByText('file-0');
+    await run('cd src');
+    await flush();
+
+    fireEvent.click(outBtn()!);
+    await screen.findByRole('dialog', { name: 'Вывод команды' });
+    expect(document.querySelector('[data-cmdout-dir]')?.textContent).toBe('/tmp/home');
+  });
+
+  it('копирование из окна пишет всё тело в буфер и считает строки в журнале', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    mocks.runCommandLine.mockResolvedValue(answer({ output: many }));
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    await run('dir /s');
+
+    fireEvent.click(outBtn()!);
+    await screen.findByRole('dialog', { name: 'Вывод команды' });
+    fireEvent.click(screen.getByRole('button', { name: 'Скопировать вывод' }));
+
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(many));
+    expect(logTexts(props.onLog)).toContain(
+      'Левая панель: в буфер обмена ОС скопирован вывод команды — 25 строк',
+    );
+  });
+
+  it('отказ буфера обмена назван в журнале, а не промолчан', async () => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: vi.fn().mockRejectedValue(new Error('занято')) },
+      configurable: true,
+    });
+    mocks.runCommandLine.mockResolvedValue(answer({ output: 'раз' }));
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    await run('dir');
+
+    fireEvent.click(outBtn()!);
+    await screen.findByRole('dialog', { name: 'Вывод команды' });
+    fireEvent.click(screen.getByRole('button', { name: 'Скопировать вывод' }));
+
+    await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: буфер обмена ОС недоступен',
+      'error',
+    ));
+  });
+
+  it('Esc в окне закрывает окно, поле строки остаётся', async () => {
+    mocks.runCommandLine.mockResolvedValue(answer({ output: 'раз' }));
+    renderPanel();
+    await screen.findByText('file-0');
+    await run('dir');
+    fireEvent.click(outBtn()!);
+    await screen.findByRole('dialog', { name: 'Вывод команды' });
+
+    fireEvent.keyDown(outShell()!, { key: 'Escape' });
+    await waitFor(() => expect(outShell()).toBeNull());
+    expect(cmd()).toBeTruthy();
+  });
+
+  it('подсказка поля называет Ctrl+Up', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    expect(cmd()?.getAttribute('title')).toContain('Ctrl+↑');
+  });
+});

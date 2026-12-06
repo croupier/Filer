@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  commandBodyRows,
+  commandHiddenLines,
   commandLabel,
+  commandOutputNotice,
   commandLineCount,
   commandOutputLines,
   commandSummary,
   COMMAND_CEILING_SECONDS,
   COMMAND_LOG_LINES,
+  COMMAND_OUTPUT_BYTE_LIMIT,
 } from './cmdline';
 import type { CommandOutcome } from './files';
 
@@ -91,6 +95,11 @@ describe('текст строки панели (TC 3.7)', () => {
     expect(commandOutputLines(outcome({ output: '' }))).toEqual([]);
     expect(commandOutputLines(outcome({ output: 'раз\nдва' }))).toEqual(['раз', 'два']);
     expect(commandOutputLines(outcome({ output: 'раз\r\nдва' }))).toEqual(['раз', 'два']);
+
+    // Ровно предел — это ещё не остаток: иначе к последней выведенной строке
+    // приклеилась бы пометка «и ещё 0 строк(и)».
+    const twenty = Array.from({ length: 20 }, (_, index) => `строка ${index + 1}`).join('\n');
+    expect(commandOutputLines(outcome({ output: twenty }))).toHaveLength(20);
   });
 
   it('остаток за пределом назван числом строк', () => {
@@ -106,5 +115,59 @@ describe('текст строки панели (TC 3.7)', () => {
   it('предел принимается параметром для малых списков', () => {
     const rows = commandOutputLines(outcome({ output: 'a\nb\nc\nd' }), 2);
     expect(rows).toEqual(['a', 'b', '… и ещё 2 строк(и) вывода']);
+  });
+});
+
+describe('окно полного вывода команды (TC 3.7, #255 (б), шаг 1)', () => {
+  it('потолок байт назван литералом и совпадает с Rust', () => {
+    // `MAX_COMMAND_OUTPUT_BYTES` в `src-tauri/src/cmdline.rs` — то же число.
+    expect(COMMAND_OUTPUT_BYTE_LIMIT).toBe(65_536);
+  });
+
+  it('тело режется по тем же границам, что журнал', () => {
+    expect(commandBodyRows(outcome())).toEqual([]);
+    expect(commandBodyRows(outcome({ output: 'раз\nдва' }))).toEqual(['раз', 'два']);
+    expect(commandBodyRows(outcome({ output: 'раз\r\nдва' }))).toEqual(['раз', 'два']);
+    // Финальный перевод не рождает пустую строку списка: Rust снимает его сам.
+    expect(commandBodyRows(outcome({ output: 'раз\n' }))).toEqual(['раз', '']);
+  });
+
+  it('скрытые журнал-строки считаются от одного предела с пометкой', () => {
+    const many = Array.from({ length: 25 }, (_, index) => `строка ${index + 1}`).join('\n');
+    expect(commandHiddenLines(outcome({ output: many }))).toBe(5);
+    expect(commandHiddenLines(outcome({ output: 'раз\nдва' }))).toBe(0);
+    expect(commandHiddenLines(outcome())).toBe(0);
+    // Та же арифметика, что в пометке журнала: две реализации разошлись бы при
+    // переносе лимита.
+    expect(commandHiddenLines(outcome({ output: many }), 20)).toBe(
+      Number(/\d+/.exec(commandOutputLines(outcome({ output: many }))[20] ?? '')?.[0]),
+    );
+  });
+
+  it('предел скрытых строк принимается параметром', () => {
+    expect(commandHiddenLines(outcome({ output: 'a\nb\nc\nd' }), 2)).toBe(2);
+  });
+
+  it('усечение названо потолком оболочки, а не числом прочитанных байт', () => {
+    const cut = commandOutputNotice(outcome({ output: 'a'.repeat(10), truncated: true }));
+    expect(cut).toContain('64.0 КиБ');
+    expect(cut).toContain('не попала в ответ');
+    // 10 байт прочитанного — не «показаны первые 10 Б»: потолок считает поток.
+    expect(cut).not.toContain('10 Б');
+  });
+
+  it('снятие по времени названо числом секунд, нечитаемые байты — заменителем', () => {
+    expect(commandOutputNotice(outcome({ timedOut: true }))).toContain('60 с');
+    expect(commandOutputNotice(outcome({ lossy: true }))).toContain('заменителем');
+  });
+
+  it('снять по времени важнее флага усечения: оборван не поток, а ожидание', () => {
+    const both = commandOutputNotice(outcome({ timedOut: true, truncated: true }));
+    expect(both).toContain('снята по потолку');
+    expect(both).not.toContain('64 КиБ');
+  });
+
+  it('целый вывод никакой плашки не получает', () => {
+    expect(commandOutputNotice(outcome({ output: 'раз\nдва' }))).toBeNull();
   });
 });
