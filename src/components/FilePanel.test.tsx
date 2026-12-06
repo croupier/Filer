@@ -4146,12 +4146,22 @@ describe('режим «только выделенные» в панели (TC 1
   });
 
   it('список результатов поиска режим не прячет и плашку не показывает', async () => {
+    mocks.listDirectory.mockImplementation(fourFiles);
     const panel = renderPanel({ selectedOnly: true });
     await waitFor(() => expect(document.querySelector('[data-selected-only]')).toBeTruthy());
-    const input = screen.getByRole('textbox', { name: 'Поиск в панели' });
 
-    fireEvent.change(input, { target: { value: 'main' } });
-    fireEvent.keyDown(input, { key: 'Enter' });
+    // Обход запускается командой, а не строкой в поле: с фильтром каталог под
+    // режимом опустел бы сам, и проверка меряла бы не режим.
+    panel.rerender(
+      <FilePanel
+        {...panel.props}
+        searchCommand={{
+          side: 'left',
+          request: { roots: ['/tmp/home'], query: '', showHidden: true, filter: emptySearchFilter() },
+          token: 21,
+        }}
+      />,
+    );
     await screen.findByText('main.rs');
 
     // Находки живут своим списком: отметок каталога на них не распространяют,
@@ -4159,13 +4169,13 @@ describe('режим «только выделенные» в панели (TC 1
     expect(document.querySelectorAll('[data-search-hit-path]')).toHaveLength(2);
     expect(document.querySelector('[data-selected-only]')).toBeNull();
 
-    // Строка под курсором остаётся каталожной: при сокрытии поверх находок правка
-    // ушла бы в отмеченную строку списка, а не в ту, что пользователь видит.
+    // Строка под курсором остаётся каталожной: сокрытые поверх находок отдали бы
+    // правку отмеченной строке списка вместо той, что пользователь видит.
     mocks.openInEditor.mockReset().mockResolvedValue(undefined);
     panel.rerender(
       <FilePanel {...panel.props} panelCommand={{ side: 'left', kind: 'edit', token: 1 }} />,
     );
-    await waitFor(() => expect(mocks.openInEditor).toHaveBeenCalledWith('/tmp/home/file-0', ''));
+    await waitFor(() => expect(mocks.openInEditor).toHaveBeenCalledWith('/tmp/home/a.txt', ''));
   });
 
   it('выделенный весь каталог не даёт режиму спрятать страницу', async () => {
