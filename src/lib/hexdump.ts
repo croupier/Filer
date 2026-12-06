@@ -17,7 +17,7 @@ import { formatNumber } from './format';
 /// Молчаливые поведения, закрытые слоем:
 /// - hex рендерится по всему накопленному телу (до 8 МиБ = 512 тыс. строк), а такой текст
 ///   в webview не отрисовывается; поэтому окно показывает первые `HEX_MAX_LINES` строк и
-///   обязана назвать срез — `hexDumpNotice` говорит и про срез, и про то, где догружать
+///   обязано назвать срез — `hexDumpNotice` говорит и про срез, и про то, где догружать
 ///   остальные байты, иначе прокрутка вниз выглядела бы сломанной;
 /// - выделение, которого нет в теле (захвачена плашка или футер), не копируется молча:
 ///   отказ возвращает `null`, и окно обязано назвать причину;
@@ -162,7 +162,10 @@ export function hexSelectionChunks(
       const touched = (lo < pairEnd && hi > pairStart) || (lo <= textPos && hi > textPos);
       if (!touched) continue;
       const pair = dump.lines[row].slice(pairStart, pairEnd);
-      const value = /^[0-9A-F]{2}$/.test(pair) ? Number.parseInt(pair, 16) : Number.NaN;
+      // Клетка колонки всегда либо две шестнадцатеричных цифры, либо два пробела хвоста
+      // (строки короче 16 байт): `parseInt` от пробелов даёт `NaN`, и байт в выборку не
+      // входит. Отдельная проверка формата здесь была бы недостижимой веткой.
+      const value = Number.parseInt(pair, 16);
       if (!Number.isNaN(value)) bytes.push(value);
     }
     if (bytes.length === 0) continue;

@@ -555,6 +555,12 @@ describe('hex-форма тела и копирование выделения (
     );
   });
 
+  it('короткое тело в hex не получает плашку среза', () => {
+    renderDialog({ hex: true, view: { status: 'ready', bytes: utf8.encode('ABCD') } });
+    expect(hexRows()).toHaveLength(1);
+    expect(hexNotice()).toBeUndefined();
+  });
+
   it('прокрутка в hex не просит следующее окно байт', () => {
     const { onLoadMore } = renderDialog({ hex: true });
     fireEvent.scroll(bodyEl());
@@ -610,15 +616,19 @@ describe('hex-форма тела и копирование выделения (
   it('в текстовом режиме Ctrl+C остаётся нативным копированием', async () => {
     const { onCopyHex } = renderDialog({ view: { status: 'ready', bytes: utf8.encode('ABCD') } });
     mockSelection('AB', null);
-    fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
+    // `fireEvent` возвращает `false`, когда обработчик снял действие нативного копирования:
+    // в текстовом режиме окно не владеет `Ctrl+C`, и перехват молча ломал бы обычное
+    // выделение мышью в теле.
+    const native = fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
     await act(async () => {
       await Promise.resolve();
     });
+    expect(native).toBe(true);
     expect(onCopyHex).not.toHaveBeenCalled();
     expect(hexCopyPlate()).toBeNull();
   });
 
-  it('возврат в текстовую форму снимает плашку копирования', async () => {
+  it('плашка копирования не доживает до обратного включения hex-формы', async () => {
     const props = {
       entry: { name: 'notes.txt', path: 'D:\\notes\\a.txt', size: 2 },
       index: 0,
@@ -640,6 +650,10 @@ describe('hex-форма тела и копирование выделения (
     fireEvent.keyDown(shell(), { key: 'c', ctrlKey: true });
     await waitFor(() => expect(hexCopyPlate()?.textContent).toBeTruthy());
     rerender(<PreviewDialog {...props} hex={false} />);
+    expect(hexCopyPlate()).toBeNull();
+    // Обратное включение формы — новый показ: прежний результат копирования относится к
+    // прошлому выделению, и плашка не должна возвращаться вместе со строками.
+    rerender(<PreviewDialog {...props} hex={props.hex} />);
     expect(hexCopyPlate()).toBeNull();
   });
 

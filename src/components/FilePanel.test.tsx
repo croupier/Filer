@@ -4502,6 +4502,7 @@ describe('hex-форма окна просмотра (TC 3.1, #253 (в) шаг 1
       expect(document.querySelector('[data-preview-hex-copy="fail"]')?.textContent).toBeTruthy(),
     );
     expect(document.querySelector('[data-preview-hex-copy="ok"]')).toBeNull();
+    expect(props.onLog).toHaveBeenCalledWith('Левая панель: буфер обмена ОС недоступен', 'error');
     expect(logTexts(props.onLog)).toContain('Левая панель: буфер обмена ОС недоступен');
   });
 });
