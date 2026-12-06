@@ -4234,6 +4234,15 @@ describe('перебор файлов в окне просмотра (TC 3.1, ш
     expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/б.txt');
     expect(previewText()).toBe('б.txt');
     expect(position()).toBe('файл 2 из 2');
+    // Второй шаг после перелистывания обязывает список остаться снимком: после
+    // первого шага состояние окна обновилось, и правка «брать живые строки панели»
+    // на этом месте уже видна — на первом шаге она прячется за старым замыканием.
+    fireEvent.keyDown(previewShell(), { key: 'n' });
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/home/а.txt');
+    expect(previewText()).toBe('а.txt');
+    expect(position()).toBe('файл 1 из 2');
+    expect(previewShell().getAttribute('aria-label')).toBe('Просмотр а.txt');
   });
 
   it('поздний ответ прежнего файла новый шаг не подменяет', async () => {
