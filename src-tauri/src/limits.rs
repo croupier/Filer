@@ -682,6 +682,32 @@ mod tests {
             group_nice(pid)
         }
 
+        // Надбавка сравнивается с текущим nice самого тестового бинарника, а не с
+        // нулём: в фоновом прогоне (detached-драйвер по ssh) macOS даёт процессу
+        // 5, и дети наследуют его — прежнее сравнение ловило окружение, а не
+        // поведение (замер 06.12.2026: «до [5, 5, 5, 5]» при зелёном прогоне того
+        // же дерева из интерактивной сессии).
+        fn own_nice() -> i32 {
+            Command::new("ps")
+                .args(["-o", "nice=", "-p", &std::process::id().to_string()])
+                .output()
+                .ok()
+                .and_then(|output| {
+                    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+                })
+                .unwrap_or(0)
+        }
+
+        let parent = own_nice();
+        let target = priority_nice(Priority::Low) as i32;
+        // Понижение возможно только вниз по шкале: если окружение уже поставило
+        // processes ниже цели, `renice` ответил бы «Operation not permitted», и
+        // падение надо объяснять средой, а не формой группы.
+        assert!(
+            parent < target,
+            "проверке нужен процесс с nice ниже {target}, в окружении — {parent}"
+        );
+
         // Третий `sleep` рождается уже после понижения: он обязан унаследовать nice
         // оболочки, иначе «приоритет процесса шага» значил бы меньше обещанного.
         let mut child = Command::new("/bin/sh")
@@ -704,12 +730,12 @@ mod tests {
         let _ = child.wait();
 
         assert!(
-            before.len() >= 3 && before.iter().all(|value| *value == 0),
-            "группа не успела собраться до понижения: {before:?}"
+            before.len() >= 3 && before.iter().all(|value| *value == parent),
+            "группа не успела собраться до понижения: до {before:?}, у процесса {parent}"
         );
         assert!(result.is_ok(), "renice не прошёл: {result:?}");
         assert!(
-            after.len() >= 4 && after.iter().all(|value| *value == 10),
+            after.len() >= 4 && after.iter().all(|value| *value == target),
             "надбавка легла не на всех: до {before:?}, после {after:?}"
         );
     }
