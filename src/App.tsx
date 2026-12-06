@@ -98,13 +98,19 @@ function capacitySummary(capacity?: TransferCapacity) {
   const available = capacity.availableBytes === null
     ? ''
     : `; свободно ${formatBytes(capacity.availableBytes)}`;
-  const inodes = capacity.estimatedEntries !== null && capacity.freeInodes !== null
-    ? `; объектов ${formatCount(capacity.estimatedEntries)}, свободных inodes ${formatCount(capacity.freeInodes)}`
-    : '';
+  // Два независимых счётчика: `formatCount` сам добавляет склоняемое слово, поэтому
+  // метка «объектов» не нужна, а иноды — не объекты, им нужно голое число. Раньше
+  // пара печаталась только когда известны оба, и на ФС без инод число объектов
+  // исчезало вместе с ними.
+  const counts = [
+    capacity.estimatedEntries !== null ? formatCount(capacity.estimatedEntries) : '',
+    capacity.freeInodes !== null ? `свободных inodes ${formatNumber(capacity.freeInodes)}` : '',
+  ].filter(Boolean).join(', ');
+  const counters = counts ? `; ${counts}` : '';
   // Бэкенд сам помечает, что в оценку вошла временная копия перемещения:
   // без этой строки удвоенный объём выглядит ошибкой в диалоге.
   const staging = capacity.warnings?.find((warning) => warning.includes('временная копия'));
-  return ` ${required}${available}${inodes}.${staging ? ` ${staging}` : ''}`;
+  return ` ${required}${available}${counters}.${staging ? ` ${staging}` : ''}`;
 }
 
 const BOOKMARK_KEY = 'filer.bookmarks.v1';
@@ -1288,7 +1294,7 @@ export default function App() {
         kind: 'info',
         title: 'Свойства выделения',
         rows: [
-          { label: 'Объектов', value: formatCount(selection.scope.total) },
+          { label: 'Объектов', value: formatNumber(selection.scope.total) },
           { label: 'Каталог', value: selection.path },
           { label: 'Размер файлов', value: 'не рассчитан' },
         ],
@@ -1308,7 +1314,7 @@ export default function App() {
         kind: 'info',
         title: 'Свойства выделения',
         rows: [
-          { label: 'Объектов', value: formatCount(entries.length) },
+          { label: 'Объектов', value: formatNumber(entries.length) },
           { label: 'Каталог', value: directoryOf(entries[0].path) },
           { label: 'Размер файлов', value: formatBytes(filesSize) },
         ],
@@ -1532,13 +1538,16 @@ export default function App() {
         askAdvancedSearch();
         return;
       }
+      // Alt+Enter — «Свойства». Единственная клавиша, где Alt обязателен, поэтому ветка
+      // стоит до стражи `isUnmodifiedFileHotkey`: та любой Alt отбрасывает, и ниже
+      // переключателя `case 'Enter'` не доходил бы до обработчика никогда.
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'Enter') {
+        event.preventDefault();
+        askProperties();
+        return;
+      }
       if (!isUnmodifiedFileHotkey(event)) return;
       switch (event.key) {
-        case 'Enter':
-          if (!event.altKey) return;
-          event.preventDefault();
-          askProperties();
-          break;
         case 'F2':
           event.preventDefault();
           // Shift+F2 (TC `cm_CompareDirs`): сравнение каталогов панелей. Без Shift

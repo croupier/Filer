@@ -1813,3 +1813,118 @@ describe('окно истории команд строки панели (TC 3.7
   });
 });
 
+/// #329: `formatCount` сам добавляет склоняемое слово, поэтому там, где метка уже
+/// называет счётчик, получается повтор («Объектов: 2 объекта»). Проверки читают текст
+/// строк — логика счётчиков при этом не меняется.
+describe('счётчики в диалогах без повтора слова', () => {
+  /// В info-диалоге метка и значение лежат в двух колонках сетки, поэтому значение —
+  /// сосед метки, а не часть общего текста.
+  const rowValue = (label: string) => {
+    const cell = within(screen.getByRole('dialog', { name: 'Свойства выделения' })).getByText(label);
+    return cell.nextElementSibling?.textContent ?? null;
+  };
+
+  it('Alt+Enter выводит окно свойств выделения', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+
+    fireEvent.keyDown(window, { key: 'Enter', altKey: true });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Свойства' });
+    expect(within(dialog).getByText('a.txt')).toBeInTheDocument();
+  });
+
+  it('обычный Enter окно свойств не открывает', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+
+    fireEvent.keyDown(window, { key: 'Enter' });
+    // Свойства собираются асинхронно: без флеша микрозадач отсутствие диалога значит
+    // лишь «ещё не успело доехать», и мутант с пропущенным Alt выживает.
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('строка объектов при выделенном всём каталоге держит голое число', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+
+    fireEvent.keyDown(window, { key: 'Enter', altKey: true });
+
+    await screen.findByRole('dialog', { name: 'Свойства выделения' });
+    expect(rowValue('Объектов')).toBe('2');
+  });
+
+  it('строка объектов для двух отмеченных строк держит голое число', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+
+    fireEvent.keyDown(window, { key: 'Enter', altKey: true });
+
+    await screen.findByRole('dialog', { name: 'Свойства выделения' });
+    expect(rowValue('Объектов')).toBe('2');
+    expect(rowValue('Размер файлов')).toBe('3 Б');
+  });
+
+  it('сводка ёмкости называет объекты один раз', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+
+    fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Скопировать?' });
+    expect(dialog).toHaveTextContent('Оценка объёма');
+
+    // Разделитель разрядов — тонкий пробел, поэтому проверка берёт хвост строки,
+    // где чисел с разрядами нет.
+    expect(dialog.textContent).toContain('; 2 объекта, свободных inodes 100.');
+    expect(dialog.textContent).not.toMatch(/объект[а-я]*\s*\d/u);
+    expect(dialog.textContent).not.toMatch(/inodes\s*\d+\s*объект/u);
+  });
+
+  it('сводка ёмкости не обещает иноды, когда файловая система их не отдаёт', async () => {
+    // FS без инод (SMB, ExFAT): условие строки обязано быть на `&&` — иначе вместо
+    // молчания появляется «свободных inodes null».
+    mocks.checkTransferCapacity.mockResolvedValueOnce({
+      requiredBytes: 3,
+      availableBytes: null,
+      freeInodes: null,
+      estimatedEntries: 2,
+      warnings: [],
+      blockedReason: null,
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+
+    fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Скопировать?' });
+
+    expect(dialog.textContent).toContain('Оценка объёма: 3 Б; 2 объекта.');
+    expect(dialog.textContent).not.toContain('inodes');
+  });
+
+  it('сводка ёмкости без счётчиков остаётся одной фразой', async () => {
+    // Ни объёма объектов, ни инод: строка не должна заканчиваться пустым перечислением.
+    mocks.checkTransferCapacity.mockResolvedValueOnce({
+      requiredBytes: 3,
+      availableBytes: 1_000,
+      freeInodes: null,
+      estimatedEntries: null,
+      warnings: [],
+      blockedReason: null,
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить всё слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть правый приёмник' }));
+
+    fireEvent.click(screen.getByRole('button', { name: /Копировать.*F5/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Скопировать?' });
+
+    // Разделитель разрядов — тонкий пробел, поэтому `\s` вместо литерального пробела.
+    expect(dialog.textContent).toMatch(/свободно 1\s000 Б\./);
+    expect(dialog.textContent).not.toMatch(/Б;\s*\./);
+  });
+});
+
