@@ -35,7 +35,11 @@ export function emptyWorkspace(): WorkspaceState {
 function sameVisitLog(a: Visit[] | null, b: Visit[] | null) {
   if (a === null || b === null) return a === b;
   return a.length === b.length
-    && a.every((visit, index) => b[index].path === visit.path && b[index].visits === visit.visits);
+    && a.every((visit, index) => b[index].path === visit.path && b[index].visits === visit.visits
+      // Запомненная строка входит в сверку: счётчик входов при уходе из каталога
+      // не меняется, и короткое замыкание по счётчикам не пустило бы имя в
+      // хранилище (#246 (в)).
+      && b[index].cursor === visit.cursor);
 }
 
 function sameVisitLogs(a: (Visit[] | null)[], b: (Visit[] | null)[]) {

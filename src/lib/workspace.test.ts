@@ -87,6 +87,22 @@ describe('workspace', () => {
     expect(second.left.visits).toEqual([[{ path: '/a', visits: 2 }, { path: '/b', visits: 1 }]]);
   });
 
+  it('смена одной запомненной строки доходит до хранилища', () => {
+    const first = updateWorkspacePanel(emptyWorkspace(), 'left', [
+      { path: '/a', active: true, visits: [{ path: '/a', visits: 2, cursor: 'a-1.log' }] },
+    ]);
+    // Уход из каталога меняет только строку под курсором: сверка по путям и
+    // счётчикам вернула бы прежнюю ссылку, и имя не попало бы в хранилище.
+    const second = updateWorkspacePanel(first, 'left', [
+      { path: '/a', active: true, visits: [{ path: '/a', visits: 2, cursor: 'a-3.log' }] },
+    ]);
+    expect(second).not.toBe(first);
+    expect(second.left.visits).toEqual([[{ path: '/a', visits: 2, cursor: 'a-3.log' }]]);
+    expect(updateWorkspacePanel(second, 'left', [
+      { path: '/a', active: true, visits: [{ path: '/a', visits: 2, cursor: 'a-3.log' }] },
+    ])).toBe(second);
+  });
+
   it('пустой журнал вкладки не пишется массивом', () => {
     const next = updateWorkspacePanel(emptyWorkspace(), 'right', [
       { path: '/a', active: true, visits: [] },

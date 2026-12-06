@@ -169,6 +169,8 @@ import {
   navigationTarget,
   pushNavigation,
   recordVisit,
+  setVisitCursor,
+  visitCursor,
   type HistoryListKind,
   type NavigationHistory,
   type Visit,
@@ -619,7 +621,12 @@ export function FilePanel({
   const pagePathsRef = useRef(new Set<string>());
   // Курсор на последнем рендере: фоновая сверка страницы обязана переснять
   // подсветку по пути, а не оставить прежний индекс (#230).
-  const cursorMirrorRef = useRef<{ index: number; path: string | null }>({ index: 0, path: null });
+  const cursorMirrorRef = useRef<{ index: number; path: string | null; dir: string | null; name: string | null }>({
+    index: 0,
+    path: null,
+    dir: null,
+    name: null,
+  });
   const listRef = useRef<HTMLDivElement>(null);
   const tabStripRef = useRef<HTMLDivElement>(null);
   const appliedCommandRef = useRef(0);
@@ -724,6 +731,16 @@ export function FilePanel({
     // поднимает: иначе стартовый вход восстановленной вкладки и возврат на неё
     // надували бы «часто используемые» на каждом перезапуске и переключении.
     if (next.visits.at(-1)?.path !== path) next = recordVisit(next, path);
+    // Строка уходящего каталога: зеркало описывает тот список, который ещё стоит
+    // на экране, — ref обновляется на рендере, а этот вызов идёт сразу за
+    // `applyDirectoryPage`. Режим `none` пропускается намеренно: это стартовая
+    // загрузка и переключение вкладок, где из каталога выходит не эта вкладка, а
+    // чужая, и её курсор не имеет права лечь в журнал пришедшей (#246 (в)).
+    const left = mode === 'none' ? null : cursorMirrorRef.current;
+    if (left?.dir && left.name) {
+      const visits = setVisitCursor(next.visits, left.dir, left.name);
+      if (visits !== next.visits) next = { ...next, visits };
+    }
     if (next !== current) navigationHistoryRef.current.set(tabId, next);
     refreshNavigationAvailability(tabId);
   }, [refreshNavigationAvailability]);
@@ -1313,6 +1330,32 @@ export function FilePanel({
     setHistoryDialog({ kind, visits: log });
   }, []);
 
+  /// Каталог выбран в окне истории: ведём в него и ставим строку на объект, с
+  /// которого из него вышли (TC 3.10, #246 (в)). Окно остаётся глупым и отдаёт
+  /// путь — имя берётся из журнала той же вкладки, чей список оно показывает.
+  /// Выбор текущего каталога курсор не двигает: пользователь уже смотрит на
+  /// список, а не возвращается в него.
+  const pickHistoryVisit = useCallback((path: string) => {
+    const remembered = visitCursor(historyDialog?.visits ?? [], path);
+    setHistoryDialog(null);
+    if (!remembered || path === currentPath) {
+      void loadDirectory(path);
+      return;
+    }
+    // Смена каталога сбрасывает курсор на первую строку эффектом, а он идёт после
+    // `applyDirectoryPage` и съел бы возврат. Пропуск ставится тем же механизмом,
+    // что и возврат на вкладку (TC 2.7): имя `cursor` и запрос, который вход
+    // обязательно установит пустым.
+    restoreGuardsRef.current = new Set(['cursor']);
+    restorePendingRef.current = {
+      tabId: activeTabIdRef.current,
+      path,
+      query: '',
+      sort: sortRef.current,
+    };
+    void loadDirectory(path, undefined, { cursorPath: joinPath(path, remembered) });
+  }, [currentPath, historyDialog, loadDirectory]);
+
   useEffect(() => {
     let cancelled = false;
     const initialize = async () => {
@@ -1554,10 +1597,18 @@ export function FilePanel({
 
   // Индекс курсора живёт в списке, а список страничный: чтобы фоновая сверка
   // вернула подсветку на тот же объект, путь под курсором запоминаем на каждом
-  // рендере (#230).
+  // рендере (#230). Каталог и имя того же объекта нужны журналу входов: на выходе
+  // из папки `commitNavigation` читает зеркало до следующего рендера, поэтому там
+  // оно ещё описывает каталог, который пользователь покидает (#246 (в)).
   useEffect(() => {
     const index = Math.min(cursor, Math.max(0, visibleEntries.length - 1));
-    cursorMirrorRef.current = { index, path: visibleEntries[index]?.path ?? null };
+    const entry = visibleEntries[index];
+    cursorMirrorRef.current = {
+      index,
+      path: entry?.path ?? null,
+      dir: currentPath,
+      name: entry?.name ?? null,
+    };
   });
 
   // Крошки пути для breadcrumb-бара: пересчитываются только при смене каталога.
@@ -4062,10 +4113,7 @@ export function FilePanel({
           kind={historyDialog.kind}
           visits={historyDialog.visits}
           currentPath={currentPath}
-          onPick={(path) => {
-            setHistoryDialog(null);
-            void loadDirectory(path);
-          }}
+          onPick={pickHistoryVisit}
           onSwitch={(kind) => setHistoryDialog((current) => (current ? { ...current, kind } : current))}
           onClose={() => setHistoryDialog(null)}
         />

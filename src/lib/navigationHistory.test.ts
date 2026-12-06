@@ -9,6 +9,8 @@ import {
   pushNavigation,
   recordVisit,
   parseVisitLog,
+  setVisitCursor,
+  visitCursor,
 } from './navigationHistory';
 
 describe('navigationHistory', () => {
@@ -112,6 +114,65 @@ describe('navigationHistory', () => {
       '/Work/Src',
     ]);
     expect(historyList([], 'frequent', '')).toEqual([]);
+  });
+
+  it('запомненная строка читается только у своего каталога', () => {
+    const log = setVisitCursor(countVisit([], '/a'), '/a', 'a-1.log');
+    expect(visitCursor(log, '/a')).toBe('a-1.log');
+    expect(visitCursor(log, '/b')).toBeNull();
+  });
+
+  it('запоминание строки обновляет запись на месте, не трогая порядок', () => {
+    let log = countVisit([], '/a');
+    log = countVisit(log, '/b');
+    log = setVisitCursor(log, '/a', 'a-3.log');
+    // Перенос в конец сделал бы каталог «свежим» для списка «последние», хотя в
+    // него не входили.
+    expect(log.map((visit) => visit.path)).toEqual(['/a', '/b']);
+    expect(log).toEqual([
+      { path: '/a', visits: 1, cursor: 'a-3.log' },
+      { path: '/b', visits: 1 },
+    ]);
+  });
+
+  it('запоминание строки не трогает журнал, когда менять нечего', () => {
+    const log = setVisitCursor(countVisit([], '/a'), '/a', 'a-1.log');
+    // Тот же объект — та же ссылка: лишняя копия подняла бы перезапись
+    // хранилища на каждом входе.
+    expect(setVisitCursor(log, '/a', 'a-1.log')).toBe(log);
+    // Каталога в журнале нет — новой записи не появляется: счётчик входов
+    // поднимает только вход.
+    expect(setVisitCursor(log, '/c', 'c-1.log')).toBe(log);
+    // Курсора не было — прежняя строка остаётся запомненной.
+    expect(setVisitCursor(log, '/a', null)).toBe(log);
+  });
+
+  it('повторный вход сохраняет запомненную строку каталога', () => {
+    let log = setVisitCursor(countVisit([], '/a'), '/a', 'a-2.txt');
+    log = countVisit(log, '/b');
+    log = countVisit(log, '/a');
+    expect(log).toEqual([
+      { path: '/b', visits: 1 },
+      { path: '/a', visits: 2, cursor: 'a-2.txt' },
+    ]);
+  });
+
+  it('разбор журнала принимает голое имя и отвергает путь с разделителем', () => {
+    expect(parseVisitLog([
+      { path: '/a', visits: 2, cursor: 'a-3.log' },
+      { path: '/b', visits: 1, cursor: '../x/y.txt' },
+      { path: '/c', visits: 1, cursor: 'C:\\windows\\x.txt' },
+      { path: '/d', visits: 1, cursor: '' },
+      { path: '/e', visits: 1, cursor: 7 },
+      { path: '/f', visits: 1, cursor: 'x\0y' },
+    ])).toEqual([
+      { path: '/a', visits: 2, cursor: 'a-3.log' },
+      { path: '/b', visits: 1 },
+      { path: '/c', visits: 1 },
+      { path: '/d', visits: 1 },
+      { path: '/e', visits: 1 },
+      { path: '/f', visits: 1 },
+    ]);
   });
 
   it('разбор журнала оставляет только пути и считает битый счётчик одним входом', () => {

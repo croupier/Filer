@@ -120,11 +120,11 @@ function hit(name: string, parent: string, root = '/tmp/home'): SearchHit {
 
 function renderPanel(options: {
   initialPaths?: string[];
-  initialVisits?: ({ path: string; visits: number }[] | null)[];
+  initialVisits?: (Visit[] | null)[];
   initialActiveIndex?: number;
   onTabsChange?: (
     side: 'left' | 'right',
-    tabs: { path: string; active: boolean; visits?: { path: string; visits: number }[] }[],
+    tabs: { path: string; active: boolean; visits?: Visit[] }[],
   ) => void;
   onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean) => void;
   onMenuAction?: (action: string, path: string[]) => void;
@@ -3442,11 +3442,16 @@ describe('история каталогов в панели (TC 3.10)', () => {
     fireEvent.keyDown(dialog, { key: 'Enter' });
 
     // Счётчики проверяются именно здесь, а не в полоске: этот вход — четвёртый
-    // в панели, и журнал обязан показать по два входа в каждый каталог.
+    // в панели, и журнал обязан показать по два входа в каждый каталог. Строка
+    // `cursor` — имя единственной записи списка: тестовый каталог отдаёт
+    // `file-0` независимо от пути, и журнал помит именно её (#246 (в)).
     await waitFor(() => expect(onTabsChange).toHaveBeenLastCalledWith('left', [{
       path: '/tmp/b',
       active: true,
-      visits: [{ path: '/tmp/a', visits: 2 }, { path: '/tmp/b', visits: 2 }],
+      visits: [
+        { path: '/tmp/a', visits: 2, cursor: 'file-0' },
+        { path: '/tmp/b', visits: 2, cursor: 'file-0' },
+      ],
     }]));
     expect(screen.queryByRole('dialog', { name: 'История каталогов' })).toBeNull();
   });
@@ -3546,7 +3551,177 @@ describe('история каталогов в панели (TC 3.10)', () => {
 
     const tabs = onTabsChange.mock.calls.at(-1)?.[1] as { path: string; visits?: Visit[] }[];
     expect(tabs.map((tab) => tab.path)).toEqual(['/tmp/b']);
-    expect(tabs[0].visits).toEqual([{ path: '/tmp/a', visits: 1 }, { path: '/tmp/b', visits: 1 }]);
+    expect(tabs[0].visits).toEqual([
+      { path: '/tmp/a', visits: 1, cursor: 'file-0' },
+      { path: '/tmp/b', visits: 1 },
+    ]);
+  });
+});
+
+describe('возврат из окна истории помнит строку каталога (TC 3.10, #246 (в))', () => {
+  // Каталог обязан отдавать свои строки: курсор возвращается по полному пути, и
+  // единый синтетический список на все пути не отличил бы возврат от совпадения
+  // индексов.
+  const base = {
+    '/tmp/a': ['a-1.log', 'a-2.txt', 'a-3.log'],
+    '/tmp/b': ['b-1.txt', 'b-2.txt'],
+  } as Record<string, string[]>;
+  let dirs: Record<string, string[]> = { ...base };
+  const rowOf = (path: string, name: string): FileEntry => ({
+    name,
+    path: `${path}/${name}`,
+    isDir: false,
+    size: 1,
+    modified: 100,
+    readOnly: false,
+    hidden: false,
+    extension: name.slice(name.lastIndexOf('.') + 1),
+    unavailable: false,
+  });
+  const listing = async (path: string, query: { offset?: number }) => {
+    const names = dirs[path] ?? [];
+    const offset = query.offset ?? 0;
+    return {
+      entries: names.slice(offset, offset + 200).map((name) => rowOf(path, name)),
+      total: names.length,
+      offset,
+      limit: 200,
+    };
+  };
+
+  const row = (path: string) => document.querySelector<HTMLElement>(`[data-entry-path="${path}"]`);
+  const cursorPath = () => document.querySelector('[data-cursor]')?.getAttribute('data-entry-path') ?? null;
+  const activeLabel = () => Array.from(document.querySelectorAll('[data-tab-id]'))
+    .find((node) => node.getAttribute('data-active') === 'true')
+    ?.textContent ?? '';
+  const enter = async (path: string) => {
+    const field = screen.getByRole('textbox', { name: 'Путь' });
+    fireEvent.change(field, { target: { value: path } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+    await waitFor(() => expect(activeLabel()).toContain(path.split('/').at(-1) ?? path));
+  };
+  const openLog = async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'История каталогов' }));
+    return screen.findByRole('dialog', { name: 'История каталогов' });
+  };
+  // Каталог в окне — второй строкой: первый всегда свежий вход (текущий). Сверка
+  // курсора окна нужна, иначе проверка могла бы вести не тот каталог.
+  const pickOther = async (dialog: HTMLElement, path: string) => {
+    fireEvent.keyDown(dialog, { key: 'ArrowDown' });
+    expect(dialog.getAttribute('data-cursor-path')).toBe(path);
+    fireEvent.keyDown(dialog, { key: 'Enter' });
+  };
+
+  beforeEach(() => {
+    dirs = { ...base };
+    mocks.listDirectory.mockImplementation(listing);
+  });
+
+  it('Enter в окне ставит курсор на запомненную строку каталога', async () => {
+    renderPanel({ initialPaths: ['/tmp/a'] });
+    await screen.findByText('a-1.log');
+    fireEvent.click(row('/tmp/a/a-3.log')!);
+    await waitFor(() => expect(cursorPath()).toBe('/tmp/a/a-3.log'));
+
+    await enter('/tmp/b');
+    await screen.findByText('b-1.txt');
+    expect(cursorPath()).toBe('/tmp/b/b-1.txt');
+
+    const dialog = await openLog();
+    expect(dialog.getAttribute('data-cursor-path')).toBe('/tmp/b');
+    await pickOther(dialog, '/tmp/a');
+    await waitFor(() => expect(cursorPath()).toBe('/tmp/a/a-3.log'));
+    expect(screen.queryByRole('dialog', { name: 'История каталогов' })).toBeNull();
+  });
+
+  it('клик по строке окна ведёт на тот же запомненный объект', async () => {
+    renderPanel({ initialPaths: ['/tmp/a'] });
+    await screen.findByText('a-1.log');
+    fireEvent.click(row('/tmp/a/a-2.txt')!);
+    await waitFor(() => expect(cursorPath()).toBe('/tmp/a/a-2.txt'));
+
+    await enter('/tmp/b');
+    const dialog = await openLog();
+    fireEvent.click(screen.getByRole('button', { name: 'Перейти в /tmp/a' }));
+    await waitFor(() => expect(cursorPath()).toBe('/tmp/a/a-2.txt'));
+  });
+
+  it('выбор текущего каталога не двигает курсор с его строки', async () => {
+    renderPanel({ initialPaths: ['/tmp/a'] });
+    await screen.findByText('a-1.log');
+    await enter('/tmp/b');
+    await enter('/tmp/a');
+    fireEvent.click(row('/tmp/a/a-3.log')!);
+    await waitFor(() => expect(cursorPath()).toBe('/tmp/a/a-3.log'));
+
+    const dialog = await openLog();
+    // Первый вход поднял счётчик текущего каталога до двух, и окно показывает
+    // его же первой строкой: выбор обязан остаться на месте, а не прыгнуть на
+    // запомненную ранее строку того же списка.
+    expect(dialog.getAttribute('data-cursor-path')).toBe('/tmp/a');
+    fireEvent.keyDown(dialog, { key: 'Enter' });
+    await waitFor(() => expect(activeLabel()).toBe('a'));
+    expect(cursorPath()).toBe('/tmp/a/a-3.log');
+  });
+
+  it('запись старой формы без имени оставляет курсор на первой строке', async () => {
+    renderPanel({ initialPaths: ['/tmp/b'], initialVisits: [[{ path: '/tmp/a', visits: 5 }]] });
+    await screen.findByText('b-1.txt');
+
+    const dialog = await openLog();
+    await pickOther(dialog, '/tmp/a');
+    await waitFor(() => expect(cursorPath()).toBe('/tmp/a/a-1.log'));
+  });
+
+  it('исчезнувший объект запомненной строки оставляет первую строку', async () => {
+    dirs['/tmp/a'] = ['a-1.log', 'a-2.txt'];
+    renderPanel({
+      initialPaths: ['/tmp/b'],
+      initialVisits: [[{ path: '/tmp/a', visits: 5, cursor: 'a-3.log' }]],
+    });
+    await screen.findByText('b-1.txt');
+
+    const dialog = await openLog();
+    await pickOther(dialog, '/tmp/a');
+    await waitFor(() => expect(activeLabel()).toBe('a'));
+    expect(cursorPath()).toBe('/tmp/a/a-1.log');
+  });
+
+  it('журнал отдаёт имя запомненной строки вверх вместе с вкладками', async () => {
+    const onTabsChange = vi.fn();
+    renderPanel({ initialPaths: ['/tmp/a'], onTabsChange });
+    await screen.findByText('a-1.log');
+    fireEvent.click(row('/tmp/a/a-2.txt')!);
+    await enter('/tmp/b');
+
+    const tabs = onTabsChange.mock.calls.at(-1)?.[1] as { path: string; visits?: Visit[] }[];
+    expect(tabs[0].path).toBe('/tmp/b');
+    expect(tabs[0].visits).toEqual([
+      { path: '/tmp/a', visits: 1, cursor: 'a-2.txt' },
+      { path: '/tmp/b', visits: 1 },
+    ]);
+  });
+
+  it('переключение вкладок не пишет чужой курсор в журнал пришедшей', async () => {
+    const onTabsChange = vi.fn();
+    renderPanel({
+      initialPaths: ['/tmp/a', '/tmp/b'],
+      initialVisits: [null, [{ path: '/tmp/a', visits: 5 }, { path: '/tmp/b', visits: 1 }]],
+      initialActiveIndex: 0,
+      onTabsChange,
+    });
+    await screen.findByText('a-1.log');
+    fireEvent.click(row('/tmp/a/a-3.log')!);
+    await waitFor(() => expect(cursorPath()).toBe('/tmp/a/a-3.log'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'b' }));
+    await screen.findByText('b-1.txt');
+
+    // Журнал пришедшей вкладки описывает её собственные выходы: строка ушедшей
+    // вкладки сюда не попадает, иначе возврат из её окна повёл бы не туда.
+    const tabs = onTabsChange.mock.calls.at(-1)?.[1] as { path: string; visits?: Visit[] }[];
+    expect(tabs.find((tab) => tab.path === '/tmp/b')?.visits)
+      .toEqual([{ path: '/tmp/a', visits: 5 }, { path: '/tmp/b', visits: 1 }]);
   });
 });
 
