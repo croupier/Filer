@@ -1,9 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  appendPreviewBytes,
   decodePreview,
+  previewLoadLimitNotice,
+  previewNextWindow,
   previewTruncationNotice,
+  previewWindowReachedEnd,
+  PREVIEW_CHUNK_BYTES,
   PREVIEW_DEFAULT_ENCODING,
   PREVIEW_ENCODING_CHOICES,
+  PREVIEW_LOADED_LIMIT_BYTES,
   type PreviewEncoding,
 } from './preview';
 
@@ -290,5 +296,75 @@ describe('previewTruncationNotice', () => {
   it('называет прочитанное и полное размеры, когда файл не влез', () => {
     expect(previewTruncationNotice(1024, 4096)).toBe('показаны первые 1.00 КиБ из 4.00 КиБ');
     expect(previewTruncationNotice(2 * 1024 * 1024, 8 * 1024 * 1024)).toBe('показаны первые 2.00 МиБ из 8.00 МиБ');
+  });
+});
+
+describe('догрузка тела окна (TC 3.1, #253 (б), шаг 1)', () => {
+  const MEB = 1024 * 1024;
+
+  // Литералы закреплены нарочно: оба числа выбирают цену разбора и отрисовки, и их
+  // перенос обязан выглядеть решением, а не совпадением с той же константой в проверке.
+  it('размер догрузки и потолок накопленного стоят заявленными числами', () => {
+    expect(PREVIEW_CHUNK_BYTES).toBe(1024 * 1024);
+    expect(PREVIEW_LOADED_LIMIT_BYTES).toBe(8 * 1024 * 1024);
+    expect(PREVIEW_CHUNK_BYTES).toBeLessThan(PREVIEW_LOADED_LIMIT_BYTES);
+  });
+
+  it('следующее окно начинается ровно за прочитанным и просит кусок', () => {
+    expect(previewNextWindow(2 * MEB, 12 * MEB, false)).toEqual({ offset: 2 * MEB, maxBytes: MEB });
+  });
+
+  it('последнее окно у конца файла просит остаток, а не целый кусок', () => {
+    expect(previewNextWindow(3 * MEB, 4 * MEB, false)).toEqual({ offset: 3 * MEB, maxBytes: MEB });
+    expect(previewNextWindow(4 * MEB - 100, 4 * MEB, false)).toEqual({ offset: 4 * MEB - 100, maxBytes: 100 });
+  });
+
+  it('прочитанный файл, неизвестный размер и конец файла догрузку не просят', () => {
+    expect(previewNextWindow(2 * MEB, 2 * MEB, false)).toBeNull();
+    expect(previewNextWindow(2 * MEB, 1 * MEB, false)).toBeNull();
+    expect(previewNextWindow(2 * MEB, null, false)).toBeNull();
+    expect(previewNextWindow(0, 12 * MEB, true)).toBeNull();
+  });
+
+  it('потолок накопленного останавливает догрузку раньше конца файла', () => {
+    expect(previewNextWindow(8 * MEB, 12 * MEB, false)).toBeNull();
+    expect(previewNextWindow(8 * MEB - 1, 12 * MEB, false)).toEqual({ offset: 8 * MEB - 1, maxBytes: 1 });
+  });
+
+  it('окно не переползает через потолок накопленного', () => {
+    expect(previewNextWindow(7 * MEB, 64 * MEB, false)?.maxBytes).toBe(MEB);
+    expect(previewNextWindow(8 * MEB - 4096, 64 * MEB, false)?.maxBytes).toBe(4096);
+  });
+
+  it('ответ короче запрошенного значит конец файла', () => {
+    expect(previewWindowReachedEnd(MEB - 1, MEB)).toBe(true);
+    expect(previewWindowReachedEnd(0, MEB)).toBe(true);
+    // Ровно потолок — не конец: байт в файле ещё может быть, и проверка обязана это видеть.
+    expect(previewWindowReachedEnd(MEB, MEB)).toBe(false);
+  });
+
+  it('склейка добавляет окно к накопленному телу', () => {
+    const head = Uint8Array.from([1, 2, 3]);
+    const joined = appendPreviewBytes(head, Uint8Array.from([4, 5]));
+    expect(Array.from(joined)).toEqual([1, 2, 3, 4, 5]);
+    expect(Array.from(head)).toEqual([1, 2, 3]);
+  });
+
+  it('пустой ответ оставляет прежнее тело, а не пустое', () => {
+    const head = Uint8Array.from([1, 2, 3]);
+    expect(appendPreviewBytes(head, new Uint8Array(0))).toBe(head);
+    expect(Array.from(appendPreviewBytes(new Uint8Array(0), Uint8Array.from([9])))).toEqual([9]);
+  });
+
+  it('плашка предела называет потолок, показанное и полное размеры', () => {
+    expect(previewLoadLimitNotice(8 * MEB, 12 * MEB))
+      .toBe('окно догружает до 8.00 МиБ — показано 8.00 МиБ из 12.0 МиБ');
+  });
+
+  it('плашка молчит о пределе, когда файл влез или размера нет', () => {
+    expect(previewLoadLimitNotice(2 * MEB, 12 * MEB)).toBeNull();
+    expect(previewLoadLimitNotice(8 * MEB, 8 * MEB)).toBeNull();
+    expect(previewLoadLimitNotice(8 * MEB, null)).toBeNull();
+    expect(previewLoadLimitNotice(0, 12 * MEB)).toBeNull();
   });
 });

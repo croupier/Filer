@@ -373,3 +373,46 @@ describe('байты объекта для просмотрщика (TC 3.1, ш�
     expect(invoked).not.toHaveBeenCalled();
   });
 });
+
+describe('окно байт для догрузки (TC 3.1, #253 (б), шаг 1)', () => {
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invoked.mockReset();
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('смещение и потолок уходят в тело своими именами', async () => {
+    invoked.mockResolvedValue(new Uint8Array([3, 4]).buffer);
+    await expect(readPreviewBytes('/tmp/home/в.log', 1024, 2048)).resolves.toEqual(new Uint8Array([3, 4]));
+    expect(JSON.stringify(invoked.mock.calls[0][1]))
+      .toBe('{"path":"/tmp/home/в.log","maxBytes":1024,"offset":2048}');
+  });
+
+  it('чтение без смещения просит префикс, а не нулевое окно', async () => {
+    invoked.mockResolvedValue(new Uint8Array([1, 2]).buffer);
+    await readPreviewBytes('/tmp/home/г.txt', 4096);
+    expect(invoked).toHaveBeenCalledWith('preview_object', {
+      path: '/tmp/home/г.txt', maxBytes: 4096, offset: undefined,
+    });
+    expect(JSON.stringify(invoked.mock.calls[0][1]))
+      .toBe('{"path":"/tmp/home/г.txt","maxBytes":4096}');
+  });
+
+  it('нулевое смещение неотличимо от чтения без смещения', async () => {
+    invoked.mockResolvedValue(new Uint8Array([1, 2]).buffer);
+    await readPreviewBytes('/tmp/home/д.txt', 4096, 0);
+    expect(invoked).toHaveBeenCalledWith('preview_object', {
+      path: '/tmp/home/д.txt', maxBytes: 4096, offset: 0,
+    });
+  });
+
+  it('в демо-режиме догрузка отказывает тем же текстом, что и первое чтение', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(readPreviewBytes('/tmp/home/а.txt', 1024, 1024))
+      .rejects.toThrow('В демо-режиме просмотр объекта недоступен');
+    expect(invoked).not.toHaveBeenCalled();
+  });
+});
