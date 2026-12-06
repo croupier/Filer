@@ -205,6 +205,9 @@ mod tests {
 
     #[test]
     fn requested_limit_is_clamped_into_the_readable_range() {
+        // Литерал закреплён: потолок выбирается по цене отрисовки, и его перенос обязан
+        // быть виден как решение, а не как совпадение с константой  в той же проверке.
+        assert_eq!(MAX_PREVIEW_BYTES, 2 * 1024 * 1024, "потолок чтения съехал");
         assert_eq!(preview_limit(None), MAX_PREVIEW_BYTES);
         assert_eq!(preview_limit(Some(0)), 1, "нулевой запрос читает ноль байт");
         assert_eq!(preview_limit(Some(7)), 7);
