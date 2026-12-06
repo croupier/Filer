@@ -50,7 +50,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -64,6 +64,8 @@ vi.mock('./components/FilePanel', () => ({
       side: 'left' | 'right',
       tabs: { path: string; active: boolean; visits?: { path: string; visits: number }[] }[],
     ) => void;
+    selectedOnly?: boolean;
+    onSelectedOnlyChange?: (next: boolean) => void;
   }) => (
     <div
       data-panel={side}
@@ -76,6 +78,7 @@ vi.mock('./components/FilePanel', () => ({
       data-command={panelCommand ? `${panelCommand.side}:${panelCommand.kind}:${panelCommand.token}` : undefined}
       data-compare={compare ? `${compare.token}:${compare.data.root}` : undefined}
       data-compare-mode={compare ? `${compare.deep ? 'deep' : 'flat'}:${compare.hideSame ? 'hidden' : 'shown'}` : undefined}
+      data-selected-only={selectedOnly ? 'on' : 'off'}
     >
       <button
         type="button"
@@ -155,6 +158,11 @@ vi.mock('./components/FilePanel', () => ({
       >
         {side === 'left' ? 'Выделить объекты из подкаталогов слева' : 'Выделить две папки справа'}
       </button>
+      {/* TC 1.6: кнопка плашки обязана выйти из режима своей панели, даже когда
+          активной стала другая, — проверка берёт ровно этот вызов. */}
+      <button type="button" onClick={() => onSelectedOnlyChange?.(false)}>
+        {side === 'left' ? 'Выйти из режима слева' : 'Выйти из режима справа'}
+      </button>
     </div>
   ),
 }));
@@ -170,16 +178,19 @@ vi.mock('./components/MenuBar', () => ({
     compareActive,
     compareHideSame,
     orientation,
+    selectedOnly,
   }: {
     onAction: (action: string, path: string[]) => void;
     compareActive?: boolean;
     compareHideSame?: boolean;
     orientation?: string;
+    selectedOnly?: boolean;
   }) => (
     <div
       data-menu={compareActive ? 'active' : 'idle'}
       data-menu-hide={compareHideSame ? 'hidden' : 'shown'}
       data-menu-orientation={orientation ?? 'none'}
+      data-menu-selected-only={selectedOnly ? 'on' : 'off'}
     >
       {[
         'panel.compare',
@@ -189,6 +200,9 @@ vi.mock('./components/MenuBar', () => ({
         'view.single',
         'view.stacked',
         'view.sideBySide',
+        // TC 1.6: единственный вход в режим «только выделенные» — меню, клавиши у
+        // донора нет, поэтому состояние наблюдаемо только через этот список.
+        'view.selectedOnly',
         // Справка вызывается только пунктом меню: клавиатурного входа у неё нет,
         // поэтому строки «Горячих клавиш» наблюдаемы через этот же список.
         'help.keys.files',
@@ -1507,5 +1521,58 @@ describe('вход в свой набор колонок (TC 3.6 шаг 2)', () 
     const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
 
     expect(within(dialog).getByText('Shift+F1').parentElement?.textContent).toContain('Свой набор колонок');
+  });
+});
+
+// TC 1.6: у донора у опции «Only selected files» нет сочетания клавиш, и относится
+// она к панели, а не к списку (.sandbox/tc-help/only_selected.htm). Здесь поэтому
+// проверяются только вход из меню «Вид» и независимость сторон; слой сокрытия
+// строк закрывает FilePanel.test.tsx.
+describe('режим «только выделенные» по панелям (TC 1.6)', () => {
+  const left = () => document.querySelector('[data-panel="left"]');
+  const right = () => document.querySelector('[data-panel="right"]');
+  const mode = (node: Element | null) => node?.getAttribute('data-selected-only');
+  const menuFlag = () => document.querySelector('[data-menu-selected-only]')?.getAttribute('data-menu-selected-only');
+
+  it('пункт меню включает режим на активной панели и показывает флажок', async () => {
+    render(<App />);
+    expect(mode(left())).toBe('off');
+    expect(mode(right())).toBe('off');
+
+    fireEvent.click(screen.getByRole('button', { name: 'view.selectedOnly' }));
+
+    expect(mode(left())).toBe('on');
+    expect(mode(right())).toBe('off');
+    expect(menuFlag()).toBe('on');
+  });
+
+  it('после `Tab` пункт относится к новой активной панели', async () => {
+    render(<App />);
+    fireEvent.keyDown(left()!, { key: 'Tab' });
+    await waitFor(() => expect(right()?.getAttribute('data-active')).toBe('true'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'view.selectedOnly' }));
+
+    expect(mode(right())).toBe('on');
+    expect(mode(left())).toBe('off');
+    expect(menuFlag()).toBe('on');
+  });
+
+  it('кнопка плашки гасит режим своей панели, а не активной', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'view.selectedOnly' }));
+    fireEvent.keyDown(left()!, { key: 'Tab' });
+    await waitFor(() => expect(right()?.getAttribute('data-active')).toBe('true'));
+    fireEvent.click(screen.getByRole('button', { name: 'view.selectedOnly' }));
+    expect(mode(left())).toBe('on');
+    expect(mode(right())).toBe('on');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Выйти из режима слева' }));
+
+    expect(mode(left())).toBe('off');
+    // Правая осталась активной, и её режим чужая кнопка снимать не имеет права:
+    // флажок меню обязан остаться у активной стороны.
+    expect(mode(right())).toBe('on');
+    expect(menuFlag()).toBe('on');
   });
 });

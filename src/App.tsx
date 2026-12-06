@@ -188,6 +188,14 @@ export default function App() {
     token: number;
     hideSame: boolean;
   } | null>(null);
+  // TC 1.6: «Показать только выделенные объекты» — режим панели, а не списка: у
+  // донора опция меню Show стоит на активной панели, и две панели включают её
+  // независимо. Флаг сессионный — отметки живут ровно столько же, а сохранённый
+  // режим открыл бы пустой список на пустом выделении после перезапуска.
+  const [selectedOnly, setSelectedOnly] = useState<Record<PanelSide, boolean>>({
+    left: false,
+    right: false,
+  });
   // Задача живёт по своему id, а правка строится из её контракта: событие `JobEvent`
   // несёт подписи и счётчики, но не пути, которые были в задании.
   const jobTasks = useRef(new Map<string, Task>());
@@ -1586,6 +1594,23 @@ export default function App() {
     [compareState],
   );
 
+  /// TC 1.6: переключатель режима «только выделенные». Кнопка плашки называет свою
+  /// сторону, пункт меню «Вид» — активную панель: вход один и тот же, поэтому и
+  /// состояние меняется одной функцией. Объявлена до обработчика меню, как и
+  /// действия сравнения: ссылка на позднюю константу в зависимостях — это
+  /// `ReferenceError` на рендере.
+  const toggleSelectedOnly = useCallback(
+    (side: PanelSide, next: boolean) => {
+      setSelectedOnly((current) => (current[side] === next ? current : { ...current, [side]: next }));
+      addLog(
+        `${side === 'left' ? 'Левая' : 'Правая'} панель: ${
+          next ? 'показаны только выделенные объекты' : 'показаны все объекты'
+        }`,
+      );
+    },
+    [addLog],
+  );
+
   const handleMenuAction = useCallback(
     (action: string, path: string[]) => {
       addLog(`Меню: ${path.join(' → ')}`);
@@ -1718,6 +1743,10 @@ export default function App() {
         case 'view.hidden':
           setShowHidden((current) => !current);
           break;
+        // TC 1.6: у донора у опции нет сочетания клавиш, поэтому вход один — меню.
+        case 'view.selectedOnly':
+          toggleSelectedOnly(activePanel, !selectedOnly[activePanel]);
+          break;
         case 'panel.columns-custom':
           runPanelCommand('columns-custom');
           break;
@@ -1738,7 +1767,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, compareState, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, showHelp, toggleCompareHideSame, transfer],
+    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, compareState, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, selectedOnly, showHelp, toggleCompareHideSame, toggleSelectedOnly, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -1947,6 +1976,7 @@ export default function App() {
           compareActive={compareState !== null}
           compareHideSame={compareState?.hideSame ?? false}
           orientation={orientation}
+          selectedOnly={selectedOnly[activePanel]}
         />
         <div className="ml-auto flex items-center gap-3">
           <span className="rounded-full border border-blue-400/15 bg-blue-500/8 px-2 py-0.5 text-[10px] font-medium text-blue-300">
@@ -2011,6 +2041,8 @@ export default function App() {
           compare={compareLeft}
           onCompareClear={clearCompare}
           onCompareHideSame={toggleCompareHideSame}
+          selectedOnly={selectedOnly.left}
+          onSelectedOnlyChange={(next) => toggleSelectedOnly('left', next)}
           onAdvancedSearch={askAdvancedSearch}
         />
 
@@ -2053,6 +2085,8 @@ export default function App() {
           compare={compareRight}
           onCompareClear={clearCompare}
           onCompareHideSame={toggleCompareHideSame}
+          selectedOnly={selectedOnly.right}
+          onSelectedOnlyChange={(next) => toggleSelectedOnly('right', next)}
           onAdvancedSearch={askAdvancedSearch}
         />
       </main>

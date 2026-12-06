@@ -131,6 +131,9 @@ const menus: MenuDefinition[] = [
         shortcut: 'Ctrl+Shift+O',
       },
       { label: 'Показывать скрытые', icon: File, checked: true, action: 'view.hidden' },
+      // TC 1.6: «Only selected files» стоит в меню Show без сочетания клавиш, и
+      // переключается по активной панели — флажок ниже берётся из её состояния.
+      { label: 'Только выделенные', icon: EyeOff, action: 'view.selectedOnly' },
       { label: 'Крупные значки', icon: LayoutPanelTop, checked: false, action: 'view.icons', disabled: true },
       // TC 3.6, шаг 2: первый пункт переключает активную панель, второй открывает
       // окно настроек сразу на странице «Колонки».
@@ -189,6 +192,9 @@ interface MenuBarProps {
   compareHideSame?: boolean;
   /** TC 2.10: текущая ориентация — пункт показывает целевое состояние. */
   orientation?: PanelOrientation;
+  /** TC 1.6: режим «только выделенные» на активной панели — флажок у текущего
+   *  состояния, подпись остаётся одна: у донора опция называется одинаково. */
+  selectedOnly?: boolean;
 }
 
 export function MenuBar({
@@ -198,6 +204,7 @@ export function MenuBar({
   compareActive = false,
   compareHideSame = false,
   orientation = 'side-by-side',
+  selectedOnly = false,
 }: MenuBarProps) {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const hoverOpenedRef = useRef<string | null>(null);
@@ -230,6 +237,7 @@ export function MenuBar({
         const isOpen = openMenu === menu.label;
         const items = menu.items.map((item) => {
           if (item.action === 'view.hidden') return { ...item, checked: showHidden };
+          if (item.action === 'view.selectedOnly') return { ...item, checked: selectedOnly };
           if (item.action === 'view.stacked') {
             const next = orientationMenuItem(orientation);
             return { ...item, ...next, icon: orientation === 'stacked' ? Columns3 : Rows3, checked: orientation === 'stacked' };
