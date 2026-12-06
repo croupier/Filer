@@ -1711,11 +1711,12 @@ export function FilePanel({
     readPreviewTarget(files, files.findIndex((item) => item.path === entry.path));
   }, [cursor, loading, onLog, panelName, readPreviewTarget, visibleEntries]);
 
-  /// Шаг перебора (`n`/`p`, `Alt+→`/`Alt+←`). Донор за краем списка молчит, а
-  /// молчание — то самое неочевидное поведение, которое ловим на этапе реализации:
-  /// здесь шаг циклический, поэтому край виден, а не угадывается. Один файл в
-  /// списке даёт подсказку — окно остаётся, и пользователь понимает, почему ничего
-  /// не произошло.
+  /// Шаг перебора (`n`/`p`, `Alt+→`/`Alt+←`). Донор про край списка молчит
+  /// («switch from one file to the next/previous using the keys n (next) and p
+  /// (previous file)» — только про сам шаг), а неопределённое поведение ловим на
+  /// этапе реализации: здесь шаг циклический, поэтому край виден, а не угадывается.
+  /// Один файл в списке даёт подсказку — окно остаётся, и пользователь понимает,
+  /// почему ничего не произошло.
   const stepPreview = useCallback(
     (delta: number) => {
       if (!previewDialog) return;
