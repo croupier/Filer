@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   cellText,
+  COLUMN_CHOICES,
+  COLUMN_LIBRARY,
   columnSetForKey,
   columnSpecs,
+  columnsLabel,
   DEFAULT_COLUMN_SET,
   gridColumnTemplate,
+  LOCKED_COLUMN,
+  normalizeColumns,
 } from '../lib/columns';
 
 const file = {
@@ -49,5 +54,72 @@ describe('наборы колонок панели (TC 1.9)', () => {
     expect(cellText('extension', file)).toBe('pdf');
     expect(cellText('extension', dir)).toBe('');
     expect(cellText('name', file)).toBe('report.pdf');
+  });
+});
+
+describe('пользовательский набор колонок (TC 3.6 шаг 1, чистый слой)', () => {
+  it('справочник задаёт форму колонок, а пресеты собраны из его ключей', () => {
+    // Ширина и сортируемость одной колонки в пресете и в своём наборе обязаны
+    // совпадать: иначе панель меняла бы геометрию только потому, что набор свой.
+    expect(COLUMN_CHOICES).toEqual(['name', 'size', 'modified', 'extension']);
+    expect(COLUMN_LIBRARY.size.width).toBe('92px');
+    expect(COLUMN_LIBRARY.modified.align).toBe('right');
+    expect(COLUMN_LIBRARY.extension.sortable).toBe(false);
+    expect(LOCKED_COLUMN).toBe('name');
+    expect(columnSpecs('detail')).toEqual([COLUMN_LIBRARY.name, COLUMN_LIBRARY.size, COLUMN_LIBRARY.modified]);
+    expect(columnSpecs('brief')).toEqual([COLUMN_LIBRARY.name, COLUMN_LIBRARY.extension]);
+  });
+
+  it('разбор набора: только справочник, без повторов, имя всегда первой', () => {
+    expect(normalizeColumns(['size'])).toEqual(['name', 'size']);
+    expect(normalizeColumns(['extension', 'size'])).toEqual(['name', 'size', 'extension']);
+    expect(normalizeColumns(['size', 'size'])).toEqual(['name', 'size']);
+    expect(normalizeColumns(['modified', 'нет-такой', 7, null, 'name'])).toEqual(['name', 'modified']);
+    expect(normalizeColumns([])).toEqual(['name']);
+  });
+
+  it('разбор принимает только массив: без него своего набора нет', () => {
+    for (const value of [null, undefined, 'name', { name: 1 }, 7, true]) {
+      expect(normalizeColumns(value)).toBeNull();
+    }
+  });
+
+  it('свой набор рисуется своими колонками и своим шаблоном сетки', () => {
+    expect(columnSpecs('custom', ['name', 'extension']).map((column) => column.key)).toEqual([
+      'name',
+      'extension',
+    ]);
+    expect(columnSpecs('custom', ['name', 'size', 'extension']).map((column) => column.label)).toEqual([
+      'Имя',
+      'Размер',
+      'Расширение',
+    ]);
+    expect(gridColumnTemplate('custom', ['name', 'extension'])).toBe('minmax(0, 1fr) 110px');
+    expect(gridColumnTemplate('custom', ['name', 'size', 'modified'])).toBe(
+      'minmax(0, 1fr) 92px 138px',
+    );
+  });
+
+  it('пустой состав своего набора не остаётся пустой строкой', () => {
+    expect(columnSpecs('custom', null).map((column) => column.key)).toEqual(['name']);
+    expect(gridColumnTemplate('custom', null)).toBe('minmax(0, 1fr)');
+    expect(columnSpecs('custom', [])).toEqual([COLUMN_LIBRARY.name]);
+  });
+
+  it('пресеты не смотрят в пользовательский состав', () => {
+    expect(columnSpecs('brief', ['name', 'size'])).toEqual([COLUMN_LIBRARY.name, COLUMN_LIBRARY.extension]);
+    expect(gridColumnTemplate('detail', ['name'])).toBe('minmax(0, 1fr) 92px 138px');
+  });
+
+  it('подпись набора называется подписями колонок, а не ключами', () => {
+    expect(columnsLabel(null)).toBe('штатный набор');
+    expect(columnsLabel(['name'])).toBe('Имя');
+    expect(columnsLabel(['name', 'modified', 'size'])).toBe('Имя · Изменён · Размер');
+  });
+
+  it('клавиши пресетов свой набор не включают', () => {
+    expect(columnSetForKey('F1')).toBe('brief');
+    expect(columnSetForKey('F2')).toBe('detail');
+    expect(columnSetForKey('F3')).toBeNull();
   });
 });

@@ -2,23 +2,26 @@ import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { LimitsPanel } from './LimitsDialog';
 import { DEFAULT_SETTINGS, parseSettings, settingsSummary, type AppSettings } from '../lib/settings';
+import { COLUMN_CHOICES, COLUMN_LIBRARY, COLUMN_SETS, DEFAULT_COLUMN_SET, LOCKED_COLUMN, type ColumnKey } from '../lib/columns';
 import type { TransferLimits } from '../lib/jobLimits';
 
-export type SettingsPage = 'editor' | 'transfer';
+export type SettingsPage = 'editor' | 'columns' | 'transfer';
 
 /// Страниц ровно столько, сколько реализовано. Заглушки «скоро» показывать нельзя:
 /// они обещают поведение, которого в приложении нет, а остальные донорские страницы
 /// (Layout, Display, Confirmation, Folder tabs) приходят своими шагами 3.5.
 const PAGES: { id: SettingsPage; label: string }[] = [
   { id: 'editor', label: 'Правка' },
+  { id: 'columns', label: 'Колонки' },
   { id: 'transfer', label: 'Передача' },
 ];
 
-/// Окно настроек (TC 3.5, шаг 1): список страниц сверху, одна страница под ним.
+/// Окно настроек (TC 3.5, шаг 1, и TC 3.6, шаг 1): список страниц сверху, одна
+/// страница под ним.
 ///
 /// Черновик правки живёт в панели, а не в состоянии приложения: «Отмена» и
 /// закрытие окна крестиком не должны трогать живую настройку, а «Применить»
-/// обязан отдать ровно то, что пользователь видит в поле.
+/// обязан отдать ровно то, что пользователь видит в поле и в чекбоксах.
 export function SettingsPanel({
   initialSettings,
   initialLimits,
@@ -40,6 +43,18 @@ export function SettingsPanel({
     onClose();
   };
 
+  /// Пока своего набора нет, чекбоксы показывают штатный подробный набор:
+  /// иначе страница стартовала бы с пустого состава, и первое же применение
+  /// схлопывало бы список колонок в одну.
+  const shownColumns: ColumnKey[] = draft.columns ?? COLUMN_SETS[DEFAULT_COLUMN_SET];
+
+  const toggleColumn = (key: ColumnKey, checked: boolean) => {
+    const next = new Set<ColumnKey>(shownColumns);
+    if (checked) next.add(key);
+    else next.delete(key);
+    setDraft({ ...draft, columns: COLUMN_CHOICES.filter((choice) => next.has(choice)) });
+  };
+
   return (
     <div className="space-y-3 text-[12px] text-slate-200" data-settings-page={page}>
       <div className="flex gap-1">
@@ -54,32 +69,71 @@ export function SettingsPanel({
         <LimitsPanel initial={initialLimits} onApply={onApplyLimits} onClose={onClose} />
       ) : (
         <>
-          <label className="block space-y-1">
-            <span className="text-[11px] font-medium text-slate-300">Своя программа для правки</span>
-            <input
-              value={draft.editor}
-              aria-label="Своя программа для правки"
-              placeholder="штатная программа ОС"
-              spellCheck={false}
-              onChange={(event) => setDraft({ ...draft, editor: event.target.value })}
-              onKeyDown={(event) => {
-                if (event.key !== 'Enter') return;
-                // Enter в поле применяет настройку: с открытым диалогом клавиша
-                // до обработчика приложения всё равно не доходит.
-                event.preventDefault();
-                apply();
-              }}
-              className="w-full rounded-md border border-white/10 bg-black/25 px-2 py-1 text-[12px] text-slate-100 outline-none focus:border-blue-400/60"
-            />
-          </label>
+          {page === 'editor' ? (
+            <>
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium text-slate-300">Своя программа для правки</span>
+                <input
+                  value={draft.editor}
+                  aria-label="Своя программа для правки"
+                  placeholder="штатная программа ОС"
+                  spellCheck={false}
+                  onChange={(event) => setDraft({ ...draft, editor: event.target.value })}
+                  onKeyDown={(event) => {
+                    if (event.key !== 'Enter') return;
+                    // Enter в поле применяет настройку: с открытым диалогом клавиша
+                    // до обработчика приложения всё равно не доходит.
+                    event.preventDefault();
+                    apply();
+                  }}
+                  className="w-full rounded-md border border-white/10 bg-black/25 px-2 py-1 text-[12px] text-slate-100 outline-none focus:border-blue-400/60"
+                />
+              </label>
 
-          <p className="text-[10px] leading-4 text-slate-500">
-            Программа запускается без аргументов: файл передаётся ей единственным параметром. Пустое
-            значение оставляет штатную программу площадки — в Windows это Блокнот, в macOS —
-            приложение, назначенное для типа файла, в Linux — переменные среды VISUAL и EDITOR, иначе
-            назначенная для типа программа. Значение с расширением .app на macOS запускается через
-            «open -a», остальные — напрямую.
-          </p>
+              <p className="text-[10px] leading-4 text-slate-500">
+                Программа запускается без аргументов: файл передаётся ей единственным параметром. Пустое
+                значение оставляет штатную программу площадки — в Windows это Блокнот, в macOS —
+                приложение, назначенное для типа файла, в Linux — переменные среды VISUAL и EDITOR, иначе
+                назначенная для типа программа. Значение с расширением .app на macOS запускается через
+                «open -a», остальные — напрямую.
+              </p>
+            </>
+          ) : (
+            <div className="space-y-1" data-columns-state={draft.columns === null ? 'preset' : 'custom'}>
+              <span className="block text-[11px] font-medium text-slate-300">Состав колонок</span>
+              {COLUMN_CHOICES.map((key) => (
+                <label key={key} className="flex items-center gap-2 text-[12px] text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={shownColumns.includes(key)}
+                    disabled={key === LOCKED_COLUMN}
+                    aria-label={`Колонка ${COLUMN_LIBRARY[key].label}`}
+                    onChange={(event) => toggleColumn(key, event.target.checked)}
+                    className="h-3.5 w-3.5 accent-blue-500 disabled:opacity-45"
+                  />
+                  {COLUMN_LIBRARY[key].label}
+                  {key === LOCKED_COLUMN && (
+                    <span className="text-[10px] text-slate-500">обязательная</span>
+                  )}
+                </label>
+              ))}
+              <p className="text-[10px] leading-4 text-slate-500">
+                Свой набор включается сразу для обеих панелей и переживает перезапуск. Клавиши
+                Ctrl+F1 и Ctrl+F2 переключают панели на штатные наборы: свой набор возвращается
+                вместе с сохранённой настройкой.
+              </p>
+            </div>
+          )}
+
+          {page === 'editor' && (
+            <p className="text-[10px] leading-4 text-slate-500">
+              Программа запускается без аргументов: файл передаётся ей единственным параметром. Пустое
+              значение оставляет штатную программу площадки — в Windows это Блокнот, в macOS —
+              приложение, назначенное для типа файла, в Linux — переменные среды VISUAL и EDITOR, иначе
+              назначенная для типа программа. Значение с расширением .app на macOS запускается через
+              «open -a», остальные — напрямую.
+            </p>
+          )}
 
           <p className="text-[11px] text-slate-400" data-settings-summary={settingsSummary(draft)}>
             Настройка: <span className="text-slate-200">{settingsSummary(draft)}</span>

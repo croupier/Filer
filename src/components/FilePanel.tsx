@@ -126,6 +126,7 @@ import {
   columnSpecs,
   DEFAULT_COLUMN_SET,
   gridColumnTemplate,
+  type ColumnKey,
   type ColumnSetId,
 } from '../lib/columns';
 import {
@@ -199,6 +200,10 @@ interface FilePanelProps {
    *  Значение приходит из настроек `App`: панель не читает хранилище сама, иначе
    *  две панели правили бы один ключ независимо. */
   editorProgram?: string;
+  /** Пользовательский набор колонок (TC 3.6, шаг 1): `null` — своего набора нет,
+   *  и панель остаётся на пресете `Ctrl+F1`/`Ctrl+F2`. Состав приходит из настроек
+   *  `App`, как и программа правки: две панели не должны редактировать один ключ. */
+  columnKeys?: ColumnKey[] | null;
   /** Команда «Расширенный поиск» (TC 2.5): условия собирает диалог в `App`, а
    *  обход запускает панель — там живут результат и счётчики. */
   searchCommand?: { side: PanelSide; request: SearchRequest; token: number };
@@ -420,6 +425,7 @@ export function FilePanel({
   onMenuAction,
   clipboardFilled = false,
   editorProgram = '',
+  columnKeys = null,
   searchCommand,
   searchPatch,
   compare,
@@ -460,6 +466,17 @@ export function FilePanel({
   // Набор колонок (TC 1.9): «Подробный» — Имя/Размер/Изменён, «Краткий» —
   // Имя/Расширение. Меняет только наполнение строк, индексы и высота не зависят.
   const [columnSet, setColumnSet] = useState<ColumnSetId>(DEFAULT_COLUMN_SET);
+  // Пользовательский набор (TC 3.6, шаг 1): как только настройки его задали,
+  // панель переходит на него — эффект прогоняется и на монтировании, поэтому
+  // набор переживает перезапуск. `null` возвращает подробный набор: рисовать
+  // `custom` без состава означало бы оставить панель с одной колонкой имени.
+  useEffect(() => {
+    if (columnKeys !== null) {
+      setColumnSet('custom');
+      return;
+    }
+    setColumnSet((current) => (current === 'custom' ? DEFAULT_COLUMN_SET : current));
+  }, [columnKeys]);
   const [cursor, setCursor] = useState(0);
   // Быстрый переход по буквам (TC QuickSearchMatchBeginning): буфер набранных
   // символов и таймер сброса. Живёт только пока пользователь печатает подряд.
@@ -2803,6 +2820,12 @@ export function FilePanel({
     restoreGuardsRef.current = new Set();
   });
 
+  // Шапка, строка родителя и строки списка рисуются одним набором: локальные
+  // значения держат их в согласии, иначе шапка и строки могли бы разойтись
+  // составом при смене набора на пользовательский.
+  const panelColumns = columnSpecs(columnSet, columnKeys);
+  const panelTemplate = gridColumnTemplate(columnSet, columnKeys);
+
   return (
     <section
       data-file-panel={side}
@@ -3032,10 +3055,10 @@ export function FilePanel({
         <>
       <div
         className="grid h-8 shrink-0 items-center border-b border-white/7 bg-[#151a23] px-3 text-[10px] font-medium uppercase tracking-[0.08em] text-slate-500"
-        style={{ gridTemplateColumns: gridColumnTemplate(columnSet) }}
+        style={{ gridTemplateColumns: panelTemplate }}
         data-column-set={columnSet}
       >
-        {columnSpecs(columnSet).map((column) =>
+        {panelColumns.map((column) =>
           column.sortable ? (
             <SortButton
               key={column.key}
@@ -3084,14 +3107,14 @@ export function FilePanel({
                 title="На уровень вверх"
                 onClick={() => void loadDirectory(parentPath)}
                 data-parent-row
-                style={{ gridTemplateColumns: gridColumnTemplate(columnSet) }}
+                style={{ gridTemplateColumns: panelTemplate }}
                 className="grid h-[30px] w-full items-center px-3 text-left text-[12px] text-slate-400 transition-colors hover:bg-white/4 hover:text-white"
               >
                 <span className="flex min-w-0 items-center gap-2.5">
                   <FolderUp size={16} className="shrink-0 text-sky-300/80" />
                   <span>...</span>
                 </span>
-                {columnSpecs(columnSet)
+                {panelColumns
                   .filter((column) => column.key !== 'name')
                   .map((column) => (
                     <span
@@ -3132,7 +3155,7 @@ export function FilePanel({
                       position: 'absolute',
                       top: index * ROW_HEIGHT,
                       height: ROW_HEIGHT,
-                      gridTemplateColumns: gridColumnTemplate(columnSet),
+                      gridTemplateColumns: panelTemplate,
                     }}
                     className={`grid w-full cursor-default items-center px-3 text-[12px] transition-colors ${
                       selected ? 'bg-blue-500/22 text-blue-50' : 'text-slate-300 hover:bg-white/4'
@@ -3164,7 +3187,7 @@ export function FilePanel({
                         </span>
                       )}
                     </div>
-                    {columnSpecs(columnSet)
+                    {panelColumns
                       .filter((column) => column.key !== 'name')
                       .map((column) => (
                         <span

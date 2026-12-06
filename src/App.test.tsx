@@ -5,6 +5,7 @@ import { WORKSPACE_KEY } from './lib/workspace';
 import { LAYOUT_KEY } from './lib/layout';
 import { LIMITS_KEY } from './lib/jobLimits';
 import { SETTINGS_KEY } from './lib/settings';
+import type { ColumnKey } from './lib/columns';
 
 const mocks = vi.hoisted(() => ({
   expandSelection: vi.fn(),
@@ -49,7 +50,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, onTabsChange }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -58,6 +59,7 @@ vi.mock('./components/FilePanel', () => ({
     panelCommand?: { side: 'left' | 'right'; kind: string; token: number };
     initialVisits?: ({ path: string; visits: number }[] | null)[];
     editorProgram?: string;
+    columnKeys?: ColumnKey[] | null;
     onTabsChange?: (
       side: 'left' | 'right',
       tabs: { path: string; active: boolean; visits?: { path: string; visits: number }[] }[],
@@ -69,6 +71,7 @@ vi.mock('./components/FilePanel', () => ({
       data-active={String(active)}
       data-hidden={String(Boolean(hidden))}
       data-editor-program={editorProgram ?? null}
+      data-column-keys={columnKeys ? JSON.stringify(columnKeys) : ''}
       data-initial-visits={initialVisits ? JSON.stringify(initialVisits) : undefined}
       data-command={panelCommand ? `${panelCommand.side}:${panelCommand.kind}:${panelCommand.token}` : undefined}
       data-compare={compare ? `${compare.token}:${compare.data.root}` : undefined}
@@ -1341,7 +1344,7 @@ describe('App editor settings', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
 
     expect(programInPanels()).toEqual(['notepad2.exe', 'notepad2.exe']);
-    expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}')).toEqual({ editor: 'notepad2.exe' });
+    expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}')).toEqual({ editor: 'notepad2.exe', columns: null });
     expect(gear().getAttribute('title')).toBe('Настройки — правка: notepad2.exe');
     expect(screen.queryByRole('dialog')).toBeNull();
   });
@@ -1364,5 +1367,75 @@ describe('App editor settings', () => {
     expect(
       within(dialog).getByRole('textbox', { name: 'Своя программа для правки' }),
     ).toHaveValue('');
+  });
+});
+
+describe('App column set (TC 3.6 шаг 1)', () => {
+  const gear = () => screen.getByRole('button', { name: 'Настройки' });
+  const keysInPanels = () =>
+    ['left', 'right'].map((side) =>
+      document.querySelector(`[data-panel="${side}"]`)?.getAttribute('data-column-keys'),
+    );
+  const columnsPage = () => {
+    fireEvent.click(gear());
+    const dialog = screen.getByRole('dialog', { name: 'Настройки' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Колонки' }));
+    return dialog;
+  };
+  const stored = () => JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}');
+
+  it('панели ждут штатный набор, пока своего нет', () => {
+    render(<App />);
+
+    expect(keysInPanels()).toEqual(['', '']);
+    expect(stored()).toEqual({});
+  });
+
+  it('применение состава из окна уходит обеим панелям и в хранилище', () => {
+    render(<App />);
+    const dialog = columnsPage();
+
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Колонка Расширение' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
+
+    expect(keysInPanels()).toEqual([
+      JSON.stringify(['name', 'size', 'modified', 'extension']),
+      JSON.stringify(['name', 'size', 'modified', 'extension']),
+    ]);
+    expect(stored().columns).toEqual(['name', 'size', 'modified', 'extension']);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('набор восстанавливается из хранилища при запуске', () => {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ editor: 'micro', columns: ['name', 'extension'] }));
+    render(<App />);
+
+    expect(keysInPanels()).toEqual([
+      JSON.stringify(['name', 'extension']),
+      JSON.stringify(['name', 'extension']),
+    ]);
+  });
+
+  it('испорченный набор в хранилище оставляет панели на штатном', () => {
+    localStorage.setItem(SETTINGS_KEY, '{"columns": "size"}');
+    render(<App />);
+
+    expect(keysInPanels()).toEqual(['', '']);
+    const dialog = columnsPage();
+    expect(
+      within(dialog).getByRole('checkbox', { name: 'Колонка Изменён' }),
+    ).toBeChecked();
+  });
+
+  it('сброс в окне снимает набор и у панелей, и в хранилище', () => {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ editor: '', columns: ['name', 'extension'] }));
+    render(<App />);
+    const dialog = columnsPage();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Сбросить' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
+
+    expect(keysInPanels()).toEqual(['', '']);
+    expect(stored().columns).toBeNull();
   });
 });

@@ -1,14 +1,18 @@
 /// Готовые наборы колонок списка панели (TC 1.9: «Краткий» / «Подробный»,
-/// `Ctrl+F1`/`Ctrl+F2`). Модуль чистый: задаёт, какие колонки рисовать, их
-/// ширину, выравнивание и сортируемость, но не трогает DOM и виртуализацию —
-/// набор меняет только содержимое строк, их индексы и высота не зависят от
-/// выбранного набора.
+/// `Ctrl+F1`/`Ctrl+F2`) и пользовательский набор (TC 3.6, строка 3.6 шаг 1).
+/// Модуль чистый: задаёт, какие колонки рисовать, их ширину, выравнивание и
+/// сортируемость, но не трогает DOM и виртуализацию — набор меняет только
+/// содержимое строк, их индексы и высота не зависят от выбранного набора.
 
 import { formatBytes, formatDateTime } from './format';
 
-export type ColumnSetId = 'brief' | 'detail';
-
 export type ColumnKey = 'name' | 'size' | 'modified' | 'extension';
+
+/// `'custom'` — набор, который собрал пользователь; его состав приходит из
+/// настроек, а не из таблицы пресетов.
+export type ColumnSetId = 'brief' | 'detail' | 'custom';
+
+export type PresetId = Exclude<ColumnSetId, 'custom'>;
 
 export interface ColumnSpec {
   key: ColumnKey;
@@ -21,33 +25,70 @@ export interface ColumnSpec {
   sortable: boolean;
 }
 
-export const COLUMN_SETS: Record<ColumnSetId, ColumnSpec[]> = {
-  detail: [
-    { key: 'name', label: 'Имя', width: 'minmax(0, 1fr)', align: 'left', sortable: true },
-    { key: 'size', label: 'Размер', width: '92px', align: 'right', sortable: true },
-    { key: 'modified', label: 'Изменён', width: '138px', align: 'right', sortable: true },
-  ],
-  brief: [
-    { key: 'name', label: 'Имя', width: 'minmax(0, 1fr)', align: 'left', sortable: true },
-    { key: 'extension', label: 'Расширение', width: '110px', align: 'left', sortable: false },
-  ],
+/// Единственный источник формы колонки: и пресеты, и свой набор собираются отсюда,
+/// поэтому ширина, подпись и сортируемость одной колонки не разъезжаются между
+/// режимами.
+export const COLUMN_LIBRARY: Record<ColumnKey, ColumnSpec> = {
+  name: { key: 'name', label: 'Имя', width: 'minmax(0, 1fr)', align: 'left', sortable: true },
+  size: { key: 'size', label: 'Размер', width: '92px', align: 'right', sortable: true },
+  modified: { key: 'modified', label: 'Изменён', width: '138px', align: 'right', sortable: true },
+  extension: { key: 'extension', label: 'Расширение', width: '110px', align: 'left', sortable: false },
+};
+
+/// Порядок колонок в диалоге состава — он же порядок в наборе: набор хранит
+/// ключи, а не позиции, поэтому колонок не может быть больше, чем в справочнике,
+/// и случайная вставка не расширяет состав.
+export const COLUMN_CHOICES: ColumnKey[] = ['name', 'size', 'modified', 'extension'];
+
+/// Колонка имени не снимается: у донора список без имени не существует, а строка
+/// панели без имени не на что ни навести, ни отметить.
+export const LOCKED_COLUMN: ColumnKey = 'name';
+
+/// Составы пресетов. Ключи, а не спеки: форма колонки живёт в справочнике.
+export const COLUMN_SETS: Record<PresetId, ColumnKey[]> = {
+  detail: ['name', 'size', 'modified'],
+  brief: ['name', 'extension'],
 };
 
 /// По умолчанию — подробный набор: он же был единственным до 1.9, поэтому
 /// поведение и ширина колонок у панелей не меняются.
-export const DEFAULT_COLUMN_SET: ColumnSetId = 'detail';
+export const DEFAULT_COLUMN_SET: PresetId = 'detail';
 
-export function columnSpecs(set: ColumnSetId): ColumnSpec[] {
-  return COLUMN_SETS[set];
+/// Разбор сохранённого состава: наружу выходит только то, что есть в
+/// справочнике, и всегда в порядке справочника. Повторы схлопываются одним
+/// проходом, незнакомые ключи (колонку сняли с другой версии) отбрасываются,
+/// `null` и не-массив означают «своего набора нет» — панель остаётся на
+/// пресете. Отдельного потолка длины нет: его задаёт `COLUMN_CHOICES`.
+export function normalizeColumns(value: unknown): ColumnKey[] | null {
+  if (!Array.isArray(value)) return null;
+  const raw = value as unknown[];
+  return COLUMN_CHOICES.filter((key) => key === LOCKED_COLUMN || raw.includes(key));
 }
 
-export function gridColumnTemplate(set: ColumnSetId): string {
-  return COLUMN_SETS[set].map((column) => column.width).join(' ');
+/// Подписи состава для журнала и сводки: пользователь должен видеть, что именно
+/// сохранено, а не что «настройка задана».
+export function columnsLabel(columns: ColumnKey[] | null): string {
+  if (columns === null) return 'штатный набор';
+  return columns.map((key) => COLUMN_LIBRARY[key].label).join(' · ');
 }
 
-/// Переключатель `Ctrl+F1`/`Ctrl+F2`: какой набор соответствует функциональной
-/// клавише (в TC это короткие имена колонок).
-export function columnSetForKey(key: string): ColumnSetId | null {
+export function columnSpecs(set: ColumnSetId, columns: ColumnKey[] | null = null): ColumnSpec[] {
+  // Пустой состав не остаётся списком без колонок: строка панели обязана показывать
+  // имя, иначе список превращается в пустую полосу без строк выбора.
+  const keys = set === 'custom' ? (columns && columns.length > 0 ? columns : [LOCKED_COLUMN]) : COLUMN_SETS[set];
+  return keys.map((key) => COLUMN_LIBRARY[key]);
+}
+
+export function gridColumnTemplate(set: ColumnSetId, columns: ColumnKey[] | null = null): string {
+  return columnSpecs(set, columns)
+    .map((column) => column.width)
+    .join(' ');
+}
+
+/// Переключатель `Ctrl+F1`/`Ctrl+F2`: какой пресет соответствует функциональной
+/// клавише (в TC это короткие имена колонок). Свой набор клавишей не включается:
+/// он приходит из настроек, а переключается входом строки 3.6, шаг 2.
+export function columnSetForKey(key: string): PresetId | null {
   if (key === 'F1') return 'brief';
   if (key === 'F2') return 'detail';
   return null;

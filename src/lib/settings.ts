@@ -1,7 +1,9 @@
-/// Настройки приложения (TC 3.5, шаг 1). Слой чистый, как `jobLimits.ts` и
-/// `layout.ts`: значение живёт под одним ключом, а битое хранилище и поле,
-/// отредактированное человеком, не роняют интерфейс — наружу выходит только
-/// известная схема.
+/// Настройки приложения (TC 3.5, шаг 1, и TC 3.6, шаг 1). Слой чистый, как
+/// `jobLimits.ts` и `layout.ts`: значение живёт под одним ключом, а битое
+/// хранилище и поле, отредактированное человеком, не роняют интерфейс — наружу
+/// выходит только известная схема.
+import { columnsLabel, normalizeColumns, type ColumnKey } from './columns';
+
 export const SETTINGS_KEY = 'filer.settings.v1';
 
 export interface AppSettings {
@@ -9,9 +11,12 @@ export interface AppSettings {
   /// площадки: Windows — Блокнот, macOS — `open -t`, Linux — `$VISUAL`,
   /// `$EDITOR`, иначе `xdg-open`.
   editor: string;
+  /// Пользовательский набор колонок (строка 3.6). `null` — своего набора нет,
+  /// панели остаются на пресете `Ctrl+F1`/`Ctrl+F2`.
+  columns: ColumnKey[] | null;
 }
 
-export const DEFAULT_SETTINGS: AppSettings = { editor: '' };
+export const DEFAULT_SETTINGS: AppSettings = { editor: '', columns: null };
 
 /// Потолок значения: путь длиннее почти наверняка вставлен случайно, и показывать
 /// его в поле смысла нет — он не помещается и не правится.
@@ -33,8 +38,8 @@ export function cleanProgram(value: unknown): string {
 
 export function parseSettings(value: unknown): AppSettings {
   if (typeof value !== 'object' || value === null) return DEFAULT_SETTINGS;
-  const raw = value as { editor?: unknown };
-  return { editor: cleanProgram(raw.editor) };
+  const raw = value as { editor?: unknown; columns?: unknown };
+  return { editor: cleanProgram(raw.editor), columns: normalizeColumns(raw.columns) };
 }
 
 export function loadSettings(): AppSettings {
@@ -59,5 +64,5 @@ export function editorLabel(settings: AppSettings): string {
 }
 
 export function settingsSummary(settings: AppSettings): string {
-  return `правка: ${editorLabel(settings)}`;
+  return `правка: ${editorLabel(settings)} · колонки: ${columnsLabel(settings.columns)}`;
 }

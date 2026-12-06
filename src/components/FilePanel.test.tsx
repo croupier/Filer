@@ -16,6 +16,7 @@ import { emptySearchFilter } from '../lib/searchFilter';
 import { emptyPatch, type SearchPatch } from '../lib/searchPatch';
 import { FILTER_PRESETS } from '../lib/filterPresets';
 import { formatNumber } from '../lib/format';
+import type { ColumnKey } from '../lib/columns';
 import type { CompareRow, CompareSide, CompareVerdict, DirectoryPage, FileEntry, PanelCommand } from '../types';
 import type { Visit } from '../lib/navigationHistory';
 import { FilePanel } from './FilePanel';
@@ -122,6 +123,7 @@ function renderPanel(options: {
   onMenuAction?: (action: string, path: string[]) => void;
   clipboardFilled?: boolean;
   editorProgram?: string;
+  columnKeys?: ColumnKey[] | null;
   searchCommand?: { side: 'left' | 'right'; request: SearchRequest; token: number };
   panelCommand?: PanelCommand;
   showHidden?: boolean;
@@ -3839,5 +3841,115 @@ describe('возврат из редактора (TC 3.3, шаг 2)', () => {
       expect.stringContaining('после правки'),
       expect.anything(),
     );
+  });
+});
+
+describe('пользовательский набор колонок панели (TC 3.6 шаг 1)', () => {
+  const header = () => document.querySelector('[data-column-set]');
+  const columnSet = () => header()?.getAttribute('data-column-set');
+  const template = () => (header() as HTMLElement | null)?.style.gridTemplateColumns ?? '';
+  // jsdom приводит minmax(0, 1fr) к minmax(0px, 1fr), когда значение попадает в style,
+  // поэтому ожидание пишется в приведённой форме: ширины всё равно приходят из
+  // справочника через панель.
+
+  it('без своего набора панель остаётся на подробном', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+
+    expect(columnSet()).toBe('detail');
+    expect(template()).toBe('minmax(0px, 1fr) 92px 138px');
+    expect(screen.getByText('Изменён')).toBeInTheDocument();
+  });
+
+  it('свой набор включается самой своей доставкой', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+
+    rerender(<FilePanel {...props} columnKeys={['name', 'size']} />);
+    await screen.findByText('file-0');
+
+    expect(columnSet()).toBe('custom');
+    expect(template()).toBe('minmax(0px, 1fr) 92px');
+    expect(screen.getByText('Размер')).toBeInTheDocument();
+    expect(screen.queryByText('Изменён')).not.toBeInTheDocument();
+    expect(screen.getAllByText(/1 Б/)).toHaveLength(1);
+  });
+
+  it('свой набор доживает до монтирования новой панели', async () => {
+    // Тот же путь, что и перезапуск: настройки читаются до первого рендера, и
+    // панель обязана показать свой набор сразу, а не после перерисовки.
+    renderPanel({ columnKeys: ['name', 'extension'] });
+    await screen.findByText('file-0');
+
+    expect(columnSet()).toBe('custom');
+    expect(screen.getByText('Расширение')).toBeInTheDocument();
+    expect(screen.queryByText('Размер')).not.toBeInTheDocument();
+  });
+
+  it('пустой состав своего набора не оставляет панель без колонок', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('file-0');
+
+    rerender(<FilePanel {...props} columnKeys={[]} />);
+    await screen.findByText('file-0');
+
+    expect(columnSet()).toBe('custom');
+    expect(template()).toBe('minmax(0px, 1fr)');
+    expect(screen.getAllByText('Имя')).toHaveLength(1);
+  });
+
+  it('снятие набора возвращает панель на подробный', async () => {
+    const { rerender, props } = renderPanel({ columnKeys: ['name', 'size'] });
+    await screen.findByText('file-0');
+    expect(columnSet()).toBe('custom');
+
+    rerender(<FilePanel {...props} columnKeys={null} />);
+    await screen.findByText('file-0');
+
+    expect(columnSet()).toBe('detail');
+    expect(screen.getByText('Изменён')).toBeInTheDocument();
+  });
+
+  it('клавиши пресетов переключают панель поверх своего набора', async () => {
+    const { rerender, props } = renderPanel({ columnKeys: ['name', 'size'] });
+    await screen.findByText('file-0');
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'F1', ctrlKey: true });
+    expect(columnSet()).toBe('brief');
+    expect(screen.getByText('Расширение')).toBeInTheDocument();
+
+    // Новый состав из настроек включает свой набор обратно: пользователь только
+    // что применил его в окне, и молча оставаться на кратком — значит потерять
+    // применённую настройку.
+    rerender(<FilePanel {...props} columnKeys={['name', 'size', 'modified']} />);
+    await screen.findByText('file-0');
+    expect(columnSet()).toBe('custom');
+    expect(template()).toBe('minmax(0px, 1fr) 92px 138px');
+  });
+
+  it('шапка и строки рисуются одним набором', async () => {
+    mocks.listDirectory.mockImplementation(async (_path: string, query: { offset?: number }) => ({
+      entries: [
+        { ...entry('a.txt'), extension: 'txt', size: 2 },
+        { ...entry('b.log'), extension: 'log', size: 3 },
+      ],
+      total: 2,
+      offset: query.offset ?? 0,
+      limit: 200,
+    }));
+    renderPanel({ columnKeys: ['name', 'extension'] });
+    await screen.findByText('b.log');
+
+    expect(screen.getAllByRole('option')).toHaveLength(2);
+    // Клеток второй колонки ровно по одной на строку: шапка и строки сходятся
+    // составом, иначе часть списка ехала бы по колодкам.
+    expect(screen.getAllByText('txt')).toHaveLength(1);
+    expect(screen.getAllByText('log')).toHaveLength(1);
+    expect(screen.queryByText('Размер')).not.toBeInTheDocument();
+    expect(screen.queryByText('2 Б')).not.toBeInTheDocument();
+    // Шаблон сетки строки совпадает с шапкой: клетки должны стоять под своими
+    // заголовками, а не только совпадать составом.
+    const row = screen.getAllByRole('option')[0] as HTMLElement;
+    expect(row.style.gridTemplateColumns).toBe(template());
   });
 });
