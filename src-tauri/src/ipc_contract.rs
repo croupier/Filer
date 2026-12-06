@@ -19,6 +19,7 @@ mod tests {
                 crate::files::known_directory,
                 crate::files::parent_directory,
                 crate::files::list_directory,
+                crate::files::refresh_object,
                 crate::files::prepare_transfer,
                 crate::files::compare_contents,
                 crate::compare::compare_directories,
@@ -135,6 +136,46 @@ mod tests {
             .as_str()
             .unwrap_or_else(|| panic!("ошибка не строкой: {error}"));
         assert!(!text.trim().is_empty(), "пустое сообщение ошибки листинга");
+    }
+
+    /// Сверка строки после правки получает тот же `FileEntry`, что и список:
+    /// панель сравнивает показанные размер и время с этим ответем, и регистр
+    /// поля решает, увидит ли она изменение или `undefined`.
+    #[test]
+    fn refresh_object_answers_with_the_frontend_entry_shape() {
+        let root = crate::test_sandbox("ipc-refresh-object");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("заметка.txt"), b"abcd").unwrap();
+
+        let file = invoke(
+            "refresh_object",
+            json!({ "path": root.join("заметка.txt").to_string_lossy() }),
+        )
+        .expect("refresh_object должен ответить");
+        assert_eq!(file["name"], json!("заметка.txt"));
+        assert_eq!(file["isDir"], json!(false));
+        assert_eq!(file["size"], json!(4), "размер не дошёл: {file}");
+        assert!(file["modified"].is_number(), "время не дошло: {file}");
+        assert_eq!(file["unavailable"], json!(false));
+        for key in ["path", "readOnly", "hidden", "extension"] {
+            assert!(file.get(key).is_some(), "в FileEntry нет поля {key}: {file}");
+        }
+
+        // Исчезновение объекта — результат сверки, а не ошибка: панель обязана
+        // снять строку, а не показать отказ.
+        let gone = invoke(
+            "refresh_object",
+            json!({ "path": root.join("пропало.txt").to_string_lossy() }),
+        )
+        .expect("исчезнувший объект должен ответить снимком");
+        assert_eq!(gone["unavailable"], json!(true), "пропавший файл: {gone}");
+
+        let remote = invoke("refresh_object", json!({ "path": "macmini:/tmp/файл.txt" }));
+        assert!(remote.is_err(), "удалённый путь принят: {remote:?}");
+        let empty = invoke("refresh_object", json!({ "path": "  " }));
+        assert!(empty.is_err(), "пустой путь принят: {empty:?}");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

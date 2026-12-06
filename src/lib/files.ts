@@ -87,6 +87,14 @@ export async function openInEditor(path: string) {
   await invoke('open_editor', { path });
 }
 
+/// Снимок одного объекта с диска: размер и время нужно панели, чтобы узнать,
+/// изменился ли файл после `F4`, не перечитывая весь каталог. В демо-режиме
+/// списки синтетические и сверять нечего, поэтому null вместо отказа.
+export async function refreshObject(path: string): Promise<FileEntry | null> {
+  if (!isTauri()) return null;
+  return invoke<FileEntry>('refresh_object', { path });
+}
+
 /// Платформа для состава меню: в браузере (демо-режим) признак неизвестен, и
 /// построитель прячет платформенные пункты. Читается один раз при старте.
 export type ShellPlatform = 'windows' | 'macos' | 'linux' | 'unknown';

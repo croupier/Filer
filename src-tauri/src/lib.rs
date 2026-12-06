@@ -84,6 +84,7 @@ pub fn run() {
             files::import_file_list,
             files::import_tab_set,
             files::list_directory,
+            files::refresh_object,
             files::find_leftover_artifacts,
             capacity::local_transfer_capacity,
             files::resolve_local_selection,

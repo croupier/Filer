@@ -61,6 +61,7 @@ import {
   openShellContextMenu,
   openShellOpenWith,
   parentDirectory,
+  refreshObject,
   remoteHomePath,
   searchContent,
   searchDirectory,
@@ -511,6 +512,17 @@ export function FilePanel({
   const appliedCompareRef = useRef(0);
   const compareMarksRef = useRef(new Set<string>());
   const pendingCursorRef = useRef<number | null>(null);
+  // Файл, отданный редактору (`F4`): показанные строкой размер и время нужны,
+  // чтобы при возврате в окно отличить правку от простого переключения фокуса.
+  // `directory` фиксирует каталог, для которого строка была показана.
+  const pendingEditRef = useRef<{
+    path: string;
+    name: string;
+    size: number | null;
+    modified: number | null;
+    directory: string;
+  } | null>(null);
+
   const tabCachesRef = useRef(new Map<string, DirectorySessionCache>());
   const tabSessionsRef = useRef(new Map<string, string>());
   // Состояние списка на вкладку (TC 2.7): донор сохраняет сортировку, режим
@@ -1558,11 +1570,77 @@ export function FilePanel({
       return;
     }
     void openInEditor(entry.path)
-      .then(() => onLog(`Правка: ${entry.name}`, 'success'))
+      .then(() => {
+        // TC 3.3, шаг 2 (#247 (а)): редактор живёт дольше запроса, и строка
+        // панели остаётся снимком на момент листинга. Запоминаем показанные
+        // размер и время и каталог — возврат в окно не должен трогать вид,
+        // который пользователь успел сменить.
+        pendingEditRef.current = {
+          path: entry.path,
+          name: entry.name,
+          size: entry.size ?? null,
+          modified: entry.modified ?? null,
+          directory: currentPathRef.current,
+        };
+        onLog(`Правка: ${entry.name}`, 'success');
+      })
       .catch((error: unknown) => {
         onLog(`Правка: ${error instanceof Error ? error.message : String(error)}`, 'error');
       });
   }, [cursor, loading, onLog, panelName, visibleEntries]);
+
+  /// Возврат из редактора: сверка стоит одного `stat`, а не перечитки каталога.
+  /// Страницу перезаписываем только когда файл реально изменился или исчез —
+  /// иначе каждое переключение окна дёргало бы диск, а на сетевой шаре ещё и
+  /// висяло бы панель. Курсор держим по пути, выделение — как при «Обновить».
+  const checkEditedFile = useCallback(() => {
+    const target = pendingEditRef.current;
+    if (!target) return;
+    pendingEditRef.current = null;
+    void (async () => {
+      let fresh: FileEntry | null;
+      try {
+        fresh = await refreshObject(target.path);
+      } catch (reason) {
+        const message = reason instanceof Error ? reason.message : String(reason);
+        onLog(`${panelName}: правка — сверка не удалась: ${message}`, 'warning');
+        return;
+      }
+      // Демо-режим: список синтетический, диска под ним нет.
+      if (!fresh) return;
+      const gone = fresh.unavailable;
+      const changed = gone || fresh.size !== target.size || fresh.modified !== target.modified;
+      if (!changed) return;
+      const outcome = `${target.name} ${gone ? 'исчез' : 'изменён'} после правки`;
+      if (target.directory !== currentPathRef.current) {
+        // Панель показывает другой вид: строку править негде, а при следующем
+        // входе в каталог страница снимается заново, поэтому здесь только журнал.
+        onLog(`${panelName}: ${outcome}`, 'info');
+        return;
+      }
+      await loadDirectory(target.directory, undefined, {
+        keepSelection: true,
+        force: true,
+        cursorPath: target.path,
+      });
+      onLog(`${panelName}: ${outcome} — строка обновлена`, 'info');
+    })();
+  }, [loadDirectory, onLog, panelName]);
+
+  /// Окно получает `focus` (или становится видимым) после `Alt+Tab` из редактора:
+  /// именно на этом событии панель узнаёт результат правки.
+  useEffect(() => {
+    const handleReturn = () => {
+      if (document.visibilityState === 'hidden') return;
+      checkEditedFile();
+    };
+    window.addEventListener('focus', handleReturn);
+    document.addEventListener('visibilitychange', handleReturn);
+    return () => {
+      window.removeEventListener('focus', handleReturn);
+      document.removeEventListener('visibilitychange', handleReturn);
+    };
+  }, [checkEditedFile]);
 
   /// «Выделить по расширению» (TC): к выделению добавляются все файлы страницы с
   /// тем же расширением, что у целевой строки. Каталог — отдельная группа, файлы

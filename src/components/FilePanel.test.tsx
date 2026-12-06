@@ -1,5 +1,6 @@
 import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ComponentProps } from 'react';
 import type {
   ContentBatch,
   ContentHit,
@@ -37,6 +38,7 @@ const mocks = vi.hoisted(() => ({
   openShellContextMenu: vi.fn(),
   openShellOpenWith: vi.fn(),
   openInEditor: vi.fn(),
+  refreshObject: vi.fn(),
   currentPlatform: vi.fn(),
   treeChildren: vi.fn(),
 }));
@@ -62,6 +64,7 @@ vi.mock('../lib/files', async (importOriginal) => {
     openShellContextMenu: mocks.openShellContextMenu,
     openShellOpenWith: mocks.openShellOpenWith,
     openInEditor: mocks.openInEditor,
+    refreshObject: mocks.refreshObject,
     currentPlatform: mocks.currentPlatform,
     treeChildren: mocks.treeChildren,
   };
@@ -183,6 +186,9 @@ beforeEach(() => {
   // подставляет свой ответ явно.
   mocks.openShellContextMenu.mockReset().mockResolvedValue(null);
   mocks.openShellOpenWith.mockReset().mockResolvedValue(undefined);
+  // Возврат из редактора: по умолчанию сверять нечего — ответ `null` означает
+  // демо-режим, иначе проверка зависла бы на незапрошенном stat.
+  mocks.refreshObject.mockReset().mockResolvedValue(null);
   // Тесты идут на зеркале macOS, а состав меню зависит от платформы: признак
   // подменяется явно, иначе проверка «Стандартного меню ОС» зависела бы от хоста.
   mocks.currentPlatform.mockReset().mockReturnValue('windows');
@@ -3573,5 +3579,242 @@ describe('правка файла под курсором (TC 3.3, шаг 1)', (
       'warning',
     );
     release(page());
+  });
+});
+
+describe('возврат из редактора (TC 3.3, шаг 2)', () => {
+  const edit = (token: number): PanelCommand => ({ side: 'left', kind: 'edit', token });
+  const rows = (items: FileEntry[]): DirectoryPage => ({
+    entries: items,
+    total: items.length,
+    offset: 0,
+    limit: 200,
+  });
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+
+  beforeEach(() => {
+    mocks.openInEditor.mockReset().mockResolvedValue(undefined);
+  });
+
+  /// Правка, дошедшая до редактора: журнал `Правка: имя` ставится в том же
+  /// промисе, что и запоминаемый снимок, поэтому он и служит признаком того, что
+  /// цель сверки зарегистрирована.
+  const applyEdit = async (
+    rerender: ReturnType<typeof render>['rerender'],
+    panelProps: ComponentProps<typeof FilePanel>,
+  ) => {
+    await act(async () => {
+      rerender(<FilePanel {...panelProps} panelCommand={edit(1)} />);
+    });
+    await waitFor(() => expect(panelProps.onLog).toHaveBeenCalledWith('Правка: а.txt', 'success'));
+  };
+
+  it('изменённый файл перечитывает страницу, сохраняя выделение и курсор по пути', async () => {
+    mocks.listDirectory.mockImplementation(async () =>
+      rows([entry('а.txt'), entry('б.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    // Цель — строка под курсором и выделением: перечитка обязана вернуть и то и
+    // другое, а не сбросить вид.
+    fireEvent.click(screen.getByRole('option', { name: /а\.txt/ }));
+    await applyEdit(rerender, props);
+    mocks.listDirectory.mockClear();
+    // Перечитка приносит новые метаданные и другой порядок строк: иначе
+    // «строка обновлена» осталась бы обещанием без результата, а курсор по
+    // индексу указал бы на чужой файл.
+    mocks.listDirectory.mockImplementationOnce(async () =>
+      rows([{ ...entry('б.txt'), size: 8 }, { ...entry('а.txt'), size: 42 }]));
+    // Размер изменился, время то же: правка уложилась в такт часов файловой
+    // системы, и сверка по одной только дате её бы не заметила.
+    mocks.refreshObject.mockResolvedValue({ ...entry('а.txt'), size: 42 });
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: а.txt изменён после правки — строка обновлена',
+      'info',
+    ));
+    expect(mocks.refreshObject).toHaveBeenCalledWith('/tmp/home/а.txt');
+    // Обход кэша обязателен: иначе панель показала бы тот же снимок и сверка
+    // осталась бы косметикой. Отложенная фоновая перечитка здесь не помощник —
+    // она наступает позже и по другому пути.
+    expect(mocks.listDirectory, 'страница должна быть перечитана сразу').toHaveBeenCalledOnce();
+    expect(document.querySelector('[data-cursor]')?.getAttribute('data-entry-path')).toBe(
+      '/tmp/home/а.txt',
+    );
+    expect(screen.getByRole('option', { name: /а\.txt/ })).toHaveAttribute('aria-selected', 'true');
+    expect(
+      screen.getByRole('option', { name: /а\.txt/ }).textContent,
+      'строка обязана показать новый размер',
+    ).toContain('42');
+  });
+
+  it('новая дата без изменения размера тоже считается правкой', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    await applyEdit(rerender, props);
+    mocks.listDirectory.mockClear();
+    // Тот же размер, другое время: правка строки той же длины.
+    mocks.refreshObject.mockResolvedValue({ ...entry('а.txt'), modified: 7 });
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledOnce());
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: а.txt изменён после правки — строка обновлена',
+      'info',
+    );
+  });
+
+  it('неизменённый файл каталог не перечитывает', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    await applyEdit(rerender, props);
+    mocks.listDirectory.mockClear();
+    // Тот же размер и то же время: редактор открыли и закрыли без записи.
+    mocks.refreshObject.mockResolvedValue(entry('а.txt'));
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await flush();
+
+    expect(mocks.refreshObject).toHaveBeenCalledWith('/tmp/home/а.txt');
+    expect(mocks.listDirectory, 'пустая сверка не должна дёргать диск').not.toHaveBeenCalled();
+    expect(props.onLog).not.toHaveBeenCalledWith(
+      expect.stringContaining('изменён после правки'),
+      expect.anything(),
+    );
+  });
+
+  it('исчезнувший за время правки объект уходит из списка', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    await applyEdit(rerender, props);
+    mocks.refreshObject.mockResolvedValue({ ...entry('а.txt'), unavailable: true });
+    mocks.listDirectory.mockImplementation(async () => rows([]));
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: а.txt исчез после правки — строка обновлена',
+      'info',
+    ));
+    await waitFor(() => expect(screen.queryByText('а.txt')).toBeNull());
+  });
+
+  it('сменивший вид каталог остаётся нетронутым', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    await applyEdit(rerender, props);
+    // Пользователь вышел из каталога, пока редактор был открыт: строки на
+    // экране нет, и перечитывать чужой вид нельзя.
+    fireEvent.click(screen.getByRole('button', { name: 'Наверх' }));
+    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Путь' })).toHaveValue('/tmp'));
+    mocks.listDirectory.mockClear();
+    mocks.refreshObject.mockResolvedValue({ ...entry('а.txt'), size: 42 });
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await flush();
+
+    expect(mocks.listDirectory, 'сверка не имеет права трогать другой каталог').not.toHaveBeenCalled();
+    expect(props.onLog).toHaveBeenCalledWith('Левая панель: а.txt изменён после правки', 'info');
+  });
+
+  it('отказ сверки уходит в журнал предупреждением', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    await applyEdit(rerender, props);
+    mocks.listDirectory.mockClear();
+    mocks.refreshObject.mockRejectedValue(new Error('отказ stat'));
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: правка — сверка не удалась: отказ stat',
+      'warning',
+    ));
+    expect(mocks.listDirectory, 'на отказе перечитка не запускается').not.toHaveBeenCalled();
+  });
+
+  it('смена видимости окна тоже возвращает панель к сверке', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    await applyEdit(rerender, props);
+    mocks.refreshObject.mockResolvedValue({ ...entry('а.txt'), modified: 9 });
+
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    await waitFor(() => expect(mocks.refreshObject).toHaveBeenCalledWith('/tmp/home/а.txt'));
+  });
+
+  it('повторный возврат окна сверку не повторяет', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    await applyEdit(rerender, props);
+    mocks.refreshObject.mockResolvedValue(entry('а.txt'));
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flush();
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await flush();
+
+    expect(mocks.refreshObject, 'на одну правку — одна сверка').toHaveBeenCalledOnce();
+    // Снятая цель не должна превращаться в ложную ошибку: без охраны пустого
+    // снимка второй возврат окна звал бы stat с пути `undefined`.
+    expect(props.onLog).not.toHaveBeenCalledWith(
+      expect.stringContaining('сверка не удалась'),
+      'warning',
+    );
+  });
+
+  it('в демо-режиме список остаётся в покое', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('а.txt')]));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    await applyEdit(rerender, props);
+    mocks.listDirectory.mockClear();
+    // `null` — ответ обёртки вне Tauri: диска под синтетическим списком нет.
+    mocks.refreshObject.mockResolvedValue(null);
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await flush();
+
+    expect(mocks.listDirectory).not.toHaveBeenCalled();
+    expect(props.onLog).not.toHaveBeenCalledWith(
+      expect.stringContaining('после правки'),
+      expect.anything(),
+    );
   });
 });

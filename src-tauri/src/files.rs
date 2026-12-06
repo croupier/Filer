@@ -337,6 +337,36 @@ pub async fn resolve_local_selection(
         .map_err(|error| format!("Разворачивание выделения прервано: {error}"))?
 }
 
+/// Свежий снимок одного объекта: панель сверяет строку после возврата из
+/// редактора, не перечитывая весь каталог (на System32 это тысячи записей).
+/// Команда асинхронная, как `list_directory`: stat на сетевой шаре иначе держит
+/// main thread окна.
+///
+/// Исчезнувший объект отвечает записью с `unavailable`, а не ошибкой: «файла
+/// больше нет» — нормальный результат сверки, а не сбой. Удалённый путь
+/// отвергается намеренно: локальный stat на нём всегда «не найден», и сверка
+/// снимала бы живую строку удалённой панели.
+#[tauri::command]
+pub async fn refresh_object(path: String) -> Result<LocalEntry, String> {
+    spawn_blocking(move || object_snapshot(&path))
+        .await
+        .map_err(|error| format!("Сверка объекта прервана: {error}"))?
+}
+
+/// Тело `refresh_object` без асинхронной обёртки: так проверки видят отказ и
+/// снимок объекта тем же путём, что и фронтенд, но без Tauri-рантайма.
+pub(crate) fn object_snapshot(path: &str) -> Result<LocalEntry, String> {
+    if path.trim().is_empty() {
+        return Err("Сверка: путь пуст".to_string());
+    }
+    if let crate::sync::Endpoint::Remote { host, .. } = crate::sync::Endpoint::parse(path) {
+        return Err(format!(
+            "Сверка: {host} — удалённый объект, локальный stat неприменим"
+        ));
+    }
+    Ok(entry_from_path(Path::new(path)))
+}
+
 /// Префиксы временных объектов приложения: staging-копия перед атомарной
 /// публикацией, tar-архив синхронизации и резервная копия слияния. Все они
 /// создаются рядом с приёмником, а шаг очистки не выполняется, если процесс
@@ -1847,5 +1877,51 @@ mod tests {
         );
         fs::remove_dir_all(&root)?;
         Ok(())
+    }
+
+    #[test]
+    fn snapshot_returns_live_metadata_and_survives_a_directory() {
+        let root = crate::test_sandbox("snapshot-object");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("заметка.txt");
+        fs::write(&file, b"abcdef").unwrap();
+        let before = super::object_snapshot(&file.to_string_lossy()).expect("файл должен сняться");
+        assert_eq!(before.name, "заметка.txt");
+        assert!(!before.is_dir, "файл попался каталогом: {before:?}");
+        assert_eq!(before.size, Some(6), "размер не совпал с записью: {before:?}");
+        assert!(before.modified.is_some(), "ОС не отдала время: {before:?}");
+        assert!(!before.unavailable, "живой объект помечен недоступным");
+        assert_eq!(before.extension.as_deref(), Some("txt"));
+        // Каталог остаётся каталогом без размера — как в списке панели.
+        let dir = super::object_snapshot(&root.to_string_lossy()).expect("каталог должен сняться");
+        assert!(dir.is_dir, "каталог попался файлом: {dir:?}");
+        assert_eq!(dir.size, None, "у каталога появился размер: {dir:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_of_a_vanished_object_is_a_result_not_an_error() {
+        let root = crate::test_sandbox("snapshot-vanished");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let gone = root.join("был-и-пропал.txt");
+        let entry = super::object_snapshot(&gone.to_string_lossy())
+            .expect("исчезновение объекта — результат сверки, а не ошибка");
+        assert!(entry.unavailable, "пропавший файл не помечен: {entry:?}");
+        assert_eq!(entry.name, "был-и-пропал.txt", "имя потерялось: {entry:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_refuses_empty_and_remote_addresses() {
+        let empty = super::object_snapshot("   ").expect_err("пустой путь принят");
+        assert!(empty.contains("путь пуст"), "пустой путь: {empty}");
+        // Удалённый адрес отвергается: локальный stat на нём всегда «не найден»,
+        // и сверка сняла бы живую строку удалённой панели.
+        let remote = super::object_snapshot("macmini:/tmp/файл.txt").expect_err("удалённый путь принят");
+        assert!(remote.contains("macmini"), "хост не назван: {remote}");
+        // Диск Windows — не хост: такой путь обязан дойти до stat.
+        assert!(super::object_snapshot("C:\\Temp\\нет.txt").is_ok());
     }
 }

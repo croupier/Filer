@@ -7,6 +7,7 @@ import {
   leftoverSummary,
   listDirectory,
   remoteHomePath,
+  refreshObject,
   searchDirectory,
   subscribeToListingProgress,
   treeChildren,
@@ -254,6 +255,44 @@ describe('дерево каталогов через IPC (TC 2.9)', () => {
   it('без Tauri дерево отказывает, а не возвращает пустой список', async () => {
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     await expect(treeChildren('/tmp/дерево', false)).rejects.toThrow('дерево каталогов недоступно');
+    expect(invoked).not.toHaveBeenCalled();
+  });
+});
+
+describe('сверка объекта после правки (TC 3.3, шаг 2)', () => {
+  // Форма ответа `refresh_object`: тот же `FileEntry`, что и в списке, иначе
+  // панель сравнит поле с `undefined` и обновит строку без изменения данных.
+  const stamp = {
+    name: 'а.txt',
+    path: '/tmp/home/а.txt',
+    isDir: false,
+    size: 42,
+    modified: 7,
+    readOnly: false,
+    hidden: false,
+    extension: 'txt',
+    unavailable: false,
+  };
+
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invoked.mockReset().mockResolvedValue(stamp);
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('снимок читается командой с путём объекта', async () => {
+    await expect(refreshObject('/tmp/home/а.txt')).resolves.toEqual(stamp);
+    expect(invoked).toHaveBeenCalledWith('refresh_object', { path: '/tmp/home/а.txt' });
+  });
+
+  it('в демо-режиме сверка отвечает null и не трогает IPC', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    // Отказ вместо `null` выглядел бы в журнале как несостоявшаяся правка, а
+    // вызов IPC в превью повис бы надолго.
+    await expect(refreshObject('/tmp/home/а.txt')).resolves.toBeNull();
     expect(invoked).not.toHaveBeenCalled();
   });
 });

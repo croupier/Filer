@@ -1120,6 +1120,17 @@ describe('правка файла во внешнем редакторе в сп
     expect(within(dialog).getByText('F4').parentElement?.textContent).toContain('файл под курсором');
     expect(within(dialog).getByText('Shift+F4').parentElement?.textContent).toContain('Новый файл');
   });
+
+  // Шаг 2 той же строки: правка не оставляет устаревшую строку. Обещание видно
+  // только в справке, поэтому потеря обновления ломает именно эту проверку.
+  it('справка обещает обновить строку после возврата из редактора', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.files' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+
+    expect(within(dialog).getByText('F4').parentElement?.textContent).toContain('по возврату');
+  });
 });
 
 describe('история каталогов (TC 3.10)', () => {
