@@ -592,6 +592,31 @@ export async function readPreviewBytes(path: string, maxBytes?: number): Promise
   return new Uint8Array(body);
 }
 
+/// Ответ строки панели: что напечатано, с каким кодом завершилось и куда уйти.
+/// Формы совпадают с `CommandOutcome` из `src-tauri/src/cmdline.rs`: `exit` —
+/// `null`, когда кода нет (команда снята стеной или выполнена внутри), `directory`
+/// — каталог внутреннего `cd`, которого у запущенного процесса не бывает.
+export interface CommandOutcome {
+  exit: number | null;
+  output: string;
+  truncated: boolean;
+  timedOut: boolean;
+  lossy: boolean;
+  durationMs: number;
+  directory: string | null;
+}
+
+/// Запуск строки панели (TC 3.7, шаг 1) в каталоге этой панели.
+///
+/// Почему промис, а не задача в `Jobs`: вывод читается из труб запущенного процесса,
+/// и держать их может только тот, кто ждёт ответа. Длительную операцию пользователь
+/// запускает сам — `robocopy` из строки панели кончится через минуту ожидания, и
+/// это названо в журнале, а не превращено в тихий обрезок (#255).
+export async function runCommandLine(dir: string, line: string): Promise<CommandOutcome> {
+  if (!isTauri()) throw new Error('В демо-режиме командная строка отключена');
+  return invoke<CommandOutcome>('run_command_line', { dir, line });
+}
+
 /// Осиротевшие временные объекты прежних запусков (`.filer-stage-*`,
 /// `.filer-sync-*`, `.filer-merge-*`) в перечисленных локальных каталогах.
 /// Операция только читает: удаление остаётся за штатным диалогом подтверждения,

@@ -64,6 +64,7 @@ import {
   readPreviewBytes,
   refreshObject,
   remoteHomePath,
+  runCommandLine,
   searchContent,
   searchDirectory,
   subscribeToListingProgress,
@@ -74,6 +75,12 @@ import {
   type SearchRequest,
   type SearchResult,
 } from '../lib/files';
+import {
+  commandLabel,
+  commandOutputLines,
+  commandSummary,
+  COMMAND_CEILING_SECONDS,
+} from '../lib/cmdline';
 import { emptySearchFilter, filterChips, isFilterEmpty } from '../lib/searchFilter';
 import { applyPatch, patchAffectsList, type SearchPatch } from '../lib/searchPatch';
 import { contentHitCount, contentListView, mergeContentViews, patchContentIndex } from '../lib/contentRows';
@@ -481,6 +488,14 @@ export function FilePanel({
   /// Кодировка, выбранная в окне (TC 3.1, шаг 4). Живёт, пока открыто окно: ручную
   /// страницу применяют ко всему каталогу подряд, а закрытие возвращает автоопределение.
   const [previewMode, setPreviewMode] = useState<PreviewMode>('auto');
+  /// Строка панели (TC 3.7, шаг 1): набранное и факт запуска. Текст принадлежит
+  /// панели и переживает вход в другой каталог — как у донора, где строка висит
+  /// под списком и не чистится при навигации.
+  const [cmdLine, setCmdLine] = useState('');
+  const [cmdRunning, setCmdRunning] = useState(false);
+  /// Номер запуска: ответ медленной команды не должен уходить в панель, которая
+  /// за время ожидания ушла на другой каталог или получила новый запуск.
+
   // Дерево каталогов вместо списка (`Ctrl+F8`, TC 2.9): режим просмотра панели.
   // Само дерево и его узлы живут в `DirTree`, здесь только включение и выключение.
   const [treeOn, setTreeOn] = useState(false);
@@ -2514,6 +2529,80 @@ export function FilePanel({
     }));
   };
 
+  /// Запуск строки панели (TC 3.7, шаг 1): оболочка ОС в каталоге этой панели,
+  /// вывод и итог — в журнал, внутренний `cd` — переход панели.
+  ///
+  /// Почему ответ идёт в журнал, а не в отдельное окно: у донора вывод консольной
+  /// команды показывается в её собственном окне, а здесь команда запускается без
+  /// консоли, и пользователю нужно видеть хотя бы текст и код возврата. Окно
+  /// вывода с прокруткой — #255.
+  const runPanelCommand = async (raw: string) => {
+    const line = raw.trim();
+    const dir = currentPath;
+    if (!line) {
+      // Пустая строка у донора запускает объект под курсором: «otherwise, the
+      // program under the cursor in the source window is started».
+      if (cursorEntry) openEntry(cursorEntry);
+      listRef.current?.focus();
+      return;
+    }
+    if (!dir) {
+      onLog(`${panelName}: командная строка ждёт каталог панели`, 'warning');
+      return;
+    }
+    if (remoteHost) {
+      // Команду выполняет локальная оболочка, а путь `host:/tmp` она прочитала бы
+      // как каталог с именем `host:` — отказ вместо списка из несуществующей папки.
+      onLog(
+        `${panelName}: командная строка работает с локальным каталогом — ${remoteHost} недоступен`,
+        'warning',
+      );
+      return;
+    }
+    if (cmdRunning) {
+      // Отмены запуска нет: команду снимает потолок ожидания в
+      // `src-tauri/src/cmdline.rs`, и это число видно в тексте предупреждения.
+      onLog(
+        `${panelName}: предыдущая команда ещё выполняется — она снимается через ${COMMAND_CEILING_SECONDS} с`,
+        'warning',
+      );
+      return;
+    }
+    setCmdRunning(true);
+    const label = commandLabel(line);
+    onLog(`${panelName}: команда «${label}» запускается в ${dir}`);
+    try {
+      const outcome = await runCommandLine(dir, line);
+      for (const row of commandOutputLines(outcome)) onLog(`${panelName}: ${row}`);
+      const failed = outcome.timedOut || (outcome.exit ?? 0) !== 0;
+      onLog(
+        `${panelName}: ${commandSummary(outcome, label)}`,
+        failed ? 'warning' : 'success',
+      );
+      if (currentPathRef.current !== dir) {
+        // Панель ушла на другой каталог, пока команда работала: входить в её
+        // каталог или перечитывать прежний список уже некому.
+        onLog(
+          `${panelName}: панель уже в другом каталоге — результат команды не применяется`,
+          'warning',
+        );
+        return;
+      }
+      if (outcome.directory) {
+        // Внутренний `cd`: панель уходит туда же, куда уходит донорская.
+        void loadDirectory(outcome.directory);
+        return;
+      }
+      // Перечитка обязательна: `md`, `del` и `robocopy` меняют список, а без неё
+      // панель показывала бы исчезнувшие файлы как настоящие.
+      void loadDirectory(dir, undefined, { keepSelection: true, force: true });
+    } catch (error) {
+      onLog(`${panelName}: ${error instanceof Error ? error.message : String(error)}`, 'error');
+    } finally {
+      setCmdRunning(false);
+    }
+  };
+
   const onListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     // Ctrl+Shift+A открывает окно списка вкладок, и оно не должно ещё и
     // выделять весь каталог: выделение остаётся за обычным Ctrl+A.
@@ -3563,12 +3652,52 @@ export function FilePanel({
             : `${selectionScope ? formatCount(selectionScope.total) : selectedEntries.length} / ${formatCount(totalEntries)}`}
         </span>
       </div>
-      <div className="flex h-7 shrink-0 items-center justify-between gap-3 border-t border-white/7 bg-[#0f131b] px-3 text-[10px] text-slate-500">
-        <span className="flex min-w-0 items-center gap-1.5">
-          <HardDrive size={11} className="shrink-0 text-emerald-400/80" />
-          <span className="truncate">{currentPath || 'Загрузка…'}</span>
+      <div className="flex h-7 shrink-0 items-center gap-2 border-t border-white/7 bg-[#0f131b] px-3 text-[10px] text-slate-500">
+        <HardDrive size={11} className="shrink-0 text-emerald-400/80" />
+        {/* Строка панели (TC 3.7, шаг 1): каталог показан подсказкой, пока поле
+            пустое, — как у донора, где под списком висит путь, а набранная команда
+            его заменяет. */}
+        <input
+          data-cmdline={side}
+          value={cmdLine}
+          onChange={(event) => setCmdLine(event.target.value)}
+          onFocus={() => onActivate(side)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              void runPanelCommand(cmdLine);
+              return;
+            }
+            if (event.key === 'Escape') {
+              // Донор: «ESC Clears the command line, put cursor back in file window».
+              event.preventDefault();
+              setCmdLine('');
+              listRef.current?.focus();
+              return;
+            }
+            if (event.key === 'Tab') {
+              // Донор: «TAB Puts the cursor back to the source directory» — Tab
+              // возвращается в список этой панели, а не уходит на другую.
+              event.preventDefault();
+              listRef.current?.focus();
+              return;
+            }
+          }}
+          placeholder={currentPath || 'Загрузка…'}
+          aria-label="Командная строка"
+          title="Командная строка (TC 3.7): Enter — выполнить в каталоге панели, пустой Enter — запустить объект под курсором, Esc — очистить и вернуться в список, Tab — вернуться в список. Выполняет оболочка ОС (cmd.exe, zsh, sh); `cd` выполняется внутри и меняет каталог панели."
+          spellCheck={false}
+          autoComplete="off"
+          disabled={!currentPath}
+          className={`min-w-0 flex-1 bg-transparent text-[11px] outline-none placeholder:text-slate-600 ${
+            cmdRunning ? 'text-amber-200' : 'text-slate-200'
+          }`}
+        />
+        <span className="shrink-0" data-cmdline-state={cmdRunning ? 'running' : undefined}>
+          {cmdRunning
+            ? `выполняется до ${COMMAND_CEILING_SECONDS} с`
+            : remoteHost ? `SSH · ${remoteHost}` : 'Локально · UTF-8'}
         </span>
-        <span className="shrink-0">{remoteHost ? `SSH · ${remoteHost}` : 'Локально · UTF-8'}</span>
       </div>
 
       {menu && (
