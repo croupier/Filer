@@ -5,6 +5,7 @@ import {
   PREVIEW_ENCODING_CHOICES,
   previewTruncationNotice,
   type PreviewDecoded,
+  type PreviewEncoding,
 } from '../lib/preview';
 import { formatBytes } from '../lib/format';
 
@@ -12,6 +13,28 @@ export type PreviewView =
   | { status: 'loading' }
   | { status: 'error'; message: string }
   | { status: 'ready'; bytes: Uint8Array };
+
+/// Режим разбора: `auto` — признаки из слоя, остальное — страница, выбранная пользователем.
+export type PreviewMode = PreviewEncoding | 'auto';
+
+/// Цифра клавиатуры → режим. У донора пункты меню Encoding носят номер страницы в скобках
+/// («ANSI (local codepage) (0)», «ASCII/DOS (local codepage) (1)», «Cyrillic KOI8-R (20866)»,
+/// `.sandbox/tc-help/lister__encoding_menu.htm`), поэтому кодировка выбирается цифрой. Нуль —
+/// возврат к автоопределению: своего пункта у донора нет, но без выхода из ручного режима
+/// цифра 0 была бы ловушкой.
+export function previewModeOfDigit(digit: string): PreviewMode | null {
+  if (digit === '0') return 'auto';
+  const index = Number(digit) - 1;
+  if (!Number.isInteger(index) || index < 0 || index >= PREVIEW_ENCODING_CHOICES.length) return null;
+  return PREVIEW_ENCODING_CHOICES[index].id;
+}
+
+/// Подпись пункта: имя страницы и её клавиша, как номер в скобках у донора.
+export function previewEncodingLabel(id: PreviewEncoding): string {
+  const index = PREVIEW_ENCODING_CHOICES.findIndex((item) => item.id === id);
+  const choice = PREVIEW_ENCODING_CHOICES[index];
+  return `${choice?.label ?? id} (${index + 1})`;
+}
 
 export interface PreviewDialogProps {
   /// Объект, ради которого открыто окно: имя, путь и размер из строки панели. Размер
@@ -23,20 +46,29 @@ export interface PreviewDialogProps {
   index: number;
   total: number;
   view: PreviewView;
+  /// Выбранный режим разбора. Окно держит его само: байты уже прочитаны, и смена
+  /// кодировки обязана быть перерисовкой, а не новым обращением к диску.
+  mode: PreviewMode;
   onNext: () => void;
   onPrev: () => void;
   onReload: () => void;
+  onMode: (mode: PreviewMode) => void;
   onClose: () => void;
 }
+
+/// Знак, которым `TextDecoder` заменяет байт вне страницы: окно обязано сказать об этом
+/// словами, иначе пользователь видит «мусор» и не понимает, что кодировка выбрана чужая.
+const REPLACEMENT_CHAR = String.fromCodePoint(0xfffd);
 
 function encodingLabel(decoded: PreviewDecoded) {
   const choice = PREVIEW_ENCODING_CHOICES.find((item) => item.id === decoded.encoding);
   return `${choice?.label ?? decoded.encoding}${decoded.auto ? ' · авто' : ''}`;
 }
 
-/// Окно внутреннего просмотрщика (TC 3.1, шаги 2–3). Шаг 2 дал контур «файл под
+/// Окно внутреннего просмотрщика (TC 3.1, шаги 2–4). Шаг 2 дал контур «файл под
 /// курсором → его текст», шаг 3 — перебор файлов списка (`n`, `p`, `Alt+←`/`Alt+→`)
-/// и перечитку (`F2`): у донора «you can switch from one file to the next/previous
+/// и перечитку (`F2`), шаг 4 — выбор кодировки. У донора «you can switch from one
+/// file to the next/previous
 /// using the keys n (next) and p (previous file). Alternatively you can use
 /// Alt+Arrow Left and Alt+Arrow Right» и «Press F2 to refresh the content of a file»
 /// (`.sandbox/tc-help/listercontents.htm`).
@@ -45,8 +77,13 @@ function encodingLabel(decoded: PreviewDecoded) {
 /// удалённые пути из перебора исключены на стороне панели: чтение у них отказывает,
 /// и листатель не должен наступать на отказ.
 ///
-/// Menu Encoding, hex и картинки остаются за этой границей (#253), поэтому
-/// подсказка внизу обещает перебор, перечитку и закрытие.
+/// Пункты меню Encoding у донора пронумерованы («ANSI (local codepage) (0)», «ASCII/DOS
+/// (local codepage) (1)», «Cyrillic KOI8-R (20866)»), поэтому цифра в окне выбирает
+/// страницу, а `0` возвращает автоопределение. Ручной режим окно держит и при шаге
+/// по списку: каталог в чужой странице читают подряд. Выбор живёт, пока открыто окно.
+///
+/// hex, догрузка при прокрутке и картинки остаются за этой границей (#253), поэтому
+/// подсказка внизу обещает перебор, перечитку, кодировку и закрытие.
 ///
 /// Байты в окно приходят целиком: разделение «слой чтения / окно» осталось с Этапа
 /// 146, и здесь оно нужно — декодирование обязано быть перерисовкой, а не новым
@@ -60,15 +97,17 @@ export function PreviewDialog({
   index,
   total,
   view,
+  mode,
   onNext,
   onPrev,
   onReload,
+  onMode,
   onClose,
 }: PreviewDialogProps) {
   const shellRef = useRef<HTMLDivElement | null>(null);
   const decoded = useMemo(
-    () => (view.status === 'ready' ? decodePreview(view.bytes) : null),
-    [view],
+    () => (view.status === 'ready' ? decodePreview(view.bytes, mode) : null),
+    [view, mode],
   );
 
   useEffect(() => {
@@ -107,6 +146,13 @@ export function PreviewDialog({
     }
     if (!plain) return;
     const letter = event.key.toLowerCase();
+    // Цифры — кодировка по номеру пункта; `0` возвращает автоопределение.
+    const picked = previewModeOfDigit(event.key);
+    if (picked !== null) {
+      event.preventDefault();
+      onMode(picked);
+      return;
+    }
     // Буквы `n`/`p` панель под окном использует как быстрый поиск; здесь это
     // перебор файлов, и молчание было бы хуже подсказки.
     if (letter === 'n') {
@@ -193,6 +239,28 @@ export function PreviewDialog({
           {decoded && (
             <span data-preview-encoding>{`кодировка: ${encodingLabel(decoded)}`}</span>
           )}
+          <label className="flex shrink-0 items-center gap-1">
+            показать как
+            <select
+              data-preview-encoding-select
+              aria-label="Кодировка текста"
+              value={mode}
+              onChange={(event) => onMode(event.target.value as PreviewMode)}
+              className="rounded-md border border-white/12 bg-[#0e1219] px-1 py-0.5 text-[11px] text-slate-200 outline-none hover:bg-white/6"
+            >
+              <option value="auto">авто (0)</option>
+              {PREVIEW_ENCODING_CHOICES.map((choice) => (
+                <option key={choice.id} value={choice.id}>
+                  {previewEncodingLabel(choice.id)}
+                </option>
+              ))}
+            </select>
+          </label>
+          {decoded && decoded.text.includes(REPLACEMENT_CHAR) && (
+            <span data-preview-replacement>
+              байты вне выбранной страницы показаны заменителем — попробуйте другую кодировку
+            </span>
+          )}
           {truncation && <span data-preview-truncated>{truncation}</span>}
           {decoded?.tailCut && <span data-preview-tailcut>обрезок символа в конце снят</span>}
         </div>
@@ -229,8 +297,8 @@ export function PreviewDialog({
         </div>
 
         <p className="shrink-0 border-t border-white/8 px-3 py-1.5 text-[11px] text-slate-500">
-          Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать.
-          Выбор кодировки, догрузка при прокрутке, hex и картинки — следующие шаги
+          Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать ·
+          0 и цифры — кодировка. Догрузка при прокрутке, hex и картинки — следующие шаги
           просмотрщика (#253).
         </p>
       </div>

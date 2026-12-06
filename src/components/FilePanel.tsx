@@ -101,7 +101,7 @@ import {
 import { ContextMenu } from './ContextMenu';
 import { TabListDialog } from './TabListDialog';
 import { HistoryDialog } from './HistoryDialog';
-import { PreviewDialog, type PreviewView } from './PreviewDialog';
+import { PreviewDialog, type PreviewMode, type PreviewView } from './PreviewDialog';
 import type { MenuNode } from './MenuSurface';
 import { SearchResults, type SearchState } from './SearchResults';
 import { DirTree } from './DirTree';
@@ -478,6 +478,9 @@ export function FilePanel({
     index: number;
     view: PreviewView;
   } | null>(null);
+  /// Кодировка, выбранная в окне (TC 3.1, шаг 4). Живёт, пока открыто окно: ручную
+  /// страницу применяют ко всему каталогу подряд, а закрытие возвращает автоопределение.
+  const [previewMode, setPreviewMode] = useState<PreviewMode>('auto');
   // Дерево каталогов вместо списка (`Ctrl+F8`, TC 2.9): режим просмотра панели.
   // Само дерево и его узлы живут в `DirTree`, здесь только включение и выключение.
   const [treeOn, setTreeOn] = useState(false);
@@ -1739,10 +1742,13 @@ export function FilePanel({
   }, [previewDialog, readPreviewTarget]);
 
   /// Закрытие снимает токен: идущее чтение иначе подняло бы окно обратно после
-  /// `Esc` — пользователь нажал закрыть, а не открыл просмотр заново.
+  /// `Esc` — пользователь нажал закрыть, а не открыл просмотр заново. Ручная
+  /// кодировка снимается тем же шагом: новый просмотр начинается с автоопределения,
+  /// как у донора при открытии файла.
   const closePreview = useCallback(() => {
     previewTokenRef.current += 1;
     setPreviewDialog(null);
+    setPreviewMode('auto');
   }, []);
 
   /// Возврат из редактора: сверка стоит одного `stat`, а не перечитки каталога.
@@ -3610,6 +3616,8 @@ export function FilePanel({
           index={previewDialog.index}
           total={previewDialog.files.length}
           view={previewDialog.view}
+          mode={previewMode}
+          onMode={setPreviewMode}
           onNext={() => stepPreview(1)}
           onPrev={() => stepPreview(-1)}
           onReload={reloadPreview}

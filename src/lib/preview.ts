@@ -82,7 +82,15 @@ export function previewTruncationNotice(bytesRead: number, size: number): string
 
 export function decodePreview(bytes: Uint8Array, mode: PreviewEncoding | 'auto' = 'auto'): PreviewDecoded {
   if (bytes.length === 0) {
-    return { text: '', encoding: PREVIEW_DEFAULT_ENCODING, auto: mode === 'auto', binary: false, tailCut: false };
+    // Пустой файл не имеет признаков, но назван обязан быть выбранной страницей:
+    // иначе переключатель на пустом файле показал бы кодировку, которой никто не выбирал.
+    return {
+      text: '',
+      encoding: mode === 'auto' ? PREVIEW_DEFAULT_ENCODING : mode,
+      auto: mode === 'auto',
+      binary: false,
+      tailCut: false,
+    };
   }
   if (mode !== 'auto') {
     // Явный выбор показывается как есть: окно не имеет права «исправлять» его своим
