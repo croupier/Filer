@@ -116,6 +116,12 @@ pub fn editor_command(path: &str, program: Option<&str>) -> ExternalCommand {
     ExternalCommand::new("Правка", "sh", &["-c", &script])
 }
 
+/// Адрес идёт `xdg-open` параметром, а не через оболочку: argv не разбирается второй раз,
+/// поэтому `&`, `?` и пробел внутри адреса не могут стать командой.
+pub fn link_command(url: &str) -> ExternalCommand {
+    ExternalCommand::new("Открыть ссылку", "xdg-open", &[url])
+}
+
 pub fn is_error_line(line: &str) -> bool {
     super::unix_error_line(
         &[
@@ -250,6 +256,16 @@ mod tests {
         });
         assert_eq!(commands[0].program, "xdg-open");
         assert_eq!(commands[0].args, vec!["/tmp/a b.txt"]);
+    }
+
+    /// Адрес идёт параметром, а не строкой оболочки: `&` и пробел внутри ссылки не могут
+    /// стать синтаксисом команды, и проверка обязана это фиксировать.
+    #[test]
+    fn link_command_hands_the_url_to_xdg_open() {
+        let command = link_command("https://e.ru/a b?c=1&d=2");
+        assert_eq!(command.label, "Открыть ссылку");
+        assert_eq!(command.program, "xdg-open");
+        assert_eq!(command.args, vec!["https://e.ru/a b?c=1&d=2"]);
     }
 
     #[test]

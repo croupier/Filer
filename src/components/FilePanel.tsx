@@ -61,6 +61,7 @@ import {
   joinPath,
   listDirectory,
   openInEditor,
+  openLink,
   openShellContextMenu,
   openShellOpenWith,
   parentDirectory,
@@ -1889,6 +1890,23 @@ export function FilePanel({
     }
     readPreviewTarget([{ name: baseName(path), path, size: null }], 0);
   }, [readPreviewTarget, visibleEntries]);
+
+  /// Внешняя ссылка из HTML-показа: адрес уходит системе, её ответ пишется в журнал и
+  /// возвращается окну для плашки. Журнал нужен, что и у «Правка:»: браузер открывается вне
+  /// окна, и без строки пользователь не увидел бы, что клик дошёл до системы. Отказ тоже
+  /// пишется — и остаётся ошибкой, чтобы окно назвало его своим текстом со своим уровнем.
+  const openPreviewUrl = useCallback((url: string) => {
+    return openLink(url).then(
+      (answer) => {
+        onLog(`Ссылка: ${answer}`);
+        return answer;
+      },
+      (error: unknown) => {
+        onLog(`Ссылка: ${error instanceof Error ? error.message : String(error)}`, 'error');
+        throw error;
+      },
+    );
+  }, [onLog]);
 
   /// Догрузка при прокрутке (TC 3.1, #253 (б) шаг 2): окно просит следующее окно байт
   /// и копит тело, а не перечитывает файл заново. Окно само ничего не решает — план и
@@ -4257,6 +4275,7 @@ export function FilePanel({
           html={previewHtml}
           onHtml={togglePreviewHtml}
           onOpenLink={openPreviewLink}
+          onOpenUrl={openPreviewUrl}
           onCopyHex={copyPreviewHex}
           onLoadMore={loadMorePreview}
           onNext={() => stepPreview(1)}

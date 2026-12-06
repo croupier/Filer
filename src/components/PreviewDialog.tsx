@@ -19,7 +19,8 @@ import {
 import {
   htmlCharsetNotice,
   htmlCharsetToPreview,
-  htmlLinkNotice,
+  htmlLinkAction,
+  htmlLinkFailure,
   htmlPlanNotice,
   htmlToggleHint,
   htmlToggleLabel,
@@ -107,6 +108,10 @@ export interface PreviewDialogProps {
   /// (`.sandbox/tc-help/lister_menuoptions.htm`), поэтому окно отдаёт разрешённый путь, а
   /// читает его панель — там же живут токен идущих ответов и список перебора.
   onOpenLink: (path: string) => void;
+  /// Внешняя ссылка: окно отдаёт адрес панели, а та зовёт систему и возвращает её ответ —
+  /// текстом, который показывается плашкой. Отказ оболочки иначе остался бы молчанием, а
+  /// журнал ведёт панель, потому что там же пишется «Правка:» и запуск команд.
+  onOpenUrl: (url: string) => Promise<string>;
   /// Копирование выделения из hex-тела. Буфер обмена ОС — сторона панели: окно отдаёт
   /// готовый текст и получает ответ удалось ли, чтобы не сообщать об успехе наугад.
   onCopyHex: (text: string) => Promise<boolean>;
@@ -187,6 +192,7 @@ export function PreviewDialog({
   onHex,
   onHtml,
   onOpenLink,
+  onOpenUrl,
   onCopyHex,
   onLoadMore,
   onClose,
@@ -286,21 +292,44 @@ export function PreviewDialog({
   const htmlCharsetTarget = htmlPlan?.charset ? htmlCharsetToPreview(htmlPlan.charset) : null;
   const htmlCharsetSwitch = htmlCharsetTarget !== null && decoded !== null && htmlCharsetTarget !== decoded.encoding;
   const [htmlNotice, setHtmlNotice] = useState<string | null>(null);
+  // Номер клика по внешней ссылке: ответ оболочки приходит позже, чем окно могло сменить
+  // файл, форму или другую ссылку, и запоздалый ответ обязан быть сброшен, а не показан.
+  const linkSeq = useRef(0);
   // Ответ ссылки живёт до следующего клика, смены файла и выхода из режима: висящее
-  // «открываю…» над другим файлом было бы вторым показом про прежнюю ссылку.
+  // «открываю…» над другим файлом было бы вторым показом про прежнюю ссылку. Тот же сброс
+  // поднимает номер — иначе идущий запрос вернул бы плашку уже над другим телом.
   useEffect(() => {
+    linkSeq.current += 1;
     setHtmlNotice(null);
   }, [entry.path, html, hex]);
 
-  /// Клик по ссылке: файловая уходит панели, остальные называются словами — молчаливая
-  /// ссылка выглядела бы сломанной, а не ограниченная версиями окна.
+  /// Клик по ссылке: файловая уходит панели, сайт и почта уходят системе, остальные
+  /// называются словами — молчаливая ссылка выглядела бы сломанной, а не ограниченная
+  /// версиями окна.
   const openHtmlLink = (link: HtmlLink) => {
-    if (link.kind === 'file' && link.path !== null) {
+    const action = htmlLinkAction(link);
+    if (action.kind === 'file') {
+      linkSeq.current += 1;
       setHtmlNotice(null);
-      onOpenLink(link.path);
+      onOpenLink(action.path);
       return;
     }
-    setHtmlNotice(htmlLinkNotice(link));
+    if (action.kind === 'refuse') {
+      linkSeq.current += 1;
+      setHtmlNotice(action.notice);
+      return;
+    }
+    const seq = linkSeq.current + 1;
+    linkSeq.current = seq;
+    setHtmlNotice(action.request);
+    onOpenUrl(link.href).then(
+      (answer) => {
+        if (linkSeq.current === seq) setHtmlNotice(answer);
+      },
+      (error: unknown) => {
+        if (linkSeq.current === seq) setHtmlNotice(htmlLinkFailure(link, error));
+      },
+    );
   };
 
   /// Общая часть обеих форм: буфер обмена ОС даёт панель, и ответ «удалось» нужен именно

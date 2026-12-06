@@ -3,13 +3,16 @@ import {
   classifyHtmlHref,
   htmlCharsetNotice,
   htmlCharsetToPreview,
-  htmlLinkNotice,
+  htmlLinkAction,
+  htmlLinkFailure,
+  htmlLinkRequest,
   htmlMetaCharset,
   htmlPlanNotice,
   htmlToggleHint,
   htmlToggleLabel,
   planHtmlPreview,
   resolveHtmlHref,
+  type HtmlLink,
 } from './htmlPreview';
 
 describe('классификация адреса ссылки', () => {
@@ -26,8 +29,10 @@ describe('классификация адреса ссылки', () => {
     expect(classifyHtmlHref('mailto:a@b.c')).toBe('mail');
     expect(classifyHtmlHref('http://e.ru/x')).toBe('external');
     expect(classifyHtmlHref('https://e.ru/x')).toBe('external');
-    expect(classifyHtmlHref('ftp://e.ru/x')).toBe('external');
-    expect(classifyHtmlHref('ftps://e.ru/x')).toBe('external');
+    // `ftp:` назван отказом, а не сайтом: донор обещает браузер для ссылок с `http://`, а
+    // программу для `ftp:` окно не называет — та же граница, что у охраны схем в Rust.
+    expect(classifyHtmlHref('ftp://e.ru/x')).toBe('other');
+    expect(classifyHtmlHref('ftps://e.ru/x')).toBe('other');
   });
 
   it('исполняемые и служебные схемы не становятся файлом', () => {
@@ -246,21 +251,46 @@ describe('текст режима и отказа', () => {
       '<a href="https://e.ru/x">в</a><a href="mailto:a@b.c">п</a><a href="#y">я</a><a href="javascript:x">с</a><a href="/z">к</a>',
       'C:\\s\\a.html',
     );
-    const notices = plan.links.map((link) => htmlLinkNotice(link));
-    expect(notices[0]).toContain('https://e.ru/x');
-    expect(notices[0]).toContain('браузере');
-    expect(notices[1]).toContain('почту');
-    expect(notices[2]).toContain('Якорь');
-    expect(notices[3]).toContain('Схема javascript:');
-    expect(notices[4]).toContain('от корня сайта');
-    for (const notice of notices) expect(notice.length).toBeGreaterThan(20);
+    const notices = plan.links.map((link) => htmlLinkAction(link));
+    expect(notices[0]).toEqual({ kind: 'open', request: 'Открываю сайт: https://e.ru/x' });
+    expect(notices[1]).toEqual({ kind: 'open', request: 'Открываю почту: mailto:a@b.c' });
+    expect(notices[2]).toEqual({ kind: 'refuse', notice: expect.stringContaining('Якорь') });
+    expect(notices[3]).toEqual({ kind: 'refuse', notice: expect.stringContaining('Схема javascript:') });
+    expect(notices[4]).toEqual({ kind: 'refuse', notice: expect.stringContaining('от корня сайта') });
+    for (const action of notices) {
+      const text = action.kind === 'file' ? action.path : action.kind === 'open' ? action.request : action.notice;
+      expect(text.length).toBeGreaterThan(20);
+    }
   });
 
-  it('файловая ссылка с путём говорит, что открывается, без пути — почему нет', () => {
-    expect(htmlLinkNotice({ href: 'b.html', kind: 'file', label: 'файл', text: 'б', path: 'C:\\s\\b.html' }))
-      .toContain('Открываю C:\\s\\b.html');
-    expect(htmlLinkNotice({ href: 'b.html', kind: 'file', label: 'файл', text: 'б', path: null }))
-      .toContain('удалённый');
+  it('файловая ссылка с путём уходит окну, без пути называется отказом', () => {
+    expect(htmlLinkAction({ href: 'b.html', kind: 'file', label: 'файл', text: 'б', path: 'C:\\s\\b.html' }))
+      .toEqual({ kind: 'file', path: 'C:\\s\\b.html' });
+    expect(htmlLinkAction({ href: 'b.html', kind: 'file', label: 'файл', text: 'б', path: null }))
+      .toEqual({ kind: 'refuse', notice: expect.stringContaining('удалённый') });
+  });
+
+  it('запрос строкой звучит только для сайта и почты', () => {
+    expect(htmlLinkRequest({ href: 'https://e.ru/x', kind: 'external', label: 'сайт', text: 'в', path: null }))
+      .toBe('Открываю сайт: https://e.ru/x');
+    expect(htmlLinkRequest({ href: 'mailto:a@b.c', kind: 'mail', label: 'почта', text: 'п', path: null }))
+      .toBe('Открываю почту: mailto:a@b.c');
+    for (const kind of ['file', 'anchor', 'other'] as const) {
+      expect(htmlLinkRequest({ href: 'x', kind, label: kind, text: 'т', path: null })).toBeNull();
+    }
+  });
+
+  it('отказ системы назван адресом и причиной', () => {
+    const link: HtmlLink = { href: 'https://e.ru/x', kind: 'external', label: 'сайт', text: 'в', path: null };
+    expect(htmlLinkFailure(link, new Error('Нет программы для схемы')))
+      .toBe('Сайт https://e.ru/x не открыт: Нет программы для схемы');
+    // Почтовый отказ обязан называться почтовым адресом: общий текст про сайт описал бы не то,
+    // что пользователь просил.
+    expect(htmlLinkFailure({ ...link, kind: 'mail', href: 'mailto:a@b.c' }, 'пусто'))
+      .toBe('Почтовый адрес mailto:a@b.c не открыт: пусто');
+    expect(htmlLinkFailure(link, '   ')).toContain('программа причину не назвала');
+    expect(htmlLinkFailure({ href: '#y', kind: 'anchor', label: 'якорь', text: 'я', path: null }, null))
+      .toBe('Ссылка #y не открыта: программа причину не назвала');
   });
 
   it('плашка режима считает теги по русскому склонению и ссылки', () => {

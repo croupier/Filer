@@ -11,9 +11,11 @@ import type { PreviewEncoding } from './preview';
 /// `iframe` или `innerHTML` отдал бы страницу код приложения — у окна нет отдельного
 /// песочного контекста, а у донора скрипты не исполняются вовсе.
 ///
-/// Из донорского набора сделана одна часть: относительные ссылки ведут себя как у донора
-/// (открываются в том же окне), а открытие внешнего адреса требует команды ОС и остаётся
-/// шагом 2 — отказ назван словами, а не молчанием.
+/// Из донорского набора сделаны две части: относительные ссылки ведут себя как у донора
+/// (открываются в том же окне), а сайт и почта уходят системе — `http`/`https` браузеру по
+/// умолчанию, `mailto` почтовой программе. Прочие схемы (в том числе `ftp`) остаются
+/// названным отказом: окно умеет передать адрес, назначенный двум разрешённым схемам, и не
+/// угадывает программу для остальных. Мультимедиа — следующий шаг.
 
 /// Куда ведёт ссылка: от неё зависит и действие, и подпись в подсказке.
 export type HtmlLinkKind = 'file' | 'external' | 'anchor' | 'mail' | 'other';
@@ -94,6 +96,10 @@ const NAMED_ENTITIES: Record<string, string> = {
 
 /// Ссылка → вид перехода. Схема читается до двоеточия: `javascript:` и `data:` попадают в
 /// `other`, потому что окно не должно ни открывать их, ни показывать их текстом как файл.
+/// `ftp:` и `ftps:` — там же: донор обещает браузер для ссылок с `http://`
+/// (`.sandbox/tc-help/lister_menuoptions.htm`), а программу для `ftp:` окно не называет, и
+/// просить у системы «что-нибудь назначенное» значило бы открыть объект, которого
+/// пользователь не выбирал.
 export function classifyHtmlHref(href: string): HtmlLinkKind {
   const value = href.trim();
   if (!value) return 'other';
@@ -104,7 +110,7 @@ export function classifyHtmlHref(href: string): HtmlLinkKind {
   const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:/.exec(value)?.[0].toLowerCase().slice(0, -1);
   if (scheme) {
     if (scheme === 'mailto') return 'mail';
-    if (scheme === 'http' || scheme === 'https' || scheme === 'ftp' || scheme === 'ftps') return 'external';
+    if (scheme === 'http' || scheme === 'https') return 'external';
     return 'other';
   }
   // «/docs/a.html» отсчитывается от корня сайта, а не от диска: у окна нет базы сайта,
@@ -415,20 +421,33 @@ export function planHtmlPreview(text: string, fromPath: string): HtmlPlan {
   };
 }
 
-/// Что окно говорит о клике по ссылке, которую открыть не может. Формулировка обязана
-/// назвать адрес и причину: молчаливый клик — тот же дефект, что и битый текст.
+/// Что окно делает с кликом по ссылке. Одна таблица держит и решение, и его подпись:
+/// разойдутся — кнопка обещала бы переход, а плашка молчала бы об отказе.
+///
+/// `file` — относительная ссылка, у донора «will open lister with the linked file»; `open`
+/// — адрес наружу, который окно передаёт системе (сайт браузеру по умолчанию, почту —
+/// почтовой программе); `refuse` — всё, что остаётся назвать словами.
+export type HtmlLinkAction =
+  | { kind: 'file'; path: string }
+  | { kind: 'open'; request: string }
+  | { kind: 'refuse'; notice: string };
+
+/// Текст, который показывается, пока оболочка отвечает: без него клик по внешней ссылке
+/// выглядел бы зависшим окном, а не запуском программы.
+export function htmlLinkRequest(link: HtmlLink): string | null {
+  if (link.kind === 'external') return `Открываю сайт: ${link.href}`;
+  if (link.kind === 'mail') return `Открываю почту: ${link.href}`;
+  return null;
+}
+
+/// Что окно говорит о клике, который открыть не может. Формулировка обязана назвать адрес и
+/// причину: молчаливый клик — тот же дефект, что и битый текст.
 export function htmlLinkNotice(link: HtmlLink): string {
   switch (link.kind) {
-    case 'external':
-      return `Ссылка ${link.href} ведёт на сайт. Открытие в браузере по умолчанию — следующий шаг #253 (д).`;
-    case 'mail':
-      return `Ссылка ${link.href} ведёт на почту. Почтовый клиент окно не открывает — следующий шаг #253 (д).`;
     case 'anchor':
       return `Якорь ${link.href} указывает на этот же файл: в текстовом показе переходить некуда.`;
     case 'file':
-      return link.path
-        ? `Открываю ${link.path}.`
-        : `Ссылка ${link.href} указывает на удалённый объект — локального пути нет.`;
+      return `Ссылка ${link.href} указывает на удалённый объект — локального пути нет.`;
     default: {
       const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:/.exec(link.href.trim())?.[0];
       return scheme
@@ -436,6 +455,26 @@ export function htmlLinkNotice(link: HtmlLink): string {
         : `Ссылка ${link.href} отсчитывается от корня сайта — окна без базы сайта это не файл.`;
     }
   }
+}
+
+/// Разбор клика: файловая ссылка переходит в этом же окне, сайт и почта уходят системе,
+/// остальное называется словами.
+export function htmlLinkAction(link: HtmlLink): HtmlLinkAction {
+  const request = htmlLinkRequest(link);
+  if (request !== null) return { kind: 'open', request };
+  if (link.kind === 'file' && link.path !== null) return { kind: 'file', path: link.path };
+  return { kind: 'refuse', notice: htmlLinkNotice(link) };
+}
+
+/// Отказ запуска: адрес называется вместе с причиной, потому что клик без текста выглядит
+/// молчанием. Пустая причина тоже случается — мост в демо-режиме и программы, молча
+/// возвращающие код, — и она обязана назваться словами, а не пустотой после двоеточия.
+export function htmlLinkFailure(link: HtmlLink, error: unknown): string {
+  const text = (error instanceof Error ? error.message : String(error ?? '')).trim();
+  const reason = text === '' ? 'программа причину не назвала' : text;
+  if (link.kind === 'external') return `Сайт ${link.href} не открыт: ${reason}`;
+  if (link.kind === 'mail') return `Почтовый адрес ${link.href} не открыт: ${reason}`;
+  return `Ссылка ${link.href} не открыта: ${reason}`;
 }
 
 /// Подпись кнопки и строка состояния режима.

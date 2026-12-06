@@ -8,6 +8,7 @@ import {
   leftoverSummary,
   listDirectory,
   openInEditor,
+  openLink,
   readPreviewBytes,
   runCommandLine,
   remoteHomePath,
@@ -303,6 +304,45 @@ describe('запуск редактора с своей программой, TC
     await expect(openInEditor('/tmp/home/а.txt', 'micro')).rejects.toThrow(
       'В демо-режиме редактор недоступен',
     );
+    expect(invoked).not.toHaveBeenCalled();
+  });
+});
+
+/// Открытие ссылки командой ОС (#253 (д), шаг 2). Ответ системы возвращается строкой:
+/// окно показывает именно её, и обёртка не имеет права её выбросить.
+describe('передача ссылки системе', () => {
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invoked.mockReset().mockResolvedValue('Адрес передан браузеру по умолчанию: https://e.ru/x');
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('адрес уходит командой под своим именем', async () => {
+    await expect(openLink('https://e.ru/x?a=1&b=2')).resolves.toBe(
+      'Адрес передан браузеру по умолчанию: https://e.ru/x',
+    );
+    expect(invoked).toHaveBeenCalledWith('open_link', { url: 'https://e.ru/x?a=1&b=2' });
+  });
+
+  it('почтовый адрес уходит той же командой', async () => {
+    invoked.mockResolvedValueOnce('Адрес передан почтовой программе: mailto:a@b.c');
+    await expect(openLink('mailto:a@b.c')).resolves.toBe('Адрес передан почтовой программе: mailto:a@b.c');
+    expect(invoked).toHaveBeenCalledWith('open_link', { url: 'mailto:a@b.c' });
+  });
+
+  it('отказ команды поднимается вверх, а не гаснет', async () => {
+    invoked.mockRejectedValueOnce('Схема ftp: окном не запускается — разрешены сайт и почта');
+    await expect(openLink('ftp://e.ru/x')).rejects.toBe(
+      'Схема ftp: окном не запускается — разрешены сайт и почта',
+    );
+  });
+
+  it('без Tauri ссылка отказывает, не дёргая IPC', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(openLink('https://e.ru/x')).rejects.toThrow('В демо-режиме адрес системе не передаётся');
     expect(invoked).not.toHaveBeenCalled();
   });
 });

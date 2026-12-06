@@ -31,6 +31,7 @@ mod tests {
                 crate::sync::sync_plan,
                 crate::tree::tree_children,
                 crate::platform::open_editor,
+                crate::platform::open_link,
                 crate::preview::preview_object,
                 crate::cmdline::run_command_line,
                 crate::cmdline::cancel_command_line,
@@ -230,6 +231,30 @@ mod tests {
             .as_str()
             .unwrap_or_else(|| panic!("ошибка не строкой: {remote}"));
         assert!(text.contains("macmini"), "{text}");
+    }
+
+    /// Внешняя ссылка (#253 (д) шаг 2): имя аргумента проверяется настоящим IPC, потому что
+    /// `uri` вместо `url` фронтенд получил бы как отсутствующее поле — разбором, а не доменной
+    /// ошибкой, и увидел бы это только живым GUI. Оба ответа — отказ охраны схем: программа не
+    /// запускается, и тест не открывает браузер на машине сборки.
+    #[test]
+    fn open_link_reads_the_url_argument_by_name() {
+        let refused = invoke("open_link", json!({ "url": "ftp://e.ru/x" }))
+            .expect_err("чужая схема — отказ, а не запуск");
+        let text = refused
+            .as_str()
+            .unwrap_or_else(|| panic!("ошибка не строкой: {refused}"));
+        assert!(text.contains("окном не запускается"), "{text}");
+
+        let named = invoke("open_link", json!({ "uri": "ftp://e.ru/x" }))
+            .expect_err("аргумент с чужим именем не принят");
+        let text = named
+            .as_str()
+            .unwrap_or_else(|| panic!("ошибка не строкой: {named}"));
+        assert!(
+            !text.contains("окном не запускается"),
+            "разбор аргументов не отличился от доменного отказа: {text}"
+        );
     }
 
     /// Байты для просмотрщика приходят настоящим сырым ответом: через JSON-контракт

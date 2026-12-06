@@ -23,6 +23,7 @@ function renderDialog(over: Partial<ComponentProps<typeof PreviewDialog>> = {}) 
   const onHex = vi.fn();
   const onHtml = vi.fn();
   const onOpenLink = vi.fn();
+  const onOpenUrl = vi.fn().mockResolvedValue('Адрес передан браузеру по умолчанию: https://e.ru/x');
   const onCopyHex = vi.fn().mockResolvedValue(true);
   const onLoadMore = vi.fn();
   const props: ComponentProps<typeof PreviewDialog> = {
@@ -40,6 +41,7 @@ function renderDialog(over: Partial<ComponentProps<typeof PreviewDialog>> = {}) 
     onHex,
     onHtml,
     onOpenLink,
+    onOpenUrl,
     onCopyHex,
     onLoadMore,
     onClose,
@@ -60,6 +62,7 @@ function renderDialog(over: Partial<ComponentProps<typeof PreviewDialog>> = {}) 
     onHex,
     onHtml,
     onOpenLink,
+    onOpenUrl,
     onCopyHex,
     onLoadMore,
   };
@@ -194,6 +197,7 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
           onHex={vi.fn()}
           onHtml={vi.fn()}
           onOpenLink={vi.fn()}
+          onOpenUrl={async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x'}
           onCopyHex={async () => true}
           onNext={vi.fn()}
           onPrev={vi.fn()}
@@ -483,6 +487,7 @@ describe('выбор кодировки в окне просмотра (TC 3.1, 
           onHex={vi.fn()}
           onHtml={vi.fn()}
           onOpenLink={vi.fn()}
+          onOpenUrl={async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x'}
           onCopyHex={async () => true}
           onNext={vi.fn()}
           onPrev={vi.fn()}
@@ -555,6 +560,7 @@ describe('hex-форма тела и копирование выделения (
           onHex={onHex}
           onHtml={vi.fn()}
           onOpenLink={vi.fn()}
+          onOpenUrl={async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x'}
           onCopyHex={async () => true}
           onNext={vi.fn()}
           onPrev={vi.fn()}
@@ -683,6 +689,7 @@ describe('hex-форма тела и копирование выделения (
       onHex: vi.fn(),
       onHtml: vi.fn(),
       onOpenLink: vi.fn(),
+      onOpenUrl: async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x',
       onCopyHex: async () => true,
       onLoadMore: vi.fn(),
       onClose: vi.fn(),
@@ -748,6 +755,7 @@ describe('hex-форма тела и копирование выделения (
       onHex: vi.fn(),
       onHtml: vi.fn(),
       onOpenLink: vi.fn(),
+      onOpenUrl: async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x',
       onCopyHex: async () => true,
       onLoadMore: vi.fn(),
       onClose: vi.fn(),
@@ -903,6 +911,7 @@ describe('клавиатурное выделение hex-тела (TC 3.1, #253
       onHex: vi.fn(),
       onHtml: vi.fn(),
       onOpenLink: vi.fn(),
+      onOpenUrl: async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x',
       onCopyHex: async () => true,
       onLoadMore: vi.fn(),
       onClose: vi.fn(),
@@ -936,6 +945,7 @@ describe('клавиатурное выделение hex-тела (TC 3.1, #253
       onHex: vi.fn(),
       onHtml: vi.fn(),
       onOpenLink: vi.fn(),
+      onOpenUrl: async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x',
       onCopyHex: vi.fn().mockResolvedValue(true),
       onLoadMore: vi.fn(),
       onClose: vi.fn(),
@@ -1033,6 +1043,7 @@ describe('растровые картинки и зум (TC 3.1, #253 (г) ша�
       onHex: vi.fn(),
       onHtml: vi.fn(),
       onOpenLink: vi.fn(),
+      onOpenUrl: async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x',
       onCopyHex: vi.fn().mockResolvedValue(true),
       onLoadMore: vi.fn(),
       onClose: vi.fn(),
@@ -1355,25 +1366,129 @@ describe('показ HTML без тегов (TC 3.1, #253 (д) шаг 1)', () =>
     expect(notice()).toBeUndefined();
   });
 
-  it('внешняя ссылка не зовёт панель и названа адресом с причиной', () => {
-    const { onOpenLink } = renderDialog({ view: readyView(markup), html: true });
+  it('внешняя ссылка не зовёт панель, а уходит системе адресом из разметки', async () => {
+    const { onOpenLink, onOpenUrl } = renderDialog({ view: readyView(markup), html: true });
     fireEvent.click(screen.getByRole('button', { name: 'Ссылка (сайт): https://e.ru/x' }));
     expect(onOpenLink).not.toHaveBeenCalled();
-    expect(notice()).toContain('https://e.ru/x');
-    expect(notice()).toContain('браузере');
+    expect(onOpenUrl).toHaveBeenCalledTimes(1);
+    expect(onOpenUrl).toHaveBeenCalledWith('https://e.ru/x');
+    // Пока оболочка отвечает, окно не молчит: плашка называет действие, а ответ системы
+    // заменяет его своим текстом.
+    expect(notice()).toBe('Открываю сайт: https://e.ru/x');
+    await waitFor(() =>
+      expect(notice()).toBe('Адрес передан браузеру по умолчанию: https://e.ru/x'),
+    );
   });
 
-  it('якорь, почта и схема называются каждая своим текстом', () => {
-    const page = '<a href="#top">я</a> <a href="mailto:a@b.c">п</a> <a href="javascript:x">с</a> <a href="/z">к</a>';
-    renderDialog({ view: readyView(page), html: true });
+  it('почтовая ссылка уходит системе тем же порядком', async () => {
+    const { onOpenLink, onOpenUrl } = renderDialog({
+      view: readyView('<p><a href="mailto:a@b.c">письмо</a></p>'),
+      html: true,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (почта): mailto:a@b.c' }));
+    expect(onOpenLink).not.toHaveBeenCalled();
+    expect(onOpenUrl).toHaveBeenCalledWith('mailto:a@b.c');
+    expect(notice()).toBe('Открываю почту: mailto:a@b.c');
+  });
+
+  it('отказ системы показан адресом и её причиной', async () => {
+    const onOpenUrl = vi
+      .fn()
+      .mockRejectedValue(new Error('программа сайта отказала (1): нет приложения для схемы'));
+    renderDialog({ view: readyView(markup), html: true, onOpenUrl });
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (сайт): https://e.ru/x' }));
+    await waitFor(() =>
+      expect(notice()).toBe(
+        'Сайт https://e.ru/x не открыт: программа сайта отказала (1): нет приложения для схемы',
+      ),
+    );
+  });
+
+  // Ответ оболочки приходит позже клика: смена файла обязана сбросить и плашку, и идущий
+  // ответ, иначе окно вернулось бы с текстом прежней ссылки над другим телом.
+  it('запоздалый ответ системы не возвращается под другим файлом', async () => {
+    let settle: (text: string) => void = () => {};
+    const onOpenUrl = vi.fn(
+      () =>
+        new Promise<string>((resolve) => {
+          settle = resolve;
+        }),
+    );
+    const { rerenderProps } = renderDialog({ view: readyView(markup), html: true, onOpenUrl });
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (сайт): https://e.ru/x' }));
+    expect(notice()).toBe('Открываю сайт: https://e.ru/x');
+    rerenderProps({ entry: { name: 'other.html', path: 'D:\\notes\\other.html', size: 40 } });
+    expect(notice()).toBeUndefined();
+    settle('Адрес передан браузеру по умолчанию: https://e.ru/x');
+    // Отрицательная проверка не терпит `waitFor`: тот проверяет условие в первом же такте,
+    // а ответ ссылки приходит микрозадачей позже. Без сброса микрозадач проверка прошла бы
+    // и при снятой охране номера.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(notice()).toBeUndefined();
+  });
+
+  // Отказ приходит той же цепочкой, что и успех, и охраняется отдельно: без проверки
+  // номера под другим файлом показалась бы чужая ошибка.
+  it('запоздалый отказ не возвращается под другим файлом', async () => {
+    let reject: (error: unknown) => void = () => {};
+    const onOpenUrl = vi.fn(
+      () =>
+        new Promise<string>((_resolve, fail) => {
+          reject = fail;
+        }),
+    );
+    const { rerenderProps } = renderDialog({ view: readyView(markup), html: true, onOpenUrl });
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (сайт): https://e.ru/x' }));
+    expect(notice()).toBe('Открываю сайт: https://e.ru/x');
+    rerenderProps({ entry: { name: 'other.html', path: 'D:\\notes\\other.html', size: 40 } });
+    expect(notice()).toBeUndefined();
+    reject(new Error('программа сайта отказала (1): нет приложения для схемы'));
+    // Та же причина, что у успеха: отказ — отдельная ветка, и её охрана проверяется
+    // сброшенными микрозадачами, а не первым тактом `waitFor`.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(notice()).toBeUndefined();
+  });
+
+  it('второй клик по другой ссылке не ждёт ответа прежней', async () => {
+    let first: (text: string) => void = () => {};
+    const onOpenUrl = vi.fn(
+      (url: string) =>
+        new Promise<string>((resolve) => {
+          if (url === 'https://e.ru/x') first = resolve;
+          else resolve('Адрес передан почтовой программе: mailto:a@b.c');
+        }),
+    );
+    const page = '<a href="https://e.ru/x">в</a> <a href="mailto:a@b.c">п</a>';
+    renderDialog({ view: readyView(page), html: true, onOpenUrl });
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (сайт): https://e.ru/x' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (почта): mailto:a@b.c' }));
+    await waitFor(() => expect(notice()).toBe('Адрес передан почтовой программе: mailto:a@b.c'));
+    first('Адрес передан браузеру по умолчанию: https://e.ru/x');
+    // Ответ прежней ссылки не имеет права заменить плашку второй: проверка обязана дождаться
+    // микрозадач, иначе она засчитала бы зелёный до того, как запоздалый ответ дойдёт до окна.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(notice()).toBe('Адрес передан почтовой программе: mailto:a@b.c');
+  });
+
+  it('якорь и недоступные схемы называются каждая своим текстом', () => {
+    const page = '<a href="#top">я</a> <a href="javascript:x">с</a> <a href="/z">к</a>';
+    const { onOpenUrl } = renderDialog({ view: readyView(page), html: true });
     fireEvent.click(screen.getByRole('button', { name: 'Ссылка (якорь): #top' }));
     expect(notice()).toContain('Якорь #top');
-    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (почта): mailto:a@b.c' }));
-    expect(notice()).toContain('ведёт на почту');
     fireEvent.click(screen.getByRole('button', { name: 'Ссылка (иное): javascript:x' }));
     expect(notice()).toContain('Схема javascript:');
     fireEvent.click(screen.getByRole('button', { name: 'Ссылка (иное): /z' }));
     expect(notice()).toContain('от корня сайта');
+    expect(onOpenUrl).not.toHaveBeenCalled();
   });
 
   it('плашка отказа снимается кликом по файловой ссылке и сменой файла', () => {

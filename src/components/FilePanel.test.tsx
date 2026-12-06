@@ -42,6 +42,7 @@ const mocks = vi.hoisted(() => ({
   openShellContextMenu: vi.fn(),
   openShellOpenWith: vi.fn(),
   openInEditor: vi.fn(),
+  openLink: vi.fn(),
   readPreviewBytes: vi.fn(),
   refreshObject: vi.fn(),
   currentPlatform: vi.fn(),
@@ -71,6 +72,7 @@ vi.mock('../lib/files', async (importOriginal) => {
     openShellContextMenu: mocks.openShellContextMenu,
     openShellOpenWith: mocks.openShellOpenWith,
     openInEditor: mocks.openInEditor,
+    openLink: mocks.openLink,
     readPreviewBytes: mocks.readPreviewBytes,
     refreshObject: mocks.refreshObject,
     currentPlatform: mocks.currentPlatform,
@@ -4768,6 +4770,7 @@ describe('показ HTML без тегов в панели (TC 3.1, #253 (д) �
   beforeEach(() => {
     mocks.readPreviewBytes.mockReset();
     mocks.readPreviewBytes.mockImplementation(async () => new TextEncoder().encode(markup));
+    mocks.openLink.mockReset().mockResolvedValue('Адрес передан браузеру по умолчанию: https://e.ru/x');
     mocks.listDirectory.mockImplementation(async () =>
       rows([entry('а.txt'), entry('б.txt'), entry('в.txt')]));
   });
@@ -4846,6 +4849,77 @@ describe('показ HTML без тегов в панели (TC 3.1, #253 (д) �
     // Одна строка вместо каталожного списка: плашка положения не обещает перебор,
     // которого панель не выдумывала.
     expect(document.querySelector('[data-preview-position]')).toBeNull();
+  });
+
+  // Внешняя ссылка (#253 (д) шаг 2): браузер открывается вне окна, и без строки журнала
+  // пользователь не видел бы, что клик дошёл до системы.
+  it('сайт из HTML-показа уходит системе, её ответ пишется в журнал', async () => {
+    mocks.readPreviewBytes.mockImplementation(async () =>
+      new TextEncoder().encode('<p><a href="https://e.ru/x">в</a></p>'));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(htmlToggle());
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (сайт): https://e.ru/x' }));
+    expect(mocks.openLink).toHaveBeenCalledTimes(1);
+    expect(mocks.openLink).toHaveBeenCalledWith('https://e.ru/x');
+    expect(document.querySelector('[data-preview-html-notice]')?.textContent).toBe(
+      'Открываю сайт: https://e.ru/x',
+    );
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Ссылка: Адрес передан браузеру по умолчанию: https://e.ru/x',
+      ),
+    );
+    await waitFor(() =>
+      expect(document.querySelector('[data-preview-html-notice]')?.textContent).toBe(
+        'Адрес передан браузеру по умолчанию: https://e.ru/x',
+      ),
+    );
+  });
+
+  it('отказ системы пишется в журнал ошибкой и остаётся плашкой окна', async () => {
+    mocks.openLink.mockRejectedValue(new Error('программа сайта отказала (1): нет приложения для схемы'));
+    mocks.readPreviewBytes.mockImplementation(async () =>
+      new TextEncoder().encode('<p><a href="https://e.ru/x">в</a></p>'));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(htmlToggle());
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (сайт): https://e.ru/x' }));
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Ссылка: программа сайта отказала (1): нет приложения для схемы',
+        'error',
+      ),
+    );
+    await waitFor(() =>
+      expect(document.querySelector('[data-preview-html-notice]')?.textContent).toBe(
+        'Сайт https://e.ru/x не открыт: программа сайта отказала (1): нет приложения для схемы',
+      ),
+    );
+  });
+
+  // Ссылка, которую окно не передаёт системе, не должна доходить до команды: иначе отказ
+  // схемы зависел бы от того, какая программа назначена `ftp:` на машине пользователя.
+  it('чужая схема отказывает до команды системе', async () => {
+    mocks.readPreviewBytes.mockImplementation(async () =>
+      new TextEncoder().encode('<p><a href="ftp://e.ru/x">ф</a></p>'));
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(htmlToggle());
+    fireEvent.click(screen.getByRole('button', { name: 'Ссылка (иное): ftp://e.ru/x' }));
+    expect(mocks.openLink).not.toHaveBeenCalled();
+    expect(props.onLog).not.toHaveBeenCalledWith(expect.stringContaining('Ссылка:'), 'error');
+    await waitFor(() =>
+      expect(document.querySelector('[data-preview-html-notice]')?.textContent).toContain(
+        'Схема ftp:',
+      ),
+    );
   });
 
   it('Ctrl+M из окна проходит через панель, закрытие снимает форму', async () => {

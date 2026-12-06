@@ -353,6 +353,248 @@ pub fn edit_file(path: &str, program: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// Адрес из окна системе: донор обещает браузер для `http://` и почтовый клиент для
+/// адреса («absolute links (with http:// in the link) will open the link in the default
+/// browser», `.sandbox/tc-help/lister_menuoptions.htm`). Чужие схемы в списке не живут:
+/// программа для них не названа, а запуск «чего-нибудь назначенного» ради `ftp:` или
+/// `file:` дал бы открытие объекта, которого пользователь в окне не выбирал.
+///
+/// Третья колонка — как назвать отказ: «программа сайта» и «программа почты» согласуются с
+/// женским родом глагола, поэтому причастие не требует второй таблицы.
+pub const LINK_KINDS: [(&str, &str, &str); 3] = [
+    ("http", "сайт", "программа сайта"),
+    ("https", "сайт", "программа сайта"),
+    ("mailto", "почта", "программа почты"),
+];
+
+/// Потолок длины адреса. Обрезка внутри ссылки открыла бы чужой сайт вместо названного,
+/// поэтому длинный адрес — отказ, а не усечённый запуск.
+pub const LINK_LENGTH_LIMIT: usize = 2048;
+
+/// Сколько миллисекунд окно ждёт ответа оболочки. `Start-Process`, `open` и `xdg-open`
+/// завершаются сами, но зависший обработчик схемы не имеет права превратить клик в вечную
+/// загрузку: по истечении срока процесс снимается, и ответ называется отдельно.
+pub const LINK_WAIT_MS: u64 = 15_000;
+
+/// Труба ошибки читается с потолком: сообщение ОС нужно, чтобы назвать причину, а не чтобы
+/// переливать в окно лог программы.
+const LINK_PIPE_CAP: usize = 4096;
+
+/// Что окно передаёт системе и как это назвать пользователю.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkTarget {
+    /// «сайт» или «почта»: по нему выбирается и успех в ответе.
+    pub kind: &'static str,
+    /// Как назвать программу в отказе: «программа сайта», «программа почты».
+    pub program: &'static str,
+    pub url: String,
+}
+
+/// Схема адреса — текст до первой двоеточки. Пустая перед двоеточием (`:80`) схемой не
+/// считается.
+fn link_scheme(url: &str) -> Option<&str> {
+    let cut = url.find(':')?;
+    if cut == 0 {
+        return None;
+    }
+    Some(&url[..cut])
+}
+
+/// Разрешённая схема адреса: Windows допускает `HTTP://`, поэтому регистр приводится.
+/// Таблица обходится по значениям — `const` живёт до конца строки, и ссылка на временный
+/// массив ниже уже не жила бы.
+fn link_scheme_kind(url: &str) -> Option<(&'static str, &'static str)> {
+    let head = link_scheme(url)?.to_ascii_lowercase();
+    LINK_KINDS
+        .into_iter()
+        .find(|(scheme, _, _)| *scheme == head.as_str())
+        .map(|(_, kind, program)| (kind, program))
+}
+
+/// Проверка адреса перед запуском. Управляющие символы (в том числе перевод строки)
+/// разрезали бы строку оболочки, адрес без хоста открыл бы пустую страницу вместо
+/// названного сайта, а пустой адрес почты — письмо без получателя.
+pub fn link_target(url: &str) -> Result<LinkTarget, String> {
+    let value = url.trim();
+    if value.is_empty() {
+        return Err("Ссылка пуста — передавать нечего".to_string());
+    }
+    let chars = value.chars().count();
+    if chars > LINK_LENGTH_LIMIT {
+        return Err(format!(
+            "Ссылка длиннее {LINK_LENGTH_LIMIT} знаков (в ней {chars}) — окно не укорачивает адрес и не запускает его целиком"
+        ));
+    }
+    if value.chars().any(|ch| ch.is_control()) {
+        return Err(format!(
+            "Ссылка длиной {chars} знаков содержит управляющий символ — окно не передаёт её системе"
+        ));
+    }
+    let Some((kind, program)) = link_scheme_kind(value) else {
+        let shown = link_scheme(value).unwrap_or(value);
+        return Err(if shown == value {
+            format!("В ссылке нет схемы ({shown}) — окно открывает только сайт и почту")
+        } else {
+            format!("Схема {shown}: окном не запускается — разрешены сайт и почта")
+        });
+    };
+    let rest = &value[value.find(':').unwrap_or(0) + 1..];
+    if kind == "сайт" {
+        let host = (if let Some(body) = rest.strip_prefix("//") {
+            body
+        } else {
+            rest
+        })
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+        if host.is_empty() {
+            return Err(format!("Адрес {value} назван схемой без хоста — открывать нечего"));
+        }
+    } else if rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        return Err(format!("Адрес {value} назван схемой без получателя — письма не будет"));
+    }
+    Ok(LinkTarget {
+        kind,
+        program,
+        url: value.to_string(),
+    })
+}
+
+/// Команда площадки, отдающая адрес программе, назначенной схеме.
+pub fn link_command(url: &str) -> ExternalCommand {
+    match std::env::consts::OS {
+        "windows" => win::link_command(url),
+        "macos" => mac::link_command(url),
+        _ => linux::link_command(url),
+    }
+}
+
+#[tauri::command]
+pub async fn open_link(url: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || open_link_answer(&url))
+        .await
+        .map_err(|error| format!("Запуск программы по ссылке прерван: {error}"))?
+}
+
+/// Отдаёт адрес системе и ждёт ответа оболочки, чтобы отказ не остался молчанием: у
+/// не назначенной программы код возврата есть, и пользователь обязан увидеть причину.
+pub fn open_link_answer(url: &str) -> Result<String, String> {
+    let target = link_target(url)?;
+    let command = link_command(&target.url);
+    let mut builder = quiet_command(&command.program);
+    builder
+        .args(&command.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = builder
+        .spawn()
+        .map_err(|error| format!("не удалось запустить программу для ссылки: {error}"))?;
+    // Читатель стартует до ожидания: труба короткая, и процесс с длинным сообщением встал
+    // бы на записи, пока мы ждём его окончания.
+    let stderr = child.stderr.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(read_link_pipe(stderr)));
+    let started = std::time::Instant::now();
+    let mut code = None;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                code = status.code();
+                break;
+            }
+            Ok(None) => {
+                if started.elapsed() >= std::time::Duration::from_millis(LINK_WAIT_MS) {
+                    timed_out = true;
+                    crate::jobs::terminate(child.id());
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => {
+                crate::jobs::terminate(child.id());
+                let _ = child.wait();
+                return Err(format!("не удалось дождаться программы для ссылки: {error}"));
+            }
+        }
+    }
+    let message = rx
+        .recv_timeout(std::time::Duration::from_millis(500))
+        .unwrap_or_default();
+    link_report(&target, code, &message, timed_out)
+}
+
+/// Ответ запуска одной таблицей: успех называет программу по схеме, отказ — код и текст
+/// оболочки. Вынесено из ожидания процесса, чтобы формулировки проверялись без запуска
+/// браузера и почтового клиента.
+pub fn link_report(
+    target: &LinkTarget,
+    code: Option<i32>,
+    message: &str,
+    timed_out: bool,
+) -> Result<String, String> {
+    if timed_out {
+        return Err(format!(
+            "{} не ответила за {} с и снята — адрес передан, но окно его не ждёт",
+            target.program,
+            LINK_WAIT_MS / 1000
+        ));
+    }
+    if code == Some(0) {
+        return Ok(if target.kind == "сайт" {
+            format!("Адрес передан браузеру по умолчанию: {}", target.url)
+        } else {
+            format!("Адрес передан почтовой программе: {}", target.url)
+        });
+    }
+    let shown = match code {
+        Some(value) => value.to_string(),
+        None => "процесс снят сигналом".to_string(),
+    };
+    let message = message.trim();
+    Err(format!(
+        "{} отказала ({}): {}",
+        target.program,
+        shown,
+        if message.is_empty() {
+            "текста ошибки программа не дала"
+        } else {
+            message
+        }
+    ))
+}
+
+/// Считывает трубу до потолка и возвращает текст: байты сообщения ОС приходят в кодовой
+/// странице площадки, поэтому декодирование общее с выводом команды. Потолок ставится до
+/// чтения — `read_to_end` иначе собрал бы весь поток, а нам нужна причина, а не лог
+/// программы.
+fn read_link_pipe<R: std::io::Read>(pipe: Option<R>) -> String {
+    let Some(mut source) = pipe else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    let mut limited = std::io::Read::take(&mut source, (LINK_PIPE_CAP + 1) as u64);
+    let _ = std::io::Read::read_to_end(&mut limited, &mut bytes);
+    let cut = bytes.len() > LINK_PIPE_CAP;
+    bytes.truncate(LINK_PIPE_CAP);
+    let (text, _) = crate::cmdline::decode_bytes(&bytes);
+    if cut {
+        format!("{text}…")
+    } else {
+        text
+    }
+}
+
 /// Разбирает SSH-путь для терминала. Хост уже прошёл валидацию Endpoint, а путь
 /// возвращается отдельно, чтобы каждая площадка могла применить свои кавычки.
 pub fn remote_terminal_parts(path: &str) -> Option<(String, String)> {
@@ -1872,5 +2114,183 @@ mod tests {
             joined.contains("target exists"),
             "запрещённое касание обязано отказывать на существующем файле: {joined}"
         );
+    }
+
+    /// Сайт и почта — две схемы, которые окно отдаёт системе. Регистр донорский: Windows
+    /// принимает `HTTP://`, и отказ по регистру был бы дырой в разрешённом списке.
+    #[test]
+    fn link_target_accepts_web_and_mail() {
+        assert_eq!(link_target("https://e.ru/x?y=1#z").unwrap().kind, "сайт");
+        assert_eq!(link_target("HTTP://e.ru").unwrap().kind, "сайт");
+        let mail = link_target("  mailto:a@b.c?subject=x  ").unwrap();
+        assert_eq!(mail.kind, "почта");
+        assert_eq!(mail.url, "mailto:a@b.c?subject=x", "адрес передаётся срезанным, но не изменённым");
+        // Третья колонка таблицы обязана различаться: общий текст отказа под «почтой»
+        // описал бы браузер, которого пользователь не просил.
+        assert_eq!(link_target("https://e.ru/x").unwrap().program, "программа сайта");
+        assert_ne!(mail.program, link_target("http://e.ru").unwrap().program);
+    }
+
+    /// Чужие схемы названы отказом с причиной: `ftp:` окно не отдаёт, потому что программа
+    /// для неё не обещана, а `file:` и `javascript:` вернули бы в окно объект, который
+    /// пользователь не выбирал. Путь без схемы — то же самое.
+    #[test]
+    fn link_target_refuses_other_schemes() {
+        for value in [
+            "ftp://e.ru/x",
+            "ftps://e.ru/x",
+            "file:///C:/x",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "tel:+70000000",
+            "C:\\dir\\a.html",
+        ] {
+            let error = link_target(value).expect_err("схема обязана отказать");
+            assert!(
+                error.contains("не запускается"),
+                "отказ обязан назвать схему: {value} -> {error}"
+            );
+        }
+        for value in ["a.html", "..\\up\\a.html", "/tmp/a.html"] {
+            let error = link_target(value).expect_err("адрес без схемы обязан отказать");
+            assert!(
+                error.contains("нет схемы"),
+                "отказ обязан сказать об отсутствии схемы: {value} -> {error}"
+            );
+        }
+    }
+
+    /// Перевод строки внутри адреса разрезал бы строку оболочки и превратил клик в запуск
+    /// второй команды, а длинный адрес нельзя обрезать: усечённый адрес — это другой
+    /// сайт. Оба случая отказывают до сборки команды.
+    #[test]
+    fn link_target_refuses_control_characters_and_length() {
+        let broken = link_target("https://e.ru/a\r\nWrite-Host готово")
+            .expect_err("разрыв строки в адресе");
+        assert!(broken.contains("управляющий символ"), "{broken}");
+        let tab = link_target("https://e.ru/a\tb").expect_err("табуляция в адресе");
+        assert!(tab.contains("управляющий символ"), "{tab}");
+        let long = format!("https://e.ru/{}", "x".repeat(LINK_LENGTH_LIMIT));
+        let error = link_target(&long).expect_err("длину нельзя обрезать");
+        assert!(
+            error.contains(&LINK_LENGTH_LIMIT.to_string()),
+            "потолок назван числом: {error}"
+        );
+    }
+
+    /// Схема без адреса открыла бы пустую страницу вместо названного сайта и письмо без
+    /// получателя. Пустая ссылка отказывает отдельно — её присылает разметка чаще всего.
+    #[test]
+    fn link_target_refuses_scheme_without_target() {
+        assert!(link_target("").expect_err("пустая ссылка").contains("пуста"));
+        assert!(link_target("   ").expect_err("пробельная ссылка").contains("пуста"));
+        assert!(link_target("https://").expect_err("сайт без хоста").contains("без хоста"));
+        assert!(link_target("http:///x").expect_err("пустой хост").contains("без хоста"));
+        assert!(link_target("https://?q=1")
+            .expect_err("хост не может быть знаком запроса")
+            .contains("без хоста"));
+        assert!(link_target("mailto:")
+            .expect_err("почта без адреса")
+            .contains("без получателя"));
+        assert!(link_target("mailto:?subject=x")
+            .expect_err("письмо без получателя")
+            .contains("без получателя"));
+    }
+
+    /// Охрана схем стоит до сборки команды: с разрешённым адресом проверка подняла бы
+    /// настоящую программу площадки, поэтому здесь только те адреса, которые отсекаются до
+    /// `spawn`. Без этой проверки отказ мог бы живать только в `link_target`, а путь запуска
+    /// — вызывать её или нет.
+    #[test]
+    fn open_link_answer_refuses_before_launching() {
+        for value in ["", "   ", "ftp://e.ru/x", "file:///C:/x", "https://", "mailto:"] {
+            let error = open_link_answer(value).expect_err("такой адрес обязан отказать до запуска");
+            assert!(
+                error.contains("пуста")
+                    || error.contains("нет схемы")
+                    || error.contains("не запускается")
+                    || error.contains("без хоста")
+                    || error.contains("без получателя"),
+                "отказ обязан быть доменным, а не системным: {value} -> {error}"
+            );
+        }
+    }
+
+    /// Успех и отказ описаны функцией, а не Inline-ветками внутри ожидания процесса:
+    /// проверка формулировок не должна открывать браузер и почтовый клиент на тестовой
+    /// машине, а живой запуск остаётся отдельной проверкой.
+    #[test]
+    fn link_report_names_success_and_failure_without_launching() {
+        let site = LinkTarget {
+            kind: "сайт",
+            program: "программа сайта",
+            url: "https://e.ru/x".into(),
+        };
+        let mail = LinkTarget {
+            kind: "почта",
+            program: "программа почты",
+            url: "mailto:a@b.c".into(),
+        };
+        assert_eq!(
+            link_report(&site, Some(0), "", false).unwrap(),
+            "Адрес передан браузеру по умолчанию: https://e.ru/x"
+        );
+        assert_eq!(
+            link_report(&mail, Some(0), "  \n", false).unwrap(),
+            "Адрес передан почтовой программе: mailto:a@b.c"
+        );
+        let refused = link_report(&site, Some(1), "No application is associated", false)
+            .expect_err("ненулевой код обязан отказать");
+        assert!(
+            refused.contains("программа сайта отказала (1)")
+                && refused.contains("No application is associated"),
+            "{refused}"
+        );
+        let silent = link_report(&mail, Some(2), "   ", false)
+            .expect_err("пустой текст ошибки тоже отказ");
+        assert!(
+            silent.contains("программа почты отказала (2)")
+                && silent.contains("текста ошибки программа не дала"),
+            "{silent}"
+        );
+        let signal = link_report(&mail, None, "", false).expect_err("сигнал — не успех");
+        assert!(signal.contains("снят сигналом"), "{signal}");
+        let late = link_report(&site, None, "", true).expect_err("просрочка обязана отличаться");
+        assert!(
+            late.contains(&format!("за {} с", LINK_WAIT_MS / 1000))
+                && late.contains("программа сайта не ответила")
+                && late.contains("снята"),
+            "{late}"
+        );
+    }
+
+    /// Адрес уходит одним аргументом без изменения: на любой площадке оболочка не должна
+    /// пересобирать его заново, иначе `&` и пробел станут синтаксисом команды.
+    #[test]
+    fn link_command_passes_the_url_as_one_argument() {
+        let command = link_command("https://e.ru/a b?c=1&d=2");
+        assert!(!command.program.is_empty(), "{command:?}");
+        assert!(
+            command
+                .args
+                .iter()
+                .any(|value| value.contains("https://e.ru/a b?c=1&d=2")),
+            "адрес должен дойти целиком: {:?}",
+            command.args
+        );
+    }
+
+    /// Сообщение оболочки читается с потолком и обрезка обязана быть видна: без знака
+    /// усечения пользователь прочитал бы начало длинной ошибки как её конец. Пустая труба
+    /// отвечает пустотой, а не паникой — отказ программы не обязан что-то печатать.
+    #[test]
+    fn read_link_pipe_caps_the_message_and_names_the_cut() {
+        let long = "x".repeat(LINK_PIPE_CAP + 10);
+        let cut = read_link_pipe(Some(long.as_bytes()));
+        assert!(cut.ends_with('…'), "усечение не названо: {cut}");
+        assert_eq!(cut.chars().count() - 1, LINK_PIPE_CAP, "потолок трубы не назван числом");
+        let short = read_link_pipe(Some("нет программы".as_bytes()));
+        assert_eq!(short, "нет программы", "{short}");
+        assert_eq!(read_link_pipe::<std::io::Empty>(None), "");
     }
 }

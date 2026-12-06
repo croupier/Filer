@@ -112,6 +112,13 @@ pub fn editor_command(path: &str, program: Option<&str>) -> ExternalCommand {
     }
 }
 
+/// `open` передаёт адрес обработчику схемы — браузеру для `http(s)` и почтовой программе
+/// для `mailto`. Отдельного флага «по умолчанию» у площадки нет: именно так macOS и
+/// выбирает программу для схемы.
+pub fn link_command(url: &str) -> ExternalCommand {
+    ExternalCommand::new("Открыть ссылку", "open", &[url])
+}
+
 fn applescript_quote(value: &str) -> String {
     let escaped = value
         .replace('\\', "\\\\")
@@ -240,6 +247,16 @@ mod tests {
         });
         assert_eq!(commands[0].program, "open");
         assert_eq!(commands[0].args, vec!["/tmp/a b.txt"]);
+    }
+
+    /// Адрес площадки уходит тому же `open`: программа схемы выбирается системой, своего
+    /// «браузера по умолчанию» в плане нет и быть не должно.
+    #[test]
+    fn link_command_hands_the_url_to_open() {
+        let command = link_command("mailto:a@b.c?subject=Тест");
+        assert_eq!(command.label, "Открыть ссылку");
+        assert_eq!(command.program, "open");
+        assert_eq!(command.args, vec!["mailto:a@b.c?subject=Тест"]);
     }
 
     #[test]

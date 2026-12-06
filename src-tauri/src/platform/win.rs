@@ -100,6 +100,19 @@ pub fn editor_command(path: &str, program: Option<&str>) -> ExternalCommand {
     }
 }
 
+/// Адрес отдаётся оболочке: `Start-Process` просит Windows запустить программу, назначенную
+/// схеме, и завершается сам, не дожидаясь браузера. Кавычка `ps_quote` обязательна — адрес
+/// из чужого файла приходит с символами, которые PowerShell иначе прочитает как код.
+pub fn link_command(url: &str) -> ExternalCommand {
+    powershell(
+        "Открыть ссылку",
+        &format!(
+            "$ErrorActionPreference = 'Stop'; Start-Process -FilePath {}",
+            super::ps_quote(url)
+        ),
+    )
+}
+
 /// `fc /b` сравнивает файлы попобаточно и сообщает о различии кодом 1 (2 — файл
 /// не открыт, 3 — прочая ошибка утилиты). `/b` обязателен: без него `fc`
 /// сравнивает текст и не замечает разницы в кодировке и переводах строк.
@@ -911,6 +924,33 @@ mod tests {
             .last()
             .unwrap()
             .contains("Start-Process -FilePath 'C:\\a\\b.txt'"));
+    }
+
+    /// Ссылка идёт той же оболочке, что и открытие файла, но адрес обязан быть экранирован
+    /// одинарной кавычкой: кавычка внутри адреса не имеет права стать концом строки. Флаги
+    /// тоже проверяются — без `-NonInteractive` отказ схемы показал бы окно оболочки.
+    #[test]
+    fn link_command_quotes_the_url_for_the_shell() {
+        let command = link_command("https://e.ru/it's?x=1&y=2");
+        assert_eq!(command.label, "Открыть ссылку");
+        assert!(
+            command.program.ends_with("powershell.exe"),
+            "{}",
+            command.program
+        );
+        for flag in ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"] {
+            assert!(
+                command.args.iter().any(|value| value == flag),
+                "оболочка вызвана без флага {flag}: {:?}",
+                command.args
+            );
+        }
+        let script = command.args.last().unwrap();
+        assert!(script.contains("$ErrorActionPreference = 'Stop'"), "{script}");
+        assert!(
+            script.contains("Start-Process -FilePath 'https://e.ru/it''s?x=1&y=2'"),
+            "кавычка обязана удвоиться: {script}"
+        );
     }
 
     /// Проверка живучести плана `Open`: `-LiteralPath` у `Start-Process` нет, и
