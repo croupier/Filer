@@ -1,0 +1,217 @@
+import { describe, expect, it } from 'vitest';
+import {
+  planQuickView,
+  quickViewBar,
+  quickViewEntryOf,
+  quickViewLog,
+  quickViewRefusal,
+  quickViewSizeLabel,
+  QUICK_VIEW_HINT,
+  type QuickViewEntry,
+} from './quickView';
+import type { PreviewView } from './preview';
+
+// Байты, как в соседних слоях, собираются литералами: подпись формата — ровно несколько
+// первых байт, и проверка обязана показывать их глазами.
+const bytes = (...head: number[]) => new Uint8Array(head);
+const ascii = (text: string) => Array.from(text).map((ch) => ch.charCodeAt(0));
+const tail = (n: number) => Array.from({ length: n }, () => 0x00);
+
+const ID3 = [...ascii('ID3'), 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, ...tail(4)];
+const BINARY = new Uint8Array([0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04]);
+
+const utf8Text = new TextEncoder().encode('привет мир');
+
+const entry = (over: Partial<QuickViewEntry> = {}): QuickViewEntry => ({
+  name: 'a.txt',
+  path: '/tmp/src/a.txt',
+  size: utf8Text.length,
+  isDir: false,
+  remote: false,
+  ...over,
+});
+// Флаги только готового тела: `Partial<PreviewView>` размывает бы `status` в union из трёх
+// состояний, и конструктор не сходился бы с возвращаемым типом показа.
+type ReadyView = Extract<PreviewView, { status: 'ready' }>;
+const ready = (
+  body: Uint8Array,
+  over: Omit<ReadyView, 'status' | 'bytes'> = {},
+): PreviewView => ({
+  status: 'ready',
+  bytes: body,
+  ...over,
+});
+
+describe('строка под курсором для дока', () => {
+  it('пустой список даёт null: док обязан назвать отсутствие строки', () => {
+    expect(quickViewEntryOf([], 0, () => false)).toBeNull();
+  });
+
+  it('индекс за краем списка зажимается в последнюю строку', () => {
+    const rows = [{ name: 'a', path: '/tmp/a', size: 1, isDir: false }];
+    expect(quickViewEntryOf(rows, 7, () => false)?.name).toBe('a');
+  });
+
+  it('отрицательный индекс не выходит за начало списка', () => {
+    const rows = [{ name: 'a', path: '/tmp/a', size: 1, isDir: false }, { name: 'b', path: '/tmp/b', size: 2, isDir: false }];
+    expect(quickViewEntryOf(rows, -3, () => false)?.name).toBe('a');
+  });
+
+  it('размер неизвестного объекта уходит в запись нулём, а не нулевым байтом', () => {
+    const rows = [{ name: 'big', path: '/tmp/big', size: null, isDir: false }];
+    expect(quickViewEntryOf(rows, 0, () => false)?.size).toBeNull();
+  });
+
+  it('классификатор удалённого пути вызывается на пути строки, а не на имени', () => {
+    const rows = [{ name: 'a.txt', path: 'host:/tmp/a.txt', size: 3, isDir: false }];
+    const seen: string[] = [];
+    const result = quickViewEntryOf(rows, 0, (path) => {
+      seen.push(path);
+      return path.includes(':');
+    });
+    expect(result?.remote).toBe(true);
+    expect(seen).toEqual(['host:/tmp/a.txt']);
+  });
+});
+
+describe('почему док не показывает содержимое', () => {
+  it('каталог называется каталогом, а не пустым файлом', () => {
+    expect(quickViewRefusal(entry({ isDir: true, name: 'src', size: null })))
+      .toBe('src — каталог: быстрый просмотр показывает файлы');
+  });
+
+  it('удалённый путь называется нереализованным, а не ошибкой чтения', () => {
+    expect(quickViewRefusal(entry({ remote: true, path: 'host:/tmp/a.txt' })))
+      .toBe('a.txt — удалённый файл: быстрый просмотр не реализован');
+  });
+
+  it('пустой список называется отсутствием строки', () => {
+    expect(quickViewRefusal(null)).toBe('под курсором нет строки — док показывает файл из списка панели');
+  });
+
+  it('обычный файл отказа не получает', () => {
+    expect(quickViewRefusal(entry())).toBeNull();
+  });
+});
+
+describe('что показывает док', () => {
+  it('идущее чтение названо ожиданием, а не пустотой', () => {
+    const plan = planQuickView(entry(), { status: 'loading' });
+    expect(plan.kind).toBe('notice');
+    expect(plan.bar).toBe('читаю файл');
+  });
+
+  it('отказ команды уходит в док текстом команды', () => {
+    const plan = planQuickView(entry(), { status: 'error', message: 'нет доступа' });
+    expect(plan.kind).toBe('notice');
+    expect(plan.kind === 'notice' && plan.text).toContain('нет доступа');
+  });
+
+  it('текст называется распознанной страницей', () => {
+    const plan = planQuickView(entry({ size: utf8Text.length }), ready(utf8Text));
+    expect(plan.kind).toBe('text');
+    expect(plan.bar).toBe('текст UTF-8');
+    expect(plan.kind === 'text' && plan.text).toBe('привет мир');
+  });
+
+  it('UTF-16 с BOM остаётся UTF-16, а не уходит в картинку по байту FF', () => {
+    const body = new Uint8Array([0xff, 0xfe, ...ascii('ab'), 0x00, 0x00]);
+    const plan = planQuickView(entry({ size: body.length }), ready(body, { endReached: true }));
+    expect(plan.kind).toBe('text');
+    expect(plan.bar).toContain('UTF-16 LE');
+  });
+
+  it('пустое тело называется пустым файлом', () => {
+    const plan = planQuickView(entry({ size: 0 }), ready(new Uint8Array(0)));
+    expect(plan.kind).toBe('empty');
+    expect(plan.kind === 'empty' && plan.text).toBe('файл пуст');
+  });
+
+  it('двоичное тело отправляет побайтовый показ в окно F3', () => {
+    const plan = planQuickView(entry({ size: BINARY.length }), ready(BINARY));
+    expect(plan.kind).toBe('notice');
+    expect(plan.bar).toBe('двоичное тело');
+    expect(plan.kind === 'notice' && plan.text).toContain('F3');
+    expect(plan.kind === 'notice' && plan.text).toContain('Ctrl+H');
+  });
+
+  it('целая картинка показывается с её форматом', () => {
+    const body = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...tail(3)]);
+    const plan = planQuickView(entry({ name: 'p.png', size: body.length }), ready(body, { endReached: true }));
+    expect(plan.kind).toBe('image');
+    expect(plan.bar).toBe('картинка PNG');
+    expect(plan.kind === 'image' && plan.mime).toBe('image/png');
+    expect(plan.kind === 'image' && plan.bytes.length).toBe(body.length);
+  });
+
+  it('обрезанная по потолку картинка называется отказом с числами', () => {
+    const body = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...tail(3)]);
+    const plan = planQuickView(entry({ name: 'p.png', size: body.length + 4096 }), ready(body));
+    expect(plan.kind).toBe('notice');
+    expect(plan.kind === 'notice' && plan.text).toContain('прочитано');
+    expect(plan.kind === 'notice' && plan.text).toContain('не влез');
+  });
+
+  it('картинка без размера и без подтверждения конца остаётся отказом', () => {
+    const body = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...tail(3)]);
+    const plan = planQuickView(entry({ name: 'p.png', size: null }), ready(body));
+    expect(plan.kind).toBe('notice');
+    expect(plan.bar).toBe('картинка PNG');
+    expect(plan.kind === 'notice' && plan.text).toContain('размер объекта неизвестен');
+  });
+
+  it('целый аудиотрек получает элемент audio', () => {
+    const body = new Uint8Array(ID3);
+    const plan = planQuickView(entry({ name: 's.mp3', size: body.length }), ready(body, { endReached: true }));
+    expect(plan.kind).toBe('media');
+    expect(plan.bar).toBe('аудио MP3');
+    expect(plan.kind === 'media' && plan.element).toBe('audio');
+  });
+
+  it('медиа без размера и без подтверждения конца остаётся отказом', () => {
+    const body = new Uint8Array(ID3);
+    const plan = planQuickView(entry({ name: 's.mp3', size: null }), ready(body));
+    expect(plan.kind).toBe('notice');
+    expect(plan.bar).toBe('аудио MP3');
+    expect(plan.kind === 'notice' && plan.text).toContain('размер объекта неизвестен');
+  });
+
+  it('текст длиннее размера строки получает плашку усечения', () => {
+    const body = new TextEncoder().encode('abc');
+    const plan = planQuickView(entry({ size: 1024 }), ready(body));
+    expect(plan.kind === 'text' && plan.notice).toContain('показаны первые');
+  });
+
+  it('символ на границе префикса назван, а не показан заменителем молча', () => {
+    const full = new TextEncoder().encode('привет');
+    const prefix = full.slice(0, full.length - 1);
+    const plan = planQuickView(entry({ size: prefix.length }), ready(prefix));
+    expect(plan.kind === 'text' && plan.notice).toContain('символ на границе усечён');
+  });
+});
+
+describe('подписи дока', () => {
+  it('плашка имени повторяет донорский порядок: имя, затем чем показано', () => {
+    const plan = planQuickView(entry(), ready(utf8Text));
+    expect(quickViewBar(entry(), plan)).toBe('a.txt — текст UTF-8');
+  });
+
+  it('неизвестный размер называется словами, а не нулём', () => {
+    expect(quickViewSizeLabel(null)).toBe('размер неизвестен');
+    expect(quickViewSizeLabel(2048)).toContain('2');
+  });
+
+  it('строка журнала называет включение объектом, а выключение — фактом', () => {
+    expect(quickViewLog(true, entry())).toBe('быстрый просмотр включён: a.txt');
+    expect(quickViewLog(false, entry())).toBe('быстрый просмотр выключен');
+  });
+
+  it('включение над каталогом записывается в журнал тем же отказом, что и док', () => {
+    const dir = entry({ isDir: true, name: 'src', size: null });
+    expect(quickViewLog(true, dir)).toContain('каталог');
+  });
+
+  it('подвал дока называет клавишу выключения', () => {
+    expect(QUICK_VIEW_HINT).toContain('Ctrl+Q');
+  });
+});

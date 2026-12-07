@@ -167,4 +167,24 @@ describe('MenuBar', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
     expect(checkedMark(second.getByRole('menuitem', { name: 'Только выделенные' }))).toBe(true);
   });
+
+  // TC 3.2, #331 шаг 1: у быстрого просмотра есть и клавиша, и пункт. Сочетание напечатано
+  // в меню — пользователь сверяет привычку по подсказке; флажок обязан следовать за
+  // состоянием приложения, иначе пункт расходится с `Ctrl+Q`.
+  it('пункт «Быстрый просмотр» шлёт своё действие, печатает клавишу и держит флажок', () => {
+    const onAction = vi.fn();
+    const first = render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    const item = first.getByRole('menuitem', { name: /Быстрый просмотр/ });
+    expect(item.textContent).toContain('Ctrl+Q');
+    expect(checkedMark(item)).toBe(false);
+
+    fireEvent.click(item);
+    expect(onAction).toHaveBeenCalledWith('view.quickView', ['Вид', 'Быстрый просмотр']);
+    first.unmount();
+
+    const second = render(<MenuBar onAction={onAction} showHidden bookmarks={[]} quickView />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    expect(checkedMark(second.getByRole('menuitem', { name: /Быстрый просмотр/ }))).toBe(true);
+  });
 });

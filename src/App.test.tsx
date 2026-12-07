@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { WORKSPACE_KEY } from './lib/workspace';
@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   prepareCreate: vi.fn(),
   runTask: vi.fn(),
   syncPlan: vi.fn(),
+  readPreviewBytes: vi.fn(),
 }));
 
 vi.mock('./lib/files', async (importOriginal) => {
@@ -32,6 +33,7 @@ vi.mock('./lib/files', async (importOriginal) => {
     prepareTransfer: mocks.prepareTransfer,
     prepareRename: mocks.prepareRename,
     prepareCreate: mocks.prepareCreate,
+    readPreviewBytes: mocks.readPreviewBytes,
   };
 });
 
@@ -51,7 +53,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth, onCursorChange }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -74,6 +76,12 @@ vi.mock('./components/FilePanel', () => ({
     onColumnWidth?: (side: 'left' | 'right', key: ColumnKey, px: number | null) => void;
     hexWidth?: HexWidth;
     onHexWidth?: (width: HexWidth) => void;
+    /// TC 3.2, #331 шаг 1: курсор живёт в списке панели, а док — в сетке приложения,
+    /// поэтому проверка ставит курсор вызовом того же обработчика.
+    onCursorChange?: (
+      side: 'left' | 'right',
+      entry: { name: string; path: string; size: number | null; isDir: boolean; remote: boolean } | null,
+    ) => void;
   }) => (
     <div
       data-panel={side}
@@ -196,6 +204,44 @@ vi.mock('./components/FilePanel', () => ({
       <button type="button" onClick={() => onSelectedOnlyChange?.(false)}>
         {side === 'left' ? 'Выйти из режима слева' : 'Выйти из режима справа'}
       </button>
+      {/* TC 3.2, #331 шаг 1: панель отдаёт наверх строку под курсором. Здесь её состояния:
+          читаемый файл, другой файл для шага, каталог и удалённый путь. Плюс снятие —
+          список мог опустеть. */}
+      <button
+        type="button"
+        onClick={() => onCursorChange?.(side, {
+          name: 'a.txt', path: `/tmp/${side}/a.txt`, size: 12, isDir: false, remote: false,
+        })}
+      >
+        Курсор на файл {side}
+      </button>
+      <button
+        type="button"
+        onClick={() => onCursorChange?.(side, {
+          name: 'b.txt', path: `/tmp/${side}/b.txt`, size: 7, isDir: false, remote: false,
+        })}
+      >
+        Курсор на другой файл {side}
+      </button>
+      <button
+        type="button"
+        onClick={() => onCursorChange?.(side, {
+          name: 'docs', path: `/tmp/${side}/docs`, size: null, isDir: true, remote: false,
+        })}
+      >
+        Курсор на каталог {side}
+      </button>
+      <button
+        type="button"
+        onClick={() => onCursorChange?.(side, {
+          name: 'onhost.txt', path: 'mac:/tmp/onhost.txt', size: 5, isDir: false, remote: true,
+        })}
+      >
+        Курсор на удалённый {side}
+      </button>
+      <button type="button" onClick={() => onCursorChange?.(side, null)}>
+        Снять курсор {side}
+      </button>
     </div>
   ),
 }));
@@ -212,18 +258,21 @@ vi.mock('./components/MenuBar', () => ({
     compareHideSame,
     orientation,
     selectedOnly,
+    quickView,
   }: {
     onAction: (action: string, path: string[]) => void;
     compareActive?: boolean;
     compareHideSame?: boolean;
     orientation?: string;
     selectedOnly?: boolean;
+    quickView?: boolean;
   }) => (
     <div
       data-menu={compareActive ? 'active' : 'idle'}
       data-menu-hide={compareHideSame ? 'hidden' : 'shown'}
       data-menu-orientation={orientation ?? 'none'}
       data-menu-selected-only={selectedOnly ? 'on' : 'off'}
+      data-menu-quick-view={quickView ? 'on' : 'off'}
     >
       {[
         'panel.compare',
@@ -236,6 +285,9 @@ vi.mock('./components/MenuBar', () => ({
         // TC 1.6: единственный вход в режим «только выделенные» — меню, клавиши у
         // донора нет, поэтому состояние наблюдаемо только через этот список.
         'view.selectedOnly',
+        // TC 3.2, #331 шаг 1: у быстрого просмотра есть и клавиша, и пункт меню;
+        // состояние галочки наблюдаемо через `data-menu-quick-view`.
+        'view.quickView',
         // Справка вызывается только пунктом меню: клавиатурного входа у неё нет,
         // поэтому строки «Горячих клавиш» наблюдаемы через этот же список.
         'help.keys.files',
@@ -280,6 +332,9 @@ beforeEach(() => {
   mocks.runTask.mockReset().mockResolvedValue(undefined);
   mocks.prepareRename.mockReset().mockResolvedValue({ exists: false, same: false, compatible: true });
   mocks.prepareCreate.mockReset().mockResolvedValue({ exists: false, compatible: true });
+  // Док быстрого просмотра читает тело той же командой, что окно `F3`: вне Tauri она
+  // отказывается, и тесты дока обязаны видеть именно этот отказ, пока не подставят байты.
+  mocks.readPreviewBytes.mockReset().mockRejectedValue(new Error('В демо-режиме просмотр объекта недоступен'));
   mocks.syncPlan.mockReset().mockResolvedValue({
     engine: 'rsync',
     entries: [],
@@ -2113,5 +2168,272 @@ describe('ширина hex-строки через настройки прило
     expect(stored().hexBytesPerLine).toBe(32);
     expect(widthOf('left')).toBe('32');
     expect(widthOf('right')).toBe('32');
+  });
+});
+
+/// Быстрый просмотр (TC 3.2, #331 шаг 1). Что показать и почему отказать — слой и док
+/// (`quickView.test.ts`, `QuickViewPane.test.tsx`); здесь проверяется то, что принадлежит
+/// приложению: режим живёт поверх обеих панелей, док занимает ячейку панели напротив
+/// источника, читает строку под курсором, следует за её шагом, выключается повтором и не
+/// даёт `Tab` увести фокус на скрытую панель.
+describe('быстрый просмотр по Ctrl+Q (TC 3.2, #331 шаг 1)', () => {
+  const utf8 = new TextEncoder();
+  const panel = (side: 'left' | 'right') => document.querySelector(`[data-file-panel="${side}"]`) as HTMLElement;
+  const mode = () => document.querySelector('main')?.getAttribute('data-quick-view');
+  const bar = () => document.querySelector('[data-qv-bar]')?.textContent;
+  const notice = () => document.querySelector('[data-qv-notice]')?.textContent;
+  const bodyText = () => document.querySelector('[data-qv-text]')?.textContent;
+  const menuState = () => document.querySelector('[data-menu-quick-view]')?.getAttribute('data-menu-quick-view');
+  const enable = () => fireEvent.keyDown(window, { key: 'q', ctrlKey: true });
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+
+  it('док занимает панель напротив и называет строку под курсором', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+
+    expect(mode()).toBe('left');
+    expect(panel('right').getAttribute('data-hidden')).toBe('true');
+    expect(panel('left').getAttribute('data-hidden')).toBe('false');
+    expect(screen.getByRole('region', { name: 'Быстрый просмотр, панель правая' })).toBeInTheDocument();
+    expect(bar()).toBe('a.txt — читаю файл');
+    // Чтение отказывает вне Tauri, и док обязан назвать причину, а не остаться на «читаю».
+    await waitFor(() => expect(notice()).toContain('не прочитать'));
+  });
+
+  it('док стоит в сетке на ячейке скрытой панели, а не в потоке', () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    const dock = screen.getByRole('region', { name: 'Быстрый просмотр, панель правая' });
+    // Рядом правая панель — третья колонка; без явной ячейки док встал бы на рельс,
+    // потому что скрытая панель выпадает из автоматической раскладки сетки.
+    expect(dock.className).toContain('row-start-1 col-start-3');
+    expect(document.querySelector('main')?.className).toContain('grid-cols-[minmax(0,1fr)_46px_minmax(0,1fr)]');
+
+    click('view.stacked');
+    // В стопке правая панель — третья строка, а рельс остаётся на второй: скрытая панель
+    // не должна сдвигать ни док, ни рельс.
+    expect(screen.getByRole('region', { name: 'Быстрый просмотр, панель правая' }).className)
+      .toContain('row-start-3 col-start-1');
+  });
+
+  it('док source справа встаёт на ячейку левой панели, а не на свою', async () => {
+    render(<App />);
+    fireEvent.keyDown(panel('left'), { key: 'Tab' });
+    await waitFor(() => expect(panel('right').getAttribute('data-active')).toBe('true'));
+    click('Курсор на файл right');
+    enable();
+    expect(screen.getByRole('region', { name: 'Быстрый просмотр, панель левая' }).className)
+      .toContain('row-start-1 col-start-1');
+  });
+
+  it('повтор выключает режим и возвращает обе панели', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    await flush();
+    enable();
+
+    expect(mode()).toBe('off');
+    expect(document.querySelector('[data-qv-bar]')).toBeNull();
+    expect(panel('left').getAttribute('data-hidden')).toBe('false');
+    expect(panel('right').getAttribute('data-hidden')).toBe('false');
+  });
+
+  it('док берёт строку под курсором, а не отмеченные объекты', async () => {
+    render(<App />);
+    click('Выделить всё слева');
+    click('Курсор на другой файл left');
+    enable();
+
+    expect(bar()).toBe('b.txt — читаю файл');
+    expect(bar()).not.toContain('a.txt');
+  });
+
+  it('док следует за шагом курсора и читает новый файл', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) =>
+      utf8.encode(path.endsWith('b.txt') ? 'тело B' : 'тело A'));
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    await waitFor(() => expect(bodyText()).toBe('тело A'));
+
+    click('Курсор на другой файл left');
+    await waitFor(() => expect(bodyText()).toBe('тело B'));
+    expect(mocks.readPreviewBytes).toHaveBeenNthCalledWith(1, '/tmp/left/a.txt');
+    expect(mocks.readPreviewBytes).toHaveBeenNthCalledWith(2, '/tmp/left/b.txt');
+    expect(bar()).toBe('b.txt — текст UTF-8');
+  });
+
+  it('шаг курсора показывает ожидание, а не прежнее тело', async () => {
+    // Ответ для `b.txt` намеренно задержан: без сброса тела эффектом док остался бы на
+    // показанных байтах `a.txt` и назвал бы чужое содержимое.
+    let releaseB: (bytes: Uint8Array) => void = () => {};
+    mocks.readPreviewBytes.mockImplementation((path: string) => (path.endsWith('b.txt')
+      ? new Promise<Uint8Array>((resolve) => {
+        releaseB = resolve;
+      })
+      : Promise.resolve(utf8.encode('тело A'))));
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    await waitFor(() => expect(bodyText()).toBe('тело A'));
+
+    click('Курсор на другой файл left');
+    expect(bar()).toBe('b.txt — читаю файл');
+    expect(bodyText()).toBeUndefined();
+
+    releaseB(utf8.encode('тело B'));
+    await flush();
+    expect(bodyText()).toBe('тело B');
+  });
+
+  it('идущее чтение прежнего файла не попадает в док после шага курсора', async () => {
+    // Ответ на `a.txt` намеренно задержан: без токена он доехал бы позже и затёр бы
+    // показанное тело `b.txt`, а пользователь прочитал бы не тот файл.
+    let releaseA: (bytes: Uint8Array) => void = () => {};
+    mocks.readPreviewBytes.mockImplementation((path: string) => (path.endsWith('a.txt')
+      ? new Promise<Uint8Array>((resolve) => {
+        releaseA = resolve;
+      })
+      : Promise.resolve(utf8.encode('тело B'))));
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    click('Курсор на другой файл left');
+    await waitFor(() => expect(bodyText()).toBe('тело B'));
+
+    releaseA(utf8.encode('тело A'));
+    await flush();
+    expect(bodyText()).toBe('тело B');
+    expect(bar()).toBe('b.txt — текст UTF-8');
+  });
+
+  it('каталог под курсором назван отказом и не читается', async () => {
+    render(<App />);
+    click('Курсор на каталог left');
+    enable();
+
+    expect(mode()).toBe('left');
+    expect(notice()).toContain('каталог');
+    expect(mocks.readPreviewBytes).not.toHaveBeenCalled();
+  });
+
+  it('удалённый файл назван нереализованным и не читается', async () => {
+    render(<App />);
+    click('Курсор на удалённый left');
+    enable();
+
+    expect(notice()).toContain('удалённый файл');
+    expect(mocks.readPreviewBytes).not.toHaveBeenCalled();
+  });
+
+  it('пустой список под курсором назван, а не оставлен пустым', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    click('Снять курсор left');
+
+    expect(bar()).toBe('быстрый просмотр — список пуст');
+    expect(notice()).toContain('под курсором нет строки');
+  });
+
+  it('источником становится активная панель, а док встаёт напротив', async () => {
+    render(<App />);
+    click('Курсор на файл right');
+    click('Курсор на файл left');
+    fireEvent.keyDown(panel('left'), { key: 'Tab' });
+    await waitFor(() => expect(panel('right').getAttribute('data-active')).toBe('true'));
+    enable();
+
+    expect(mode()).toBe('right');
+    expect(panel('left').getAttribute('data-hidden')).toBe('true');
+    expect(screen.getByRole('region', { name: 'Быстрый просмотр, панель левая' })).toBeInTheDocument();
+    expect(bar()).toBe('a.txt — читаю файл');
+  });
+
+  it('Tab уходит на соседнюю панель без дока и остаётся на списке с доком', async () => {
+    render(<App />);
+    fireEvent.keyDown(panel('left'), { key: 'Tab' });
+    await waitFor(() => expect(panel('right').getAttribute('data-active')).toBe('true'));
+    fireEvent.keyDown(panel('right'), { key: 'Tab' });
+    await waitFor(() => expect(panel('left').getAttribute('data-active')).toBe('true'));
+
+    click('Курсор на файл left');
+    enable();
+    fireEvent.keyDown(panel('left'), { key: 'Tab' });
+    await flush();
+    // Панель под доком списком не владеет: фокус обязан остаться у источника.
+    expect(panel('left').getAttribute('data-active')).toBe('true');
+    expect(panel('right').getAttribute('data-active')).toBe('false');
+  });
+
+  it('пункт меню включает и выключает тот же режим, что и клавиша', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    expect(menuState()).toBe('off');
+
+    click('view.quickView');
+    expect(mode()).toBe('left');
+    expect(menuState()).toBe('on');
+
+    click('view.quickView');
+    expect(mode()).toBe('off');
+    expect(menuState()).toBe('off');
+  });
+
+  it('одна панель при активном доке не схлопывается: вторая дорожка нужна доку', async () => {
+    render(<App />);
+    click('view.single');
+    await waitFor(() => expect(document.querySelector('main')?.className).toContain('grid-cols-[minmax(0,1fr)]'));
+
+    click('Курсор на файл left');
+    enable();
+    await flush();
+    expect(document.querySelector('main')?.className).toContain('46px');
+    expect(screen.getByRole('region', { name: 'Быстрый просмотр, панель правая' })).toBeInTheDocument();
+  });
+
+  it('строка справки называет клавишу и где показывается тело', async () => {
+    render(<App />);
+    click('help.keys.files');
+
+    const dialog = await screen.findByRole('dialog', { name: 'Горячие клавиши' });
+    expect(dialog.textContent).toContain('Быстрый просмотр: содержимое строки под курсором в панели напротив');
+    // Просмотр по `F3` остаётся: док его не заменяет, а побайтовый показ — там же.
+    expect(dialog.textContent).toContain('F3');
+  });
+
+  it('сдвиг у клавиши не трогает режим: отдельное окно — следующий шаг строки', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    fireEvent.keyDown(window, { key: 'q', ctrlKey: true, shiftKey: true });
+    await flush();
+
+    // `Ctrl+Shift+Q` у донора открывает отдельное окно Quick view. Пока его нет, клавиша
+    // обязана остаться непрожитой: перехват без действия лишил бы её будущего владельца.
+    expect(mode()).toBe('off');
+    expect(document.querySelector('[data-qv-bar]')).toBeNull();
+    expect(mocks.readPreviewBytes).not.toHaveBeenCalled();
+  });
+
+  it('тот же курсор второй раз не перечитывает файл', async () => {
+    mocks.readPreviewBytes.mockResolvedValue(utf8.encode('тело A'));
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    await waitFor(() => expect(bodyText()).toBe('тело A'));
+
+    click('Курсор на файл left');
+    await flush();
+    expect(mocks.readPreviewBytes).toHaveBeenCalledTimes(1);
+    expect(bodyText()).toBe('тело A');
   });
 });

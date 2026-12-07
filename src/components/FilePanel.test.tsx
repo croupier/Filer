@@ -19,6 +19,7 @@ import { FILTER_PRESETS } from '../lib/filterPresets';
 import { formatNumber } from '../lib/format';
 import type { ColumnKey, ColumnWidths } from '../lib/columns';
 import { hexGeom, type HexWidth } from '../lib/hexdump';
+import type { QuickViewEntry } from '../lib/quickView';
 import type { CompareRow, CompareSide, CompareVerdict, DirectoryPage, FileEntry, PanelCommand } from '../types';
 import type { Visit } from '../lib/navigationHistory';
 import { FilePanel } from './FilePanel';
@@ -154,6 +155,9 @@ function renderPanel(options: {
   cmdHistory?: string[];
   onCommandHistory?: (line: string) => void;
   onCommandHistoryDrop?: (at: number) => void;
+  /// Строка под курсором для дока быстрого просмотра (TC 3.2, #331 шаг 1): панель отдаёт
+  /// её наверх, приложение рисует док в своей сетке.
+  onCursorChange?: (side: 'left' | 'right', entry: QuickViewEntry | null) => void;
 } = {}) {
   const props = {
     side: 'left' as const,
@@ -163,6 +167,7 @@ function renderPanel(options: {
     onLog: vi.fn(),
     onOpenEntry: vi.fn(),
     onSelectionChange: vi.fn(),
+    onCursorChange: vi.fn(),
     onMenuAction: vi.fn(),
     cmdHistory: [] as string[],
     onCommandHistory: vi.fn(),
@@ -7172,3 +7177,178 @@ describe('ширина hex-строки в окне панели (TC 3.1, #253 (
     expect(hexRows()[0]).toHaveLength(hexGeom(8).textCol + 2);
   });
 });
+
+/// Проводка строки под курсором наверх (TC 3.2, #331 шаг 1). Отбор строки, отказ по
+/// каталогу и подписи дока относятся к слою (`quickView.test.ts`) и к доку
+/// (`QuickViewPane.test.tsx`); здесь проверяется только обещание панели: назвать курсор
+/// после загрузки, проследить за его шагом и не повторять вызов на рендерах, где курсор
+/// не менялся — иначе док перечитывал бы тот же файл на каждом обновлении списка.
+describe('строка под курсором для дока (TC 3.2, #331 шаг 1)', () => {
+  const rows = (items: FileEntry[]): DirectoryPage => ({
+    entries: items,
+    total: items.length,
+    offset: 0,
+    limit: 200,
+  });
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+  const list = () => screen.getByRole('listbox');
+  const refresh = (token: number): PanelCommand => ({ side: 'left', kind: 'refresh', token });
+  const calls = (mock: unknown) => ((mock as { mock: { calls: unknown[][] } }).mock.calls ?? []);
+  const named = (mock: unknown) => calls(mock).map((call) => (call[1] === null ? null : (call[1] as QuickViewEntry).name));
+
+  const fileRow = (name: string, size: number, over: Partial<FileEntry> = {}): FileEntry => ({
+    ...entry(name),
+    path: `/tmp/home/${name}`,
+    size,
+    ...over,
+  });
+
+  beforeEach(() => {
+    mocks.listDirectory.mockResolvedValue(rows([
+      fileRow('a.txt', 11),
+      fileRow('b.txt', 22),
+      fileRow('docs', 0, { isDir: true }),
+    ]));
+  });
+
+  it('после загрузки названа первая строка со своими полями', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('a.txt');
+    await flush();
+    expect(props.onCursorChange).toHaveBeenCalledTimes(1);
+    expect(props.onCursorChange).toHaveBeenCalledWith('left', {
+      name: 'a.txt',
+      path: '/tmp/home/a.txt',
+      size: 11,
+      isDir: false,
+      remote: false,
+    });
+  });
+
+  it('шаг курсора отдаёт наверх следующую строку', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('a.txt');
+    await flush();
+    fireEvent.keyDown(list(), { key: 'ArrowDown' });
+    await flush();
+    expect(props.onCursorChange).toHaveBeenLastCalledWith('left', expect.objectContaining({ name: 'b.txt' }));
+    expect(named(props.onCursorChange)).toEqual(['a.txt', 'b.txt']);
+  });
+
+  it('каталог под курсором уходит с своим признаком, а не как файл', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('a.txt');
+    await flush();
+    fireEvent.keyDown(list(), { key: 'ArrowDown' });
+    fireEvent.keyDown(list(), { key: 'ArrowDown' });
+    await flush();
+    expect(props.onCursorChange).toHaveBeenLastCalledWith('left', expect.objectContaining({
+      name: 'docs',
+      isDir: true,
+    }));
+  });
+
+  it('перерисовка панели без движения курсора не повторяет вызов', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('a.txt');
+    await flush();
+    const before = calls(props.onCursorChange).length;
+    rerender(<FilePanel {...props} active={false} showHidden={false} />);
+    await flush();
+    expect(props.onCursorChange).toHaveBeenCalledTimes(before);
+  });
+
+  it('перечитывание того же списка не повторяет вызов', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('a.txt');
+    await flush();
+    const before = calls(props.onCursorChange).length;
+    mocks.listDirectory.mockResolvedValue(rows([
+      fileRow('a.txt', 11),
+      fileRow('b.txt', 22),
+      fileRow('docs', 0, { isDir: true }),
+    ]));
+    rerender(<FilePanel {...props} panelCommand={refresh(2)} />);
+    await flush();
+    await screen.findByText('a.txt');
+    expect(props.onCursorChange).toHaveBeenCalledTimes(before);
+  });
+
+  it('смена размера той же строки называется заново', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('a.txt');
+    await flush();
+    mocks.listDirectory.mockResolvedValue(rows([fileRow('a.txt', 999), fileRow('b.txt', 22)]));
+    rerender(<FilePanel {...props} panelCommand={refresh(3)} />);
+    await flush();
+    expect(props.onCursorChange).toHaveBeenLastCalledWith('left', expect.objectContaining({
+      name: 'a.txt',
+      size: 999,
+    }));
+  });
+
+  it('пустой список после наполненного снимает строку дока', async () => {
+    const { rerender, props } = renderPanel();
+    await screen.findByText('a.txt');
+    await flush();
+    mocks.listDirectory.mockResolvedValue(rows([]));
+    rerender(<FilePanel {...props} panelCommand={refresh(4)} />);
+    await flush();
+    expect(props.onCursorChange).toHaveBeenLastCalledWith('left', null);
+  });
+
+  it('пустой список с самого начала не зовёт панель наверх: курсора нет и в приложении', async () => {
+    mocks.listDirectory.mockResolvedValue(rows([]));
+    const { props } = renderPanel();
+    await screen.findByRole('listbox');
+    await flush();
+    expect(props.onCursorChange).not.toHaveBeenCalled();
+  });
+
+  it('последняя строка не отдаёт курсор за границу списка', async () => {
+    mocks.listDirectory.mockResolvedValue(rows([fileRow('a.txt', 11), fileRow('b.txt', 22)]));
+    const { props } = renderPanel();
+    await screen.findByText('a.txt');
+    await flush();
+    fireEvent.keyDown(list(), { key: 'ArrowDown' });
+    fireEvent.keyDown(list(), { key: 'ArrowDown' });
+    fireEvent.keyDown(list(), { key: 'ArrowEnd' });
+    await flush();
+    const reported = named(props.onCursorChange).filter((name) => name !== null);
+    expect(reported.every((name) => ['a.txt', 'b.txt'].includes(name as string))).toBe(true);
+    expect(props.onCursorChange).toHaveBeenLastCalledWith('left', expect.objectContaining({ name: 'b.txt' }));
+  });
+
+  it('правая панель называет свою сторону', async () => {
+    const { props } = renderPanel({ side: 'right' });
+    await screen.findByText('a.txt');
+    await flush();
+    expect(props.onCursorChange).toHaveBeenCalledWith('right', expect.objectContaining({ name: 'a.txt' }));
+  });
+
+  it('удалённый путь помечается удалённым, локальный — нет', async () => {
+    mocks.listDirectory.mockResolvedValue(rows([
+      { ...fileRow('onhost.txt', 5), path: 'mac:/tmp/onhost.txt' },
+      fileRow('local.txt', 6),
+    ]));
+    const { props } = renderPanel();
+    await screen.findByText('onhost.txt');
+    await flush();
+    expect(props.onCursorChange).toHaveBeenCalledWith('left', expect.objectContaining({
+      name: 'onhost.txt',
+      remote: true,
+    }));
+    fireEvent.keyDown(list(), { key: 'ArrowDown' });
+    await flush();
+    expect(props.onCursorChange).toHaveBeenLastCalledWith('left', expect.objectContaining({
+      name: 'local.txt',
+      remote: false,
+    }));
+  });
+});
+

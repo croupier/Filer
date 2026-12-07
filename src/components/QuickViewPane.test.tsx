@@ -1,0 +1,246 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import type { RenderResult } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ComponentProps } from 'react';
+import { QuickViewPane } from './QuickViewPane';
+import type { QuickViewEntry } from '../lib/quickView';
+import type { PreviewView } from '../lib/preview';
+
+/// Этап 174 (TC 3.2, #331 шаг 1): док быстрого просмотра.
+///
+/// Решения «что показать» и «почему отказ» проверяет `quickView.test.ts`; здесь проверяется
+/// то, чего чистый слой не видит: что док остаётся областью, а не окном, не забирает клавиши
+/// у списка, берёт адрес объекта из показанных байт, снимает его при смене тела и зовёт
+/// выключение кнопкой с доступным именем.
+
+const utf8 = new TextEncoder();
+
+const file = (over: Partial<QuickViewEntry> = {}): QuickViewEntry => ({
+  name: 'notes.txt',
+  path: 'D:\\notes\\notes.txt',
+  size: 12,
+  isDir: false,
+  remote: false,
+  ...over,
+});
+
+// Флаги только готового тела: `Partial<PreviewView>` размывает бы `status` в union из трёх
+// состояний, и конструктор не сходился бы с возвращаемым типом.
+type ReadyView = Extract<PreviewView, { status: 'ready' }>;
+const textView = (
+  content = 'привет\nworld',
+  over: Omit<ReadyView, 'status' | 'bytes'> = {},
+): PreviewView => ({
+  status: 'ready',
+  bytes: utf8.encode(content),
+  ...over,
+});
+
+const body = (bytes: Uint8Array): PreviewView => ({ status: 'ready', bytes, endReached: true });
+
+// Растр и медиа: в jsdom нет ни `URL.createObjectURL`, ни декодеров, поэтому адрес
+// подставляется, а тип читается из `Blob` — именно тип решает, нарисует ли `<img>` картинку.
+const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00]);
+const MP3 = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x00, 0x00]);
+const MP4 = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+
+let created: { url: string; type: string; size: number }[] = [];
+let revoked: string[] = [];
+let mounted: RenderResult | null = null;
+
+beforeEach(() => {
+  created = [];
+  revoked = [];
+  mounted = null;
+  vi.stubGlobal('URL', {
+    createObjectURL: (blob: Blob) => {
+      const url = `blob:quickview/${created.length}`;
+      created.push({ url, type: blob.type, size: blob.size });
+      return url;
+    },
+    revokeObjectURL: (url: string) => {
+      revoked.push(url);
+    },
+  });
+});
+
+afterEach(() => {
+  mounted?.unmount();
+  mounted = null;
+  vi.unstubAllGlobals();
+});
+
+function renderPane(over: Partial<ComponentProps<typeof QuickViewPane>> = {}) {
+  const onClose = vi.fn();
+  const props: ComponentProps<typeof QuickViewPane> = {
+    side: 'right',
+    entry: file(),
+    view: textView(),
+    onClose,
+  };
+  mounted = render(<QuickViewPane {...props} {...over} />);
+  const rerenderProps = (next: Partial<ComponentProps<typeof QuickViewPane>> = {}) =>
+    mounted?.rerender(<QuickViewPane {...props} {...over} {...next} />);
+  return { ...mounted, rerenderProps, onClose };
+}
+
+const shell = () => screen.getByRole('region', { name: 'Быстрый просмотр, панель правая' });
+const bar = () => document.querySelector('[data-qv-bar]')?.textContent;
+const bodyText = () => document.querySelector('[data-qv-text]')?.textContent;
+const notice = () => document.querySelector('[data-qv-notice]')?.textContent;
+const query = (selector: string) => document.querySelector(selector);
+
+describe('док быстрого просмотра (TC 3.2, шаг 1)', () => {
+  it('это область, а не окно: список остаётся владельцем клавиш', () => {
+    renderPane();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(shell().getAttribute('data-quick-view')).toBe('right');
+  });
+
+  it('сторона дока отличается в разметке и в доступном имени', () => {
+    renderPane({ side: 'left' });
+    expect(screen.getByRole('region', { name: 'Быстрый просмотр, панель левая' })
+      .getAttribute('data-quick-view')).toBe('left');
+  });
+
+  it('сеточная ячейка из разметки приложения попадает на оболочку дока', () => {
+    const { rerenderProps } = renderPane({ className: 'row-start-1 col-start-3' });
+    expect(shell().className).toContain('row-start-1 col-start-3');
+    // Свои классы оболочки при этом остаются: док обязан и стоять в ячейке, и быть панелью.
+    expect(shell().className).toContain('flex-col');
+    rerenderProps({ className: undefined });
+    expect(shell().className).not.toContain('col-start');
+  });
+
+  it('текст показывается телом, а плашка имени называет разбор', () => {
+    renderPane();
+    expect(bar()).toBe('notes.txt — текст UTF-8');
+    expect(bodyText()).toBe('привет\nworld');
+    expect(notice()).toBeUndefined();
+    expect(query('[data-qv-truncated]')).toBeNull();
+  });
+
+  it('размер берётся из строки панели и называется числом', () => {
+    renderPane({ entry: file({ size: 2048 }) });
+    expect(query('[data-qv-size]')?.textContent).toBe('2.00 КиБ');
+  });
+
+  it('отсутствующий размер назван, а не оставлен прочерком', () => {
+    renderPane({ entry: file({ size: null }) });
+    expect(query('[data-qv-size]')?.textContent).toBe('размер неизвестен');
+  });
+
+  it('пустой список назван в плашке, а не схлопнут в пустой заголовок', () => {
+    renderPane({ entry: null });
+    expect(bar()).toBe('быстрый просмотр — список пуст');
+    expect(notice()).toContain('под курсором нет строки');
+    expect(query('[data-qv-size]')).toBeNull();
+    expect(query('[data-qv-text]')).toBeNull();
+  });
+
+  it('каталог остаётся отказом даже с готовым телом', () => {
+    renderPane({ entry: file({ name: 'docs', isDir: true }), view: textView('тело каталога?') });
+    expect(bar()).toContain('docs');
+    expect(notice()).toContain('каталог');
+    expect(query('[data-qv-text]')).toBeNull();
+  });
+
+  it('удалённый файл назван нереализованным, а не пустым', () => {
+    renderPane({ entry: file({ name: 'song.mp3', remote: true }), view: { status: 'loading' } });
+    expect(notice()).toContain('удалённый файл');
+    expect(notice()).toContain('не реализован');
+  });
+
+  it('чтение названо состоянием, а не пустотой', () => {
+    renderPane({ view: { status: 'loading' } });
+    expect(notice()).toBe('читаю файл…');
+    expect(bar()).toBe('notes.txt — читаю файл');
+  });
+
+  it('ошибка чтения названа причиной из команды', () => {
+    renderPane({ view: { status: 'error', message: 'нет доступа' } });
+    expect(notice()).toBe('не прочитать: нет доступа');
+  });
+
+  it('двоичное тело отправляет за побайтовым показом в окно F3', () => {
+    renderPane({
+      entry: file({ size: 8 }),
+      view: body(new Uint8Array([0, 1, 0, 2, 0, 3, 0, 4])),
+    });
+    expect(query('[data-qv-text]')).toBeNull();
+    expect(notice()).toContain('двоичное тело');
+    expect(notice()).toContain('Ctrl+H');
+  });
+
+  it('пустой файл назван пустым, а не текстом нулевой длины', () => {
+    renderPane({ entry: file({ size: 0 }), view: body(new Uint8Array([])) });
+    expect(query('[data-qv-empty]')?.textContent).toBe('файл пуст');
+    expect(bar()).toBe('notes.txt — пустой файл');
+  });
+
+  it('усечённый текст назван плашкой, а не показан целым', () => {
+    renderPane({
+      entry: file({ size: 4096 }),
+      view: { status: 'ready', bytes: utf8.encode('длинное тело'), endReached: false },
+    });
+    expect(bodyText()).toBe('длинное тело');
+    expect(query('[data-qv-truncated]')?.textContent).toContain('показаны первые');
+  });
+
+  it('картинка берёт адрес из показанных байт и называет формат', () => {
+    renderPane({ entry: file({ name: 'shot.png', size: PNG.length }), view: body(PNG) });
+    expect(bar()).toBe('shot.png — картинка PNG');
+    expect(created).toHaveLength(1);
+    expect(created[0]?.type).toBe('image/png');
+    expect(created[0]?.size).toBe(PNG.length);
+    expect(query('[data-qv-image]')?.getAttribute('src')).toBe(created[0]?.url);
+    expect(query('[data-qv-image]')?.getAttribute('alt')).toBe('shot.png');
+  });
+
+  it('картинка больше потолка чтения остаётся отказом без адреса', () => {
+    renderPane({
+      entry: file({ name: 'shot.png', size: PNG.length + 5_000_000 }),
+      view: { status: 'ready', bytes: PNG, endReached: false },
+    });
+    expect(created).toHaveLength(0);
+    expect(query('[data-qv-image]')).toBeNull();
+    expect(notice()).toContain('не влез');
+  });
+
+  it('аудио получает плеер со своими органами управления', () => {
+    renderPane({ entry: file({ name: 'voice.mp3', size: MP3.length }), view: body(MP3) });
+    expect(bar()).toBe('voice.mp3 — аудио MP3');
+    expect(query('[data-qv-media] audio[controls]')).toBeTruthy();
+    expect(created[0]?.type).toBe('audio/mpeg');
+  });
+
+  it('видео получает видеоэлемент', () => {
+    renderPane({ entry: file({ name: 'clip.mp4', size: MP4.length }), view: body(MP4) });
+    expect(query('[data-qv-media] video[controls]')).toBeTruthy();
+  });
+
+  it('смена тела с картинки на текст снимает старый адрес объекта', () => {
+    const { rerenderProps } = renderPane({
+      entry: file({ name: 'shot.png', size: PNG.length }),
+      view: body(PNG),
+    });
+    expect(revoked).toHaveLength(0);
+    rerenderProps({ view: textView('не картинка') });
+    expect(revoked).toEqual([created[0]?.url]);
+    expect(query('[data-qv-image]')).toBeNull();
+    expect(bodyText()).toBe('не картинка');
+  });
+
+  it('кнопка выключения названа и зовёт закрытие один раз', () => {
+    const { onClose } = renderPane();
+    fireEvent.click(screen.getByRole('button', { name: 'Выключить быстрый просмотр' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('подвал называет клавишу выключения и остающуюся у списка навигацию', () => {
+    renderPane();
+    const hint = query('[data-qv-hint]')?.textContent ?? '';
+    expect(hint).toContain('Ctrl+Q');
+    expect(hint).toContain('док следует за курсором');
+  });
+});

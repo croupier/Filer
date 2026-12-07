@@ -133,6 +133,7 @@ import {
 } from '../lib/directoryCache';
 import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from '../lib/format';
 import { appendPreviewBytes, previewMoreRequest, previewWindowReachedEnd, type PreviewView } from '../lib/preview';
+import { quickViewEntryOf, type QuickViewEntry } from '../lib/quickView';
 import {
   clearSearchSelection,
   filterSearchHits,
@@ -209,6 +210,10 @@ interface FilePanelProps {
   onLog: (message: string, level?: LogLevel) => void;
   onOpenEntry: (entry: FileEntry) => void;
   onSelectionChange: (side: PanelSide, selection: PanelSelection) => void;
+  /** Строка под курсором для дока быстрого просмотра (TC 3.2, #331). Курсор живёт в
+   *  списке, а сетку дока рисует `App`, поэтому значение уходит вверх тем же тоном, что
+   *  и выделение: панель не решает, показывать ли док. */
+  onCursorChange?: (side: PanelSide, entry: QuickViewEntry | null) => void;
   /** Счётчик внешних обновлений: Ctrl+R и завершение фоновой задачи. */
   reloadToken?: number;
   /** Команда глобального тулбара: применяется только панелью, указанной в side. */
@@ -490,6 +495,7 @@ export function FilePanel({
   onLog,
   onOpenEntry,
   onSelectionChange,
+  onCursorChange,
   reloadToken = 0,
   selectionCommand,
   panelCommand,
@@ -1684,6 +1690,20 @@ export function FilePanel({
       dir: currentPath,
       name: entry?.name ?? null,
     };
+  });
+
+  // TC 3.2 (#331): строка под курсором уходит в `App`, потому что док рисует сетка
+  // приложения. Сравнение по пути и размеру, а не по объекту: список пересобирается на
+  // каждом рендере, и без него док перечитывал бы тот же файл при каждом обновлении панели.
+  const quickCursorEntry = quickViewEntryOf(visibleEntries, cursor, isRemotePath);
+  const cursorReportRef = useRef<string>('');
+  useEffect(() => {
+    const key = quickCursorEntry === null
+      ? ''
+      : `${quickCursorEntry.path}\n${quickCursorEntry.size ?? ''}\n${quickCursorEntry.isDir ? 'dir' : 'file'}`;
+    if (key === cursorReportRef.current) return;
+    cursorReportRef.current = key;
+    onCursorChange?.(side, quickCursorEntry);
   });
 
   // Крошки пути для breadcrumb-бара: пересчитываются только при смене каталога.

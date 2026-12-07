@@ -14,13 +14,16 @@ import {
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { BottomDock } from './components/BottomDock';
+import { QuickViewPane } from './components/QuickViewPane';
+import { quickViewLog, type QuickViewEntry } from './lib/quickView';
+import type { PreviewView } from './lib/preview';
 import type { HexWidth } from './lib/hexdump';
 import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import type { SettingsPage } from './components/SettingsDialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { checkTransferCapacity, compareDirectories, currentPlatform, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer, type SearchRequest } from './lib/files';
+import { checkTransferCapacity, compareDirectories, currentPlatform, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, type SearchRequest } from './lib/files';
 import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
 import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
@@ -222,6 +225,21 @@ export default function App() {
   const jobTasks = useRef(new Map<string, Task>());
   const [showHidden, setShowHidden] = useState(true);
   const [singlePanel, setSinglePanel] = useState(false);
+  /// Быстрый просмотр (TC 3.2, #331 шаг 1): режим принадлежит окну, а не панели, и хранит
+  /// сторону-источник — док занимает ячейку противоположной панели и показывает строку под
+  /// курсором источника. `null` — режима нет. Панель при этом не размонтируется: её `hidden`
+  /// только скрывает разметку, иначе шаг курсора терял бы вкладку и выделение списка.
+  const [quickView, setQuickView] = useState<{ side: PanelSide } | null>(null);
+  /// Строки под курсором обеих панелей: курсор живёт в списке, а решает показ приложение,
+  /// поэтому панель отдаёт его вверх тем же тоном, что и выделение.
+  const [cursorEntries, setCursorEntries] = useState<Record<PanelSide, QuickViewEntry | null>>({
+    left: null,
+    right: null,
+  });
+  /// Тело дока — то же состояние, что у окна `F3`: идущий ответ прежнего файла обязан
+  /// быть отброшен токеном, иначе шаг по списку показал бы текст прошлого объекта.
+  const [quickViewBody, setQuickViewBody] = useState<PreviewView>({ status: 'loading' });
+  const quickViewToken = useRef(0);
   const [orientation, setOrientation] = useState<PanelOrientation>(loadOrientation);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
   const [renameTemplates, setRenameTemplates] = useState<RenameTemplate[]>(loadRenameTemplates);
@@ -354,6 +372,13 @@ export default function App() {
       if (!panel) return;
       event.preventDefault();
       const nextSide: PanelSide = panel.dataset.filePanel === 'left' ? 'right' : 'left';
+      // Док быстрого просмотра (TC 3.2) занимает ячейку противоположной панели и сам
+      // списком не владеет: переключение на него оставило бы пользователя без фокуса,
+      // поэтому Tab остаётся на панели-источнике, а молчание названо в журнале.
+      if (quickView !== null && nextSide !== quickView.side) {
+        addLog('быстрый просмотр: панель занята доком — Tab остаётся на списке, Ctrl+Q выключает', 'warning');
+        return;
+      }
       setActivePanel(nextSide);
       document
         .querySelector<HTMLElement>(`[data-file-panel="${nextSide}"] [data-panel-focus]`)
@@ -361,7 +386,7 @@ export default function App() {
     };
     document.addEventListener('keydown', handlePanelTab);
     return () => document.removeEventListener('keydown', handlePanelTab);
-  }, []);
+  }, [addLog, quickView]);
 
   // Панель отдаёт новый объект выделения при каждом изменении списка, поэтому
   // состояние обновляем только по содержательным различиям. Записи сравниваем
@@ -387,6 +412,69 @@ export default function App() {
   const handleTabsChange = useCallback((side: PanelSide, tabs: WorkspaceTab[]) => {
     setWorkspace((current) => updateWorkspacePanel(current, side, tabs));
   }, []);
+
+  /// TC 3.2 (#331): панель отдаёт строку под курсором. Курсор живёт в списке, а док — в
+  /// сетке приложения, поэтому состояние уходит вверх тем же тоном, что и выделение.
+  const handleCursorChange = useCallback((side: PanelSide, entry: QuickViewEntry | null) => {
+    setCursorEntries((current) => {
+      const previous = current[side];
+      const unchanged = previous === null
+        ? entry === null
+        : entry !== null
+          && previous.path === entry.path
+          && previous.size === entry.size
+          && previous.isDir === entry.isDir;
+      return unchanged ? current : { ...current, [side]: entry };
+    });
+  }, []);
+
+  const quickViewSource = quickView?.side ?? null;
+  const quickViewEntry = quickViewSource === null ? null : cursorEntries[quickViewSource];
+  /// Сторона дока — противоположная источнику: у донора содержимое появляется в другой
+  /// панели, а не поверх собственного списка.
+  const quickViewPaneSide: PanelSide | null = quickViewSource === null
+    ? null
+    : quickViewSource === 'left' ? 'right' : 'left';
+
+  /// Чтение тела дока. Отказ (каталог, удалённый путь, пустой список) док называет сам по
+  /// строке слоя, поэтому сюда приходят только читаемые файлы; токен снимает идущий ответ
+  /// после шага курсора и после выключения режима.
+  useEffect(() => {
+    if (quickViewSource === null || quickViewEntry === null) return;
+    if (quickViewEntry.isDir || quickViewEntry.remote) return;
+    const token = quickViewToken.current + 1;
+    quickViewToken.current = token;
+    setQuickViewBody({ status: 'loading' });
+    void readPreviewBytes(quickViewEntry.path)
+      .then((bytes) => {
+        if (quickViewToken.current !== token) return;
+        setQuickViewBody({ status: 'ready', bytes });
+      })
+      .catch((error: unknown) => {
+        if (quickViewToken.current !== token) return;
+        setQuickViewBody({
+          status: 'error',
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }, [quickViewEntry, quickViewSource]);
+
+  /// `Ctrl+Q`: включить док над строкой под курсором активной панели и выключить повтором —
+  /// «The shortcut key to enable Quick view is CTRL+Q. To disable Quick view press CTRL+Q
+  /// again» (`.sandbox/tc-help/quick_view.htm`).
+  /// Ожидание чтения ставит эффект ниже, а не эта функция: включение всегда меняет
+  /// `quickViewSource`, поэтому сброс тела здесь дублировал бы эффект.
+  const toggleQuickView = useCallback(() => {
+    quickViewToken.current += 1;
+    if (quickView !== null) {
+      setQuickView(null);
+      addLog(quickViewLog(false, null), 'info');
+      return;
+    }
+    const entry = cursorEntries[activePanel];
+    setQuickView({ side: activePanel });
+    addLog(quickViewLog(true, entry), 'info');
+  }, [activePanel, addLog, cursorEntries, quickView]);
 
   const otherSide: PanelSide = activePanel === 'left' ? 'right' : 'left';
   const targetPath = selections[otherSide].path;
@@ -1404,6 +1492,7 @@ export default function App() {
           { label: 'F7', value: 'Новый каталог' },
           { label: 'Shift+F7', value: 'Новый каталог в панели-приёмнике' },
           { label: 'F3', value: 'Просмотр файла под курсором во внутреннем окне; соседние файлы — n и p, кодировка — цифры, закрытие — Esc или q' },
+          { label: 'Ctrl+Q', value: 'Быстрый просмотр: содержимое строки под курсором в панели напротив; повтор выключает' },
           { label: 'F4', value: 'Правка файла под курсором: своя программа из настроек, иначе редактор ОС; строка обновляется по возврату' },
           { label: 'Shift+F4', value: 'Новый файл (имя спрашивается)' },
           { label: 'Delete', value: 'В корзину' },
@@ -1514,6 +1603,13 @@ export default function App() {
           // отсекается явно — `Ctrl+Shift+F8` (отдельная колонка) приходит шагом 4.
           event.preventDefault();
           runPanelCommand('tree');
+        } else if (event.key.toLowerCase() === 'q' && !event.shiftKey) {
+          // Ctrl+Q (TC 3.2, #331): быстрый просмотр — док над строкой под курсором
+          // активной панели, повтор выключает. Сдвиг не перехватывается: отдельное окно
+          // `Ctrl+Shift+Q` — следующий шаг той же строки, а глушить клавишу без действия
+          // нельзя.
+          event.preventDefault();
+          toggleQuickView();
         } else if (event.key.toLowerCase() === 'v') {
           event.preventDefault();
           void pasteClipboard();
@@ -1615,7 +1711,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
-  }, [activePanel, activeJob, applyOrientation, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, orientation, pasteClipboard, putSelectionOnClipboard, refreshPanels, transfer]);
+  }, [activePanel, activeJob, applyOrientation, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, orientation, pasteClipboard, putSelectionOnClipboard, refreshPanels, toggleQuickView, transfer]);
 
   /// Действия сводки сравнения в панели и пунктов меню. Объявлены до обработчика
   /// меню: `handleMenuAction` берёт их в зависимости, а ссылка на позднюю константу
@@ -1831,9 +1927,14 @@ export default function App() {
         case 'view.single':
           setSinglePanel(true);
           break;
+        // TC 3.2 (#331): тот же вход, что и клавиша — режим переключает одна функция,
+        // иначе меню и `Ctrl+Q` разъехались бы по состоянию дока.
+        case 'view.quickView':
+          toggleQuickView();
+          break;
       }
     },
-    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, compareState, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, selectedOnly, showHelp, toggleCompareHideSame, toggleSelectedOnly, transfer],
+    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, compareState, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleSelectedOnly, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -2021,7 +2122,7 @@ export default function App() {
 
   const activeSelection = selections[activePanel];
 
-  const layout = layoutClasses(orientation, singlePanel);
+  const layout = layoutClasses(orientation, singlePanel, quickViewSource);
 
   return (
     <div className="flex h-full min-h-[640px] flex-col overflow-hidden bg-[#0c0f15] text-slate-200">
@@ -2043,6 +2144,7 @@ export default function App() {
           compareHideSame={compareState?.hideSame ?? false}
           orientation={orientation}
           selectedOnly={selectedOnly[activePanel]}
+          quickView={quickView !== null}
         />
         <div className="ml-auto flex items-center gap-3">
           <span className="rounded-full border border-blue-400/15 bg-blue-500/8 px-2 py-0.5 text-[10px] font-medium text-blue-300">
@@ -2079,16 +2181,17 @@ export default function App() {
 
       <Toolbar onAction={handleToolbarAction} />
 
-      <main className={layout.main} data-orientation={orientation}>
+      <main className={layout.main} data-orientation={orientation} data-quick-view={quickViewSource ?? 'off'}>
         <FilePanel
           side="left"
           active={activePanel === 'left'}
           showHidden={showHidden}
-          hidden={singlePanel && activePanel !== 'left'}
+          hidden={(singlePanel && activePanel !== 'left') || quickViewPaneSide === 'left'}
           onActivate={setActivePanel}
           onLog={addLog}
           onOpenEntry={openEntry}
           onSelectionChange={handleSelectionChange}
+          onCursorChange={handleCursorChange}
           initialPaths={workspace.left.paths}
           initialVisits={workspace.left.visits}
           initialActiveIndex={workspace.left.active}
@@ -2135,11 +2238,12 @@ export default function App() {
           side="right"
           active={activePanel === 'right'}
           showHidden={showHidden}
-          hidden={singlePanel && activePanel !== 'right'}
+          hidden={(singlePanel && activePanel !== 'right') || quickViewPaneSide === 'right'}
           onActivate={setActivePanel}
           onLog={addLog}
           onOpenEntry={openEntry}
           onSelectionChange={handleSelectionChange}
+          onCursorChange={handleCursorChange}
           initialPaths={workspace.right.paths}
           initialVisits={workspace.right.visits}
           initialActiveIndex={workspace.right.active}
@@ -2169,6 +2273,16 @@ export default function App() {
           onCommandHistory={rememberCommand}
           onCommandHistoryDrop={forgetCommand}
         />
+
+        {quickView !== null && (
+          <QuickViewPane
+            side={quickViewPaneSide ?? 'right'}
+            entry={quickViewEntry}
+            view={quickViewBody}
+            className={layout.pane}
+            onClose={toggleQuickView}
+          />
+        )}
       </main>
 
       <div className="flex h-10 shrink-0 items-center gap-2 border-y border-white/7 bg-[#10141c] px-3">
