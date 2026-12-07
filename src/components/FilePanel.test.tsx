@@ -6216,6 +6216,115 @@ describe('командная строка панели (TC 3.7, шаг 1)', () =
     // (урок Этапа 146).
     expect(cmd()?.getAttribute('title')).toContain('(50 последних команд)');
   });
+
+  it('Ctrl+Enter подставляет имя объекта под курсором и не запускает строку', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.change(cmd()!, { target: { value: 'git add' } });
+    // `false` — клавиша взята на себя: без `preventDefault` ENTER ушёл бы нативному
+    // поведению поля, а подстановка осталась бы необъявленной.
+    expect(fireEvent.keyDown(cmd()!, { key: 'Enter', ctrlKey: true })).toBe(false);
+
+    expect(cmd()?.value).toBe('git add file-0');
+    expect(mocks.runCommandLine).not.toHaveBeenCalled();
+    expect(props.onLog).not.toHaveBeenCalledWith(
+      expect.stringContaining('запускается'),
+      expect.anything(),
+    );
+  });
+
+  it('Ctrl+Shift+Enter подставляет имя вместе с путём', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.change(cmd()!, { target: { value: 'scp' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter', ctrlKey: true, shiftKey: true });
+
+    expect(cmd()?.value).toBe('scp /tmp/home/file-0');
+    expect(mocks.runCommandLine).not.toHaveBeenCalled();
+  });
+
+  it('голый Enter по-прежнему выполняет набранную строку', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.change(cmd()!, { target: { value: 'ls -l' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter', ctrlKey: false, shiftKey: false });
+    await flush();
+
+    // Выполненная строка из поля уходит (правило шага 1), поэтому здесь важно само
+    // обращение к оболочке с набранным текстом, а не имя под курсором.
+    expect(mocks.runCommandLine.mock.calls[0][1]).toBe('ls -l');
+    expect(cmd()?.value).toBe('');
+  });
+
+  it('Alt+Enter подстановку снимает: строка остаётся за выполнением', async () => {
+    // `Alt+Enter` — свойства окна, а не поле: ветка обязана пропускать клавишу,
+    // иначе сочетания разъехались бы по интерфейсу.
+    renderPanel();
+    await screen.findByText('file-0');
+
+    fireEvent.change(cmd()!, { target: { value: 'dir' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter', altKey: true, ctrlKey: true });
+    await flush();
+
+    // Подставленного имени в команде нет, и поле после выполнения пусто как всегда.
+    expect(mocks.runCommandLine.mock.calls[0][1]).toBe('dir');
+    expect(cmd()?.value).toBe('');
+  });
+
+  it('имя с пробелом подставляется в кавычках, путь — тоже', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([entry('отчёт за год.txt')]));
+    renderPanel();
+    await screen.findByText('отчёт за год.txt');
+
+    fireEvent.keyDown(cmd()!, { key: 'Enter', ctrlKey: true });
+    expect(cmd()?.value).toBe('"отчёт за год.txt"');
+
+    fireEvent.keyDown(cmd()!, { key: 'Enter', ctrlKey: true, shiftKey: true });
+    expect(cmd()?.value).toBe('"отчёт за год.txt" "/tmp/home/отчёт за год.txt"');
+  });
+
+  it('пустая панель: подстановка оставляет поле как есть', async () => {
+    mocks.listDirectory.mockImplementation(async () => rows([]));
+    renderPanel();
+    await flush();
+
+    fireEvent.change(cmd()!, { target: { value: 'git add' } });
+    fireEvent.keyDown(cmd()!, { key: 'Enter', ctrlKey: true });
+
+    expect(cmd()?.value).toBe('git add');
+    expect(mocks.runCommandLine).not.toHaveBeenCalled();
+  });
+
+  it('подстановка снимает навигацию по истории', async () => {
+    renderPanel({ cmdHistory: ['старая', 'свежая'] });
+    await screen.findByText('file-0');
+
+    fireEvent.keyDown(cmd()!, { key: 'ArrowUp' });
+    expect(cmd()?.value).toBe('свежая');
+    expect(cmd()?.getAttribute('data-cmd-recalled')).toBe('true');
+
+    fireEvent.keyDown(cmd()!, { key: 'Enter', ctrlKey: true });
+    expect(cmd()?.value).toBe('свежая file-0');
+    expect(cmd()?.getAttribute('data-cmd-recalled')).toBeNull();
+
+    // Сброс наблюдаем именно стрелкой: без него навигация осталась бы на индексе
+    // вызванной строки, следующая `ArrowUp` взяла бы «старая» и стёрла подстановку.
+    // На непустом поле стрелка обязана оставаться кареткой (#255 (д)).
+    fireEvent.keyDown(cmd()!, { key: 'ArrowUp' });
+    expect(cmd()?.value).toBe('свежая file-0');
+  });
+
+  it('подсказка поля называет обе клавиши подстановки', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+
+    const title = cmd()?.getAttribute('title') ?? '';
+    expect(title).toContain('Ctrl+Enter — подставить имя объекта под курсором');
+    expect(title).toContain('Ctrl+Shift+Enter — имя с путём');
+  });
 });
 
 

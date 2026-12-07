@@ -82,6 +82,8 @@ import {
   commandBodyRows,
   commandHiddenLines,
   commandLabel,
+  commandLineInsertMode,
+  commandLineWithEntry,
   commandOutputLines,
   commandSummary,
   COMMAND_CEILING_SECONDS,
@@ -4120,6 +4122,21 @@ export function FilePanel({
           onFocus={() => onActivate(side)}
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
+              // `Ctrl+Enter` и `Ctrl+Shift+Enter` подставляют в поле объект под
+              // курсором вместо выполнения (#255 (г)): голый ENTER остаётся за
+              // выполнением, а правило клавиш держит слой `cmdline.ts`.
+              const insert = commandLineInsertMode(event);
+              if (insert) {
+                event.preventDefault();
+                const next = commandLineWithEntry(cmdLine, cursorEntry, insert);
+                if (next !== null) {
+                  setCmdLine(next);
+                  // Подстановка — правка поля, поэтому навигация по истории снимается:
+                  // стрелка обязана идти от конца списка, а не от вызванной строки.
+                  setCmdNavAt(null);
+                }
+                return;
+              }
               event.preventDefault();
               void runPanelCommand(cmdLine);
               return;
@@ -4193,7 +4210,7 @@ export function FilePanel({
           aria-label="Командная строка"
           data-cmd-history={cmdHistory.length}
           data-cmd-recalled={cmdRecalled ? 'true' : undefined}
-          title={`Командная строка (TC 3.7): Enter — выполнить в каталоге панели, пустой Enter — запустить объект под курсором, Esc — очистить и вернуться в список, Tab — вернуться в список. Стрелки над пустым полем листают историю (${COMMAND_HISTORY_LIMIT} последних команд), Ctrl+↓ и Alt+F8 открывают её окном, Ctrl+E подставляет последнюю команду, Ctrl+↑ показывает весь вывод последней команды. Выполняет оболочка ОС (cmd.exe, zsh, sh); cd выполняется внутри и меняет каталог панели.`}
+          title={`Командная строка (TC 3.7): Enter — выполнить в каталоге панели, пустой Enter — запустить объект под курсором, Ctrl+Enter — подставить имя объекта под курсором, Ctrl+Shift+Enter — имя с путём, Esc — очистить и вернуться в список, Tab — вернуться в список. Стрелки над пустым полем листают историю (${COMMAND_HISTORY_LIMIT} последних команд), Ctrl+↓ и Alt+F8 открывают её окном, Ctrl+E подставляет последнюю команду, Ctrl+↑ показывает весь вывод последней команды. Выполняет оболочка ОС (cmd.exe, zsh, sh); cd выполняется внутри и меняет каталог панели.`}
           spellCheck={false}
           autoComplete="off"
           disabled={!currentPath}

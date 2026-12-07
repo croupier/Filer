@@ -3,6 +3,8 @@ import {
   commandBodyRows,
   commandHiddenLines,
   commandLabel,
+  commandLineInsertMode,
+  commandLineWithEntry,
   commandOutputNotice,
   commandLineCount,
   commandOutputLines,
@@ -215,5 +217,65 @@ describe('снятие команды по запросу (TC 3.7, #255 (в), ш
     const both = commandOutputNotice(outcome({ cancelled: true, timedOut: true }));
     expect(both).toContain('по запросу пользователя');
     expect(both).not.toContain('по потолку');
+  });
+});
+
+describe('подстановка объекта под курсором в строку панели (#255 (г))', () => {
+  const key = (patch: Partial<{ key: string; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; altKey: boolean }> = {}) => ({
+    key: 'Enter',
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    altKey: false,
+    ...patch,
+  });
+  const file = { name: 'file-0.txt', path: '/tmp/home/file-0.txt' };
+
+  it('клавиша: только ENTER с Ctrl или Cmd, сдвиг даёт путь, Alt отсекается', () => {
+    expect(commandLineInsertMode(key())).toBeNull();
+    expect(commandLineInsertMode(key({ ctrlKey: true }))).toBe('name');
+    expect(commandLineInsertMode(key({ metaKey: true }))).toBe('name');
+    expect(commandLineInsertMode(key({ ctrlKey: true, shiftKey: true }))).toBe('path');
+    expect(commandLineInsertMode(key({ metaKey: true, shiftKey: true }))).toBe('path');
+    expect(commandLineInsertMode(key({ ctrlKey: true, altKey: true }))).toBeNull();
+    expect(commandLineInsertMode(key({ ctrlKey: true, shiftKey: true, altKey: true }))).toBeNull();
+    expect(commandLineInsertMode(key({ key: 'a', ctrlKey: true }))).toBeNull();
+  });
+
+  it('имя встаёт в конец строки, путь — вместо имени', () => {
+    expect(commandLineWithEntry('git add ', file, 'name')).toBe('git add file-0.txt');
+    expect(commandLineWithEntry('git add', file, 'name')).toBe('git add file-0.txt');
+    expect(commandLineWithEntry('', file, 'name')).toBe('file-0.txt');
+    expect(commandLineWithEntry('scp', file, 'path')).toBe('scp /tmp/home/file-0.txt');
+  });
+
+  it('разделитель не удваивается: поле с конца пробелом уже разделено', () => {
+    expect(commandLineWithEntry('git add  ', file, 'name')).toBe('git add  file-0.txt');
+    expect(commandLineWithEntry('tail -n 1\n', file, 'name')).toBe('tail -n 1\nfile-0.txt');
+  });
+
+  it('имя и путь с пробелом отдаются одним аргументом в двойных кавычках', () => {
+    const spaced = { name: 'отчёт за год.txt', path: '/tmp/home/отчёт за год.txt' };
+    expect(commandLineWithEntry('code', spaced, 'name')).toBe('code "отчёт за год.txt"');
+    expect(commandLineWithEntry('code', spaced, 'path')).toBe('code "/tmp/home/отчёт за год.txt"');
+  });
+
+  it('кавычка внутри имени экранируется, иначе аргумент разваливается', () => {
+    const odd = { name: 'a"b.txt', path: '/tmp/home/a"b.txt' };
+    expect(commandLineWithEntry('cat', odd, 'name')).toBe('cat "a\\"b.txt"');
+  });
+
+  it('повторная клавиша добавляет объект снова: донор не заменяет, а дописывает', () => {
+    const once = commandLineWithEntry('git add', file, 'name');
+    expect(once).not.toBeNull();
+    expect(commandLineWithEntry(once!, file, 'name')).toBe('git add file-0.txt file-0.txt');
+  });
+
+  it('нечего подставлять — поле не трогать', () => {
+    // Курсор сходил на нет (пустая панель, загрузка), и подставленный `undefined`
+    // остался бы в строке словами.
+    expect(commandLineWithEntry('git add ', undefined, 'name')).toBeNull();
+    expect(commandLineWithEntry('git add ', { name: '', path: '' }, 'name')).toBeNull();
+    expect(commandLineWithEntry('git add ', { name: 'x', path: '' }, 'path')).toBeNull();
   });
 });

@@ -1320,6 +1320,21 @@ describe('строка панели в справке (TC 3.7, шаг 1)', () =>
     expect(row?.textContent).toContain('весь вывод последней команды');
     expect(row?.textContent).toContain('прокруткой');
   });
+
+  it('раздел навигации перечисляет обе клавиши подстановки объекта', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.navigation' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+
+    // Подстановка — клавиша поля, и без строк в справке о ней не догадаться: в
+    // подсказке поля её тоже бы не было, если бы правило жило только там.
+    const name = within(dialog).getByText('Ctrl+Enter в строке панели').parentElement;
+    expect(name?.textContent).toContain('имя объекта под курсором');
+    expect(name?.textContent).toContain('в двойных кавычках');
+    const path = within(dialog).getByText('Ctrl+Shift+Enter в строке панели').parentElement;
+    expect(path?.textContent).toContain('имя объекта под курсором вместе с путём');
+  });
 });
 
 describe('окно просмотра файла под курсором (TC 3.1, шаг 2)', () => {
