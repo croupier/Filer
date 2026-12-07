@@ -53,6 +53,17 @@ import {
   type RasterKind,
 } from '../lib/imagePreview';
 import {
+  formatVolumeLabel,
+  mediaLabel,
+  sniffMediaKind,
+  planMediaPreview,
+  volumeByStep,
+  volumeRatio,
+  volumeStepOfKey,
+  VOLUME_DEFAULT_PERCENT,
+  type MediaKind,
+} from '../lib/mediaPreview';
+import {
   decodePreview,
   PREVIEW_ENCODING_CHOICES,
   previewLoadLimitNotice,
@@ -170,9 +181,15 @@ function encodingLabel(decoded: PreviewDecoded) {
 /// просит следующее окно байт и называет то, что тело не цело. Шаг 3 (#253 (в)) добавил
 /// hex-форму: `Ctrl+H` переключает показ, тело остаётся тем же, и догрузка в hex не идёт,
 /// потому что окно рисует только первые `HEX_MAX_BYTES` и обязана назвать срез. Шаг (г) дал
-/// растровые картинки с зумом, шаг (д) — показ HTML без тегов (`Ctrl+M`): обе формы живут
-/// над тем же телом, а не вместо него, поэтому подсказка внизу перечисляет перебор,
-/// перечитку, кодировку, hex, HTML, копирование и закрытие.
+/// растровые картинки с зумом, шаг (д) — показ HTML без тегов (`Ctrl+M`) и мультимедиа:
+/// формы живут над тем же телом, а не вместо него, поэтому подсказка внизу перечисляет
+/// перебор, перечитку, кодировку, hex, HTML, копирование и закрытие, а на показанном
+/// медиа — ещё и громкость с переходом по списку в конце файла.
+///
+/// Мультимедиа (TC 3.1, #253 (д) шаг 3) играет тем же телом, что и картинка: решение
+/// «показывать или назвать причину» снимает слой `planMediaPreview`, а окно держит
+/// объект-URL, шкалу громкости и признак выключенного звука. Играть префиксом нельзя, поэтому
+/// отказ по потолку чтения называется теми же словами, что у растра.
 ///
 /// Копирование выделения у донора живёт в меню правой кнопки («the right-click context
 /// menu can be used to copy the selection as text or hexadecimal characters»,
@@ -291,6 +308,70 @@ export function PreviewDialog({
     setZoom(ZOOM_DEFAULT);
     return () => URL.revokeObjectURL(url);
   }, [imagePlan, view]);
+
+  // Мультимедиа (TC 3.1, #253 (д) шаг 3): план считает слой, окно держит объект-URL, шкалу
+  // громкости и выключенный звук. Формы взаимоисключающие: растр и медиа понюхом не
+  // пересекаются, но оба обязаны уступить hex и HTML-показу, где тело показывают иначе.
+  // Шкала при этом переживает шаг по списку: плеер у окна один, как у донора.
+  const mediaPlan = useMemo(
+    () => (view.status === 'ready' && !hex && !html
+      ? planMediaPreview(view.bytes, entry.size, view.endReached === true)
+      : null),
+    [view, hex, html, entry.size],
+  );
+  // Форма показа (hex, HTML) и пауза между файлами не меняют того, чем являются байты:
+  // шкала сбрасывается только на готовом теле, которое медиа не является.
+  const mediaKind = useMemo(
+    () => (view.status === 'ready' ? sniffMediaKind(view.bytes) : null),
+    [view],
+  );
+  const [media, setMedia] = useState<{ url: string; kind: MediaKind; element: 'audio' | 'video' } | null>(null);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [volume, setVolume] = useState(VOLUME_DEFAULT_PERCENT);
+  const [muted, setMuted] = useState(false);
+  const mediaShown = mediaPlan !== null && mediaPlan.show && media !== null && mediaError === null;
+  // Два ref-а, а не один общий: `useRef<HTMLMediaElement>` не подходит ни `<audio>`,
+  // ни `<video>` — движок типизирует каждый тег его же элементом.
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    if (mediaPlan === null || !mediaPlan.show || view.status !== 'ready') {
+      setMedia(null);
+      setMediaError(null);
+      // Громкость и выключенный звук принадлежат окну, а не файлу: донорская «playlist
+      // function» ведёт тот же плеер, и сброс на паузе между файлами вернул бы звук,
+      // который пользователь убрал. Чужое тело шкалу всё-таки сбрасывает — иначе она
+      // перешла бы следующему плееру тихой.
+      if (view.status === 'ready' && mediaKind === null) {
+        setVolume(VOLUME_DEFAULT_PERCENT);
+        setMuted(false);
+      }
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([view.bytes.slice()], { type: mediaPlan.mime }));
+    setMedia({ url, kind: mediaPlan.kind, element: mediaPlan.element });
+    setMediaError(null);
+    return () => URL.revokeObjectURL(url);
+  }, [mediaPlan, mediaKind, view]);
+
+  // Шкала применяется к элементу, а не остаётся числом в состоянии: подпись обязана
+  // совпадать с тем, что пользователь слышит. `muted` React ставит свойством, и эффект
+  // повторяет его здесь намеренно: шаг громкости при выключенном звуке не должен его
+  // случайно вернуть.
+  useEffect(() => {
+    const node = audioRef.current ?? videoRef.current;
+    if (node === null) return;
+    node.volume = volumeRatio(volume);
+    node.muted = muted;
+  }, [volume, muted, media]);
+
+  // Донорская «playlist function»: «Lister will switch at the end of a file automatically
+  // to the next file» (.sandbox/tc-help/listercontents.htm). Один файл в списке — переходить
+  // некуда, и конец трека обязан остаться концом, а не шагом по чужому каталогу.
+  const onMediaEnded = () => {
+    if (total > 1) onNext();
+  };
 
   // `Ctrl`+колесо масштабирует картинку, а не страницу. React навешивает `onWheel`
   // пассивным слушателем, и движок отклоняет `preventDefault` в нём, поэтому слушатель
@@ -570,6 +651,22 @@ export function PreviewDialog({
         return;
       }
     }
+    // Громкость мультимедиа: «Arrow up/down =change volume in 1% steps. Ctrl/Shift+up/down
+    // =change volume in 10% steps» и «M =Mute» (.sandbox/tc-help/listercontents.htm).
+    // Стрелки берутся только на показанном плеере: без него они остаются прокруткой тела,
+    // а в hex-форме главнее курсор выделения. `Alt` и `Meta` исключены: `Alt+стрелка` листает
+    // список файлов и обрабатывается выше.
+    const volStep = mediaShown ? volumeStepOfKey(event.key) : null;
+    if (volStep !== null && !event.altKey && !event.metaKey) {
+      event.preventDefault();
+      setVolume((prev) => volumeByStep(prev, volStep, event.ctrlKey || event.shiftKey));
+      return;
+    }
+    if (mediaShown && plain && event.key.toLowerCase() === 'm') {
+      event.preventDefault();
+      setMuted((prev) => !prev);
+      return;
+    }
     if (!plain) return;
     const letter = event.key.toLowerCase();
     // Цифры — кодировка по номеру пункта; `0` возвращает автоопределение.
@@ -607,7 +704,7 @@ export function PreviewDialog({
     // `HEX_MAX_BYTES`, и просить следующие байты, не показывая их, значило бы обещать
     // прокрутку, которой нет. Плашка среза называет это прямо. Растр — тот же случай:
     // картинка собирается из целого тела, а новое окно только сбросило бы зум.
-    if (hex || imagePlan !== null) return;
+    if (hex || imagePlan !== null || mediaPlan !== null) return;
     const el = event.currentTarget;
     if (!previewNearBodyEnd(el.scrollTop, el.clientHeight, el.scrollHeight)) return;
     onLoadMore();
@@ -745,6 +842,14 @@ export function PreviewDialog({
                 + ` · ${formatZoomLabel(zoom)}`}
             </span>
           )}
+          {/* Донор держит в шапке имя исполнителя и обложку — это разбор тегов, свой шаг.
+              Здесь шкала: формат, громкость и выключенный звук, потому что иначе
+              «тишина» неотличима от «не играет». */}
+          {mediaShown && media !== null && (
+            <span data-preview-media>
+              {`${mediaLabel(media.kind)} · ${formatVolumeLabel(volume, muted)}`}
+            </span>
+          )}
           <label className="flex shrink-0 items-center gap-1">
             показать как
             <select
@@ -866,6 +971,48 @@ export function PreviewDialog({
               {imagePlan.notice}
             </p>
           )}
+          {/* Мультимедиа: тот же приём, что с картинкой — тело уходит движку объектом,
+              а отказ называется числами. Элемент берётся из подписи тела, а не из расширения:
+              файл `song.mp3` с видео-контейнером внутри получит видеоплеер. */}
+          {view.status === 'ready' && mediaShown && media !== null && (
+            <div data-preview-media-player>
+              {media.element === 'audio' ? (
+                <audio
+                  ref={audioRef}
+                  src={media.url}
+                  controls
+                  muted={muted}
+                  data-preview-media-audio
+                  aria-label={`Проигрыватель ${entry.name}`}
+                  onEnded={onMediaEnded}
+                  onError={() => setMediaError('Кодек движка не смог разобрать эти байты.')}
+                  className="w-full max-w-[420px]"
+                />
+              ) : (
+                <video
+                  ref={videoRef}
+                  src={media.url}
+                  controls
+                  muted={muted}
+                  data-preview-media-video
+                  aria-label={`Проигрыватель ${entry.name}`}
+                  onEnded={onMediaEnded}
+                  onError={() => setMediaError('Кодек движка не смог разобрать эти байты.')}
+                  className="max-h-[52vh] w-full rounded-md bg-black/40"
+                />
+              )}
+            </div>
+          )}
+          {view.status === 'ready' && media !== null && mediaError !== null && (
+            <p className="text-amber-300" data-preview-media-error>
+              {`${mediaError} Подпись ${mediaLabel(media.kind)}, прочитано ${formatBytes(view.bytes.length)}.`}
+            </p>
+          )}
+          {view.status === 'ready' && mediaPlan !== null && !mediaPlan.show && (
+            <p className="text-amber-300" data-preview-media-refusal>
+              {mediaPlan.notice}
+            </p>
+          )}
           {/* Показ HTML без тегов (#253 (д) шаг 1): тело — снятый текст слоя, ссылки
               остаются кликабельными и подписаны адресом, а не только словом пользователя. */}
           {view.status === 'ready' && htmlShown && htmlPlan !== null && (
@@ -900,7 +1047,7 @@ export function PreviewDialog({
               )}
             </>
           )}
-          {view.status === 'ready' && !hex && decoded?.binary && imagePlan === null && (
+          {view.status === 'ready' && !hex && decoded?.binary && imagePlan === null && mediaPlan === null && (
             <p className="text-amber-300" data-preview-binary>
               Двоичный файл: текст не показываем, {formatBytes(view.bytes.length)} прочитано.
             </p>
@@ -949,7 +1096,7 @@ export function PreviewDialog({
             </p>
           )}
           {view.status === 'ready' && !hex && decoded && !decoded.binary && view.bytes.length > 0
-            && imagePlan === null && !htmlShown && (
+            && imagePlan === null && mediaPlan === null && !htmlShown && (
             <pre
               data-preview-text
               className="whitespace-pre font-mono text-[11px] leading-4 text-slate-200"
@@ -990,7 +1137,11 @@ export function PreviewDialog({
           {imageShown
             ? '+ и − — зум по донорской лестнице · Ctrl+колесо — тот же зум · Ctrl+0 — вернуть 100 %. '
             : ''}
-          {endReached && !loadError ? 'Файл прочитан до конца.' : 'Мультимедиа — следующий шаг просмотрщика (#253).'}
+          {mediaShown
+            ? '↑ и ↓ — громкость на 1 %, Ctrl или Shift со стрелкой — на 10 % · M — выключить звук · '
+              + 'в конце файла окно переходит к следующему. '
+            : ''}
+          {endReached && !loadError ? 'Файл прочитан до конца.' : 'Показаны не все байты.'}
         </p>
 
         {hexMenu !== null && (

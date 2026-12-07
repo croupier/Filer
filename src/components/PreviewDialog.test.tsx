@@ -295,7 +295,7 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
     expect(hint()).toBe(
       'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать ·'
         + ' 0 и цифры — кодировка · Ctrl+H — hex-форма · Ctrl+M — HTML без тегов · прокрутка вниз — догрузить.'
-        + ' Мультимедиа — следующий шаг просмотрщика (#253).',
+        + ' Показаны не все байты.',
     );
   });
 
@@ -315,7 +315,7 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
   it('оборванная догрузка не объявляет файл прочитанным до конца', () => {
     renderDialog({ view: readyView('привет\nworld', { endReached: true, loadError: 'файл занят другой программой' }) });
     expect(hint()).not.toContain('Файл прочитан до конца.');
-    expect(hint()).toContain('следующий шаг');
+    expect(hint()).toContain('Показаны не все байты.');
   });
 });
 
@@ -1859,4 +1859,302 @@ describe('ширина hex-строки в окне (TC 3.1, #253 (в), шаг 2
     renderDialog(hexAt(ramp(16), 16));
     expect(hint()).toContain('байт в строке');
   });
+});
+
+describe('мультимедиа во внутреннем просмотрщике (TC 3.1, #253 (д) шаг 3)', () => {
+  // Как и с картинкой: в jsdom нет ни `URL.createObjectURL`, ни кодеков. Плеер не играет сам,
+  // поэтому проверки берут то, что окно обязано показать глазами — элемент, шкалу, отказ.
+  let created: { url: string; type: string }[] = [];
+  let revoked: string[] = [];
+
+  beforeEach(() => {
+    created = [];
+    revoked = [];
+    vi.stubGlobal('URL', {
+      createObjectURL: (blob: Blob) => {
+        const url = `blob:preview/${created.length}`;
+        created.push({ url, type: blob.type });
+        return url;
+      },
+      revokeObjectURL: (url: string) => {
+        revoked.push(url);
+      },
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const ID3 = [0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21];
+  const WAV = [0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45];
+  const MP4 = [0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d];
+
+  const mediaShot = (
+    head: number[],
+    flags: { size?: number | null; endReached?: boolean; name?: string } = {},
+  ) => {
+    const bytes = new Uint8Array([...head, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    return {
+      bytes,
+      view: { status: 'ready' as const, bytes, endReached: flags.endReached ?? true },
+      entry: {
+        name: flags.name ?? 'notes.txt',
+        path: 'D:\\notes\\notes.txt',
+        size: flags.size === undefined ? bytes.length : flags.size,
+      },
+    };
+  };
+
+  const audioEl = () => document.querySelector('[data-preview-media-audio]') as HTMLAudioElement | null;
+  const videoEl = () => document.querySelector('[data-preview-media-video]') as HTMLVideoElement | null;
+  const mediaPlate = () => document.querySelector('[data-preview-media]')?.textContent;
+  const refusalPlate = () => document.querySelector('[data-preview-media-refusal]')?.textContent;
+  const errorPlate = () => document.querySelector('[data-preview-media-error]')?.textContent;
+  const ended = (node: Element) => {
+    act(() => {
+      node.dispatchEvent(new Event('ended', { bubbles: true }));
+    });
+  };
+
+  it('звуковой файл становится плеером, а не плашкой двоичного тела', () => {
+    const shot = mediaShot(ID3);
+    const { unmount } = renderDialog({ entry: shot.entry, view: shot.view });
+    const node = audioEl() as HTMLAudioElement | null;
+    expect(node).toBeTruthy();
+    expect(node?.getAttribute('src')).toBe('blob:preview/0');
+    expect(node?.getAttribute('aria-label')).toBe('Проигрыватель notes.txt');
+    expect(node?.hasAttribute('controls')).toBe(true);
+    expect(created).toEqual([{ url: 'blob:preview/0', type: 'audio/mpeg' }]);
+    expect(document.querySelector('[data-preview-binary]')).toBeNull();
+    expect(document.querySelector('[data-preview-text]')).toBeNull();
+    expect(refusalPlate()).toBeUndefined();
+    expect(errorPlate()).toBeUndefined();
+    expect(mediaPlate()).toBe('MP3 · громкость 100 %');
+    expect(audioEl()?.volume).toBe(1);
+    unmount();
+    expect(revoked).toEqual(['blob:preview/0']);
+  });
+
+  it('видео получает видеоплеер, а шкала называется форматом тела', () => {
+    const shot = mediaShot(MP4);
+    renderDialog({ entry: shot.entry, view: shot.view });
+    expect(videoEl()).toBeTruthy();
+    expect(audioEl()).toBeNull();
+    expect(created).toEqual([{ url: 'blob:preview/0', type: 'video/mp4' }]);
+    expect(mediaPlate()).toBe('MP4 · громкость 100 %');
+  });
+
+  it('префикс вместо файла называется числами, а не играется обрезком', () => {
+    const shot = mediaShot(ID3, { size: 4 * 1024 * 1024, endReached: false });
+    renderDialog({ entry: shot.entry, view: shot.view });
+    expect(audioEl()).toBeNull();
+    expect(mediaPlate()).toBeUndefined();
+    expect(refusalPlate()).toContain('MP3: прочитано 16 Б из 4.00 МиБ');
+    expect(refusalPlate()).toContain('2.00 МиБ');
+    expect(created).toEqual([]);
+    // Хвост подсказки обязан называть незакрытость байтов: окно уже играет, и старая
+    // формулировка обещала мультимедиа как не сделанное.
+    expect(hint()).toContain('Показаны не все байты.');
+  });
+
+  it('неизвестный размер без подтверждения конца — отказ', () => {
+    const shot = mediaShot(WAV, { size: null, endReached: false });
+    renderDialog({ entry: shot.entry, view: shot.view });
+    expect(audioEl()).toBeNull();
+    expect(refusalPlate()).toContain('WAV: размер объекта неизвестен');
+  });
+
+  it('стрелки двигают громкость на один процент, Ctrl и Shift — на десять', () => {
+    const shot = mediaShot(WAV);
+    renderDialog({ entry: shot.entry, view: shot.view });
+    fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+    expect(mediaPlate()).toBe('WAV · громкость 99 %');
+    fireEvent.keyDown(shell(), { key: 'ArrowDown', ctrlKey: true });
+    expect(mediaPlate()).toBe('WAV · громкость 89 %');
+    fireEvent.keyDown(shell(), { key: 'ArrowUp' });
+    expect(mediaPlate()).toBe('WAV · громкость 90 %');
+    fireEvent.keyDown(shell(), { key: 'ArrowUp', shiftKey: true });
+    // 90 + 10:Shift без Ctrl обязана давать тот же крупный шаг, что Ctrl, иначе часть
+    // донорских клавиш остаётся мелкой и до ста нужно десять нажатий.
+    expect(mediaPlate()).toBe('WAV · громкость 100 %');
+    expect(audioEl()?.volume).toBe(1);
+    // `Alt+стрелка` листает список и обрабатывается выше по обработчику: проверка
+    // сначала убавляет звук, иначе возврат к ста процентам спрятался бы за краем шкалы.
+    fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+    expect(mediaPlate()).toBe('WAV · громкость 99 %');
+    fireEvent.keyDown(shell(), { key: 'ArrowUp', altKey: true });
+    expect(mediaPlate()).toBe('WAV · громкость 99 %');
+    const gesture = new KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true, cancelable: true });
+    shell().dispatchEvent(gesture);
+    expect(gesture.defaultPrevented).toBe(false);
+  });
+
+  it('шкала держится краёв: сто и ноль не перешагиваются', () => {
+    const shot = mediaShot(WAV);
+    renderDialog({ entry: shot.entry, view: shot.view });
+    fireEvent.keyDown(shell(), { key: 'ArrowUp' });
+    expect(mediaPlate()).toBe('WAV · громкость 100 %');
+    for (let i = 0; i < 12; i += 1) fireEvent.keyDown(shell(), { key: 'ArrowDown', ctrlKey: true });
+    expect(mediaPlate()).toBe('WAV · громкость 0 %');
+    expect(audioEl()?.volume).toBe(0);
+    fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+    expect(mediaPlate()).toBe('WAV · громкость 0 %');
+  });
+
+  it('M выключает звук, не трогая шкалу, и включает обратно', () => {
+    const shot = mediaShot(WAV);
+    const { onHtml } = renderDialog({ entry: shot.entry, view: shot.view });
+    fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+    fireEvent.keyDown(shell(), { key: 'm' });
+    expect(mediaPlate()).toBe('WAV · звук выключен, громкость 99 %');
+    expect(audioEl()?.muted).toBe(true);
+    fireEvent.keyDown(shell(), { key: 'M', shiftKey: true });
+    expect(mediaPlate()).toBe('WAV · громкость 99 %');
+    expect(audioEl()?.muted).toBe(false);
+    // `Ctrl+M` остаётся переключателем HTML-показа: иначе звук забрал бы чужую клавишу.
+    fireEvent.keyDown(shell(), { key: 'm', ctrlKey: true });
+    expect(onHtml).toHaveBeenCalledTimes(1);
+    expect(mediaPlate()).toBe('WAV · громкость 99 %');
+    // `M` берётся только чистой клавишей: с `Alt` и `Meta` она глушила бы звук вместо
+    // незадействованного сочетания, и окно молча меняло бы слышимость.
+    fireEvent.keyDown(shell(), { key: 'm', altKey: true });
+    expect(mediaPlate()).toBe('WAV · громкость 99 %');
+    fireEvent.keyDown(shell(), { key: 'm', metaKey: true });
+    expect(mediaPlate()).toBe('WAV · громкость 99 %');
+  });
+
+  it('в конце файла окно переходит к следующему, а один файл в списке — нет', () => {
+    const shot = mediaShot(ID3);
+    const many = renderDialog({ entry: shot.entry, view: shot.view });
+    ended(audioEl() as Element);
+    expect(many.onNext).toHaveBeenCalledTimes(1);
+    // Донорский переход — вперёд по списку: `onPrev` вместо `onNext` дал бы зацикливание
+    // на двух файлах, и проверка на количестве вызовов его бы не поймала.
+    expect(many.onPrev).not.toHaveBeenCalled();
+    many.unmount();
+
+    const single = renderDialog({ entry: shot.entry, view: shot.view, index: 0, total: 1 });
+    ended(audioEl() as Element);
+    expect(single.onNext).not.toHaveBeenCalled();
+  });
+
+  it('отказ кодека называется подписью и числом байт, а не тишиной', () => {
+    const shot = mediaShot(ID3);
+    renderDialog({ entry: shot.entry, view: shot.view });
+    fireEvent.error(audioEl() as Element);
+    expect(audioEl()).toBeNull();
+    expect(mediaPlate()).toBeUndefined();
+    expect(errorPlate()).toBe('Кодек движка не смог разобрать эти байты. Подпись MP3, прочитано 16 Б.');
+    expect(document.querySelector('[data-preview-media-refusal]')).toBeNull();
+  });
+
+  it('hex-форма и HTML-показ не играют телом', () => {
+    const shot = mediaShot(ID3);
+    const first = renderDialog({ entry: shot.entry, view: shot.view, hex: true });
+    expect(document.querySelector('[data-preview-media-player]')).toBeNull();
+    expect(mediaPlate()).toBeUndefined();
+    expect(document.querySelector('[data-preview-hex]')).toBeTruthy();
+    first.unmount();
+
+    renderDialog({ entry: shot.entry, view: shot.view, html: true });
+    expect(audioEl()).toBeNull();
+    expect(mediaPlate()).toBeUndefined();
+  });
+
+  it('шаг по списку отдаёт плееру новое тело, а прежний объект освобождает', () => {
+    const mp3 = mediaShot(ID3);
+    const wav = mediaShot(WAV, { name: 'notes.txt' });
+    const view = renderDialog({ entry: mp3.entry, view: mp3.view });
+    // Пользователь убавил звук и выключил его: донорский переход по списку ведёт тот
+    // же плеер, поэтому шкала обязана пережить и паузу загрузки, и новое тело.
+    fireEvent.keyDown(shell(), { key: 'ArrowDown', ctrlKey: true });
+    fireEvent.keyDown(shell(), { key: 'ArrowDown', ctrlKey: true });
+    fireEvent.keyDown(shell(), { key: 'm' });
+    expect(mediaPlate()).toBe('MP3 · звук выключен, громкость 80 %');
+    view.rerenderProps({ view: { status: 'loading' } });
+    view.rerenderProps({
+      entry: { name: 'notes.txt', path: 'D:\\notes\\two.wav', size: wav.bytes.length },
+      view: wav.view,
+    });
+    expect(created).toEqual([
+      { url: 'blob:preview/0', type: 'audio/mpeg' },
+      { url: 'blob:preview/1', type: 'audio/wave' },
+    ]);
+    expect(revoked).toEqual(['blob:preview/0']);
+    expect(mediaPlate()).toBe('WAV · звук выключен, громкость 80 %');
+    expect(audioEl()?.volume).toBe(0.8);
+    expect(audioEl()?.muted).toBe(true);
+  });
+
+  it('прокрутка на плеере не просит догрузку: медиа показывается целым файлом', () => {
+    const shot = mediaShot(ID3);
+    const view = renderDialog({ entry: shot.entry, view: shot.view });
+    const body = document.querySelector('[data-preview-body]') as HTMLElement;
+    Object.defineProperty(body, 'scrollTop', { configurable: true, value: 0 });
+    Object.defineProperty(body, 'clientHeight', { configurable: true, value: 10 });
+    Object.defineProperty(body, 'scrollHeight', { configurable: true, value: 12 });
+    fireEvent.scroll(body);
+    expect(view.onLoadMore).not.toHaveBeenCalled();
+  });
+
+  it('подсказка на плеере перечисляет клавиши громкости и переход по списку', () => {
+    const shot = mediaShot(ID3);
+    renderDialog({ entry: shot.entry, view: shot.view });
+    expect(hint()).toContain('↑ и ↓ — громкость на 1 %');
+    expect(hint()).toContain('M — выключить звук');
+    expect(hint()).toContain('в конце файла окно переходит к следующему');
+    expect(hint()).not.toContain('Мультимедиа — следующий шаг');
+  });
+
+  it('без плеера стрелки остаются прокруткой, а подсказка — прежней', () => {
+    renderDialog();
+    fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+    expect(mediaPlate()).toBeUndefined();
+    expect(hint()).not.toContain('громкость');
+    const gesture = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+    shell().dispatchEvent(gesture);
+    // Без обработанного жеста иначе не отличить «окно отдало стрелку прокрутке» от
+    // «окно тихонько двигает шкалу у невидимого плеера».
+    expect(gesture.defaultPrevented).toBe(false);
+  });
+  it('чужое тело сбрасывает шкалу: следующий плеер стартует со ста процентов', () => {
+    const mp3 = mediaShot(ID3);
+    const wav = mediaShot(WAV);
+    const view = renderDialog({ entry: mp3.entry, view: mp3.view });
+    fireEvent.keyDown(shell(), { key: 'ArrowDown', ctrlKey: true });
+    fireEvent.keyDown(shell(), { key: 'ArrowDown', ctrlKey: true });
+    fireEvent.keyDown(shell(), { key: 'm' });
+    expect(mediaPlate()).toBe('MP3 · звук выключен, громкость 80 %');
+    // Текст между двумя треками — уже не плеер: шкала обязана вернуться, иначе второй
+    // файл открылся бы тихим и глухим без всякой причины.
+    view.rerenderProps({
+      entry: { name: 'notes.txt', path: 'D:\\notes\\readme.txt', size: 44 },
+      view: readyView('обычный текст без медиа'),
+    });
+    expect(mediaPlate()).toBeUndefined();
+    view.rerenderProps({
+      entry: { name: 'notes.txt', path: 'D:\\notes\\two.wav', size: wav.bytes.length },
+      view: wav.view,
+    });
+    expect(mediaPlate()).toBe('WAV · громкость 100 %');
+    expect(audioEl()?.volume).toBe(1);
+    expect(audioEl()?.muted).toBe(false);
+  });
+
+  it('тело, которое читается как текст, не получает текстовую плашку под плеером', () => {
+    // `ID3` в начале печатью читаемых знаков: расшифровка такое тело двоичным не считает,
+    // поэтому без охраны плана под плеером лёг бы тот же байтовый мусор второй копией.
+    const bytes = new Uint8Array(Array.from('ID3tag plain ascii body 0123456789').map((ch) => ch.charCodeAt(0)));
+    const shot = {
+      bytes,
+      view: { status: 'ready' as const, bytes, endReached: true },
+      entry: { name: 'notes.txt', path: 'D:\\notes\\notes.mp3', size: bytes.length },
+    };
+    renderDialog({ entry: shot.entry, view: shot.view });
+    expect(audioEl()).toBeTruthy();
+    expect(text()).toBeUndefined();
+    expect(document.querySelector('[data-preview-binary]')).toBeNull();
+  });
+
 });
