@@ -23,7 +23,7 @@ import { Dialog, type DialogRequest } from './components/Dialog';
 import type { SettingsPage } from './components/SettingsDialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { checkTransferCapacity, compareDirectories, currentPlatform, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, type SearchRequest } from './lib/files';
+import { checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, type SearchRequest } from './lib/files';
 import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
 import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
 import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
@@ -277,6 +277,44 @@ export default function App() {
     },
     [addLog],
   );
+
+  /// «Закрыть активную панель» (заказ 07.12, строка 3.7 плана TC). Отличие от
+  /// «Одна панель»: там скрывается соседняя панель и курсор остаётся где был, здесь
+  /// уходит сама активная, поэтому фокус передаётся живой — иначе панель под курсором
+  /// осталась бы скрытой, а клавиши продолжали бы уходить ей.
+  const closeActivePanel = useCallback(() => {
+    if (singlePanel) {
+      addLog('Активная панель единственная — закрытие снято, включите «Две панели»', 'warning');
+      return;
+    }
+    const next: PanelSide = activePanel === 'left' ? 'right' : 'left';
+    setSinglePanel(true);
+    setActivePanel(next);
+    addLog(
+      `${activePanel === 'left' ? 'Левая' : 'Правая'} панель закрыта — видна ${next === 'left' ? 'левая' : 'правая'}`,
+    );
+  }, [activePanel, addLog, singlePanel]);
+
+  /// «Закрыть» с напечатанной `Alt+F4` — донорский выход: «ALT+F4 Exit | Minimize
+  /// (with option MinimizeOnClose in wincmd.ini)» (`.sandbox/tc-help/keyboard.htm`) и
+  /// «Closes Total Commander and saves the current directories to the file wincmd.ini»
+  /// (`.sandbox/tc-help/proc_quit.htm`). Отдельного шага сохранения перед закрытием нет:
+  /// каталоги и вкладки панелей пишутся в `localStorage` при каждом изменении, поэтому
+  /// строка журнала называет уже сделанное, а не обещает его сделать.
+  /// `Alt+F4` при этом не перехватывается (`src/lib/hotkeys.ts`): клавишу держит оболочка
+  /// окна, а пункт меню только называет её, чтобы меню и клавиша не расходились.
+  const quitApp = useCallback(async () => {
+    if (!isTauri()) {
+      addLog('Закрытие окна доступно только в собранном приложении: в демо-режиме вкладку закрывает браузер', 'warning');
+      return;
+    }
+    try {
+      await closeAppWindow();
+      addLog('Выход: каталоги и вкладки панелей сохранены', 'success');
+    } catch (error) {
+      addLog(`Выход: ${error instanceof Error ? error.message : String(error)}`, 'error');
+    }
+  }, [addLog]);
 
   // Настройка переживает перезапуск и сразу уходит в очередь: иначе перезапущенное
   // приложение молча вернулось бы к значениям по умолчанию, а пользователь видел бы
@@ -1533,6 +1571,7 @@ export default function App() {
             { label: 'Ctrl+Shift+O', value: 'Панели: рядом ↔ одна над другой' },
             { label: 'Ctrl+Shift+L', value: 'Закрепить вкладку: вход в другой каталог уйдёт в новую' },
             { label: 'Ctrl+F8', value: 'Дерево каталогов вместо списка активной панели' },
+            { label: 'Alt+F4', value: 'Закрыть окно (Файл → «Закрыть»): клавишу держит оболочка окна, приложение её не перехватывает' },
             { label: 'Alt+S', value: 'Синхронизация' },
             { label: 'Esc', value: 'Отменить задачу' },
           ]
@@ -1927,6 +1966,18 @@ export default function App() {
         case 'view.single':
           setSinglePanel(true);
           break;
+        // Строка 3.7 (заказ 07.12): отказа в виде отключённого пункта нет — команда
+        // всегда активна и сама называет причину в журнале, иначе пользователь видел бы
+        // некликабельный пункт без объяснения.
+        case 'view.closeActivePanel':
+          closeActivePanel();
+          break;
+        // Донорский «Quit» внизу меню Files («Menu Files … Quit», `.sandbox/tc-help/menu_files.htm`).
+        // `Alt+F4` в пункте только напечатана: клавишу держит оболочка окна, перехват
+        // оставил бы приложение с двумя значениями одной клавиши.
+        case 'file.quit':
+          void quitApp();
+          break;
         // TC 3.2 (#331): тот же вход, что и клавиша — режим переключает одна функция,
         // иначе меню и `Ctrl+Q` разъехались бы по состоянию дока.
         case 'view.quickView':
@@ -1934,7 +1985,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, compareState, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, refreshPanels, runPanelCommand, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleSelectedOnly, transfer],
+    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, closeActivePanel, compareState, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, runPanelCommand, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleSelectedOnly, transfer],
   );
 
   const handleToolbarAction = useCallback(

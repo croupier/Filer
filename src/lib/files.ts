@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
   Bookmark,
   CompareOutcome,
@@ -80,6 +81,14 @@ export function isRemotePath(path: string) {
 export async function openTerminal(path: string) {
   if (!isTauri()) throw new Error('В демо-режиме терминал недоступен');
   await invoke('open_system_terminal', { path });
+}
+
+/// Закрытие окна приложения (пункт «Закрыть» с `Alt+F4`, строка 3.7 плана TC). Оболочка
+/// даёт его только в собранном виде, поэтому проверка — та же `isTauri`, что у прочих
+/// системных вызовов: в демо-режиме отказа не было бы видно, а кнопка меню молчала бы.
+export async function closeAppWindow() {
+  if (!isTauri()) throw new Error('В демо-режиме окно приложения недоступно');
+  await getCurrentWindow().close();
 }
 
 /// Правка файла: `program` — своя программа из настроек (TC 3.5, шаг 1). Пустое

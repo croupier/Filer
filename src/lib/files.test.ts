@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   cancelCommandLine,
   cancelRemoteListing,
+  closeAppWindow,
   expandSelection,
   findLeftoverArtifacts,
   hostOnlyEntry,
@@ -34,6 +35,12 @@ const query: DirectoryQuery = {
 const invoked = vi.hoisted(() => vi.fn());
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invoked }));
+
+// Окно приложения тоже закрыто перехватом: у вызова нет ответа, по которому можно было бы
+// свериться, — остаётся видеть сам факт обращения к оболочке.
+const windowClose = vi.hoisted(() => vi.fn());
+
+vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({ close: windowClose }) }));
 
 // Демо-режим намеренно имитирует задержку IPC, поэтому используем виртуальное время.
 describe('демо-выборка каталога', () => {
@@ -515,5 +522,34 @@ describe('строка панели: запуск и снятие (TC 3.7, #255 
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     await expect(cancelCommandLine('cmd-157-г')).resolves.toBe(false);
     expect(invoked).not.toHaveBeenCalled();
+  });
+});
+
+// Строка 3.7 (заказ 07.12): «Закрыть» с напечатанной `Alt+F4`. В демо-режиме вызов обязан
+// отказать названной причиной, иначе пункт меню молчал бы, а пользователь ждал закрытия.
+describe('закрытие окна приложения (строка 3.7)', () => {
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    windowClose.mockReset();
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('собранное приложение просит оболочку закрыть окно', async () => {
+    await closeAppWindow();
+    expect(windowClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('отказ оболочки доходит вызывающему, а не гаснет', async () => {
+    windowClose.mockRejectedValue(new Error('окно занято'));
+    await expect(closeAppWindow()).rejects.toThrow('окно занято');
+  });
+
+  it('в демо-режиме вызов отказывает названной причиной', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(closeAppWindow()).rejects.toThrow('окно приложения недоступно');
+    expect(windowClose).not.toHaveBeenCalled();
   });
 });

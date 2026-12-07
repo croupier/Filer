@@ -19,13 +19,18 @@ const mocks = vi.hoisted(() => ({
   runTask: vi.fn(),
   syncPlan: vi.fn(),
   readPreviewBytes: vi.fn(),
+  // Строка 3.7 (заказ 07.12): закрытие окна — системный вызов, и оба его входа нужно
+  // видеть: отказ в демо-режиме и принятое командой оболочкой окно.
+  isTauri: vi.fn(),
+  closeAppWindow: vi.fn(),
 }));
 
 vi.mock('./lib/files', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./lib/files')>();
   return {
     ...actual,
-    isTauri: () => false,
+    isTauri: () => mocks.isTauri(),
+    closeAppWindow: mocks.closeAppWindow,
     expandSelection: mocks.expandSelection,
     findLeftoverArtifacts: mocks.findLeftoverArtifacts,
     checkTransferCapacity: mocks.checkTransferCapacity,
@@ -280,6 +285,12 @@ vi.mock('./components/MenuBar', () => ({
         'panel.compareHideSame',
         'panel.compareClear',
         'view.single',
+        // Строка 3.7 (заказ 07.12): закрытие активной панели и выход — тоже только
+        // меню-входы, ни клавиши, ни плашки у них нет.
+        'view.closeActivePanel',
+        'file.quit',
+        // Возврат к двум панелям нужен той же проверке: закрытие обратимо именно им.
+        'view.equal',
         'view.stacked',
         'view.sideBySide',
         // TC 1.6: единственный вход в режим «только выделенные» — меню, клавиши у
@@ -305,10 +316,25 @@ vi.mock('./components/MenuBar', () => ({
     </div>
   ),
 }));
-vi.mock('./components/BottomDock', () => ({ BottomDock: () => null }));
+// Журнал наблюдаем через строки дока: названный отказ и принятое действие ничем, кроме
+// сообщения, не отличаются, а «молчаливое поведение» как раз и ловится этой строкой.
+// Уровень входит в `data-log`, чтобы проверка различала `warning` и `error`, а не искала
+// подстроку в тексте.
+vi.mock('./components/BottomDock', () => ({
+  BottomDock: ({ logs }: { logs: { id: number; level: string; message: string }[] }) => (
+    <div data-logs>
+      {logs.map((entry) => (
+        <p key={entry.id} data-log={entry.level}>{entry.message}</p>
+      ))}
+    </div>
+  ),
+}));
 
 beforeEach(() => {
   localStorage.clear();
+  // Демо-режим по умолчанию: собранное приложение подставляется только проверкам закрытия окна.
+  mocks.isTauri.mockReset().mockReturnValue(false);
+  mocks.closeAppWindow.mockReset().mockResolvedValue(undefined);
   mocks.findLeftoverArtifacts.mockReset().mockResolvedValue([]);
   mocks.expandSelection.mockReset().mockResolvedValue([
     {
@@ -1402,6 +1428,9 @@ describe('история каталогов (TC 3.10)', () => {
     expect(within(dialog).getByText('Alt+Shift+Down').parentElement?.textContent).toContain('История каталогов с поиском');
     expect(within(dialog).getByText('Alt+Shift+Up').parentElement?.textContent).toContain('Часто используемые каталоги');
     expect(within(dialog).getByText('Alt+Left').parentElement?.textContent).toContain('или Alt+Down');
+    // Строка 3.7: `Alt+F4` напечатана в пункте «Закрыть», поэтому справка обязана называть
+    // ту же границу — иначе пользователь искал бы перехват клавиши приложением.
+    expect(within(dialog).getByText('Alt+F4').parentElement?.textContent).toContain('не перехватывает');
   });
 });
 
@@ -2435,5 +2464,116 @@ describe('быстрый просмотр по Ctrl+Q (TC 3.2, #331 шаг 1)', 
     await flush();
     expect(mocks.readPreviewBytes).toHaveBeenCalledTimes(1);
     expect(bodyText()).toBe('тело A');
+  });
+});
+
+// Строка 3.7 (заказ 07.12): «Закрыть активную панель» и «Закрыть» с напечатанной
+// `Alt+F4`. У обеих команд нет клавиатурного входа, поэтому observed — те же вызовы
+// `onAction`, что рисует настоящий `MenuSurface`, а состояние видно по панелям и журналу.
+describe('закрытие активной панели и окна (строка 3.7)', () => {
+  const panelState = (side: 'left' | 'right') => {
+    const node = document.querySelector(`[data-panel="${side}"]`);
+    return { active: node?.getAttribute('data-active'), hidden: node?.getAttribute('data-hidden') };
+  };
+  const logLines = () =>
+    Array.from(document.querySelectorAll('[data-log]')).map((node) => ({
+      level: node.getAttribute('data-log'),
+      text: node.textContent,
+    }));
+  const lastLog = () => logLines()[logLines().length - 1];
+  const menu = (action: string) => fireEvent.click(screen.getByRole('button', { name: action }));
+  const leftPanel = () => document.querySelector('[data-panel="left"]')!;
+
+  it('команда закрывает панель под курсором и передаёт активность живой', () => {
+    render(<App />);
+    expect(panelState('left')).toEqual({ active: 'true', hidden: 'false' });
+    expect(panelState('right')).toEqual({ active: 'false', hidden: 'false' });
+
+    menu('view.closeActivePanel');
+
+    expect(panelState('left')).toEqual({ active: 'false', hidden: 'true' });
+    expect(panelState('right')).toEqual({ active: 'true', hidden: 'false' });
+    expect(lastLog()).toEqual({ level: 'info', text: 'Левая панель закрыта — видна правая' });
+  });
+
+  it('после `Tab` закрывается правая панель, а не левая', async () => {
+    render(<App />);
+    fireEvent.keyDown(leftPanel(), { key: 'Tab' });
+    await waitFor(() => expect(panelState('right').active).toBe('true'));
+
+    menu('view.closeActivePanel');
+
+    expect(panelState('right')).toEqual({ active: 'false', hidden: 'true' });
+    expect(panelState('left')).toEqual({ active: 'true', hidden: 'false' });
+    expect(lastLog()).toEqual({ level: 'info', text: 'Правая панель закрыта — видна левая' });
+  });
+
+  // Разница двух команд на один и тот же однопанельный вид: «Одна панель» скрывает
+  // соседнюю, «Закрыть активную панель» — ту, где курсор.
+  it('«Одна панель» скрывает соседнюю, а закрытие — свою', () => {
+    render(<App />);
+    menu('view.single');
+    expect(panelState('left')).toEqual({ active: 'true', hidden: 'false' });
+    expect(panelState('right')).toEqual({ active: 'false', hidden: 'true' });
+  });
+
+  it('вторая команда единственную панель не закрывает и называет причину', () => {
+    render(<App />);
+    menu('view.closeActivePanel');
+    menu('view.closeActivePanel');
+
+    expect(panelState('right')).toEqual({ active: 'true', hidden: 'false' });
+    expect(lastLog()).toEqual({
+      level: 'warning',
+      text: 'Активная панель единственная — закрытие снято, включите «Две панели»',
+    });
+  });
+
+  it('«Две панели» возвращают закрытую, и команда снова закрывает панель под курсором', () => {
+    render(<App />);
+    menu('view.closeActivePanel');
+    menu('view.equal');
+    expect(panelState('left')).toEqual({ active: 'false', hidden: 'false' });
+    expect(panelState('right')).toEqual({ active: 'true', hidden: 'false' });
+
+    menu('view.closeActivePanel');
+    expect(panelState('right')).toEqual({ active: 'false', hidden: 'true' });
+    expect(panelState('left')).toEqual({ active: 'true', hidden: 'false' });
+  });
+
+  it('в демо-режиме выход назван отказом и окно не закрывается', () => {
+    render(<App />);
+    menu('file.quit');
+    expect(mocks.closeAppWindow).not.toHaveBeenCalled();
+    expect(lastLog()).toEqual({
+      level: 'warning',
+      text: 'Закрытие окна доступно только в собранном приложении: в демо-режиме вкладку закрывает браузер',
+    });
+  });
+
+  // Поднятый `isTauri` включает и эффект внешних перетаскиваний: его строка журнала
+  // появляется асинхронно, поэтому выход ищется по содержимому, а не по позиции.
+  it('в собранном приложении команда уходит оболочке окна', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    render(<App />);
+    menu('file.quit');
+
+    await waitFor(() => expect(mocks.closeAppWindow).toHaveBeenCalledTimes(1));
+    expect(logLines()).toEqual(
+      expect.arrayContaining([{ level: 'success', text: 'Выход: каталоги и вкладки панелей сохранены' }]),
+    );
+  });
+
+  it('отказ оболочки попадает в журнал ошибкой, а не молчит', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.closeAppWindow.mockRejectedValue(new Error('оболочка не приняла команду'));
+    render(<App />);
+    menu('file.quit');
+
+    await waitFor(() =>
+      expect(logLines()).toEqual(
+        expect.arrayContaining([{ level: 'error', text: 'Выход: оболочка не приняла команду' }]),
+      ),
+    );
   });
 });

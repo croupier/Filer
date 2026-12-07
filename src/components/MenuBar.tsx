@@ -72,6 +72,12 @@ const menus: MenuDefinition[] = [
       { label: 'Свойства', icon: ListTree, shortcut: 'Alt+Enter', action: 'file.properties' },
       { label: 'Показать в проводнике', icon: Folder, action: 'file.reveal' },
       { label: 'Хеш SHA-256', icon: Hash, action: 'file.hash' },
+      { separator: true },
+      // Донорский «Quit» — последний пункт меню Files («Menu Files … Quit»,
+      // `.sandbox/tc-help/menu_files.htm`), а «ALT+F4 Exit» — донорное сочетание
+      // («File operations … ALT+F4 Exit», `.sandbox/tc-help/menu_fileoperations.htm`).
+      // Пункт называет клавишу, саму её приложение не перехватывает.
+      { label: 'Закрыть', icon: X, shortcut: 'Alt+F4', action: 'file.quit' },
     ],
   },
   {
@@ -123,6 +129,9 @@ const menus: MenuDefinition[] = [
         children: [
           { label: 'Две панели', icon: LayoutPanelTop, action: 'view.equal' },
           { label: 'Одна панель', icon: PanelsTopLeft, action: 'view.single' },
+          // Строка 3.7 (заказ 07.12): «Одна панель» скрывает соседнюю, этот пункт убирает
+          // ту, в которой стоит курсор, и передаёт фокус живой.
+          { label: 'Закрыть активную панель', icon: X, action: 'view.closeActivePanel' },
         ],
       },
       {

@@ -187,4 +187,34 @@ describe('MenuBar', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
     expect(checkedMark(second.getByRole('menuitem', { name: /Быстрый просмотр/ }))).toBe(true);
   });
+
+  // Строка 3.7 (заказ 07.12): закрытие активной панели живёт в подменю «Панели» рядом с
+  // «Две панели»/«Одна панель». Сочетания клавиш у команды нет ни у донора, ни у нас,
+  // поэтому подсказка в пункте означала бы выдуманное сочетание.
+  it('подменю «Панели» даёт закрытие активной панели', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Панели' }));
+    const item = screen.getByRole('menuitem', { name: 'Закрыть активную панель' });
+    expect(item.textContent).not.toContain('Ctrl');
+    expect(item.textContent).not.toContain('Alt');
+
+    fireEvent.click(item);
+    expect(onAction).toHaveBeenCalledWith('view.closeActivePanel', ['Вид', 'Панели', 'Закрыть активную панель']);
+  });
+
+  // Донорский «Quit» — последний пункт меню Files («Menu Files … Quit»,
+  // `.sandbox/tc-help/menu_files.htm`), а `Alt+F4` донор называет клавишей выхода
+  // («File operations … ALT+F4 Exit», `.sandbox/tc-help/menu_fileoperations.htm`).
+  it('пункт «Закрыть» печатает донорскую Alt+F4 и шлёт выход', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Файл' }));
+    const item = screen.getByRole('menuitem', { name: /^Закрыть/ });
+    expect(item.textContent).toContain('Alt+F4');
+
+    fireEvent.click(item);
+    expect(onAction).toHaveBeenCalledWith('file.quit', ['Файл', 'Закрыть']);
+  });
 });
