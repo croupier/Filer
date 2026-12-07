@@ -85,11 +85,14 @@ export type DialogRequest =
       onSubmit: (request: SearchRequest) => void;
     }
   | {
-      /** Настройки (TC 3.5, шаг 1, и TC 3.6): правка, набор колонок, лимиты. */
+      /** Настройки (TC 3.5, шаг 1, и TC 3.6): правка, набор колонок, лимиты.
+       * `cmdHistory` — живой список сеанса: страница «Команды» показывает его
+       * число и включает сохранение именно им, иначе галочка стирала бы набранное. */
       kind: 'settings';
       title: string;
       settings: AppSettings;
       limits: TransferLimits;
+      cmdHistory: readonly string[];
       initialPage?: SettingsPage;
       onApplySettings: (settings: AppSettings) => void;
       onApplyLimits: (limits: TransferLimits) => void;
@@ -230,6 +233,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
           <SettingsPanel
             initialSettings={request.settings}
             initialLimits={request.limits}
+            cmdHistory={request.cmdHistory}
             initialPage={request.initialPage}
             onApplySettings={request.onApplySettings}
             onApplyLimits={request.onApplyLimits}

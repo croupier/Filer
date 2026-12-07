@@ -16,14 +16,20 @@ const NO_WIDTHS: PanelWidths = { left: {}, right: {} };
 /// Проверки состава не про стороны панели — им нужен набор «везде».
 const both = (keys: ColumnKey[]): PanelColumns => ({ left: keys, right: keys });
 
-function renderPanel(editor = '', columns: PanelColumns = NO_COLUMNS, initialPage?: SettingsPage) {
+function renderPanel(
+  editor = '',
+  columns: PanelColumns = NO_COLUMNS,
+  initialPage?: SettingsPage,
+  extra: { cmdHistory?: readonly string[]; settings?: Partial<typeof DEFAULT_SETTINGS> } = {},
+) {
   const onApplySettings = vi.fn();
   const onApplyLimits = vi.fn();
   const onClose = vi.fn();
   const view = render(
     <SettingsPanel
-      initialSettings={{ ...DEFAULT_SETTINGS, editor, columns }}
+      initialSettings={{ ...DEFAULT_SETTINGS, editor, columns, ...extra.settings }}
       initialLimits={{ kibPerSec: 1024, priority: null }}
+      cmdHistory={extra.cmdHistory ?? []}
       initialPage={initialPage}
       onApplySettings={onApplySettings}
       onApplyLimits={onApplyLimits}
@@ -77,7 +83,7 @@ describe('SettingsPanel', () => {
     fireEvent.change(field(), { target: { value: '  code  ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
 
-    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16 });
+    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [] });
     expect(onClose).toHaveBeenCalledOnce();
   });
 
@@ -92,6 +98,8 @@ describe('SettingsPanel', () => {
       columns: NO_COLUMNS,
       columnWidths: NO_WIDTHS,
       hexBytesPerLine: 16,
+      saveCmdHistory: false,
+      cmdHistory: [],
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -187,6 +195,8 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       columns: { left: ['name', 'size', 'modified', 'extension'], right: null },
       columnWidths: NO_WIDTHS,
       hexBytesPerLine: 16,
+      saveCmdHistory: false,
+      cmdHistory: [],
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -218,6 +228,8 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       columns: { left: ['name', 'size', 'modified'], right: ['name', 'extension'] },
       columnWidths: NO_WIDTHS,
       hexBytesPerLine: 16,
+      saveCmdHistory: false,
+      cmdHistory: [],
     });
   });
 
@@ -233,6 +245,8 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       columns: { left: ['name', 'extension'], right: ['name', 'size', 'extension'] },
       columnWidths: NO_WIDTHS,
       hexBytesPerLine: 16,
+      saveCmdHistory: false,
+      cmdHistory: [],
     });
   });
 
@@ -393,6 +407,8 @@ describe('порядок колонок в окне настроек (TC 3.6 ш�
       columns: { left: ['name', 'modified', 'size'], right: null },
       columnWidths: NO_WIDTHS,
       hexBytesPerLine: 16,
+      saveCmdHistory: false,
+      cmdHistory: [],
     });
   });
 
@@ -405,5 +421,76 @@ describe('порядок колонок в окне настроек (TC 3.6 ш�
 
     expect(orderOf()).toBe('name size modified');
     expect(columnsState()).toBe('preset');
+  });
+});
+
+describe('SettingsPanel: сохранение истории команд (TC 3.7, #255 (а), шаг 3)', () => {
+  const historyBox = () =>
+    screen.getByRole('checkbox', { name: 'Сохранять историю команд между запусками' });
+  const count = () => document.querySelector('[data-cmd-history-count]')?.getAttribute('data-cmd-history-count');
+
+  it('страница открывается с выключенным сохранением и числом строк сеанса', () => {
+    renderPanel('', NO_COLUMNS, 'commands', { cmdHistory: ['git status', 'dir'] });
+
+    expect(page()).toBe('commands');
+    expect(historyBox()).not.toBeChecked();
+    expect(count()).toBe('2');
+    expect(
+      screen.getByText('Строк в этом сеансе: 2. Пока галочка снята, на диск не уходит ничего.'),
+    ).toBeVisible();
+    // Сводка не обещает сохранение, которого нет: по штатному значению строки нет.
+    expect(summary()).not.toContain('история команд');
+  });
+
+  it('галочка отдаёт применение живым списком сеанса', () => {
+    const { onApplySettings } = renderPanel('', NO_COLUMNS, 'commands', {
+      cmdHistory: ['git status', 'dir'],
+    });
+
+    fireEvent.click(historyBox());
+    expect(historyBox()).toBeChecked();
+    expect(count()).toBe('2');
+    // Включённое состояние обязано назвать именно сохранённые строки, иначе число с
+    // диска и число набранного в сеансе неразличимы для пользователя.
+    expect(screen.getByText('Сохранённых строк: 2.')).toBeVisible();
+    expect(summary()).toContain('история команд: сохраняется (2)');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
+    expect(onApplySettings).toHaveBeenCalledWith(
+      expect.objectContaining({ saveCmdHistory: true, cmdHistory: ['git status', 'dir'] }),
+    );
+  });
+
+  it('снятая галочка стирает сохранённые строки, а не прячет их', () => {
+    const { onApplySettings } = renderPanel('', NO_COLUMNS, 'commands', {
+      cmdHistory: ['whoami'],
+      settings: { saveCmdHistory: true, cmdHistory: ['whoami', 'net user'] },
+    });
+
+    expect(historyBox()).toBeChecked();
+    // Пока сохранение включено, число показывает диск, а не сеанс: пользователь
+    // снимает галочку и обязан видеть, сколько строк уйдёт вместе с ней.
+    expect(count()).toBe('2');
+
+    fireEvent.click(historyBox());
+    expect(count()).toBe('1');
+    expect(summary()).not.toContain('история команд');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
+    expect(onApplySettings).toHaveBeenCalledWith(
+      expect.objectContaining({ saveCmdHistory: false, cmdHistory: [] }),
+    );
+  });
+
+  it('пустой сеанс включается без строк на диске', () => {
+    const { onApplySettings } = renderPanel('', NO_COLUMNS, 'commands', { cmdHistory: [] });
+
+    fireEvent.click(historyBox());
+    expect(count()).toBe('0');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
+    expect(onApplySettings).toHaveBeenCalledWith(
+      expect.objectContaining({ saveCmdHistory: true, cmdHistory: [] }),
+    );
   });
 });

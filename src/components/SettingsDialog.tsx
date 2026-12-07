@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { LimitsPanel } from './LimitsDialog';
-import { DEFAULT_SETTINGS, PANEL_SIDES, parseSettings, settingsSummary, type AppSettings, type PanelSide } from '../lib/settings';
+import { DEFAULT_SETTINGS, PANEL_SIDES, parseSettings, setCmdHistoryPersistence, settingsSummary, type AppSettings, type PanelSide } from '../lib/settings';
 import {
   COLUMN_CHOICES,
   COLUMN_LIBRARY,
@@ -13,7 +13,7 @@ import {
 } from '../lib/columns';
 import type { TransferLimits } from '../lib/jobLimits';
 
-export type SettingsPage = 'editor' | 'columns' | 'transfer';
+export type SettingsPage = 'editor' | 'columns' | 'commands' | 'transfer';
 
 /// Заголовки групп состава колонок и форма названия панели в доступном имени
 /// чекбокса: две группы дают одинаковые подписи колонок, поэтому без панели в
@@ -27,6 +27,7 @@ const PANEL_DATIVE: Record<PanelSide, string> = { left: 'левой панели
 const PAGES: { id: SettingsPage; label: string }[] = [
   { id: 'editor', label: 'Правка' },
   { id: 'columns', label: 'Колонки' },
+  { id: 'commands', label: 'Команды' },
   { id: 'transfer', label: 'Передача' },
 ];
 
@@ -39,6 +40,7 @@ const PAGES: { id: SettingsPage; label: string }[] = [
 export function SettingsPanel({
   initialSettings,
   initialLimits,
+  cmdHistory,
   initialPage,
   onApplySettings,
   onApplyLimits,
@@ -46,6 +48,11 @@ export function SettingsPanel({
 }: {
   initialSettings: AppSettings;
   initialLimits: TransferLimits;
+  /** Живой список команд сеанса (TC 3.7, #255 (а), шаг 3): страница «Команды»
+   *  показывает его число и включает сохранение именно им. Без него галочка
+   *  записывала бы на диск то, что было сохранено раньше, а не то, что пользователь
+   *  набрал в этом окне. */
+  cmdHistory: readonly string[];
   /** Страница при открытии: кнопка шапки приходит с «Правка», пункт меню
    *  «Настроить колонки…» — с «Колонки». Без значения окно остаётся на правке. */
   initialPage?: SettingsPage;
@@ -111,7 +118,40 @@ export function SettingsPanel({
         <LimitsPanel initial={initialLimits} onApply={onApplyLimits} onClose={onClose} />
       ) : (
         <>
-          {page === 'editor' ? (
+          {page === 'commands' ? (
+            <>
+              <label className="flex items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={draft.saveCmdHistory}
+                  aria-label="Сохранять историю команд между запусками"
+                  onChange={(event) =>
+                    setDraft(setCmdHistoryPersistence(draft, event.target.checked, cmdHistory))
+                  }
+                  className="mt-0.5 h-3.5 w-3.5 accent-blue-500"
+                />
+                <span className="text-[11px] font-medium text-slate-300">
+                  Сохранять историю команд между запусками
+                </span>
+              </label>
+
+              <p className="text-[10px] leading-4 text-slate-500">
+                История попадает в файл настроек открытым текстом. В командную строку
+                печатают пароли и токены аргументами, поэтому сохранение выключено по
+                умолчанию: включайте его только на своём компьютере. Снятие галочки
+                стирает сохранённые строки, а не прячет их.
+              </p>
+
+              <p
+                className="text-[11px] text-slate-400"
+                data-cmd-history-count={draft.saveCmdHistory ? draft.cmdHistory.length : cmdHistory.length}
+              >
+                {draft.saveCmdHistory
+                  ? `Сохранённых строк: ${draft.cmdHistory.length}.`
+                  : `Строк в этом сеансе: ${cmdHistory.length}. Пока галочка снята, на диск не уходит ничего.`}
+              </p>
+            </>
+          ) : page === 'editor' ? (
             <>
               <label className="block space-y-1">
                 <span className="text-[11px] font-medium text-slate-300">Своя программа для правки</span>

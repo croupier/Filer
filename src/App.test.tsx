@@ -4,7 +4,7 @@ import App from './App';
 import { WORKSPACE_KEY } from './lib/workspace';
 import { LAYOUT_KEY } from './lib/layout';
 import { LIMITS_KEY } from './lib/jobLimits';
-import { SETTINGS_KEY } from './lib/settings';
+import { DEFAULT_SETTINGS, SETTINGS_KEY } from './lib/settings';
 import type { ColumnKey, ColumnWidths } from './lib/columns';
 import type { HexWidth } from './lib/hexdump';
 
@@ -1603,6 +1603,8 @@ describe('App editor settings', () => {
       columns: { left: null, right: null },
       columnWidths: { left: {}, right: {} },
       hexBytesPerLine: 16,
+      saveCmdHistory: false,
+      cmdHistory: [],
     });
     expect(gear().getAttribute('title')).toBe('Настройки — правка: notepad2.exe');
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -1886,6 +1888,113 @@ describe('история командной строки живёт в прил�
     // Схлопывает слой, а не панель: без него два ENTER подряд вытеснили бы из
     // списка предыдущую команду.
     expect(rows('right')).toEqual(['net use']);
+  });
+});
+
+describe('сохранение истории команд между запусками (TC 3.7, #255 (а), шаг 3)', () => {
+  const historyOf = (side: 'left' | 'right') =>
+    JSON.parse(document.querySelector(`[data-panel="${side}"]`)?.getAttribute('data-cmd-history') ?? '[]') as string[];
+  const stored = () => JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}');
+  const gear = () => screen.getByRole('button', { name: 'Настройки' });
+  const box = () =>
+    screen.getByRole('checkbox', { name: 'Сохранять историю команд между запусками' });
+
+  it('штатно новая команда не уходит в хранилище', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Записать команду left' }));
+    await waitFor(() => expect(historyOf('left')).toEqual(['net use']));
+
+    // Запись на диск — пассивный эффект, а отрицательное ожидание читается в первом
+    // такте: без сброса очереди проверка прошла бы и при работающей записи.
+    await act(async () => {});
+
+    // Флаг выключен — список живёт сеансом: пароли в аргументах не должны
+    // переживать закрытие окна сами по себе. Записи нет вовсе, а не пустой список.
+    expect(localStorage.getItem(SETTINGS_KEY)).toBeNull();
+  });
+
+  it('строки из хранилища читаются при запуске и видны обеим панелям', () => {
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ ...DEFAULT_SETTINGS, saveCmdHistory: true, cmdHistory: ['whoami', 'net use'] }),
+    );
+    render(<App />);
+
+    expect(historyOf('left')).toEqual(['whoami', 'net use']);
+    expect(historyOf('right')).toEqual(['whoami', 'net use']);
+  });
+
+  it('битый список в хранилище не роняет запуск и не попадает в панель', () => {
+    localStorage.setItem(SETTINGS_KEY, '{"saveCmdHistory": true, "cmdHistory": "whoami"}');
+    render(<App />);
+
+    // Разбор держит слой: не-массив даёт пустой список, а не символы строки и не
+    // падение на первом же рендере.
+    expect(historyOf('left')).toEqual([]);
+  });
+
+  it('включённое сохранение дописывает новую команду в хранилище', async () => {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...DEFAULT_SETTINGS, saveCmdHistory: true }));
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Записать команду left' }));
+    await waitFor(() => expect(stored().cmdHistory).toEqual(['net use']));
+
+    // Запись идёт через слой настроек: вторая копия настроек, записанная мимо него,
+    // потеряла бы остальные поля.
+    expect(stored().saveCmdHistory).toBe(true);
+    expect(stored().editor).toBe('');
+  });
+
+  it('снятие строки из окна истории снимает её и с диска', async () => {
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ ...DEFAULT_SETTINGS, saveCmdHistory: true, cmdHistory: ['whoami'] }),
+    );
+    render(<App />);
+    await waitFor(() => expect(historyOf('left')).toEqual(['whoami']));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Убрать команду left' }));
+    await waitFor(() => expect(stored().cmdHistory).toEqual([]));
+  });
+
+  it('галочка в окне настроек сохраняет уже набранное в сеансе', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Записать команду left' }));
+    await waitFor(() => expect(historyOf('left')).toEqual(['net use']));
+
+    fireEvent.click(gear());
+    const dialog = screen.getByRole('dialog', { name: 'Настройки' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Команды' }));
+    expect(within(dialog).getByText('Строк в этом сеансе: 1. Пока галочка снята, на диск не уходит ничего.')).toBeVisible();
+    fireEvent.click(box());
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
+
+    await waitFor(() => expect(stored().cmdHistory).toEqual(['net use']));
+    expect(stored().saveCmdHistory).toBe(true);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('снятая галочка стирает список из хранилища', async () => {
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ ...DEFAULT_SETTINGS, saveCmdHistory: true, cmdHistory: ['whoami', 'net use'] }),
+    );
+    render(<App />);
+    await waitFor(() => expect(historyOf('left')).toEqual(['whoami', 'net use']));
+
+    fireEvent.click(gear());
+    const dialog = screen.getByRole('dialog', { name: 'Настройки' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Команды' }));
+    expect(within(dialog).getByRole('checkbox', { name: 'Сохранять историю команд между запусками' })).toBeChecked();
+    fireEvent.click(box());
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
+
+    await waitFor(() => expect(stored().cmdHistory).toEqual([]));
+    expect(stored().saveCmdHistory).toBe(false);
+    // Сеанс не сбрасывается: снятие флага относится к диску, а не к тому, что
+    // пользователь уже набрал.
+    expect(historyOf('left')).toEqual(['whoami', 'net use']);
   });
 });
 

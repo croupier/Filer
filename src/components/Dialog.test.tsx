@@ -177,8 +177,9 @@ describe('Dialog settings', () => {
     const request: DialogRequest = {
       kind: 'settings',
       title: 'Настройки',
-      settings: { editor: 'notepad2.exe', columns: { left: null, right: null }, columnWidths: { left: {}, right: {} }, hexBytesPerLine: 16 },
+      settings: { editor: 'notepad2.exe', columns: { left: null, right: null }, columnWidths: { left: {}, right: {} }, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [] },
       limits: { kibPerSec: 1024, priority: null },
+      cmdHistory: ['whoami'],
       onApplySettings,
       onApplyLimits,
     };

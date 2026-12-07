@@ -172,11 +172,13 @@ export default function App() {
   // потому что они уходят ещё и в очереди задач (`pushLimits`).
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   /// История командной строки (TC 3.7, #255 (а)): список один на обе панели и
-  /// живёт до закрытия окна. В `AppSettings` его нет: в командную строку печатают
+  /// живёт до закрытия окна. На диск он попадает только по своей настройке
+  /// `saveCmdHistory`, выключенной по умолчанию: в командную строку печатают
   /// пароли и токены аргументами, а настройки пишутся в localStorage открытым
-  /// текстом и пережили бы выход из приложения. Что попадает в список, решает
-  /// слой (`pushHistory`): пустое и повтор подряд.
-  const [cmdHistory, setCmdHistory] = useState<string[]>([]);
+  /// текстом. Стартовые строки читаются из уже разобранного `settings`, поэтому
+  /// битый файл не добавляет в список `undefined` и не роняет запуск. Что попадает
+  /// в список, решает слой (`pushHistory`): пустое и повтор подряд.
+  const [cmdHistory, setCmdHistory] = useState<string[]>(() => settings.cmdHistory);
   const rememberCommand = (line: string) => setCmdHistory((prev) => pushHistory(prev, line));
   /// Shift+Del в окне истории: индекс, пришедший из окна, мог устареть (потолок
   /// снял запись, пока окно открыто), границу проверяет слой `dropHistory`.
@@ -347,6 +349,17 @@ export default function App() {
     },
     [addLog],
   );
+
+  /// Сохранение истории между запусками (TC 3.7, #255 (а), шаг 3): список пишется
+  /// в хранилище тем же `saveSettings`, что и остальные настройки, — вторая копия
+  /// настроек, записанная мимо слоя, разъехалась бы с первой на первом же
+  /// изменении другой настройки. Выключенный флаг не пишет ничего: стирание
+  /// сохранённых строк делает `setCmdHistoryPersistence` в момент снятия, и
+  /// обратный ход — «флаг выключен, а на диске список» — не появляется.
+  useEffect(() => {
+    if (!settings.saveCmdHistory) return;
+    saveSettings({ ...settings, cmdHistory });
+  }, [cmdHistory, settings]);
 
   /// Ширина колонки из перетаскивания границы (TC 3.6, #252 (б)). Значение
   /// проходит через `setColumnWidth` и `applySettings` тем же путём, что и окно
@@ -1500,12 +1513,13 @@ export default function App() {
         title: 'Настройки',
         settings,
         limits,
+        cmdHistory,
         initialPage: page,
         onApplySettings: applySettings,
         onApplyLimits: applyTransferLimits,
       });
     },
-    [settings, limits, applySettings, applyTransferLimits],
+    [settings, limits, cmdHistory, applySettings, applyTransferLimits],
   );
 
   const showHelp = useCallback((kind: 'start' | 'files' | 'navigation' | 'about') => {

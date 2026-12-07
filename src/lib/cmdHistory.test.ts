@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { COMMAND_HISTORY_LIMIT, dropHistory, historyRows, pushHistory, stepHistory } from './cmdHistory';
+import { cleanStoredHistory, COMMAND_HISTORY_LIMIT, dropHistory, historyRows, pushHistory, stepHistory } from './cmdHistory';
 
 describe('история строки панели: список и окно (TC 3.7, #255 (а))', () => {
   it('потолок назван литералом, а не сравнением с константой', () => {
@@ -126,5 +126,44 @@ describe('история строки панели: список и окно (TC
     const next = dropHistory(source, 0);
     expect(source).toEqual(['a', 'b', 'c']);
     expect(next).not.toBe(source);
+  });
+});
+
+describe('разбор сохранённой истории (TC 3.7, #255 (а), шаг 3)', () => {
+  it('не-массив даёт пустой список', () => {
+    for (const junk of [undefined, null, 'whoami', 5, {}, { 0: 'whoami' }]) {
+      expect(cleanStoredHistory(junk)).toEqual([]);
+    }
+  });
+
+  it('порядок сохраняется, мусор и повторы подряд уходят', () => {
+    // Не-строки отбрасываются поэлементно: одна вставлена руками цифра не должна
+    // обнулять весь список.
+    expect(cleanStoredHistory(['  ', 'git status', 'git status', ' dir ', 5, null, {}, ['dir'], 'git status'])).toEqual([
+      'git status',
+      'dir',
+      'git status',
+    ]);
+  });
+
+  it('потолок снимает старые записи, newest остаётся', () => {
+    const many = Array.from({ length: 60 }, (_, i) => `cmd-${i}`);
+    const out = cleanStoredHistory(many);
+    expect(out).toHaveLength(50);
+    expect(out[0]).toBe('cmd-10');
+    expect(out[out.length - 1]).toBe('cmd-59');
+  });
+
+  it('своя граница лимита работает, а не константа внутри', () => {
+    expect(cleanStoredHistory(['a', 'b', 'c'], 2)).toEqual(['b', 'c']);
+    expect(cleanStoredHistory(['a', 'b'], 0)).toEqual([]);
+  });
+
+  it('ответ — новый массив, а не тот же буфер', () => {
+    const source = ['whoami'];
+    const out = cleanStoredHistory(source);
+    expect(out).not.toBe(source);
+    source.push('net user');
+    expect(out).toEqual(['whoami']);
   });
 });

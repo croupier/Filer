@@ -4,12 +4,13 @@
 /// не каталог, в котором он его сделал. Разделённый список заставил бы искать
 /// нужную строку дважды, а на короткой истории это половина её полезной длины.
 ///
-/// Почему история живёт в сеансе, а не в `AppSettings`: в командную строку
-/// печатают секреты как аргументы — `curl -H "Authorization: …"`, `mysql -p…`.
-/// `AppSettings` пишется в localStorage, то есть открытым текстом на диск, и
-/// пароль пережил бы закрытие окна. Донор историю сохраняет; это сознательное
-/// отличие, оно названо в `docs/PARITY.md`, а вопрос сохранения вынесен в остаток
-/// #255 вместе с настройкой, которая за него отвечала бы.
+/// Почему история живёт в сеансе, а на диск попадает только по своей настройке: в
+/// командную строку печатают секреты как аргументы — `curl -H "Authorization: …"`,
+/// `mysql -p…`. Настройки пишутся в localStorage открытым текстом, и пароль
+/// пережил бы закрытие окна. Донор историю сохраняет всегда; у нас сохранение —
+/// отдельный флаг `AppSettings.saveCmdHistory`, выключенный по умолчанию, и снятие
+/// флага стирает список из хранилища (`cleanStoredHistory` и `parseSettings`).
+/// Отличие названо в `docs/PARITY.md`.
 export const COMMAND_HISTORY_LIMIT = 50;
 
 /// Запись в конец списка: история упорядочена от старых к новым, как у стрелок.
@@ -84,4 +85,26 @@ export function historyRows(history: readonly string[]): { line: string; at: num
 export function dropHistory(history: readonly string[], at: number): string[] {
   if (at < 0 || at >= history.length) return [...history];
   return [...history.slice(0, at), ...history.slice(at + 1)];
+}
+
+/// Разбор сохранённой истории (TC 3.7, #255 (а), шаг 3). Форма та же, что у
+/// состояния: массив строк от старых к новым.
+///
+/// Файл настроек правит человек, и JSON в нём может быть любым, поэтому разбор
+/// ничему не верит: не-массив даёт пустой список, не-строки и пустые после `trim`
+/// значения отбрасываются поэлементно, повтор подряд схлопывается тем же
+/// правилом, что у `pushHistory` (иначе включение флага вернуло бы в поле
+/// дубликаты, которые сеанс никогда не создавал), а потолок снимается со старых
+/// записей — с той же стороны, что у `pushHistory`.
+export function cleanStoredHistory(value: unknown, limit = COMMAND_HISTORY_LIMIT): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const line = item.trim();
+    if (!line) continue;
+    if (out[out.length - 1] === line) continue;
+    out.push(line);
+  }
+  return out.length > limit ? out.slice(out.length - limit) : out;
 }

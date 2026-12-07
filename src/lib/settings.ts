@@ -1,13 +1,14 @@
-/// Настройки приложения (TC 3.5, шаг 1, и TC 3.6, шаг 1). Слой чистый, как
-/// `jobLimits.ts` и `layout.ts`: значение живёт под одним ключом, а битое
-/// хранилище и поле, отредактированное человеком, не роняют интерфейс — наружу
-/// выходит только известная схема.
+/// Настройки приложения (TC 3.5, шаг 1; TC 3.6, шаг 1; TC 3.7, шаг 3). Слой
+/// чистый, как `jobLimits.ts` и `layout.ts`: значение живёт под одним ключом, а
+/// битое хранилище и поле, отредактированное человеком, не роняют интерфейс —
+/// наружу выходит только известная схема.
 import {
   HEX_DEFAULT_WIDTH,
   hexWidthLabel,
   isHexWidth,
   type HexWidth,
 } from './hexdump';
+import { cleanStoredHistory } from './cmdHistory';
 import {
   clampColumnWidth,
   columnsLabel,
@@ -45,6 +46,16 @@ export interface AppSettings {
   /// а у самого Lister строка фиксирована. Живёт одной величиной на обе панели:
   /// просмотрщик показывает файл, а не сторону.
   hexBytesPerLine: HexWidth;
+  /// Сохранять ли историю командной строки между запусками (строка 3.7 плана TC,
+  /// #255 (а), шаг 3). По умолчанию выключено: в строку печатают пароли и токены
+  /// аргументами, а настройки лежат в файле открытым текстом. Донор свою историю
+  /// пишет всегда — отличие названо в `docs/PARITY.md`.
+  saveCmdHistory: boolean;
+  /// Сохранённая история, от старых к новым — тот же порядок, что у состояния
+  /// сеанса. Живёт значение только пока включён флаг: при выключенном
+  /// `parseSettings` отдаёт пустой список, поэтому снятие флага стирает строки из
+  /// хранилища, а не прячет их до следующего включения.
+  cmdHistory: string[];
 }
 
 /// Стороны панелей: те же слова, что `side` у `FilePanel`, и те же ключи, что у
@@ -71,6 +82,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   columns: { left: null, right: null },
   columnWidths: { left: {}, right: {} },
   hexBytesPerLine: HEX_DEFAULT_WIDTH,
+  saveCmdHistory: false,
+  cmdHistory: [],
 };
 
 /// Потолок значения: путь длиннее почти наверняка вставлен случайно, и показывать
@@ -120,12 +133,19 @@ export function parseSettings(value: unknown): AppSettings {
   if (typeof value !== 'object' || value === null) return DEFAULT_SETTINGS;
   const raw = value as {
     editor?: unknown; columns?: unknown; columnWidths?: unknown; hexBytesPerLine?: unknown;
+    saveCmdHistory?: unknown; cmdHistory?: unknown;
   };
+  // Флаг читается строго как `true`: всё остальное — «не сохранять», иначе
+  // «история: null» или «история: "включи"» в файле включила бы запись секретов
+  // на диск без ведома пользователя.
+  const saveCmdHistory = raw.saveCmdHistory === true;
   return {
     editor: cleanProgram(raw.editor),
     columns: parsePanelColumns(raw.columns),
     columnWidths: parsePanelWidths(raw.columnWidths),
     hexBytesPerLine: isHexWidth(raw.hexBytesPerLine) ? raw.hexBytesPerLine : HEX_DEFAULT_WIDTH,
+    saveCmdHistory,
+    cmdHistory: saveCmdHistory ? cleanStoredHistory(raw.cmdHistory) : [],
   };
 }
 
@@ -170,15 +190,37 @@ export function setHexWidth(settings: AppSettings, width: HexWidth): AppSettings
   return { ...settings, hexBytesPerLine: width };
 }
 
+/// Включает и выключает сохранение истории команд (TC 3.7, #255 (а), шаг 3).
+/// Снятие флага чистит и список: «выключено» обязано означать «на диске ничего не
+/// осталось», иначе пароли в аргументах пережили бы выключенную настройку.
+/// Включение берёт живой список сеанса (`live`), а не то, что уже лежит на диске:
+/// галочка в окне настроек обязана сохранить набранное в этом окне, а не прошлый
+/// снимок. `App` дописывает список в хранилище и дальше, при каждой новой команде.
+export function setCmdHistoryPersistence(
+  settings: AppSettings,
+  on: boolean,
+  live: readonly string[] = settings.cmdHistory,
+): AppSettings {
+  return { ...settings, saveCmdHistory: on, cmdHistory: on ? [...live] : [] };
+}
+
 /// Подпись для журнала и подсказки: пользователь должен видеть, что именно
 /// сохранено, а не что «настройка задана».
 export function editorLabel(settings: AppSettings): string {
   return settings.editor === '' ? 'штатная программа ОС' : settings.editor;
 }
 
+/// Часть сводки про историю команд. Выключенное сохранение ничего не добавляет —
+/// это штатное значение, как штатные ширины колонок. Включённое называет число
+/// строк: пользователь смотрит в журнал и видит, сколько аргументов легло на диск.
+export function cmdHistoryNote(settings: AppSettings): string {
+  if (!settings.saveCmdHistory) return '';
+  return ` · история команд: сохраняется (${settings.cmdHistory.length})`;
+}
+
 export function settingsSummary(settings: AppSettings): string {
   const { left, right } = settings.columns;
-  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}`;
+  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}`;
 }
 
 /// Часть сводки про ширину hex-строки. Штатное значение ничего не добавляет — по той

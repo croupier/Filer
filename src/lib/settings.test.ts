@@ -9,6 +9,7 @@ import {
   loadSettings,
   parseSettings,
   saveSettings,
+  setCmdHistoryPersistence,
   setColumnWidth,
   setHexWidth,
   settingsSummary,
@@ -85,20 +86,22 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
   it('сохранение пишет наружу ровно то, что читает', () => {
     saveSettings({ ...DEFAULT_SETTINGS, editor: '  notepad2.exe  ', columnWidths: { left: { size: 140 }, right: {} } });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}},"hexBytesPerLine":16}',
+      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[]}',
     );
     expect(loadSettings()).toEqual({
       editor: 'notepad2.exe',
       columns: NO_COLUMNS,
       columnWidths: { left: { size: 140 }, right: {} },
       hexBytesPerLine: 16,
+      saveCmdHistory: false,
+      cmdHistory: [],
     });
   });
 
   it('сохранение не оставляет в хранилище ничего кроме схемы', () => {
-    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16 });
+    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [] });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[]}',
     );
     expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
   });
@@ -205,9 +208,11 @@ describe('наборы колонок по панелям в настройка�
       columns: { left: ['name', 'extension'], right: ['name', 'size'] },
       columnWidths: NO_WIDTHS,
       hexBytesPerLine: 16,
+      saveCmdHistory: false,
+      cmdHistory: [],
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16}',
+      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[]}',
     );
     expect(loadSettings()).toEqual({
       ...DEFAULT_SETTINGS,
@@ -326,7 +331,7 @@ describe('ширины колонок по панелям в настройка�
   it('ширины доживают до перезапуска кругом через хранилище', () => {
     saveSettings(setColumnWidth(setColumnWidth(DEFAULT_SETTINGS, 'right', 'extension', 80), 'left', 'size', 140));
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}},"hexBytesPerLine":16}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[]}',
     );
     expect(loadSettings().columnWidths).toEqual({ left: { size: 140 }, right: { extension: 80 } });
   });
@@ -340,6 +345,8 @@ describe('ширины колонок по панелям в настройка�
       columns: { left: ['name', 'size'], right: null },
       columnWidths: NO_WIDTHS,
       hexBytesPerLine: 16,
+      saveCmdHistory: false,
+      cmdHistory: [],
     });
   });
 });
@@ -351,9 +358,11 @@ describe('порядок набора в хранилище (TC 3.6 шаг 5, #2
       columns: { left: ['name', 'extension', 'size'], right: null },
       columnWidths: NO_WIDTHS,
       hexBytesPerLine: 16,
+      saveCmdHistory: false,
+      cmdHistory: [],
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16}',
+      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[]}',
     );
     expect(loadSettings().columns.left).toEqual(['name', 'extension', 'size']);
   });
@@ -403,5 +412,72 @@ describe('ширина hex-строки в настройках (TC 3.1, #253 (�
     expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}'))
       .toEqual({ ...DEFAULT_SETTINGS, hexBytesPerLine: 32 });
     expect(loadSettings().hexBytesPerLine).toBe(32);
+  });
+});
+
+describe('сохранение истории команд (TC 3.7, #255 (а), шаг 3)', () => {
+  it('штатно выключено и пусто', () => {
+    expect(DEFAULT_SETTINGS.saveCmdHistory).toBe(false);
+    expect(DEFAULT_SETTINGS.cmdHistory).toEqual([]);
+    expect(loadSettings().saveCmdHistory).toBe(false);
+    expect(loadSettings().cmdHistory).toEqual([]);
+  });
+
+  it('флаг читается строго как true: всё остальное не включает запись', () => {
+    for (const junk of [undefined, null, 'yes', 1, {}, []]) {
+      const parsed = parseSettings({ saveCmdHistory: junk, cmdHistory: ['whoami'] });
+      expect(parsed.saveCmdHistory).toBe(false);
+      // Список при выключенном флаге не живёт: «выключено» обязано значить «на
+      // диске ничего не осталось», а не «лежит, но не видно».
+      expect(parsed.cmdHistory).toEqual([]);
+    }
+    expect(parseSettings({ saveCmdHistory: true, cmdHistory: ['whoami'] }).saveCmdHistory).toBe(true);
+  });
+
+  it('включённый флаг сохраняет список через слой разбора', () => {
+    expect(parseSettings({ saveCmdHistory: true, cmdHistory: ['  ', 'a', 'a', ' b ', 5, null] })).toEqual({
+      ...DEFAULT_SETTINGS,
+      saveCmdHistory: true,
+      cmdHistory: ['a', 'b'],
+    });
+  });
+
+  it('переключение берёт живой список при включении и стирает при снятии', () => {
+    const live = ['git status'];
+    const on = setCmdHistoryPersistence(DEFAULT_SETTINGS, true, live);
+    expect(on).toEqual({ ...DEFAULT_SETTINGS, saveCmdHistory: true, cmdHistory: ['git status'] });
+
+    // Копия, а не тот же буфер: состояние приложения и хранилище не имеют права
+    // делить один массив, иначе следующая команда правила бы уже сохранённое.
+    expect(on.cmdHistory).not.toBe(live);
+    live.push('dir');
+    expect(on.cmdHistory).toEqual(['git status']);
+
+    expect(setCmdHistoryPersistence(on, false, ['git status'])).toEqual({
+      ...DEFAULT_SETTINGS,
+      saveCmdHistory: false,
+      cmdHistory: [],
+    });
+  });
+
+  it('сводка называет сохранение только когда оно включено', () => {
+    expect(settingsSummary(DEFAULT_SETTINGS)).not.toContain('история команд');
+    expect(
+      settingsSummary({ ...DEFAULT_SETTINGS, saveCmdHistory: true, cmdHistory: ['a', 'b'] }),
+    ).toContain('история команд: сохраняется (2)');
+    // Выключенный флаг со списком на руках тоже молчит: на диск ничего не пишется.
+    expect(settingsSummary({ ...DEFAULT_SETTINGS, saveCmdHistory: false, cmdHistory: ['a'] })).not.toContain(
+      'история команд',
+    );
+  });
+
+  it('хранилище переживает перезапуск и пустеет после снятия флага', () => {
+    saveSettings({ ...DEFAULT_SETTINGS, saveCmdHistory: true, cmdHistory: ['whoami', 'net user'] });
+    expect(loadSettings().cmdHistory).toEqual(['whoami', 'net user']);
+
+    saveSettings(setCmdHistoryPersistence({ ...DEFAULT_SETTINGS, saveCmdHistory: true, cmdHistory: ['whoami', 'net user'] }, false, ['whoami']));
+    expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}').cmdHistory).toEqual([]);
+    expect(loadSettings().cmdHistory).toEqual([]);
+    expect(loadSettings().saveCmdHistory).toBe(false);
   });
 });
