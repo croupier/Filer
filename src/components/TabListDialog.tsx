@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { Download, Folder, ListChecks, Pin, Save, X } from 'lucide-react';
+import { Download, Folder, ListChecks, Save, X } from 'lucide-react';
 
 /// Строка окна списка вкладок: показываемое имя, путь и признак активности.
 export interface TabListRow {
@@ -192,7 +192,13 @@ export function TabListDialog({
                 className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-0.5 text-left hover:bg-white/5"
               >
                 <Folder size={13} className={`shrink-0 ${item.active ? 'text-amber-300' : 'text-slate-500'}`} />
-                {item.locked && <Pin size={12} data-tab-lock-mark className="shrink-0 text-emerald-300" aria-hidden />}
+                {/* Тот же донорский знак, что в полосе вкладок: «Locked tabs … are shown
+                    with a * in front of them» (`.sandbox/tc-help/dlg_configfoldertabs.htm`). */}
+                {item.locked && (
+                  <span data-tab-lock-mark className="shrink-0 font-mono text-[12px] text-emerald-300" aria-hidden>
+                    *
+                  </span>
+                )}
                 <span className="truncate">{item.label}</span>
                 {/* Путь нужен как подсказка, когда имя каталога не отличить от соседей. */}
                 {item.label === item.path ? null : (
@@ -203,8 +209,10 @@ export function TabListDialog({
                 <button
                   type="button"
                   aria-label={`Убрать вкладку ${item.label}`}
+                  title={item.locked ? 'Закреплённая вкладка не убирается — снимите закрепление' : undefined}
+                  disabled={item.locked === true}
                   onClick={() => onCloseTab(item.id)}
-                  className="shrink-0 rounded p-0.5 text-slate-600 opacity-0 transition-opacity hover:bg-white/8 hover:text-slate-200 group-hover:opacity-100"
+                  className="shrink-0 rounded p-0.5 text-slate-600 opacity-0 transition-opacity hover:bg-white/8 hover:text-slate-200 group-hover:opacity-100 disabled:hover:bg-transparent disabled:hover:text-slate-600"
                 >
                   <X size={12} />
                 </button>

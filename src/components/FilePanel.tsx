@@ -35,8 +35,6 @@ import {
   List,
   LockKeyhole,
   Music2,
-  Pin,
-  PinOff,
   Plus,
   RefreshCw,
   ScrollText,
@@ -2403,8 +2401,18 @@ export function FilePanel({
     );
   };
 
+  /// Закреплённая вкладка не закрывается — донор определяет её именно так: «Locked tabs
+  /// (these are tabs which cannot be deleted)» (`.sandbox/tc-help/dlg_configfoldertabs.htm`).
+  /// Отказ назван в журнале, а не молчит: крестик и пункт меню отключены, но команда
+  /// приходит и из них, и из любого места вызова.
   const closeTab = (tabId: string) => {
     if (tabs.length === 1) return;
+    const target = tabs.find((tab) => tab.id === tabId);
+    if (!target) return;
+    if (target.locked) {
+      onLog(`${panelName}: вкладка ${shownTabLabel(target)} закреплена — закрытие снято`, 'warning');
+      return;
+    }
     tabCachesRef.current.delete(tabId);
     tabSessionsRef.current.delete(tabId);
     navigationHistoryRef.current.delete(tabId);
@@ -3547,9 +3555,16 @@ export function FilePanel({
                   className="flex min-w-0 flex-1 items-center gap-2 text-left"
                 >
                   <Folder size={14} className={`shrink-0 ${tab.id === activeTabId ? 'text-amber-300' : 'text-slate-500'}`} />
-                  {/* Замок показан и у неактивной вкладки: именно она продолжит
-                      держать каталог, когда панель уйдёт смотреть другое. */}
-                  {tab.locked && <Pin size={12} data-tab-lock-mark className="shrink-0 text-emerald-300" aria-hidden />}
+                  {/* Донорский знак закреплённой вкладки — звёздочка перед заголовком:
+                      «Locked tabs … are shown with a * in front of them»
+                      (`.sandbox/tc-help/dlg_configfoldertabs.htm`). Показан и у неактивной
+                      вкладки: именно она продолжит держать каталог, когда панель уйдёт
+                      смотреть другое. */}
+                  {tab.locked && (
+                    <span data-tab-lock-mark className="shrink-0 font-mono text-[12px] text-emerald-300" aria-hidden>
+                      *
+                    </span>
+                  )}
                   <span className="truncate">{shownTabLabel(tab)}</span>
                 </button>
               )}
@@ -3557,8 +3572,10 @@ export function FilePanel({
                 <button
                   type="button"
                   aria-label={`Закрыть вкладку ${shownTabLabel(tab)}`}
+                  title={tab.locked ? 'Закреплённая вкладка не закрывается — снимите закрепление' : undefined}
+                  disabled={tab.locked === true}
                   onClick={() => closeTab(tab.id)}
-                  className="ml-1 shrink-0 rounded p-0.5 text-slate-600 opacity-0 transition-opacity hover:bg-white/8 hover:text-slate-200 group-hover:opacity-100"
+                  className="ml-1 shrink-0 rounded p-0.5 text-slate-600 opacity-0 transition-opacity hover:bg-white/8 hover:text-slate-200 group-hover:opacity-100 disabled:hover:bg-transparent disabled:hover:text-slate-600"
                 >
                   <X size={12} />
                 </button>

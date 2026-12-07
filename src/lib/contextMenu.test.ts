@@ -271,6 +271,16 @@ describe('контекстное меню вкладки', () => {
     expect(build({ ...tab, activeTab: false }).find((item) => item.action === 'tab.close')?.disabled).toBe(false);
   });
 
+  it('закреплённую вкладку закрыть нельзя даже когда она не активна', () => {
+    // Донор определяет закреплённую вкладку как неудаляемую: «Locked tabs (these are
+    // tabs which cannot be deleted)» (`.sandbox/tc-help/dlg_configfoldertabs.htm`).
+    // Проверка на неактивной вкладке: иначе отключение списалось бы на активность.
+    const close = build({ ...tab, activeTab: false, tabLocked: true }).find((item) => item.action === 'tab.close');
+    expect(close?.disabled).toBe(true);
+    // Закрепление снимается тем же пунктом, поэтому оно не гаснет и не исчезает.
+    expect(build({ ...tab, activeTab: false, tabLocked: true }).find((node) => node.action === 'tab.lock')?.disabled).toBeFalsy();
+  });
+
   it('«Закрыть дубликаты» гасится, когда повторов пути нет', () => {
     const item = (duplicates: number) => build({ ...tab, duplicateTabs: duplicates }).find((node) => node.action === 'tab.close-duplicates');
     expect(item(0)?.disabled).toBe(true);

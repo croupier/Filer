@@ -62,8 +62,33 @@ describe('окно «Вкладки панели»', () => {
     // Знак рисуется только на закреплённой: `Folder` есть в обоих рядах, поэтому
     // ищем именно отметку замка.
     expect(document.querySelectorAll('[data-tab-lock-mark]')).toHaveLength(1);
+    // Донорский знак — звёздочка перед заголовком: «Locked tabs … are shown with a *
+    // in front of them» (`.sandbox/tc-help/dlg_configfoldertabs.htm`).
+    expect(document.querySelector('[data-tab-row="t1"] [data-tab-lock-mark]')?.textContent?.trim()).toBe('*');
+    expect(document.querySelector('[data-tab-row="t1"]')?.textContent).toContain('*a');
+    expect(document.querySelector('[data-tab-row="t2"]')?.textContent).not.toContain('*');
     // Знак не съедает имя: переход по-прежнему читается из подписи кнопки.
     expect(screen.getByRole('button', { name: 'Перейти на вкладку a' })).toBeTruthy();
+    // Ряд закреплённой вкладки не даёт кнопку убирать: окно показывает тот же
+    // запрет, что и полоска вкладок.
+    expect(screen.getByRole('button', { name: 'Убрать вкладку a' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Убрать вкладку b' })).toBeEnabled();
+  });
+
+  it('Delete на закреплённом ряде всё равно зовёт панель: решение принимает она', () => {
+    const { onCloseTab } = renderDialog({
+      rows: [
+        { id: 't1', label: 'a', path: '/tmp/a', active: false, locked: true },
+        { id: 't2', label: 'b', path: '/tmp/b', active: true },
+      ],
+    });
+    // Активна «b», поэтому стрелка вниз ведёт курсор на закреплённый ряд.
+    fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+    expect(cursorTab()).toBe('t1');
+    // Окно не дублирует запрет: у него отключена мышиная кнопка, а клавиша уходит
+    // наверх, где панель откажет и назовёт отказ в журнале.
+    fireEvent.keyDown(shell(), { key: 'Delete' });
+    expect(onCloseTab).toHaveBeenCalledWith('t1');
   });
 
   it('курсор стартует на активной вкладке, какой бы она ни была', () => {

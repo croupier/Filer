@@ -2091,6 +2091,75 @@ describe('FilePanel', () => {
       expect(dialog.querySelectorAll('[data-tab-locked="true"]')).toHaveLength(1);
       expect(dialog.querySelectorAll('[data-tab-lock-mark]')).toHaveLength(1);
     });
+
+    it('знаком закреплённой вкладки служит звёздочка перед именем', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await screen.findByRole('button', { name: 'b' });
+      await lock(/Закрепить вкладку/);
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      // Донор рисует именно звёздочку: «Locked tabs … are shown with a * in front of
+      // them» (`.sandbox/tc-help/dlg_configfoldertabs.htm`), а не произвольный значок.
+      const mark = strip()[0].querySelector('[data-tab-lock-mark]');
+      expect(mark?.textContent?.trim()).toBe('*');
+      expect(strip()[0].textContent).toBe('*a');
+      // Незакреплённая вкладка знака не получает: иначе полоска лжёт о замке там,
+      // где каталог можно менять.
+      expect(strip()[1].querySelector('[data-tab-lock-mark]')).toBeNull();
+      expect(strip()[1].textContent).toBe('b');
+    });
+
+    it('мышью закреплённую вкладку не закрыть: крестик, пункт меню и кнопка окна отключены', async () => {
+      // Закреплена неактивная вкладка, активна третья: иначе отключение пункта
+      // меню списалось бы на активность, а не на замок.
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b', '/tmp/c'], initialActiveIndex: 2 });
+      await screen.findByRole('button', { name: 'c' });
+      await lock(/Закрепить вкладку/);
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+
+      // Крестик в полоске: только у закреплённой.
+      expect((screen.getByRole('button', { name: 'Закрыть вкладку a' }) as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByRole('button', { name: 'Закрыть вкладку b' }) as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(screen.getByRole('button', { name: 'Закрыть вкладку a' }));
+      expect(strip()).toHaveLength(3);
+
+      // Пункт меню: закреплённая — гаснет, свободная неактивная — живая.
+      rightClick(strip()[0]);
+      const item = await screen.findByRole('menuitem', { name: /Закрыть вкладку/ });
+      expect((item as HTMLButtonElement).disabled).toBe(true);
+      rightClick(strip()[1]);
+      expect(((await screen.findByRole('menuitem', { name: /Закрыть вкладку/ })) as HTMLButtonElement).disabled).toBe(false);
+
+      // Кнопка ряда в окне списка вкладок.
+      rightClick(strip()[0]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Список вкладок/ }));
+      await screen.findByRole('dialog', { name: 'Вкладки панели' });
+      expect((screen.getByRole('button', { name: 'Убрать вкладку a' }) as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByRole('button', { name: 'Убрать вкладку b' }) as HTMLButtonElement).disabled).toBe(false);
+      // Отключённая кнопка обязана объяснять почему: без подсказки ряд выглядит
+      // сломанным, а не защищённым замком.
+      expect(screen.getByRole('button', { name: 'Убрать вкладку a' }).getAttribute('title'))
+        .toContain('не убирается');
+      expect(screen.getByRole('button', { name: 'Закрыть вкладку a' }).getAttribute('title'))
+        .toContain('не закрывается');
+      expect(screen.getByRole('button', { name: 'Закрыть вкладку b' }).getAttribute('title')).toBeNull();
+    });
+
+    it('Delete в окне списка зовёт закрытие, и панель называет отказ в журнале', async () => {
+      const { props } = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 1 });
+      await screen.findByRole('button', { name: 'b' });
+      await lock(/Закрепить вкладку/);
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      rightClick(strip()[0]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Список вкладок/ }));
+      const dialog = await screen.findByRole('dialog', { name: 'Вкладки панели' });
+      // Курсор окна стартует на активной «b»; стрелка вверх ставит его на закреплённую «a».
+      fireEvent.keyDown(dialog, { key: 'ArrowUp' });
+      const lockedRow = document.querySelector('[data-tab-row][data-tab-locked="true"]')?.getAttribute('data-tab-row');
+      expect(dialog.getAttribute('data-cursor-tab')).toBe(lockedRow);
+      fireEvent.keyDown(dialog, { key: 'Delete' });
+      expect(strip()).toHaveLength(2);
+      expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('закреплена — закрытие снято'), 'warning');
+    });
   });
   it('сообщает о недоступном родительском каталоге вместо молчаливого «Наверх»', async () => {
     mocks.parentDirectory.mockRejectedValue(new Error('ssh: connection closed'));

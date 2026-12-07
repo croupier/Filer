@@ -356,7 +356,9 @@ function tabMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     { label: 'Список вкладок', action: 'tab.list', icon: ListChecks },
     DIVIDER,
     // Активную вкладку закрыть нельзя: пункт отключён, чтобы меню не меняло ширину.
-    { label: 'Закрыть вкладку', action: 'tab.close', icon: X, disabled: input.activeTab },
+    // Закреплённую нельзя по донору: «Locked tabs (these are tabs which cannot be
+    // deleted)» (`.sandbox/tc-help/dlg_configfoldertabs.htm`).
+    { label: 'Закрыть вкладку', action: 'tab.close', icon: X, disabled: input.activeTab || input.tabLocked === true },
     { label: 'Закрыть другие', action: 'tab.close-others', icon: PanelTop },
     { label: 'Закрыть дубликаты', action: 'tab.close-duplicates', icon: CopyX, disabled: (input.duplicateTabs ?? 0) === 0 },
     DIVIDER,
