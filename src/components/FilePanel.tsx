@@ -2845,9 +2845,14 @@ export function FilePanel({
     const dir = currentPath;
     if (!line) {
       // Пустая строка у донора запускает объект под курсором: «otherwise, the
-      // program under the cursor in the source window is started».
+      // program under the cursor in the source window is started». Фокус при этом
+      // остаётся в поле: страница клавишей ENTER возврат в список не описывает, а
+      // называет его словами для других клавиш — «ESC … put cursor back in file
+      // window» и «TAB Puts the cursor back to the source directory», противопоставляя
+      // им «CTRL+Y Clears the command line, cursor stays in command line»
+      // (`.sandbox/tc-help/cmdline.htm`). Значит, ENTER ведёт себя как Ctrl+Y: правит
+      // положение дел в строке, но из строки не выгоняет.
       if (cursorEntry) openEntry(cursorEntry);
-      listRef.current?.focus();
       return;
     }
     if (!dir) {

@@ -5787,18 +5787,54 @@ describe('командная строка панели (TC 3.7, шаг 1)', () =
     );
   });
 
-  it('пустой Enter открывает объект под курсором', async () => {
+  it('пустой Enter открывает объект под курсором, не забирая фокус у поля', async () => {
     mocks.listDirectory.mockImplementation(async () => rows([entry('readme.txt')]));
     const { props } = renderPanel();
     await screen.findByText('readme.txt');
+    cmd()!.focus();
 
     fireEvent.keyDown(cmd()!, { key: 'Enter' });
     await flush();
 
     expect(mocks.runCommandLine).not.toHaveBeenCalled();
     expect(props.onOpenEntry).toHaveBeenCalledWith(expect.objectContaining({ name: 'readme.txt' }));
-    // Донор: «put cursor back in file window» — фокус возвращается в список.
-    expect(document.activeElement).toBe(list());
+    // Донор возвращает фокус в список клавишами Esc («put cursor back in file window»)
+    // и Tab («Puts the cursor back to the source directory»), а для ENTER возврата не
+    // описывает, поэтому поле остаётся владельцем клавиатуры (#255 (з)).
+    expect(document.activeElement).toBe(cmd());
+  });
+
+  it('пустой Enter входит в каталог под курсором, а не зовёт программу открытия', async () => {
+    mocks.listDirectory.mockImplementation(async (path: string) =>
+      path === '/tmp/home' ? rows([{ ...entry('docs'), isDir: true }]) : rows([]),
+    );
+    const { props } = renderPanel();
+    await screen.findByText('docs');
+    cmd()!.focus();
+
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+
+    // `openEntry` для каталога ведёт панель через `loadDirectory`, а не через `onOpenEntry`:
+    // подмена заметна именно по списку `/tmp/home/docs`.
+    expect(mocks.listDirectory.mock.calls.some((call) => call[0] === '/tmp/home/docs')).toBe(true);
+    expect(props.onOpenEntry).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(cmd());
+  });
+
+  it('Enter с командой тоже оставляет фокус в поле', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    cmd()!.focus();
+    fireEvent.change(cmd()!, { target: { value: 'dir' } });
+
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await flush();
+
+    expect(mocks.runCommandLine.mock.calls[0][1]).toBe('dir');
+    expect(cmd()?.value).toBe('');
+    expect(document.activeElement).toBe(cmd());
+    expect(props.onOpenEntry).not.toHaveBeenCalled();
   });
 
   it('Esc очищает строку и возвращает фокус списку', async () => {
