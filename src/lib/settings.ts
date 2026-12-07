@@ -3,6 +3,12 @@
 /// хранилище и поле, отредактированное человеком, не роняют интерфейс — наружу
 /// выходит только известная схема.
 import {
+  HEX_DEFAULT_WIDTH,
+  hexWidthLabel,
+  isHexWidth,
+  type HexWidth,
+} from './hexdump';
+import {
   clampColumnWidth,
   columnsLabel,
   normalizeColumns,
@@ -33,6 +39,12 @@ export interface AppSettings {
   /// ширину не трогает, а придвинутая колонка остаётся придвинутой в любом
   /// наборе, где она показана. Пустая карта на стороне — штатные ширины.
   columnWidths: PanelWidths;
+  /// Байт в hex-строке окна `F3` (строка 3.1 плана TC, #253 (в) шаг 2). У донора набор
+  /// ширин есть у сравнения по содержимому — «Bytes per line: 8, 16, 24, 32»
+  /// (`.sandbox/tc-help/dlg_compare_contents.htm`), ключ `CompareBytesPerLine`, —
+  /// а у самого Lister строка фиксирована. Живёт одной величиной на обе панели:
+  /// просмотрщик показывает файл, а не сторону.
+  hexBytesPerLine: HexWidth;
 }
 
 /// Стороны панелей: те же слова, что `side` у `FilePanel`, и те же ключи, что у
@@ -58,6 +70,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   editor: '',
   columns: { left: null, right: null },
   columnWidths: { left: {}, right: {} },
+  hexBytesPerLine: HEX_DEFAULT_WIDTH,
 };
 
 /// Потолок значения: путь длиннее почти наверняка вставлен случайно, и показывать
@@ -105,11 +118,14 @@ export function parsePanelWidths(value: unknown): PanelWidths {
 
 export function parseSettings(value: unknown): AppSettings {
   if (typeof value !== 'object' || value === null) return DEFAULT_SETTINGS;
-  const raw = value as { editor?: unknown; columns?: unknown; columnWidths?: unknown };
+  const raw = value as {
+    editor?: unknown; columns?: unknown; columnWidths?: unknown; hexBytesPerLine?: unknown;
+  };
   return {
     editor: cleanProgram(raw.editor),
     columns: parsePanelColumns(raw.columns),
     columnWidths: parsePanelWidths(raw.columnWidths),
+    hexBytesPerLine: isHexWidth(raw.hexBytesPerLine) ? raw.hexBytesPerLine : HEX_DEFAULT_WIDTH,
   };
 }
 
@@ -146,6 +162,14 @@ export function setColumnWidth(
   return { ...settings, columnWidths: { ...settings.columnWidths, [side]: widths } };
 }
 
+/// Ширина hex-строки: та же схема, что у `setColumnWidth` — значение проходит
+/// через `parseSettings` вместе со всем остальным, поэтому состояние приложения и
+/// хранилище не расходятся, а неизвестная ширина (поле правит человек) садится на
+/// штатную, а не уезжает в раскладку строки.
+export function setHexWidth(settings: AppSettings, width: HexWidth): AppSettings {
+  return { ...settings, hexBytesPerLine: width };
+}
+
 /// Подпись для журнала и подсказки: пользователь должен видеть, что именно
 /// сохранено, а не что «настройка задана».
 export function editorLabel(settings: AppSettings): string {
@@ -154,7 +178,15 @@ export function editorLabel(settings: AppSettings): string {
 
 export function settingsSummary(settings: AppSettings): string {
   const { left, right } = settings.columns;
-  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}`;
+  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}`;
+}
+
+/// Часть сводки про ширину hex-строки. Штатное значение ничего не добавляет — по той
+/// же причине, что и штатные ширины колонок: строка «Настройки: …» на каждое
+/// переключение не должна утверждать, что изменилось то, что не менялось.
+export function hexWidthNote(width: HexWidth): string {
+  if (width === HEX_DEFAULT_WIDTH) return '';
+  return ` · hex: ${hexWidthLabel(width)} в строке`;
 }
 
 /// Часть сводки про ширины. Пустая настройка ничего не добавляет: «ширины:

@@ -18,7 +18,7 @@ import { formatNumber } from './format';
 ///
 /// Молчаливые поведения, закрытые слоем:
 /// - hex рендерится по всему накопленному телу (до 8 МиБ = 512 тыс. строк), а такой текст
-///   в webview не отрисовывается; поэтому окно показывает первые `HEX_MAX_LINES` строк и
+///   в webview не отрисовывается; поэтому окно показывает первые `HEX_MAX_BYTES` байт и
 ///   обязано назвать срез — `hexDumpNotice` говорит и про срез, и про то, где догружать
 ///   остальные байты, иначе прокрутка вниз выглядела бы сломанной;
 /// - выделение, которого нет в теле (захвачена плашка или футер), не копируется молча:
@@ -30,8 +30,26 @@ import { formatNumber } from './format';
 ///   остаётся в форме «как текст»: восстановить `00` из `.` нельзя, зато копия всегда
 ///   равна тому, что пользователь видит.
 
-/// Байт в строке — донорские «16 characters in hex».
-export const HEX_BYTES_PER_LINE = 16;
+/// Набор ширин строки — донорский «Bytes per line: 8, 16, 24, 32» из бинарного режима
+/// сравнения по содержимому (`.sandbox/tc-help/dlg_compare_contents.htm`, ключ
+/// `CompareBytesPerLine=8` в `.sandbox/tc-help/inisettings1.htm`). У самого Lister ручки
+/// ширины нет: там «a fixed line width of 74 characters (default)»
+/// (`.sandbox/tc-help/lister_menuoptions.htm`), поэтому окно предлагает набор донора,
+/// а не выдуманный шаг или произвольное число: 24 и 32 байта остаются кратны донорской
+/// сетке, колонки пар и смещения не разъезжаются между собой.
+export const HEX_WIDTHS = [8, 16, 24, 32] as const;
+export type HexWidth = typeof HEX_WIDTHS[number];
+
+/// Байт в строке по умолчанию — донорские «16 characters in hex». Тип объявлен здесь:
+/// иначе объект, куда значение попадает как есть, расширил бы своё поле до `number`,
+/// и проверка ширины его не приняла бы.
+export const HEX_DEFAULT_WIDTH: HexWidth = 16;
+
+/// Значение из хранилища правит человек, поэтому неизвестная ширина не проходит:
+/// `parseSettings` на ней возвращает штатную, а не `undefined` в раскладку строки.
+export function isHexWidth(value: unknown): value is HexWidth {
+  return HEX_WIDTHS.includes(value as HexWidth);
+}
 
 /// Разрядов смещения — донорский «32-bit-offset», то есть восемь шестнадцатеричных знаков.
 /// Больше 0xFFFF_FFFF тело окна не бывает: потолок накопленного в `preview.ts` — 8 МиБ,
@@ -41,18 +59,37 @@ const HEX_OFFSET_DIGITS = 8;
 /// Разделитель колонок: две границы, как в донорской таблице.
 const HEX_SEP = '  ';
 
-/// Колонки строки: первая — смещение, вторая — пары, третья — те же символы текстом.
-/// Вторую и третью использует разбор выделения, поэтому они экспортируются.
-export const HEX_HEX_COL = HEX_OFFSET_DIGITS + HEX_SEP.length;
-const HEX_HEX_COL_WIDTH = HEX_BYTES_PER_LINE * 3 - 1;
-export const HEX_TEXT_COL = HEX_HEX_COL + HEX_HEX_COL_WIDTH + HEX_SEP.length;
+/// Раскладка показанной строки для своей ширины. Колонки постоянны внутри одной формы, и
+/// на них держится обратный разбор выделения: ширина меняется только вместе с `dump`.
+export interface HexGeom {
+  bytesPerLine: HexWidth;
+  hexCol: number;
+  hexColWidth: number;
+  textCol: number;
+  /// Длина строки полной ширины: смещение, пары и текстовая колонка.
+  rowLength: number;
+}
 
-/// Сколько строк hex показывает окно: 4096 строк по 16 байт = 64 КиБ тела. Граница
-/// выбрана по объёму отрисовки, а не по размеру файла: 8 МиБ накопленного тела в этой
-/// форме — это ~33 МБ текста и 512 тыс. строк, что webview не рисует. Остаток файла
-/// называется плашкой, а не остаётся незамеченным.
-export const HEX_MAX_LINES = 4096;
-export const HEX_MAX_BYTES = HEX_MAX_LINES * HEX_BYTES_PER_LINE;
+export function hexGeom(bytesPerLine: HexWidth = HEX_DEFAULT_WIDTH): HexGeom {
+  const hexCol = HEX_OFFSET_DIGITS + HEX_SEP.length;
+  const hexColWidth = bytesPerLine * 3 - 1;
+  const textCol = hexCol + hexColWidth + HEX_SEP.length;
+  return { bytesPerLine, hexCol, hexColWidth, textCol, rowLength: textCol + bytesPerLine };
+}
+
+/// Колонки штатной ширины: первая — смещение, вторая — пары, третья — те же символы текстом.
+/// Экспортируются для проверок разбора, которым нужна одна раскладка; окно берёт колонки из
+/// `dump` через `hexGeom`, потому что ширина своя у каждого показанного тела.
+export const HEX_HEX_COL = hexGeom().hexCol;
+export const HEX_TEXT_COL = hexGeom().textCol;
+
+/// Сколько байт тела показывает hex: те же 64 КиБ при любой ширине. Граница выбрана по
+/// объёму отрисовки, а не по размеру файла: 8 МиБ накопленного тела — это ~33 МБ текста,
+/// что webview не рисует. Число строк при этом меняется с шириной (8192 строки по 8 байт,
+/// 2048 строк по 32), а плашка среза остаётся одной и той же суммой байт: пользователю
+/// важно, сколько тела показано, а не как оно разложено. Остаток файла называется плашкой,
+/// а не остаётся незамеченным.
+export const HEX_MAX_BYTES = 65_536;
 
 /// Знак непечатного байта в текстовой колонке — точка, как у донора.
 const HEX_UNPRINTABLE = '.';
@@ -60,6 +97,9 @@ const HEX_UNPRINTABLE = '.';
 export interface HexDump {
   /// Строки тела; позиции колонок в них постоянны, на них же держится разбор выделения.
   lines: string[];
+  /// Ширина, которой построено тело: `bytesPerLine` нужно разбору выделения, чтобы
+  /// посчитать смещение строки и не взять чужие байты после смены ширины.
+  bytesPerLine: HexWidth;
   /// Сколько байт вошло в показанные строки.
   shownBytes: number;
   /// Тело длиннее окна: показаны не все байты.
@@ -68,11 +108,12 @@ export interface HexDump {
 
 /// Hex-тело по накопленным байтам. `bytes` читаются с начала: смещение в донорской форме —
 /// расстояние от начала файла, а окно копит тело подряд, поэтому первая строка = 0.
-export function buildHexDump(bytes: Uint8Array): HexDump {
+export function buildHexDump(bytes: Uint8Array, bytesPerLine: HexWidth = HEX_DEFAULT_WIDTH): HexDump {
+  const geom = hexGeom(bytesPerLine);
   const shown = Math.min(bytes.length, HEX_MAX_BYTES);
   const lines: string[] = [];
-  for (let offset = 0; offset < shown; offset += HEX_BYTES_PER_LINE) {
-    const row = bytes.subarray(offset, Math.min(offset + HEX_BYTES_PER_LINE, shown));
+  for (let offset = 0; offset < shown; offset += bytesPerLine) {
+    const row = bytes.subarray(offset, Math.min(offset + bytesPerLine, shown));
     const pairs: string[] = [];
     const text: string[] = [];
     for (let i = 0; i < row.length; i += 1) {
@@ -84,12 +125,12 @@ export function buildHexDump(bytes: Uint8Array): HexDump {
     lines.push(
       offset.toString(16).toUpperCase().padStart(HEX_OFFSET_DIGITS, '0')
       + HEX_SEP
-      + pairs.join(' ').padEnd(HEX_HEX_COL_WIDTH, ' ')
+      + pairs.join(' ').padEnd(geom.hexColWidth, ' ')
       + HEX_SEP
       + text.join(''),
     );
   }
-  return { lines, shownBytes: shown, capped: bytes.length > shown };
+  return { lines, bytesPerLine, shownBytes: shown, capped: bytes.length > shown };
 }
 
 function hexChar(byte: number): string {
@@ -113,7 +154,8 @@ export function hexOffsetLabel(offset: number): string {
 }
 
 /// Кусок выделения: байты одной строки тела и смещение первого из них. Окно всегда
-/// начинает hex от начала файла, поэтому смещение равно номеру строки, умноженному на 16.
+/// начинает hex от начала файла, поэтому смещение равно номеру строки, умноженному на её
+/// ширину.
 export interface HexChunk {
   offset: number;
   bytes: number[];
@@ -122,7 +164,7 @@ export interface HexChunk {
 /// Начало каждой показанной строки в координатах тела (`lines.join('\n')`): перевод строки
 /// тоже часть тела, поэтому шаг между строками равен её длине плюс один.
 ///
-/// Считается один раз на `dump` и держится в `WeakMap`: тело — до 4096 строк, а разрез по
+/// Считается один раз на `dump` и держится в `WeakMap`: тело — до 8192 строк, а разрез по
 /// выделению нужен каждой строке при каждой перерисовке. Без кэша подсветка стала бы
 /// квадратичной по числу строк.
 const startsCache = new WeakMap<HexDump, number[]>();
@@ -143,16 +185,16 @@ function rowStarts(dump: HexDump): number[] {
 /// Байты строки, затронутые показанным интервалом. Границы `lo`/`hi` — относительные
 /// (внутри строки), потому что обе формы выделения приходят из колонок раскладки:
 /// байт попадает в выборку только когда затронут хотя бы один из его двух знаков.
-function rowBytesTouched(line: string, lo: number, hi: number): number[] {
+function rowBytesTouched(line: string, lo: number, hi: number, geom: HexGeom): number[] {
   const bytes: number[] = [];
-  for (let i = 0; i < HEX_BYTES_PER_LINE; i += 1) {
-    const pairStart = HEX_HEX_COL + i * 3;
+  for (let i = 0; i < geom.bytesPerLine; i += 1) {
+    const pairStart = geom.hexCol + i * 3;
     const pairEnd = pairStart + 2;
-    const textPos = HEX_TEXT_COL + i;
+    const textPos = geom.textCol + i;
     const touched = (lo < pairEnd && hi > pairStart) || (lo <= textPos && hi > textPos);
     if (!touched) continue;
     // Клетка колонки всегда либо две шестнадцатеричных цифры, либо два пробела хвоста
-    // (строки короче 16 байт): `parseInt` от пробелов даёт `NaN`, и байт в выборку не
+    // (строки короче ширины): `parseInt` от пробелов даёт `NaN`, и байт в выборку не
     // входит. Отдельная проверка формата здесь была бы недостижимой веткой.
     const value = Number.parseInt(line.slice(pairStart, pairEnd), 16);
     if (!Number.isNaN(value)) bytes.push(value);
@@ -237,6 +279,7 @@ export function hexStepSel(
 /// а не положить в буфер пусто.
 export function hexRangeChunks(dump: HexDump, sel: HexSel): HexChunk[] {
   const starts = rowStarts(dump);
+  const geom = hexGeom(dump.bytesPerLine);
   const lo = Math.max(0, Math.min(sel.anchor, sel.head));
   const hi = Math.min(hexBodyLength(dump), Math.max(sel.anchor, sel.head));
   const chunks: HexChunk[] = [];
@@ -244,9 +287,9 @@ export function hexRangeChunks(dump: HexDump, sel: HexSel): HexChunk[] {
     const rowStart = starts[row];
     const rowEnd = rowStart + dump.lines[row].length;
     if (rowEnd <= lo || rowStart >= hi) continue;
-    const bytes = rowBytesTouched(dump.lines[row], Math.max(lo, rowStart) - rowStart, Math.min(hi, rowEnd) - rowStart);
+    const bytes = rowBytesTouched(dump.lines[row], Math.max(lo, rowStart) - rowStart, Math.min(hi, rowEnd) - rowStart, geom);
     if (bytes.length === 0) continue;
-    chunks.push({ offset: row * HEX_BYTES_PER_LINE, bytes });
+    chunks.push({ offset: row * dump.bytesPerLine, bytes });
   }
   return chunks;
 }
@@ -287,6 +330,7 @@ export function hexSelectionChunks(
 ): HexChunk[] | null {
   if (sel.length === 0) return null;
   const starts = rowStarts(dump);
+  const geom = hexGeom(dump.bytesPerLine);
   const from = anchorRow !== null && anchorRow >= 0 && anchorRow < starts.length
     ? starts[anchorRow]
     : 0;
@@ -301,11 +345,25 @@ export function hexSelectionChunks(
     const rowStart = starts[row];
     const rowEnd = rowStart + dump.lines[row].length;
     if (rowEnd <= start || rowStart >= end) continue;
-    const bytes = rowBytesTouched(dump.lines[row], Math.max(start, rowStart) - rowStart, Math.min(end, rowEnd) - rowStart);
+    const bytes = rowBytesTouched(dump.lines[row], Math.max(start, rowStart) - rowStart, Math.min(end, rowEnd) - rowStart, geom);
     if (bytes.length === 0) continue;
-    chunks.push({ offset: row * HEX_BYTES_PER_LINE, bytes });
+    chunks.push({ offset: row * dump.bytesPerLine, bytes });
   }
   return chunks.length > 0 ? chunks : null;
+}
+
+/// Метка ширины — «24 байта»: её читают кнопки окна и сводка настроек. Две
+/// формулировки одной величины пользователь принял бы за две разные настройки.
+export function hexWidthLabel(width: HexWidth): string {
+  return `${width} ${hexBytesWord(width)}`;
+}
+
+/// Падеж слова берётся от последней цифры, кроме 11–20: «8 байт», «24 байта»,
+/// «32 байта», «15 байт».
+function hexBytesWord(width: number): string {
+  const tens = width % 100;
+  const one = tens >= 10 && tens <= 20 ? 0 : tens % 10;
+  return one === 1 ? 'байт' : one >= 2 && one <= 4 ? 'байта' : 'байт';
 }
 
 /// Форма «как шестнадцатеричные символы»: пары через пробел — та же запись, что донор

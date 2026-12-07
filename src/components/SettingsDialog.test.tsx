@@ -77,7 +77,7 @@ describe('SettingsPanel', () => {
     fireEvent.change(field(), { target: { value: '  code  ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
 
-    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS, columnWidths: NO_WIDTHS });
+    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16 });
     expect(onClose).toHaveBeenCalledOnce();
   });
 
@@ -91,6 +91,7 @@ describe('SettingsPanel', () => {
       editor: 'notepad2.exe',
       columns: NO_COLUMNS,
       columnWidths: NO_WIDTHS,
+      hexBytesPerLine: 16,
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -185,6 +186,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       editor: '',
       columns: { left: ['name', 'size', 'modified', 'extension'], right: null },
       columnWidths: NO_WIDTHS,
+      hexBytesPerLine: 16,
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -215,6 +217,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       editor: '',
       columns: { left: ['name', 'size', 'modified'], right: ['name', 'extension'] },
       columnWidths: NO_WIDTHS,
+      hexBytesPerLine: 16,
     });
   });
 
@@ -229,6 +232,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       editor: '',
       columns: { left: ['name', 'extension'], right: ['name', 'size', 'extension'] },
       columnWidths: NO_WIDTHS,
+      hexBytesPerLine: 16,
     });
   });
 
@@ -388,6 +392,7 @@ describe('порядок колонок в окне настроек (TC 3.6 ш�
       editor: '',
       columns: { left: ['name', 'modified', 'size'], right: null },
       columnWidths: NO_WIDTHS,
+      hexBytesPerLine: 16,
     });
   });
 

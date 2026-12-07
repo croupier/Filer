@@ -113,6 +113,7 @@ import {
   type MenuContext,
   type MenuEntry,
 } from '../lib/contextMenu';
+import { HEX_DEFAULT_WIDTH, type HexWidth } from '../lib/hexdump';
 import { ContextMenu } from './ContextMenu';
 import { TabListDialog } from './TabListDialog';
 import { HistoryDialog } from './HistoryDialog';
@@ -244,6 +245,13 @@ interface FilePanelProps {
    *  хранилище, и журнал настроек. Сторона приходит аргументом, как у
    *  `onSelectionChange`: обработчик у обеих панелей один. */
   onColumnWidth?: (side: PanelSide, key: ColumnKey, px: number | null) => void;
+  /** Байт в hex-строке окна `F3` (TC 3.1, #253 (в) шаг 2): значение живёт в
+   *  настройке `App`, панель только отдаёт его окну. Обе панели читают одно
+   *  значение — просмотрщик показывает файл, а не сторону. */
+  hexWidth?: HexWidth;
+  /** Запись ширины: как `onColumnWidth`, пишет `App`, потому что там хранилище и
+   *  строка журнала настроек. */
+  onHexWidth?: (width: HexWidth) => void;
   /** Команда «Расширенный поиск» (TC 2.5): условия собирает диалог в `App`, а
    *  обход запускает панель — там живут результат и счётчики. */
   searchCommand?: { side: PanelSide; request: SearchRequest; token: number };
@@ -497,6 +505,8 @@ export function FilePanel({
   columnKeys = null,
   columnWidths = null,
   onColumnWidth,
+  hexWidth = HEX_DEFAULT_WIDTH,
+  onHexWidth,
   searchCommand,
   searchPatch,
   compare,
@@ -4272,6 +4282,8 @@ export function FilePanel({
           onMode={setPreviewMode}
           hex={previewHex}
           onHex={togglePreviewHex}
+          hexWidth={hexWidth}
+          onHexWidth={(width) => onHexWidth?.(width)}
           html={previewHtml}
           onHtml={togglePreviewHtml}
           onOpenLink={openPreviewLink}

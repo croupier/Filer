@@ -15,8 +15,11 @@ import {
   hexSelectionChunks,
   hexStepSel,
   HEX_STEP_KEYS,
+  HEX_WIDTHS,
+  hexWidthLabel,
   type HexChunk,
   type HexSel,
+  type HexWidth,
 } from '../lib/hexdump';
 import {
   HEX_REFUSAL_EMPTY,
@@ -103,6 +106,9 @@ export interface PreviewDialogProps {
   /// Hex-форма тела (TC 3.1, #253 (в) шаг 1). Живёт в панели, как и кодировка: шаг по
   /// списку обязан оставить тот же показ, а закрытие окна — снять его.
   hex: boolean;
+  /// Байт в hex-строке (TC 3.1, #253 (в) шаг 2). Живёт в настройке, а не в окне: шаг по
+  /// списку и новое окно обязаны показать ту же разбивку, что пользователь выбрал.
+  hexWidth: HexWidth;
   /// Показ HTML без тегов (TC 3.1, #253 (д) шаг 1). Тоже живёт в панели: «текст», «hex» и
   /// «HTML» — три вида одного тела, включённых по одному за раз.
   html: boolean;
@@ -113,6 +119,9 @@ export interface PreviewDialogProps {
   /// Переключение hex-формы: окно знает показ, а решение о том, жить ли ему при шаге по
   /// списку и при закрытии, принимает панель — там же, где и кодировка.
   onHex: () => void;
+  /// Ширина строки: окно знает набор и текущее значение, а решает `App` — там живут
+  /// хранилище и журнал настроек (тот же путь, что у `onColumnWidth`).
+  onHexWidth: (width: HexWidth) => void;
   /// Переключение HTML-показа — зеркало `onHex`: совместность форм решает панель.
   onHtml: () => void;
   /// Переход по относительной ссылке: у донора она «will open lister with the linked file»
@@ -195,12 +204,14 @@ export function PreviewDialog({
   view,
   mode,
   hex,
+  hexWidth,
   html,
   onNext,
   onPrev,
   onReload,
   onMode,
   onHex,
+  onHexWidth,
   onHtml,
   onOpenLink,
   onOpenUrl,
@@ -216,8 +227,8 @@ export function PreviewDialog({
   // Hex-тело считается из накопленных байт, а не из `decoded.text`: донорская форма
   // показывает байты, и текстовая колонка в ней — те же байты, а не расшифровка страницы.
   const hexDump = useMemo(
-    () => (hex && view.status === 'ready' ? buildHexDump(view.bytes) : null),
-    [hex, view],
+    () => (hex && view.status === 'ready' ? buildHexDump(view.bytes, hexWidth) : null),
+    [hex, view, hexWidth],
   );
   const [hexCopy, setHexCopy] = useState<{ kind: 'ok' | 'fail'; text: string } | null>(null);
   // Клавиатурное выделение hex-тела: `null` — выделения нет, и копирование берёт то, что
@@ -753,6 +764,25 @@ export function PreviewDialog({
           </label>
           {hex && (
             <>
+              <span data-preview-hex-width className="flex shrink-0 items-center gap-1">
+                <span>байт в строке</span>
+                {HEX_WIDTHS.map((width) => (
+                  <button
+                    key={width}
+                    type="button"
+                    data-hex-width={width}
+                    aria-label={`Ширина hex-строки: ${hexWidthLabel(width)}`}
+                    aria-pressed={width === hexWidth}
+                    title={`Строка из ${hexWidthLabel(width)}`}
+                    onClick={() => onHexWidth(width)}
+                    className={width === hexWidth
+                      ? 'shrink-0 rounded-md border border-sky-400/60 px-1.5 py-0.5 text-[11px] text-slate-100'
+                      : 'shrink-0 rounded-md border border-white/12 px-1.5 py-0.5 text-[11px] text-slate-300 hover:bg-white/6'}
+                  >
+                    {width}
+                  </button>
+                ))}
+              </span>
               <button
                 type="button"
                 data-preview-copy-text
@@ -947,6 +977,7 @@ export function PreviewDialog({
         <p className="shrink-0 border-t border-white/8 px-3 py-1.5 text-[11px] text-slate-500">
           {hex
             ? 'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать · Ctrl+H — обратно в текст · '
+              + 'кнопки 8/16/24/32 — байт в строке, ширина сохраняется · '
               + 'Ctrl+A — выделить всё тело, Shift+стрелки и Home/End — тянуть выделение · '
               + 'Ctrl+C — копировать выделение текстом, Ctrl+Shift+C — шестнадцатеричными символами · '
               + 'правый клик по телу — меню тех же глаголов. '

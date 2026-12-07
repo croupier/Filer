@@ -5,10 +5,12 @@ import {
   SETTINGS_KEY,
   cleanProgram,
   editorLabel,
+  hexWidthNote,
   loadSettings,
   parseSettings,
   saveSettings,
   setColumnWidth,
+  setHexWidth,
   settingsSummary,
 } from './settings';
 
@@ -81,21 +83,22 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
   });
 
   it('сохранение пишет наружу ровно то, что читает', () => {
-    saveSettings({ editor: '  notepad2.exe  ', columns: NO_COLUMNS, columnWidths: { left: { size: 140 }, right: {} } });
+    saveSettings({ ...DEFAULT_SETTINGS, editor: '  notepad2.exe  ', columnWidths: { left: { size: 140 }, right: {} } });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}}}',
+      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}},"hexBytesPerLine":16}',
     );
     expect(loadSettings()).toEqual({
       editor: 'notepad2.exe',
       columns: NO_COLUMNS,
       columnWidths: { left: { size: 140 }, right: {} },
+      hexBytesPerLine: 16,
     });
   });
 
   it('сохранение не оставляет в хранилище ничего кроме схемы', () => {
-    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS });
+    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16 });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}}}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16}',
     );
     expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
   });
@@ -201,9 +204,10 @@ describe('наборы колонок по панелям в настройка�
       editor: '',
       columns: { left: ['name', 'extension'], right: ['name', 'size'] },
       columnWidths: NO_WIDTHS,
+      hexBytesPerLine: 16,
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}}}',
+      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16}',
     );
     expect(loadSettings()).toEqual({
       ...DEFAULT_SETTINGS,
@@ -322,7 +326,7 @@ describe('ширины колонок по панелям в настройка�
   it('ширины доживают до перезапуска кругом через хранилище', () => {
     saveSettings(setColumnWidth(setColumnWidth(DEFAULT_SETTINGS, 'right', 'extension', 80), 'left', 'size', 140));
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}}}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}},"hexBytesPerLine":16}',
     );
     expect(loadSettings().columnWidths).toEqual({ left: { size: 140 }, right: { extension: 80 } });
   });
@@ -335,6 +339,7 @@ describe('ширины колонок по панелям в настройка�
       editor: 'micro',
       columns: { left: ['name', 'size'], right: null },
       columnWidths: NO_WIDTHS,
+      hexBytesPerLine: 16,
     });
   });
 });
@@ -345,9 +350,10 @@ describe('порядок набора в хранилище (TC 3.6 шаг 5, #2
       editor: '',
       columns: { left: ['name', 'extension', 'size'], right: null },
       columnWidths: NO_WIDTHS,
+      hexBytesPerLine: 16,
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}}}',
+      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16}',
     );
     expect(loadSettings().columns.left).toEqual(['name', 'extension', 'size']);
   });
@@ -356,5 +362,46 @@ describe('порядок набора в хранилище (TC 3.6 шаг 5, #2
     expect(settingsSummary(parseSettings({ columns: { left: ['extension', 'size'], right: null } }))).toBe(
       'правка: штатная программа ОС · колонки: левая — Имя · Расширение · Размер, правая — штатный набор',
     );
+  });
+});
+
+/// Ширина hex-строки в настройках (TC 3.1, #253 (в), шаг 2). Величина одна на обе
+/// панели: просмотрщик показывает файл, а не сторону.
+describe('ширина hex-строки в настройках (TC 3.1, #253 (в), шаг 2)', () => {
+  it('штатное значение — 16, и оно ничего не добавляет в сводку', () => {
+    expect(DEFAULT_SETTINGS.hexBytesPerLine).toBe(16);
+    expect(parseSettings({}).hexBytesPerLine).toBe(16);
+    expect(settingsSummary(DEFAULT_SETTINGS)).not.toContain('hex:');
+  });
+
+  it('известная ширина проходит разбор, неизвестная садится на штатную', () => {
+    expect(parseSettings({ hexBytesPerLine: 32 }).hexBytesPerLine).toBe(32);
+    // Поле правит человек, и значение могло остаться от сборки с другим набором
+    // ширин: наружу обязана выйти только известная схема.
+    for (const bad of [12, '16', 0, 64, null, undefined, {}, -8]) {
+      expect(parseSettings({ hexBytesPerLine: bad }).hexBytesPerLine).toBe(16);
+    }
+  });
+
+  it('setter трогает только ширину и не правит прежнее значение', () => {
+    const next = setHexWidth(DEFAULT_SETTINGS, 24);
+    expect(DEFAULT_SETTINGS.hexBytesPerLine).toBe(16);
+    expect(next).toEqual({ ...DEFAULT_SETTINGS, hexBytesPerLine: 24 });
+  });
+
+  it('сводка называет ширину только когда она не штатная', () => {
+    // Метка общая с кнопками окна (`hexWidthLabel`): две формулировки одной величины
+    // пользователь прочёл бы как две разные настройки.
+    expect(hexWidthNote(24)).toBe(' · hex: 24 байта в строке');
+    expect(hexWidthNote(16)).toBe('');
+    expect(settingsSummary(setHexWidth(DEFAULT_SETTINGS, 8))).toContain('hex: 8 байт в строке');
+    expect(settingsSummary(setHexWidth(DEFAULT_SETTINGS, 24))).toContain('hex: 24 байта в строке');
+  });
+
+  it('сохранение идёт через разбор: сырое поле в хранилище не попадает', () => {
+    saveSettings(setHexWidth(DEFAULT_SETTINGS, 32));
+    expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}'))
+      .toEqual({ ...DEFAULT_SETTINGS, hexBytesPerLine: 32 });
+    expect(loadSettings().hexBytesPerLine).toBe(32);
   });
 });

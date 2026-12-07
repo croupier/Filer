@@ -18,6 +18,7 @@ import { emptyPatch, type SearchPatch } from '../lib/searchPatch';
 import { FILTER_PRESETS } from '../lib/filterPresets';
 import { formatNumber } from '../lib/format';
 import type { ColumnKey, ColumnWidths } from '../lib/columns';
+import { hexGeom, type HexWidth } from '../lib/hexdump';
 import type { CompareRow, CompareSide, CompareVerdict, DirectoryPage, FileEntry, PanelCommand } from '../types';
 import type { Visit } from '../lib/navigationHistory';
 import { FilePanel } from './FilePanel';
@@ -136,6 +137,10 @@ function renderPanel(options: {
   columnKeys?: ColumnKey[] | null;
   columnWidths?: ColumnWidths | null;
   onColumnWidth?: (side: 'left' | 'right', key: ColumnKey, px: number | null) => void;
+  /// Ширина hex-строки и её обработчик (TC 3.1, #253 (в), шаг 2): живут в
+  /// приложении, панель только передаёт их окну.
+  hexWidth?: HexWidth;
+  onHexWidth?: (width: HexWidth) => void;
   searchCommand?: { side: 'left' | 'right'; request: SearchRequest; token: number };
   panelCommand?: PanelCommand;
   showHidden?: boolean;
@@ -7070,5 +7075,100 @@ describe('порядок колонок в панели (TC 3.6 шаг 5, #252 (
       'size',
     ]);
     expect(header()?.querySelector('[data-column-resize="name"]')).toBeNull();
+  });
+});
+
+/// Проводка ширины hex-строки через панель (TC 3.1, #253 (в), шаг 2). Раскладку тела и
+/// список ширин считает окно и слой (`PreviewDialog.test.tsx`, `hexdump.test.ts`); здесь
+/// проверяется только обещание панели: показать тело своей шириной и отдать выбор наверх.
+describe('ширина hex-строки в окне панели (TC 3.1, #253 (в) шаг 2)', () => {
+  const preview = (token: number): PanelCommand => ({ side: 'left', kind: 'preview', token });
+  const rows = (items: FileEntry[]): DirectoryPage => ({
+    entries: items,
+    total: items.length,
+    offset: 0,
+    limit: 200,
+  });
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+  };
+  const hexRows = () => Array.from(document.querySelectorAll('[data-hex-row]'))
+    .map((node) => node.textContent ?? '');
+  const toggle = () => document.querySelector('[data-preview-hex-toggle]') as HTMLElement;
+  const chip = (label: string) => screen.getByRole('button', { name: `Ширина hex-строки: ${label}` });
+
+  beforeEach(() => {
+    mocks.readPreviewBytes.mockReset();
+    // Два печатных байта: текстовая колонка известна заранее при любой ширине, и именно
+    // её сдвиг заметен, если панель подставит не своё значение.
+    mocks.readPreviewBytes.mockResolvedValue(new TextEncoder().encode('AB'));
+    mocks.listDirectory.mockReset().mockImplementation(async () => rows([entry('а.txt')]));
+  });
+
+  it('панель передаёт окну свою ширину: колонки считаются по ней', async () => {
+    const { rerender, props } = renderPanel({ hexWidth: 8 });
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(toggle());
+    await flush();
+    expect(chip('8 байт').getAttribute('aria-pressed')).toBe('true');
+    expect(hexRows()[0].slice(hexGeom(8).textCol)).toBe('AB');
+    expect(hexRows()[0]).toHaveLength(hexGeom(8).textCol + 2);
+  });
+
+  it('панель без своей ширины показывает тело штатной', async () => {
+    // Проп факультативный: вне приложения панель живёт в демо и в этих проверках, и
+    // отсутствие значения обязано означать штатную ширину, а не первую из набора.
+    const { rerender, props } = renderPanel();
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(toggle());
+    await flush();
+    expect(chip('16 байт').getAttribute('aria-pressed')).toBe('true');
+    expect(hexRows()[0]).toHaveLength(hexGeom(16).textCol + 2);
+  });
+
+  it('кнопка ширины уходит обработчику панели, а не остаётся в окне', async () => {
+    const onHexWidth = vi.fn();
+    const { rerender, props } = renderPanel({ hexWidth: 16, onHexWidth });
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(toggle());
+    await flush();
+    fireEvent.click(chip('32 байта'));
+    expect(onHexWidth).toHaveBeenCalledWith(32);
+  });
+
+  it('панель без обработчика не роняет окно: показ остаётся на своей ширине', async () => {
+    const { rerender, props } = renderPanel({ hexWidth: 8 });
+    await screen.findByText('а.txt');
+    rerender(<FilePanel {...props} panelCommand={preview(1)} />);
+    await flush();
+    fireEvent.click(toggle());
+    await flush();
+    // Проп факультативный: вне приложения окно существует (демо и тесты панели), и
+    // клик по кнопке не имеет права остаться неиспользованным вызовом или падением.
+    // Исключение внутри обработчика вебвью не бросает наружу, поэтому слушается
+    // ошибка окна и запись в консоли, а не сам вызов клика.
+    const noise: string[] = [];
+    const onError = (event: Event) => noise.push((event as ErrorEvent).message);
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      noise.push(args.map(String).join(' '));
+    });
+    window.addEventListener('error', onError);
+    fireEvent.click(chip('24 байта'));
+    window.removeEventListener('error', onError);
+    const captured = [...noise];
+    spy.mockRestore();
+    expect(captured.filter((line) => /is not a function/.test(line))).toEqual([]);
+    expect(hexRows()[0]).toHaveLength(hexGeom(8).textCol + 2);
   });
 });

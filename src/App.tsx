@@ -14,6 +14,7 @@ import {
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { BottomDock } from './components/BottomDock';
+import type { HexWidth } from './lib/hexdump';
 import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import type { SettingsPage } from './components/SettingsDialog';
@@ -43,6 +44,7 @@ import { limitsAreDefault, limitsSummary, loadLimits, pushLimits, saveLimits, ty
 import {
   loadSettings,
   saveSettings,
+  setHexWidth,
   setColumnWidth,
   settingsSummary,
   type AppSettings,
@@ -295,6 +297,14 @@ export default function App() {
   /// настроек: состояние, хранилище и строка журнала расходятся сразу же, если
   /// правка минует любой из трёх шагов. `px = null` — двойной щелчок по границе,
   /// колонка возвращается к справочной ширине.
+  /// Ширина hex-строки из окна `F3` (TC 3.1, #253 (в) шаг 2): тот же путь, что у
+  /// ширины колонки — значение проходит `setHexWidth` и `applySettings`, поэтому
+  /// состояние, хранилище и журнал настроек не расходятся ни на одном шаге.
+  const applyHexWidth = useCallback(
+    (width: HexWidth) => applySettings(setHexWidth(settings, width)),
+    [applySettings, settings],
+  );
+
   const applyColumnWidth = useCallback(
     (side: PanelSide, key: ColumnKey, px: number | null) => {
       applySettings(setColumnWidth(settings, side, key, px));
@@ -2094,6 +2104,8 @@ export default function App() {
           columnKeys={settings.columns.left}
           columnWidths={settings.columnWidths.left}
           onColumnWidth={applyColumnWidth}
+          hexWidth={settings.hexBytesPerLine}
+          onHexWidth={applyHexWidth}
           searchCommand={searchCommand ?? undefined}
           searchPatch={searchPatch ?? undefined}
           compare={compareLeft}
@@ -2143,6 +2155,8 @@ export default function App() {
           columnKeys={settings.columns.right}
           columnWidths={settings.columnWidths.right}
           onColumnWidth={applyColumnWidth}
+          hexWidth={settings.hexBytesPerLine}
+          onHexWidth={applyHexWidth}
           searchCommand={searchCommand ?? undefined}
           searchPatch={searchPatch ?? undefined}
           compare={compareRight}

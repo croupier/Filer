@@ -6,6 +6,7 @@ import { LAYOUT_KEY } from './lib/layout';
 import { LIMITS_KEY } from './lib/jobLimits';
 import { SETTINGS_KEY } from './lib/settings';
 import type { ColumnKey, ColumnWidths } from './lib/columns';
+import type { HexWidth } from './lib/hexdump';
 
 const mocks = vi.hoisted(() => ({
   expandSelection: vi.fn(),
@@ -50,7 +51,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -71,6 +72,8 @@ vi.mock('./components/FilePanel', () => ({
     onCommandHistoryDrop?: (at: number) => void;
     columnWidths?: ColumnWidths | null;
     onColumnWidth?: (side: 'left' | 'right', key: ColumnKey, px: number | null) => void;
+    hexWidth?: HexWidth;
+    onHexWidth?: (width: HexWidth) => void;
   }) => (
     <div
       data-panel={side}
@@ -86,6 +89,7 @@ vi.mock('./components/FilePanel', () => ({
       data-selected-only={selectedOnly ? 'on' : 'off'}
       data-cmd-history={JSON.stringify(cmdHistory ?? [])}
       data-column-widths={JSON.stringify(columnWidths ?? null)}
+      data-hex-width={String(hexWidth ?? null)}
     >
       {/* Кнопка отдаёт строку в общий список: проверка видит, что правая панель
           получает тот же список, а не свой собственный. */}
@@ -102,6 +106,12 @@ vi.mock('./components/FilePanel', () => ({
       </button>
       <button type="button" onClick={() => onColumnWidth?.(side, 'size', null)}>
         Вернуть ширину {side}
+      </button>
+      {/* TC 3.1, #253 (в) шаг 2: кнопки ширины живут в окне, а решение о
+          хранении — за приложением, поэтому здесь панель замокана и ширина
+          приходит вызовом того же обработчика. */}
+      <button type="button" onClick={() => onHexWidth?.(side === 'left' ? 24 : 32)}>
+        Сузить hex-строку {side}
       </button>
       <button
         type="button"
@@ -1492,6 +1502,7 @@ describe('App editor settings', () => {
       editor: 'notepad2.exe',
       columns: { left: null, right: null },
       columnWidths: { left: {}, right: {} },
+      hexBytesPerLine: 16,
     });
     expect(gear().getAttribute('title')).toBe('Настройки — правка: notepad2.exe');
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -2047,5 +2058,60 @@ describe('порядок колонок доходит до панели (TC 3.6
       left: ['name', 'modified', 'size'],
       right: null,
     });
+  });
+});
+
+/// Ширина hex-строки через приложение (TC 3.1, #253 (в), шаг 2). Величина одна на обе
+/// панели: просмотрщик показывает файл, а не сторону, поэтому выбор из окна левой панели
+/// обязан дойти и до правой.
+describe('ширина hex-строки через настройки приложения (TC 3.1, #253 (в), шаг 2)', () => {
+  const panel = (side: string) => document.querySelector(`[data-file-panel="${side}"]`) as HTMLElement;
+  const widthOf = (side: string) => panel(side).getAttribute('data-hex-width');
+  const stored = () => JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}');
+
+  it('записанная ширина приходит обеим панелям', () => {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ hexBytesPerLine: 32 }));
+    render(<App />);
+
+    expect(widthOf('left')).toBe('32');
+    expect(widthOf('right')).toBe('32');
+  });
+
+  it('хранилище без поля даёт штатную ширину', () => {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ editor: 'micro' }));
+    render(<App />);
+
+    expect(widthOf('left')).toBe('16');
+    expect(widthOf('right')).toBe('16');
+  });
+
+  it('неизвестная ширина в хранилище садится на штатную', () => {
+    // Поле правит человек, и значение могло остаться от сборки с другим набором ширин.
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ hexBytesPerLine: 12 }));
+    render(<App />);
+
+    expect(widthOf('left')).toBe('16');
+  });
+
+  it('окно отдаёт ширину в настройку, в хранилище и обеим панелям', () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Сузить hex-строку left' }));
+
+    expect(stored().hexBytesPerLine).toBe(24);
+    expect(widthOf('left')).toBe('24');
+    expect(widthOf('right')).toBe('24');
+    // Правка ширины не имеет права сбросить соседние настройки: программа правки и
+    // состав колонок остаются штатными.
+    expect(stored().editor).toBe('');
+    expect(stored().columns).toEqual({ left: null, right: null });
+  });
+
+  it('выбор правой панели пишет ту же величину: ширина одна на обе панели', () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Сузить hex-строку right' }));
+
+    expect(stored().hexBytesPerLine).toBe(32);
+    expect(widthOf('left')).toBe('32');
+    expect(widthOf('right')).toBe('32');
   });
 });

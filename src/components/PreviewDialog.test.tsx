@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
+import { hexGeom, HEX_DEFAULT_WIDTH, type HexWidth } from '../lib/hexdump';
 import { PreviewDialog } from './PreviewDialog';
 
 const utf8 = new TextEncoder();
@@ -21,6 +22,7 @@ function renderDialog(over: Partial<ComponentProps<typeof PreviewDialog>> = {}) 
   const onReload = vi.fn();
   const onMode = vi.fn();
   const onHex = vi.fn();
+  const onHexWidth = vi.fn();
   const onHtml = vi.fn();
   const onOpenLink = vi.fn();
   const onOpenUrl = vi.fn().mockResolvedValue('Адрес передан браузеру по умолчанию: https://e.ru/x');
@@ -33,12 +35,14 @@ function renderDialog(over: Partial<ComponentProps<typeof PreviewDialog>> = {}) 
     view: readyView(),
     mode: 'auto',
     hex: false,
+    hexWidth: HEX_DEFAULT_WIDTH,
     html: false,
     onNext,
     onPrev,
     onReload,
     onMode,
     onHex,
+    onHexWidth,
     onHtml,
     onOpenLink,
     onOpenUrl,
@@ -55,6 +59,7 @@ function renderDialog(over: Partial<ComponentProps<typeof PreviewDialog>> = {}) 
     ...result,
     rerenderProps,
     onClose,
+    onHexWidth,
     onNext,
     onPrev,
     onReload,
@@ -194,7 +199,9 @@ describe('окно «Просмотр» (TC 3.1, шаги 2–3)', () => {
           mode="auto"
           hex={false}
           html={false}
+          hexWidth={HEX_DEFAULT_WIDTH}
           onHex={vi.fn()}
+          onHexWidth={vi.fn()}
           onHtml={vi.fn()}
           onOpenLink={vi.fn()}
           onOpenUrl={async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x'}
@@ -484,7 +491,9 @@ describe('выбор кодировки в окне просмотра (TC 3.1, 
           mode="auto"
           hex={false}
           html={false}
+          hexWidth={HEX_DEFAULT_WIDTH}
           onHex={vi.fn()}
+          onHexWidth={vi.fn()}
           onHtml={vi.fn()}
           onOpenLink={vi.fn()}
           onOpenUrl={async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x'}
@@ -562,7 +571,9 @@ describe('hex-форма тела и копирование выделения (
           mode="auto"
           hex={false}
           html={false}
+          hexWidth={HEX_DEFAULT_WIDTH}
           onHex={onHex}
+          onHexWidth={vi.fn()}
           onHtml={vi.fn()}
           onOpenLink={vi.fn()}
           onOpenUrl={async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x'}
@@ -692,6 +703,8 @@ describe('hex-форма тела и копирование выделения (
       onReload: vi.fn(),
       onMode: vi.fn(),
       onHex: vi.fn(),
+      hexWidth: HEX_DEFAULT_WIDTH,
+      onHexWidth: vi.fn(),
       onHtml: vi.fn(),
       onOpenLink: vi.fn(),
       onOpenUrl: async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x',
@@ -758,6 +771,8 @@ describe('hex-форма тела и копирование выделения (
       onReload: vi.fn(),
       onMode: vi.fn(),
       onHex: vi.fn(),
+      hexWidth: HEX_DEFAULT_WIDTH,
+      onHexWidth: vi.fn(),
       onHtml: vi.fn(),
       onOpenLink: vi.fn(),
       onOpenUrl: async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x',
@@ -914,6 +929,8 @@ describe('клавиатурное выделение hex-тела (TC 3.1, #253
       onReload: vi.fn(),
       onMode: vi.fn(),
       onHex: vi.fn(),
+      hexWidth: HEX_DEFAULT_WIDTH,
+      onHexWidth: vi.fn(),
       onHtml: vi.fn(),
       onOpenLink: vi.fn(),
       onOpenUrl: async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x',
@@ -948,6 +965,8 @@ describe('клавиатурное выделение hex-тела (TC 3.1, #253
       onReload: vi.fn(),
       onMode: vi.fn(),
       onHex: vi.fn(),
+      hexWidth: HEX_DEFAULT_WIDTH,
+      onHexWidth: vi.fn(),
       onHtml: vi.fn(),
       onOpenLink: vi.fn(),
       onOpenUrl: async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x',
@@ -1046,6 +1065,8 @@ describe('растровые картинки и зум (TC 3.1, #253 (г) ша�
       onReload: vi.fn(),
       onMode: vi.fn(),
       onHex: vi.fn(),
+      hexWidth: HEX_DEFAULT_WIDTH,
+      onHexWidth: vi.fn(),
       onHtml: vi.fn(),
       onOpenLink: vi.fn(),
       onOpenUrl: async () => 'Адрес передан браузеру по умолчанию: https://e.ru/x',
@@ -1748,11 +1769,13 @@ describe('меню правого клика в hex-теле (TC 3.1, #253 (в) 
           mode="auto"
           hex={true}
           html={false}
+          hexWidth={HEX_DEFAULT_WIDTH}
           onNext={vi.fn()}
           onPrev={vi.fn()}
           onReload={vi.fn()}
           onMode={vi.fn()}
           onHex={vi.fn()}
+          onHexWidth={vi.fn()}
           onHtml={vi.fn()}
           onOpenLink={vi.fn()}
           onOpenUrl={async () => 'ок'}
@@ -1771,5 +1794,69 @@ describe('меню правого клика в hex-теле (TC 3.1, #253 (в) 
   it('подсказка окна называет правый клик наравне с клавишами копирования', () => {
     renderDialog(hexBytes());
     expect(hint()).toContain('правый клик по телу — меню тех же глаголов');
+  });
+});
+
+/// Ширина hex-строки в окне (TC 3.1, #253 (в), шаг 2). Раскладку тела считает слой
+/// (`hexdump.test.ts`); здесь проверяется то, что видит пользователь: кнопки в подвале,
+/// их доступные имена, передача выбора панели и снятие выделения при смене ширины.
+describe('ширина hex-строки в окне (TC 3.1, #253 (в), шаг 2)', () => {
+  const ramp = (n: number) => Uint8Array.from(Array.from({ length: n }, (_, i) => i));
+  const hexAt = (bytes: Uint8Array, width: HexWidth) => ({
+    hex: true,
+    hexWidth: width,
+    view: { status: 'ready' as const, bytes },
+  });
+  const chips = () => screen.getAllByRole('button', { name: /^Ширина hex-строки/ });
+  const rows = () => Array.from(document.querySelectorAll('[data-hex-row]')).map((node) => node.textContent ?? '');
+  const picked = () => document.querySelectorAll('[data-hex-sel]');
+
+  it('в hex-подвале четыре донорские ширины, текущая нажата', () => {
+    renderDialog(hexAt(ramp(40), 16));
+    expect(chips().map((chip) => chip.textContent)).toEqual(['8', '16', '24', '32']);
+    expect(chips().map((chip) => chip.getAttribute('aria-pressed'))).toEqual(['false', 'true', 'false', 'false']);
+  });
+
+  it('кнопка отдаёт панели свою ширину и не трогает соседние', () => {
+    const { onHexWidth } = renderDialog(hexAt(ramp(40), 16));
+    fireEvent.click(screen.getByRole('button', { name: 'Ширина hex-строки: 24 байта' }));
+    expect(onHexWidth).toHaveBeenCalledTimes(1);
+    expect(onHexWidth).toHaveBeenCalledWith(24);
+  });
+
+  it('тело перестраивается по переданной ширине', () => {
+    renderDialog(hexAt(ramp(64), 32));
+    expect(rows()).toHaveLength(2);
+    expect(rows()[0]).toHaveLength(hexGeom(32).rowLength);
+    expect(rows()[1].slice(0, 8)).toBe('00000020');
+  });
+
+  it('в текстовом показе кнопок ширины нет', () => {
+    renderDialog({ view: { status: 'ready', bytes: utf8.encode('текст') } });
+    expect(screen.queryByRole('button', { name: /^Ширина hex-строки/ })).toBeNull();
+  });
+
+  it('смена ширины снимает клавиатурное выделение: позиции старого тела недействительны', () => {
+    const { rerenderProps } = renderDialog(hexAt(ramp(48), 8));
+    fireEvent.keyDown(shell(), { key: 'a', ctrlKey: true });
+    expect(picked().length).toBeGreaterThan(0);
+    // Строки стали другой длины — те же номера знаков указывали бы на чужие байты,
+    // поэтому окно обязано остаться без выделения, а не дорисовать его к новому телу.
+    rerenderProps({ hexWidth: 24 });
+    expect(picked()).toHaveLength(0);
+  });
+
+  it('копия при узкой строке называет смещение своей строки', async () => {
+    const { onCopyHex } = renderDialog(hexAt(ramp(48), 8));
+    const geom = hexGeom(8);
+    mockSelection(rows()[1].slice(geom.hexCol, geom.hexCol + 23), 1);
+    fireEvent.click(screen.getByRole('button', { name: /шестнадцатеричные символы/ }));
+    await waitFor(() => expect(onCopyHex).toHaveBeenCalledWith('08 09 0A 0B 0C 0D 0E 0F'));
+    expect(hexCopyPlate()?.textContent).toContain('со смещения 00000008');
+  });
+
+  it('подсказка окна называет кнопки ширины', () => {
+    renderDialog(hexAt(ramp(16), 16));
+    expect(hint()).toContain('байт в строке');
   });
 });
