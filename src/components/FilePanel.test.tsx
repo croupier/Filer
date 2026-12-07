@@ -130,7 +130,7 @@ function renderPanel(options: {
     side: 'left' | 'right',
     tabs: { path: string; active: boolean; visits?: Visit[] }[],
   ) => void;
-  onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean) => void;
+  onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean, scope?: unknown) => void;
   onMenuAction?: (action: string, path: string[]) => void;
   clipboardFilled?: boolean;
   editorProgram?: string;
@@ -2194,7 +2194,163 @@ describe('FilePanel', () => {
     Object.defineProperty(dropEvent, 'shiftKey', { value: true });
     fireEvent(panel, dropEvent);
 
-    expect(onTransferEntries).toHaveBeenCalledWith([dragged], '/tmp/home', true);
+    // Скоуп в контракте с #254 (г): чужое перетаскивание без границ отдаёт
+    // `undefined` четвёртым аргументом — приложение обязано перенести сами строки.
+    expect(onTransferEntries).toHaveBeenCalledWith([dragged], '/tmp/home', true, undefined);
+  });
+
+  // TC 1.6, #254 (г): под «выделен весь каталог» загруженная страница — не вся
+  // отметка. Список по умолчанию отдаёт одну строку из 401, поэтому границы
+  // видны в самом payload, а не только в развёртке приложения.
+  it('перетаскивание отмеченной строки отдаёт границы «выделен весь каталог»', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(lastSelection(props.onSelectionChange).map((item) => item.path)).toEqual(['/tmp/home/file-0']),
+    );
+
+    const stored: Record<string, string> = {};
+    const dataTransfer = {
+      setData: vi.fn((type: string, value: string) => { stored[type] = value; }),
+      getData: vi.fn((type: string) => stored[type] ?? ''),
+      effectAllowed: 'copyMove',
+      dropEffect: 'copy',
+    };
+    fireEvent.dragStart(screen.getByRole('option'), { dataTransfer });
+
+    const payload = JSON.parse(stored['application/x-filer-paths']) as {
+      scope?: { path: string; query: string; showHidden: boolean; total: number };
+    };
+    expect(payload.scope).toEqual({ path: '/tmp/home', query: '', showHidden: true, total: 401 });
+    // Запасной формат для чужих приёмников остаётся построчным: скоуп они не читают.
+    expect(stored['text/plain']).toBe('/tmp/home/file-0');
+  });
+
+  it('перетаскивание без «выделен весь каталог» не отдаёт скоуп', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    // `Ctrl`+клик отмечает строку на странице, но скоуп всего каталога не ставит.
+    fireEvent.click(screen.getByRole('option'), { ctrlKey: true });
+    await waitFor(() =>
+      expect(lastSelection(props.onSelectionChange).map((item) => item.path)).toEqual(['/tmp/home/file-0']),
+    );
+
+    const stored: Record<string, string> = {};
+    const dataTransfer = {
+      setData: vi.fn((type: string, value: string) => { stored[type] = value; }),
+      getData: vi.fn((type: string) => stored[type] ?? ''),
+      effectAllowed: 'copyMove',
+      dropEffect: 'copy',
+    };
+    fireEvent.dragStart(screen.getByRole('option'), { dataTransfer });
+
+    expect(stored['application/x-filer-paths']).not.toContain('"scope"');
+  });
+
+  it('приём перетаскивания отдаёт скоуп приложению вместе со строками', async () => {
+    const onTransferEntries = vi.fn();
+    renderPanel({ onTransferEntries });
+    await screen.findByText('file-0');
+    const scope = { path: '/tmp/home', query: '*.log', showHidden: false, total: 401 };
+    const dataTransfer = {
+      setData: vi.fn(),
+      getData: vi.fn(() => JSON.stringify({
+        sourceSide: 'right',
+        entries: [entry('foreign.txt')],
+        scope,
+      })),
+      effectAllowed: 'copyMove',
+      dropEffect: 'copy',
+    };
+
+    fireEvent.drop(screen.getByRole('region', { name: 'Левая панель' }), { dataTransfer });
+
+    expect(onTransferEntries).toHaveBeenCalledWith([entry('foreign.txt')], '/tmp/home', false, scope);
+  });
+
+  it('битый скоуп в чужом перетаскивании не подменяет обычный перенос строк', async () => {
+    const onTransferEntries = vi.fn();
+    renderPanel({ onTransferEntries });
+    await screen.findByText('file-0');
+    const broken = [
+      { path: 1, query: '', showHidden: true, total: 401 },
+      { path: '/tmp/home', query: 2, showHidden: true, total: 401 },
+      { path: '/tmp/home', query: '', showHidden: 'yes', total: 401 },
+      { path: '/tmp/home', query: '', showHidden: true, total: '401' },
+      { path: '/tmp/home', query: '', showHidden: true, total: null },
+      'скоуп',
+      null,
+      { path: '/tmp/home', query: '', showHidden: true },
+    ];
+    for (const scope of broken) {
+      const dataTransfer = {
+        setData: vi.fn(),
+        getData: vi.fn(() => JSON.stringify({
+          sourceSide: 'right',
+          entries: [entry('foreign.txt')],
+          scope,
+        })),
+        effectAllowed: 'copyMove',
+        dropEffect: 'copy',
+      };
+      fireEvent.drop(screen.getByRole('region', { name: 'Левая панель' }), { dataTransfer });
+    }
+
+    expect(onTransferEntries).toHaveBeenCalledTimes(broken.length);
+    expect(onTransferEntries.mock.calls.every((call) => call[3] === undefined)).toBe(true);
+  });
+
+  it('нулевой счётчик скоупа остаётся скоупом: пустой каталог — не битая форма', async () => {
+    const onTransferEntries = vi.fn();
+    renderPanel({ onTransferEntries });
+    await screen.findByText('file-0');
+    const scope = { path: '/tmp/home', query: '', showHidden: true, total: 0 };
+    const dataTransfer = {
+      setData: vi.fn(),
+      getData: vi.fn(() => JSON.stringify({
+        sourceSide: 'right',
+        entries: [entry('foreign.txt')],
+        scope,
+      })),
+      effectAllowed: 'copyMove',
+      dropEffect: 'copy',
+    };
+
+    fireEvent.drop(screen.getByRole('region', { name: 'Левая панель' }), { dataTransfer });
+
+    expect(onTransferEntries).toHaveBeenCalledWith([entry('foreign.txt')], '/tmp/home', false, scope);
+  });
+
+  it('снятая после обновления строка не тянет скоуп «выделен весь каталог»', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(lastSelection(props.onSelectionChange).map((item) => item.path)).toEqual(['/tmp/home/file-0']),
+    );
+
+    // «Обновить» держит скоуп и счётчик, но состав страницы меняет: свежий
+    // объект не отмечен, и без проверки отметки уехал бы весь каталог.
+    mocks.listDirectory.mockImplementation(async (_path, query) => ({
+      ...page(query.offset, 401),
+      entries: [entry('fresh.txt')],
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'Обновить' }));
+    await screen.findByText('fresh.txt');
+
+    const stored: Record<string, string> = {};
+    const dataTransfer = {
+      setData: vi.fn((type: string, value: string) => { stored[type] = value; }),
+      getData: vi.fn((type: string) => stored[type] ?? ''),
+      effectAllowed: 'copyMove',
+      dropEffect: 'copy',
+    };
+    fireEvent.dragStart(screen.getByRole('option'), { dataTransfer });
+
+    const payload = JSON.parse(stored['application/x-filer-paths']) as { scope?: unknown };
+    expect(payload.scope).toBeUndefined();
+    expect(stored['text/plain']).toBe('/tmp/home/fresh.txt');
   });
 
   it('не применяет ответ загрузки к закрытой вкладке', async () => {

@@ -54,7 +54,7 @@ import {
 } from './lib/settings';
 import type { ColumnKey } from './lib/columns';
 import { dropHistory, pushHistory } from './lib/cmdHistory';
-import type { Bookmark, CompareOutcome, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity, TransferName } from './types';
+import type { Bookmark, CompareOutcome, DragScope, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity, TransferName } from './types';
 import type { RenameRule } from './lib/multiRename';
 import {
   addTemplate,
@@ -974,6 +974,37 @@ export default function App() {
       askStructure(entries, (base) => void runChecksGuarded(entries, destination, move, base));
     },
     [addLog, askStructure, runChecksGuarded],
+  );
+
+  /// Перетаскивание (TC 1.6, #254 (г)): панель-источник отдаёт скоуп «выделен весь
+  /// каталог». Строки загруженной страницы — не вся отметка, и без развёртки
+  /// уехала бы её часть, причём выглядела бы целым: приёмник не знает, сколько
+  /// объектов отмечено на других страницах. Развёртка та же, что у меню и F5/F6.
+  const transferDropped = useCallback(
+    async (entries: FileEntry[], destination: string, move: boolean, scope?: DragScope) => {
+      const label = move ? 'Переместить' : 'Скопировать';
+      if (!scope || scope.total <= entries.length) {
+        transferEntries(entries, destination, move);
+        return;
+      }
+      let expanded: FileEntry[];
+      try {
+        expanded = await expandSelection(scope.path, scope);
+      } catch (error) {
+        addLog(`${label}: ${error instanceof Error ? error.message : String(error)}`, 'error');
+        return;
+      }
+      if (expanded.length === 0) {
+        addLog(`${label}: выделенный каталог стал пуст — перетаскивание снято`, 'warning');
+        return;
+      }
+      addLog(
+        `${label}: перетаскивание берёт весь каталог — ${formatCount(expanded.length)}`,
+        'info',
+      );
+      transferEntries(expanded, destination, move);
+    },
+    [addLog, transferEntries],
   );
 
   /// TC 2.3 Multicopy: одна задача на каждый выделенный каталог приёмника — так
@@ -2264,7 +2295,7 @@ export default function App() {
           initialVisits={workspace.left.visits}
           initialActiveIndex={workspace.left.active}
           onTabsChange={handleTabsChange}
-          onTransferEntries={transferEntries}
+          onTransferEntries={transferDropped}
           dropActive={externalDropSide === 'left'}
           reloadToken={reloadToken}
           selectionCommand={selectionCommand}
@@ -2316,7 +2347,7 @@ export default function App() {
           initialVisits={workspace.right.visits}
           initialActiveIndex={workspace.right.active}
           onTabsChange={handleTabsChange}
-          onTransferEntries={transferEntries}
+          onTransferEntries={transferDropped}
           dropActive={externalDropSide === 'right'}
           reloadToken={reloadToken}
           selectionCommand={selectionCommand}

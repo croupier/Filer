@@ -196,6 +196,7 @@ import type {
   PanelSelection,
   PanelSide,
   SelectionScope,
+  DragScope,
 } from '../types';
 
 /// Дательный падеж стороны для доступных имён ручек ширины: обе панели рисуют
@@ -227,7 +228,7 @@ interface FilePanelProps {
   initialVisits?: (Visit[] | null)[];
   initialActiveIndex?: number;
   onTabsChange?: (side: PanelSide, tabs: WorkspaceTab[]) => void;
-  onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean) => void;
+  onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean, scope?: DragScope) => void;
   dropActive?: boolean;
   /** Действие пункта меню, которое панель не обрабатывает сама: совпадает по
    *  сигнатуре с обработчиком строки меню в `App`, поэтому одна и та же команда
@@ -345,6 +346,26 @@ const LISTING_STAGE_LABELS: Record<ListingProgress['stage'], string> = {
 interface FileDragPayload {
   sourceSide: PanelSide;
   entries: FileEntry[];
+  /// Скоуп «выделен весь каталог»: строки загруженной страницы — не всё,
+  /// что отмечено, и без границ приёмник перенёс бы часть выделения молча
+  /// (#254 (г)).
+  scope?: DragScope;
+}
+
+/// Форма скоупа из чужого drag: разворачивает его приложение, здесь только
+/// проверка полей — битый скоуп не должен подменять собой обычный перенос строк.
+function readDragScope(value: unknown): DragScope | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const candidate = value as { path?: unknown; query?: unknown; showHidden?: unknown; total?: unknown };
+  if (typeof candidate.path !== 'string' || typeof candidate.query !== 'string') return undefined;
+  if (typeof candidate.showHidden !== 'boolean') return undefined;
+  if (typeof candidate.total !== 'number') return undefined;
+  return {
+    path: candidate.path,
+    query: candidate.query,
+    showHidden: candidate.showHidden,
+    total: candidate.total,
+  };
 }
 
 /// Почему список не полный: обрыв по отмене, по потолку совпадений/обхода и
@@ -2788,6 +2809,11 @@ export function FilePanel({
   const startEntryDrag = (event: DragEvent<HTMLDivElement>, entry: FileEntry) => {
     const dragged = selectedPaths.has(entry.path) ? selectedEntries : [entry];
     const payload: FileDragPayload = { sourceSide: side, entries: dragged };
+    // Строка без отметки (снятая, различия) тянет только себя — скоуп отдаём
+    // вместе с отметкой, а не вместо неё.
+    if (selectionScope && selectedPaths.has(entry.path)) {
+      payload.scope = { ...selectionScope, path: currentPath };
+    }
     event.dataTransfer.setData(FILER_DRAG_MIME, JSON.stringify(payload));
     event.dataTransfer.setData('text/plain', dragged.map((item) => item.path).join('\n'));
     event.dataTransfer.effectAllowed = 'copyMove';
@@ -2819,10 +2845,12 @@ export function FilePanel({
     try {
       const payload: unknown = JSON.parse(event.dataTransfer.getData(FILER_DRAG_MIME));
       if (typeof payload !== 'object' || payload === null) return;
-      const candidate = payload as { sourceSide?: unknown; entries?: unknown };
+      const candidate = payload as { sourceSide?: unknown; entries?: unknown; scope?: unknown };
       if (candidate.sourceSide === side || !Array.isArray(candidate.entries)) return;
       const entries = candidate.entries.filter(isFileEntry);
-      if (entries.length > 0) onTransferEntries(entries, destination, event.shiftKey === true);
+      if (entries.length > 0) {
+        onTransferEntries(entries, destination, event.shiftKey === true, readDragScope(candidate.scope));
+      }
     } catch {
       // Чужой drag не содержит наш контракт и не должен запускать файловую операцию.
     }

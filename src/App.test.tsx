@@ -58,7 +58,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth, onCursorChange }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth, onCursorChange, onTransferEntries }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -86,6 +86,11 @@ vi.mock('./components/FilePanel', () => ({
     onCursorChange?: (
       side: 'left' | 'right',
       entry: { name: string; path: string; size: number | null; isDir: boolean; remote: boolean } | null,
+    ) => void;
+    /// TC 1.6, #254 (г): внутренний drop отдаёт приложению строки вместе со скоупом
+    /// «выделен весь каталог» — здесь панель замокана, поэтому вызов ставится кнопкой.
+    onTransferEntries?: (
+      entries: unknown[], destination: string, move: boolean, scope?: unknown,
     ) => void;
   }) => (
     <div
@@ -246,6 +251,49 @@ vi.mock('./components/FilePanel', () => ({
       </button>
       <button type="button" onClick={() => onCursorChange?.(side, null)}>
         Снять курсор {side}
+      </button>
+      {/* TC 1.6, #254 (г): та же сигнатура, что у обработчика drop панели. */}
+      <button
+        type="button"
+        onClick={() => onTransferEntries?.(
+          [{
+            name: 'a.txt', path: '/tmp/src/a.txt', isDir: false, size: 1, modified: 1,
+            readOnly: false, hidden: false, extension: 'txt', unavailable: false,
+          }],
+          '/tmp/dst',
+          false,
+          { path: '/tmp/src', query: '', showHidden: true, total: 2 },
+        )}
+      >
+        Перетащить весь каталог {side}
+      </button>
+      <button
+        type="button"
+        onClick={() => onTransferEntries?.(
+          [{
+            name: 'a.txt', path: '/tmp/src/a.txt', isDir: false, size: 1, modified: 1,
+            readOnly: false, hidden: false, extension: 'txt', unavailable: false,
+          }],
+          '/tmp/dst',
+          false,
+        )}
+      >
+        Перетащить страницу {side}
+      </button>
+      {/* Порог развёртки: отмеченное влезает в отданные строки — backend не нужен. */}
+      <button
+        type="button"
+        onClick={() => onTransferEntries?.(
+          [{
+            name: 'a.txt', path: '/tmp/src/a.txt', isDir: false, size: 1, modified: 1,
+            readOnly: false, hidden: false, extension: 'txt', unavailable: false,
+          }],
+          '/tmp/dst',
+          false,
+          { path: '/tmp/src', query: '', showHidden: true, total: 1 },
+        )}
+      >
+        Перетащить отметку страницы {side}
       </button>
     </div>
   ),
@@ -970,6 +1018,102 @@ describe('стартовый осмотр остатков прерванных 
     await new Promise((resolve) => { setTimeout(resolve, 0); });
 
     expect(mocks.findLeftoverArtifacts).not.toHaveBeenCalled();
+  });
+});
+
+// TC 1.6, #254 (г): строки загруженной страницы — не вся отметка. Развёртка
+// скоупа живёт в приложении, потому что именно там начинаются перенос и F5/F6.
+describe('перетаскивание под «выделен весь каталог» (TC 1.6, #254 (г))', () => {
+  const panelEl = (side: 'left' | 'right') =>
+    document.querySelector<HTMLElement>(`[data-panel="${side}"]`)!;
+  const drop = (name: string) =>
+    fireEvent.click(within(panelEl('left')).getByRole('button', { name }));
+  const logLines = () =>
+    Array.from(document.querySelectorAll('[data-log]')).map((node) => ({
+      level: node.getAttribute('data-log'),
+      text: node.textContent,
+    }));
+  const lastLog = () => logLines()[logLines().length - 1];
+
+  it('разворачивает отметку и переносит весь каталог, а не страницу', async () => {
+    render(<App />);
+    drop('Перетащить весь каталог left');
+
+    // Развёртка вызывается со всем скоупом перетаскивания: `path` — каталог
+    // источника, а не приёмника, и он обязан уйти вместе с границами отметки.
+    await waitFor(() => expect(mocks.expandSelection).toHaveBeenCalledWith('/tmp/src', {
+      path: '/tmp/src', query: '', showHidden: true, total: 2,
+    }));
+    await waitFor(() => expect(mocks.prepareTransfer).toHaveBeenCalledWith(
+      ['/tmp/src/a.txt', '/tmp/src/b.txt'],
+      '/tmp/dst',
+      false,
+      '',
+    ));
+    expect(logLines()).toEqual(expect.arrayContaining([
+      { level: 'info', text: 'Скопировать: перетаскивание берёт весь каталог — 2 объекта' },
+    ]));
+  });
+
+  // Коммутация отдельная на каждую панель: проверка справа ловит возврат к
+  // старому обработчику только на правой стороне.
+  it('правая панель разворачивает отметку тем же обработчиком', async () => {
+    render(<App />);
+    fireEvent.click(within(panelEl('right')).getByRole('button', { name: 'Перетащить весь каталог right' }));
+
+    await waitFor(() => expect(mocks.expandSelection).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mocks.prepareTransfer).toHaveBeenCalledWith(
+      ['/tmp/src/a.txt', '/tmp/src/b.txt'], '/tmp/dst', false, '',
+    ));
+  });
+
+  it('без скоупа переносит отданные строки и не ходит за развёрткой', async () => {
+    render(<App />);
+    drop('Перетащить страницу left');
+
+    await waitFor(() => expect(mocks.prepareTransfer).toHaveBeenCalledWith(
+      ['/tmp/src/a.txt'], '/tmp/dst', false, '',
+    ));
+    expect(mocks.expandSelection).not.toHaveBeenCalled();
+  });
+
+  // Порог отдельный от «скоупа нет»: при `total` не больше отданных строк
+  // развёртка вернула бы тот же набор и добавила гонку между страницей и
+  // ответом backend.
+  it('скоуп в пределах отданных строк переносится без развёртки', async () => {
+    render(<App />);
+    drop('Перетащить отметку страницы left');
+
+    await waitFor(() => expect(mocks.prepareTransfer).toHaveBeenCalledWith(
+      ['/tmp/src/a.txt'], '/tmp/dst', false, '',
+    ));
+    expect(mocks.expandSelection).not.toHaveBeenCalled();
+    expect(logLines().some((line) => line.text?.includes('берёт весь каталог'))).toBe(false);
+  });
+
+  it('отказ развёртки снимает перенос и называется ошибкой', async () => {
+    mocks.expandSelection.mockRejectedValue(new Error('каталог недоступен'));
+    render(<App />);
+    drop('Перетащить весь каталог left');
+
+    await waitFor(() => expect(mocks.expandSelection).toHaveBeenCalledTimes(1));
+    expect(mocks.prepareTransfer).not.toHaveBeenCalled();
+    expect(lastLog()).toEqual({ level: 'error', text: 'Скопировать: каталог недоступен' });
+  });
+
+  // Пустая развёртка — не «перенести ноль объектов»: панель показала бы успех без
+  // единого перемещённого файла, поэтому отказ назван отдельно.
+  it('пустая развёртка снимает перенос', async () => {
+    mocks.expandSelection.mockResolvedValue([]);
+    render(<App />);
+    drop('Перетащить весь каталог left');
+
+    await waitFor(() => expect(mocks.expandSelection).toHaveBeenCalledTimes(1));
+    expect(mocks.prepareTransfer).not.toHaveBeenCalled();
+    expect(lastLog()).toEqual({
+      level: 'warning',
+      text: 'Скопировать: выделенный каталог стал пуст — перетаскивание снято',
+    });
   });
 });
 
