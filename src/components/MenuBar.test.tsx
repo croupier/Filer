@@ -188,6 +188,28 @@ describe('MenuBar', () => {
     expect(checkedMark(second.getByRole('menuitem', { name: /Быстрый просмотр/ }))).toBe(true);
   });
 
+  // TC 3.2, #331 (в): отдельное окно — соседний пункт с собственной клавишей и собственным
+  // флажком. Открытый док не должен отмечать окно и наоборот: иначе пункт врёт о состоянии.
+  it('пункт «Отдельное окно быстрого просмотра» шлёт своё действие и держит свой флажок', () => {
+    const onAction = vi.fn();
+    const first = render(<MenuBar onAction={onAction} showHidden bookmarks={[]} quickView />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    const item = first.getByRole('menuitem', { name: /^Отдельное окно быстрого просмотра/ });
+    expect(item.textContent).toContain('Ctrl+Shift+Q');
+    // Док открыт, окно закрыто: флажок обязан остаться у первого пункта, а не у второго.
+    expect(checkedMark(item)).toBe(false);
+    expect(checkedMark(first.getByRole('menuitem', { name: /Быстрый просмотр/ }))).toBe(true);
+
+    fireEvent.click(item);
+    expect(onAction).toHaveBeenCalledWith('view.quickWindow', ['Вид', 'Отдельное окно быстрого просмотра']);
+    first.unmount();
+
+    const second = render(<MenuBar onAction={onAction} showHidden bookmarks={[]} quickWindow />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    expect(checkedMark(second.getByRole('menuitem', { name: /^Отдельное окно быстрого просмотра/ }))).toBe(true);
+    expect(checkedMark(second.getByRole('menuitem', { name: /Быстрый просмотр/ }))).toBe(false);
+  });
+
   // Строка 3.7 (заказ 07.12): закрытие активной панели живёт в подменю «Панели» рядом с
   // «Две панели»/«Одна панель». Сочетания клавиш у команды нет ни у донора, ни у нас,
   // поэтому подсказка в пункте означала бы выдуманное сочетание.

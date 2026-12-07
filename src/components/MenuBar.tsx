@@ -147,6 +147,9 @@ const menus: MenuDefinition[] = [
       // TC 3.2 (#331): док быстрого просмотра в ячейке напротив активной панели. Сочетание
       // донорское — «The shortcut key to enable Quick view is CTRL+Q».
       { label: 'Быстрый просмотр', icon: ScanEye, shortcut: 'Ctrl+Q', action: 'view.quickView' },
+      // TC 3.2, #331 (в): отдельное окно того же Lister — у донора соседняя клавиша и
+      // независимый режим, поэтому пункты рядом, но каждый со своим флажком.
+      { label: 'Отдельное окно быстрого просмотра', icon: ScanEye, shortcut: 'Ctrl+Shift+Q', action: 'view.quickWindow' },
       { label: 'Крупные значки', icon: LayoutPanelTop, checked: false, action: 'view.icons', disabled: true },
       // TC 3.6, шаг 2: первый пункт переключает активную панель, второй открывает
       // окно настроек сразу на странице «Колонки».
@@ -210,6 +213,8 @@ interface MenuBarProps {
   selectedOnly?: boolean;
   /** TC 3.2 (#331): док быстрого просмотра открыт — флажок пункта «Вид». */
   quickView?: boolean;
+  /** TC 3.2 (#331 (в)): отдельное окно быстрого просмотра открыто — флажок второго пункта. */
+  quickWindow?: boolean;
 }
 
 export function MenuBar({
@@ -221,6 +226,7 @@ export function MenuBar({
   orientation = 'side-by-side',
   selectedOnly = false,
   quickView = false,
+  quickWindow = false,
 }: MenuBarProps) {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const hoverOpenedRef = useRef<string | null>(null);
@@ -255,6 +261,7 @@ export function MenuBar({
           if (item.action === 'view.hidden') return { ...item, checked: showHidden };
           if (item.action === 'view.selectedOnly') return { ...item, checked: selectedOnly };
           if (item.action === 'view.quickView') return { ...item, checked: quickView };
+          if (item.action === 'view.quickWindow') return { ...item, checked: quickWindow };
           if (item.action === 'view.stacked') {
             const next = orientationMenuItem(orientation);
             return { ...item, ...next, icon: orientation === 'stacked' ? Columns3 : Rows3, checked: orientation === 'stacked' };

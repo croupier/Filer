@@ -9,9 +9,14 @@ import {
   quickViewRefusal,
   quickViewScrollTop,
   quickViewSizeLabel,
+  quickWindowLog,
+  quickWindowTitle,
+  QUICK_VIEW_EMPTY_BAR,
   QUICK_VIEW_HINT,
   QUICK_VIEW_PAGE_STEP,
   QUICK_VIEW_SCROLL_STEP,
+  QUICK_WINDOW_HINT,
+  QUICK_WINDOW_MARK,
   type FootprintState,
   type QuickViewEntry,
   type QuickViewKeySignal,
@@ -356,5 +361,76 @@ describe('клавиши дока, пока фокус в нём (TC 3.2, #331 (
   it('клавиша вне списка не двигает тело', () => {
     expect(quickViewScrollTop('a', 137, 2000, 400)).toBe(137);
     expect(quickViewScrollTop('Enter', 137, 2000, 400)).toBe(137);
+  });
+});
+
+/// Шаг #331 (в) (Этап 191): отдельное окно того же Lister по `Ctrl+Shift+Q`. Форма показа
+/// общая с доком, поэтому проверяется только то, чем поверхности отличаются: слово о себе в
+/// отказе и в журнале, донорский знак отличия в заголовке и клавиша, которую соседняя
+/// поверхность не имеет права глотать.
+describe('отдельное окно быстрого просмотра (TC 3.2, #331 (в))', () => {
+  const bare = (key: string): QuickViewKeySignal => ({
+    key,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+  });
+
+  it('отказ называет поверхность, а не соседя: пустой список у окна — про окно', () => {
+    expect(quickViewRefusal(null, 'window'))
+      .toBe('под курсором нет строки — окно показывает файл из списка панели');
+    expect(quickViewRefusal(null)).toBe('под курсором нет строки — док показывает файл из списка панели');
+    expect(quickViewRefusal(null, 'window')).not.toContain('док');
+  });
+
+  it('каталог и удалённый путь называются одинаково для обеих поверхностей', () => {
+    const dir = entry({ isDir: true, name: 'src', size: null });
+    const remote = entry({ remote: true, path: 'host:/tmp/a.txt' });
+    expect(quickViewRefusal(dir, 'window')).toBe(quickViewRefusal(dir, 'dock'));
+    expect(quickViewRefusal(remote, 'window')).toBe(quickViewRefusal(remote, 'dock'));
+  });
+
+  it('заголовок окна держит донорский знак отличия после названия режима', () => {
+    expect(quickWindowTitle()).toBe('Быстрый просмотр *');
+    expect(QUICK_WINDOW_MARK).toBe('*');
+  });
+
+  it('журнал окна отличим от журнала дока на обоих концах действия', () => {
+    expect(quickWindowLog(true, entry())).toBe('отдельное окно быстрого просмотра открыто: a.txt');
+    expect(quickWindowLog(false, entry())).toBe('отдельное окно быстрого просмотра закрыто');
+    expect(quickWindowLog(true, entry())).not.toBe(quickViewLog(true, entry()));
+    expect(quickWindowLog(false, null)).not.toBe(quickViewLog(false, null));
+  });
+
+  it('открытие над пустым списком записывает в журнал отказ окна, а не дока', () => {
+    // Строка журнала — единственный след того, что поверхность отказала, а не прочитала:
+    // «док показывает файл» в журнале открытого окна означало бы чужую поверхность.
+    expect(quickWindowLog(true, null))
+      .toBe('отдельное окно быстрого просмотра открыто: под курсором нет строки — окно показывает файл из списка панели');
+  });
+
+  it('открытие над каталогом записывается тем же отказом, что показывает окно', () => {
+    const dir = entry({ isDir: true, name: 'src', size: null });
+    expect(quickWindowLog(true, dir)).toContain('каталог');
+    expect(quickWindowLog(true, dir)).toContain('отдельное окно быстрого просмотра открыто');
+  });
+
+  it('подвал окна называет его клавишу и не зовёт клавишу дока', () => {
+    expect(QUICK_WINDOW_HINT).toContain('Ctrl+Shift+Q');
+    expect(QUICK_WINDOW_HINT).toContain('окно следует за курсором');
+    expect(QUICK_WINDOW_HINT).toContain('Tab — фокус панели');
+    expect(QUICK_WINDOW_HINT).not.toBe(QUICK_VIEW_HINT);
+  });
+
+  it('плитка имени пустого списка общая: обе поверхности берут строку из списка панели', () => {
+    expect(QUICK_VIEW_EMPTY_BAR).toBe('быстрый просмотр — список пуст');
+  });
+
+  it('Ctrl+Shift+Q не принадлежит поверхности: клавиша доходит до переключателя', () => {
+    expect(quickViewDockKey({ ...bare('q'), ctrlKey: true, shiftKey: true })).toBe('none');
+    expect(quickViewDockKey({ ...bare('q'), ctrlKey: true, shiftKey: true, metaKey: true })).toBe('none');
+    // Голый `Ctrl+Q` по-прежнему выключает саму поверхность.
+    expect(quickViewDockKey({ ...bare('q'), ctrlKey: true })).toBe('deactivate');
   });
 });

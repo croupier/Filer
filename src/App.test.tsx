@@ -359,6 +359,7 @@ vi.mock('./components/MenuBar', () => ({
     orientation,
     selectedOnly,
     quickView,
+    quickWindow,
   }: {
     onAction: (action: string, path: string[]) => void;
     compareActive?: boolean;
@@ -366,6 +367,7 @@ vi.mock('./components/MenuBar', () => ({
     orientation?: string;
     selectedOnly?: boolean;
     quickView?: boolean;
+    quickWindow?: boolean;
   }) => (
     <div
       data-menu={compareActive ? 'active' : 'idle'}
@@ -373,6 +375,7 @@ vi.mock('./components/MenuBar', () => ({
       data-menu-orientation={orientation ?? 'none'}
       data-menu-selected-only={selectedOnly ? 'on' : 'off'}
       data-menu-quick-view={quickView ? 'on' : 'off'}
+      data-menu-quick-window={quickWindow ? 'on' : 'off'}
     >
       {[
         'panel.compare',
@@ -394,6 +397,8 @@ vi.mock('./components/MenuBar', () => ({
         // TC 3.2, #331 шаг 1: у быстрого просмотра есть и клавиша, и пункт меню;
         // состояние галочки наблюдаемо через `data-menu-quick-view`.
         'view.quickView',
+        // TC 3.2, #331 (в): отдельное окно — соседний пункт со своей галочкой.
+        'view.quickWindow',
         // Справка вызывается только пунктом меню: клавиатурного входа у неё нет,
         // поэтому строки «Горячих клавиш» наблюдаемы через этот же список.
         'help.keys.files',
@@ -2896,19 +2901,23 @@ describe('быстрый просмотр по Ctrl+Q (TC 3.2, #331 шаг 1)', 
     expect(dialog.textContent).toContain('Tab — фокус в док и обратно, Esc в доке выключает');
     // Просмотр по `F3` остаётся: док его не заменяет, а побайтовый показ — там же.
     expect(dialog.textContent).toContain('F3');
+    // Шаг #331 (в): отдельное окно — соседняя клавиша, и справка обязана её называть.
+    expect(dialog.textContent).toContain('Ctrl+Shift+Q');
+    expect(dialog.textContent).toContain('Отдельное окно быстрого просмотра поверх панелей');
   });
 
-  it('сдвиг у клавиши не трогает режим: отдельное окно — следующий шаг строки', async () => {
+  it('сдвиг у клавиши открывает отдельное окно, а не док', async () => {
     render(<App />);
     click('Курсор на файл left');
     fireEvent.keyDown(window, { key: 'q', ctrlKey: true, shiftKey: true });
     await flush();
 
-    // `Ctrl+Shift+Q` у донора открывает отдельное окно Quick view. Пока его нет, клавиша
-    // обязана остаться непрожитой: перехват без действия лишил бы её будущего владельца.
+    // `Ctrl+Shift+Q` у донора — отдельное окно Quick view, соседняя клавиша рядом с `Ctrl+Q`.
+    // Док от неё не включается: иначе одно нажатие показало бы две поверхности.
     expect(mode()).toBe('off');
-    expect(document.querySelector('[data-qv-bar]')).toBeNull();
-    expect(mocks.readPreviewBytes).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-quick-view-dock]')).toBeNull();
+    expect(document.querySelector('[data-quick-view-window]')).toBeTruthy();
+    expect(bar()).toContain('a.txt');
   });
 
   it('тот же курсор второй раз не перечитывает файл', async () => {
@@ -3042,6 +3051,7 @@ describe('быстрый просмотр по Ctrl+Q (TC 3.2, #331 шаг 1)', 
       incomplete: boolean; cancelled: boolean; error: string | null;
     }) => void = () => {};
     let firstId = '';
+    let secondId = '';
     let calls = 0;
     mocks.directoryFootprint.mockImplementation((_path: string, requestId: string) => {
       calls += 1;
@@ -3052,6 +3062,7 @@ describe('быстрый просмотр по Ctrl+Q (TC 3.2, #331 шаг 1)', 
         });
       }
       // Новый обход идёт и не отвечает: док обязан показать ожидание, а не прошлое число.
+      secondId = requestId;
       return new Promise(() => {});
     });
     render(<App />);
@@ -3063,6 +3074,9 @@ describe('быстрый просмотр по Ctrl+Q (TC 3.2, #331 шаг 1)', 
     click('Курсор на другой каталог left');
     await flush();
     expect(firstId).not.toBe('');
+    // Id обхода отличим между запросами: снятие идёт по id, и одинаковый id на два запроса
+    // снял бы новый обход вместо прежнего.
+    expect(secondId).not.toBe(firstId);
     expect(mocks.directoryFootprint).toHaveBeenCalledTimes(2);
     expect(footprint()).toBe('занятое место: считаю…');
 
@@ -3128,6 +3142,304 @@ describe('быстрый просмотр по Ctrl+Q (TC 3.2, #331 шаг 1)', 
 
     expect(footprint()).toBe('занятое место неизвестно: нет доступа к каталогу');
   });
+});
+
+/// Этап 191 (TC 3.2, #331 (в)): отдельное окно быстрого просмотра по `Ctrl+Shift+Q`.
+/// Форма показа общая с доком и проверяется в `QuickViewWindow.test.tsx`; здесь проверяется
+/// то, что видно только из приложения: независимость двух поверхностей, фиксация
+/// источника-панели, возврат фокуса списку и журнал, называющий окно, а не режим дока.
+describe('отдельное окно быстрого просмотра по Ctrl+Shift+Q (TC 3.2, #331 (в))', () => {
+  const utf8 = new TextEncoder();
+  const win = () => document.querySelector('[data-quick-view-window]');
+  const dock = () => document.querySelector('[data-quick-view-dock]');
+  const panel = (side: 'left' | 'right') => document.querySelector(`[data-file-panel="${side}"]`) as HTMLElement;
+  const listFocus = (side: 'left' | 'right') =>
+    document.querySelector(`[data-file-panel="${side}"] [data-panel-focus]`);
+  const mode = () => document.querySelector('main')?.getAttribute('data-quick-view');
+  /// Плашки имени обеих поверхностей: когда открыты док и окно, их две, и порядок в DOM
+  /// фиксирует, какая из них что показывает — док рисуется раньше окна.
+  const bars = () => [...document.querySelectorAll('[data-qv-bar]')].map((node) => node.textContent);
+  const bar = () => document.querySelector('[data-qv-bar]')?.textContent;
+  const notice = () => document.querySelector('[data-qv-notice]')?.textContent;
+  const bodyText = () => document.querySelector('[data-qv-text]')?.textContent;
+  const menuWindow = () => document.querySelector('[data-menu-quick-window]')?.getAttribute('data-menu-quick-window');
+  const openWin = () => fireEvent.keyDown(window, { key: 'q', ctrlKey: true, shiftKey: true });
+  const enable = () => fireEvent.keyDown(window, { key: 'q', ctrlKey: true });
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+
+  it('окно открывается поверх панелей и не меняет их видимость и сетку', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    openWin();
+    await flush();
+
+    expect(win()?.getAttribute('data-quick-view-window')).toBe('left');
+    // В отличие от дока, окно стоит `fixed` поверх сетки: прятать вторую панель и добавлять
+    // дорожку нечего, иначе показ съел бы место у списка, который его ведёт.
+    expect(panel('right').getAttribute('data-hidden')).toBe('false');
+    expect(document.querySelector('main')?.className).toContain('minmax(0,1fr)_46px_minmax(0,1fr)');
+    expect(mode()).toBe('off');
+    expect(dock()).toBeNull();
+  });
+
+  it('повтор закрывает окно и возвращает фокус списку источника', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    openWin();
+    await flush();
+    (win() as HTMLElement).focus();
+    expect(document.activeElement).toBe(win());
+
+    openWin();
+    await flush();
+    expect(win()).toBeNull();
+    // После снятия окна фокус остался бы на `<body>`, и следующие стрелки не двигали бы
+    // курсор — тот же класс, что снят у дока на шаге #331 (б).
+    expect(document.activeElement).toBe(listFocus('left'));
+
+    // Возврат обязан смотреть на сторону источника: окно правой панели возвращает фокус
+    // списку правой панели, иначе возврат был бы зашит в «левую».
+    fireEvent.keyDown(panel('left'), { key: 'Tab' });
+    await waitFor(() => expect(panel('right').getAttribute('data-active')).toBe('true'));
+    openWin();
+    await flush();
+    expect(win()?.getAttribute('data-quick-view-window')).toBe('right');
+    (win() as HTMLElement).focus();
+    openWin();
+    await flush();
+    expect(win()).toBeNull();
+    expect(document.activeElement).toBe(listFocus('right'));
+  });
+
+  it('окно и док независимы: каждая клавиша трогает только свою поверхность', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    openWin();
+    await flush();
+
+    enable();
+    await flush();
+    expect(dock()).toBeTruthy();
+    expect(win()).toBeTruthy();
+    expect(mode()).toBe('left');
+
+    enable();
+    await flush();
+    // Выключение дока окно не снимает: у донора это два отдельных режима.
+    expect(dock()).toBeNull();
+    expect(win()).toBeTruthy();
+
+    openWin();
+    await flush();
+    expect(win()).toBeNull();
+    expect(mode()).toBe('off');
+  });
+
+  it('док и окно показывают разные строки одновременно', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) =>
+      utf8.encode(path.endsWith('b.txt') ? 'тело B' : 'тело A'));
+    render(<App />);
+    click('Курсор на файл left');
+    click('Курсор на другой файл right');
+    fireEvent.keyDown(panel('left'), { key: 'Tab' });
+    await waitFor(() => expect(panel('right').getAttribute('data-active')).toBe('true'));
+    openWin();
+    await flush();
+    // Окно взяло правую панель; возвращаем активную, чтобы док включился с другой стороной.
+    fireEvent.keyDown(panel('right'), { key: 'Tab' });
+    await waitFor(() => expect(panel('left').getAttribute('data-active')).toBe('true'));
+    enable();
+    await flush();
+
+    expect(dock()?.getAttribute('data-quick-view-dock')).toBe('right');
+    expect(win()?.getAttribute('data-quick-view-window')).toBe('right');
+    expect(bars()).toEqual(['a.txt — текст UTF-8', 'b.txt — текст UTF-8']);
+    expect(document.querySelectorAll('[data-qv-text]')).toHaveLength(2);
+    // Одно и то же окно источника читается дважды: поверхности держат свои токены, и ответ
+    // одной не глушит показ другой.
+    expect(mocks.readPreviewBytes).toHaveBeenCalledTimes(2);
+  });
+
+  it('окно следует за шагом курсора своей панели', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) =>
+      utf8.encode(path.endsWith('b.txt') ? 'тело B' : 'тело A'));
+    render(<App />);
+    click('Курсор на файл left');
+    openWin();
+    await waitFor(() => expect(bodyText()).toBe('тело A'));
+
+    click('Курсор на другой файл left');
+    await waitFor(() => expect(bodyText()).toBe('тело B'));
+    expect(bar()).toBe('b.txt — текст UTF-8');
+    expect(mocks.readPreviewBytes).toHaveBeenNthCalledWith(2, '/tmp/left/b.txt');
+  });
+
+  it('источник окна фиксируется при открытии: курсор другой панели его не переключает', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) =>
+      utf8.encode(path.endsWith('b.txt') ? 'тело B' : 'тело A'));
+    render(<App />);
+    click('Курсор на файл left');
+    openWin();
+    await waitFor(() => expect(bodyText()).toBe('тело A'));
+
+    // Курсор правой панели двигается, но окно смотрит на левую: показ обязан остаться на её
+    // строке, иначе окно погналось бы за активной панелью и потеряло собственный источник.
+    click('Курсор на другой файл right');
+    await flush();
+    expect(win()?.getAttribute('data-quick-view-window')).toBe('left');
+    expect(bar()).toBe('a.txt — текст UTF-8');
+    expect(bodyText()).toBe('тело A');
+    expect(mocks.readPreviewBytes).toHaveBeenCalledTimes(1);
+
+    // Активная панель уходит вправо, окно остаётся: показ привязан к источнику, а не к
+    // тому, какая панель сейчас ведёт клавиатуру.
+    fireEvent.keyDown(panel('left'), { key: 'Tab' });
+    await waitFor(() => expect(panel('right').getAttribute('data-active')).toBe('true'));
+    expect(win()).toBeTruthy();
+    expect(bar()).toBe('a.txt — текст UTF-8');
+  });
+
+  it('пустой список назван отказом самого окна', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    openWin();
+    await flush();
+    click('Снять курсор left');
+    await flush();
+
+    expect(notice()).toContain('под курсором нет строки — окно показывает файл из списка панели');
+    expect(notice()).not.toContain('док');
+  });
+
+  it('удалённый файл не читается и назван нереализованным', async () => {
+    render(<App />);
+    click('Курсор на удалённый left');
+    openWin();
+    await flush();
+
+    expect(mocks.readPreviewBytes).not.toHaveBeenCalled();
+    expect(notice()).toContain('удалённый файл');
+    expect(notice()).toContain('не реализован');
+  });
+
+  it('каталог показан занятым местом, а не пустотой', async () => {
+    mocks.directoryFootprint.mockResolvedValue({
+      path: '/tmp/left/docs', bytes: 4096, files: 12, dirs: 3, scanned: 15,
+      incomplete: false, cancelled: false, error: null,
+    });
+    render(<App />);
+    click('Курсор на каталог left');
+    openWin();
+    await waitFor(() => expect(
+      document.querySelector('[data-qv-footprint]')?.textContent,
+    ).toContain('занятое место'));
+    expect(notice()).toContain('каталог');
+    // Обход каталога — отдельная команда: байты под директорию хук чтения не просит,
+    // иначе окно звало бы `read_preview` на то, что не является файлом.
+    expect(mocks.readPreviewBytes).not.toHaveBeenCalled();
+    expect(mocks.directoryFootprint).toHaveBeenCalledTimes(1);
+  });
+
+  it('кнопка окна закрывает окно и оставляет док включённым', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    openWin();
+    await flush();
+    enable();
+    await flush();
+    expect(dock()).toBeTruthy();
+    expect(win()).toBeTruthy();
+
+    click('Закрыть отдельное окно быстрого просмотра');
+    await flush();
+    // Кнопка относится к окну: выключение дока вместо закрытия сняло бы вторую поверхность
+    // и оставило окно висеть над панелями.
+    expect(win()).toBeNull();
+    expect(dock()).toBeTruthy();
+    expect(mode()).toBe('left');
+  });
+
+  it('прежнее тело не показывается под новой строкой окна', async () => {
+    // Ответ на первый файл намеренно задержан за ответом на второй: без токена в хуке
+    // позднее «тело A» затёрло бы показанное «тело B», и окно показало бы чужую строку.
+    let releaseA: (value: Uint8Array) => void = () => {};
+    mocks.readPreviewBytes.mockImplementation((path: string) =>
+      (path.endsWith('b.txt')
+        ? Promise.resolve(utf8.encode('тело B'))
+        : new Promise<Uint8Array>((resolve) => {
+          releaseA = resolve;
+        })));
+    render(<App />);
+    click('Курсор на файл left');
+    openWin();
+    await flush();
+
+    click('Курсор на другой файл left');
+    await waitFor(() => expect(bodyText()).toBe('тело B'));
+
+    releaseA(utf8.encode('тело A'));
+    await flush();
+    expect(bodyText()).toBe('тело B');
+    expect(bar()).toBe('b.txt — текст UTF-8');
+  });
+
+  it('меню открывает и закрывает окно, галочка отражает состояние', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    expect(menuWindow()).toBe('off');
+
+    click('view.quickWindow');
+    await flush();
+    expect(win()).toBeTruthy();
+    expect(menuWindow()).toBe('on');
+
+    click('view.quickWindow');
+    await flush();
+    expect(win()).toBeNull();
+    expect(menuWindow()).toBe('off');
+  });
+
+  it('журнал называет отдельное окно, а не включение дока', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    openWin();
+    await flush();
+
+    const rows = [...document.querySelectorAll('[data-log]')].map((node) => node.textContent);
+    expect(rows.some((row) => row?.includes('отдельное окно быстрого просмотра открыто: a.txt'))).toBe(true);
+    expect(rows.some((row) => row?.includes('быстрый просмотр включён'))).toBe(false);
+
+    openWin();
+    await flush();
+    const closed = [...document.querySelectorAll('[data-log]')].map((node) => node.textContent);
+    expect(closed.some((row) => row === 'отдельное окно быстрого просмотра закрыто')).toBe(true);
+  });
+
+  it('Esc в окне закрывает окно, Tab только возвращает фокус панели', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    openWin();
+    await flush();
+    const shell = win() as HTMLElement;
+    shell.focus();
+
+    fireEvent.keyDown(shell, { key: 'Tab' });
+    expect(win()).toBeTruthy();
+    expect(document.activeElement).toBe(listFocus('left'));
+
+    (win() as HTMLElement).focus();
+    fireEvent.keyDown(win() as HTMLElement, { key: 'Escape' });
+    await flush();
+    expect(win()).toBeNull();
+    expect(document.activeElement).toBe(listFocus('left'));
+  });
+
 });
 
 // Строка 3.7 (заказ 07.12): «Закрыть активную панель» и «Закрыть» с напечатанной

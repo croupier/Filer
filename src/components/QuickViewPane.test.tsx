@@ -82,7 +82,7 @@ function renderPane(over: Partial<ComponentProps<typeof QuickViewPane>> = {}) {
     // и кейсы ниже подставляют то состояние, которое проверяют.
     footprint: { status: 'idle' },
     onClose,
-    // Клавиши, которые док не исполняет сам (шаг #331 (б)): вызовobservable — проверки
+    // Клавиши, которые док не исполняет сам (шаг #331 (б)): вызов observable — проверки
     // считают, какие из них док отдаёт наружу, а какие держит при себе.
     onDockKey,
   };
@@ -159,6 +159,8 @@ describe('док быстрого просмотра (TC 3.2, шаг 1)', () => 
     renderPane({ entry: null });
     expect(bar()).toBe('быстрый просмотр — список пуст');
     expect(notice()).toContain('под курсором нет строки');
+    // Шаг #331 (в): отказ называет поверхность. Док обязан говорить о себе, а не об окне.
+    expect(notice()).toContain('док показывает файл из списка панели');
     expect(query('[data-qv-size]')).toBeNull();
     expect(query('[data-qv-text]')).toBeNull();
   });
@@ -335,6 +337,10 @@ describe('док быстрого просмотра (TC 3.2, шаг 1)', () => 
     // Голый `Ctrl+S` и `F3` принадлежат другим владельцам: док их не глотает.
     expect(fireEvent.keyDown(shell(), { key: 's', ctrlKey: true })).toBe(true);
     expect(fireEvent.keyDown(shell(), { key: 'F3' })).toBe(true);
+    expect(onDockKey).toHaveBeenCalledTimes(3);
+    // Шаг #331 (в): `Ctrl+Shift+Q` — отдельное окно. Док обязан пропустить клавишу, иначе
+    // фокус в доке сделал бы её недоступной.
+    expect(fireEvent.keyDown(shell(), { key: 'q', ctrlKey: true, shiftKey: true })).toBe(true);
     expect(onDockKey).toHaveBeenCalledTimes(3);
   });
 

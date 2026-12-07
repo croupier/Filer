@@ -15,7 +15,8 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { BottomDock } from './components/BottomDock';
 import { QuickViewPane } from './components/QuickViewPane';
-import { quickViewLog, type FootprintState, type QuickViewEntry } from './lib/quickView';
+import { QuickViewWindow } from './components/QuickViewWindow';
+import { quickViewLog, quickWindowLog, type FootprintState, type QuickViewEntry } from './lib/quickView';
 import type { PreviewView } from './lib/preview';
 import type { HexWidth } from './lib/hexdump';
 import { FilePanel } from './components/FilePanel';
@@ -148,6 +149,70 @@ function loadWorkspaceState(): WorkspaceState {
   }
 }
 
+/// Тело быстрого просмотра: байты читаемого файла и занятость каталога под курсором.
+/// Слой общий у дока (TC 3.2, #331 шаг 1) и отдельного окна (#331 (в)): поверхности берут
+/// разные строки — док ведёт сторона, включившая режим, окно та, что открыла его, — поэтому
+/// и состояние у них независимое. Токен снимает идущий ответ после шага курсора и после
+/// закрытия поверхности, иначе показ догнал бы старый файл, а снятый обход каталога
+/// продолжал бы читать диск уже скрытой поверхности.
+function useQuickViewBody(entry: QuickViewEntry | null) {
+  const [view, setView] = useState<PreviewView>({ status: 'loading' });
+  const [footprint, setFootprint] = useState<FootprintState>({ status: 'idle' });
+  const bodyToken = useRef(0);
+  const footprintToken = useRef(0);
+
+  useEffect(() => {
+    const token = bodyToken.current + 1;
+    bodyToken.current = token;
+    // Отказ (каталог, удалённый путь, пустой список) называет слой показа, поэтому сюда
+    // приходят только читаемые файлы.
+    if (entry === null || entry.isDir || entry.remote) return;
+    setView({ status: 'loading' });
+    void readPreviewBytes(entry.path)
+      .then((bytes) => {
+        if (bodyToken.current !== token) return;
+        setView({ status: 'ready', bytes });
+      })
+      .catch((error: unknown) => {
+        if (bodyToken.current !== token) return;
+        setView({
+          status: 'error',
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }, [entry]);
+
+  useEffect(() => {
+    const token = footprintToken.current + 1;
+    footprintToken.current = token;
+    const requestId = `qv-fp-${token}`;
+    if (entry === null || !entry.isDir || entry.remote) {
+      setFootprint({ status: 'idle' });
+      return;
+    }
+    setFootprint({ status: 'loading' });
+    void directoryFootprint(entry.path, requestId)
+      .then((footprint) => {
+        if (footprintToken.current !== token) return;
+        setFootprint({ status: 'ready', footprint });
+      })
+      .catch((error: unknown) => {
+        if (footprintToken.current !== token) return;
+        setFootprint({
+          status: 'failed',
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
+    return () => {
+      // Возврат снятия не проверяется: живой обход уже найден флагом, а завершившийся
+      // больше не читает диск, и повторный вызов — не ошибка пользователя.
+      void cancelDirectoryFootprint(requestId).catch(() => {});
+    };
+  }, [entry]);
+
+  return { view, footprint };
+}
+
 export default function App() {
   /// TC 3.12, #333 (б): состояние панелей читается при монтаже один раз. Три
   /// ленивых инициализатора от одного снимка, а не три обращения к хранилищу:
@@ -243,14 +308,10 @@ export default function App() {
     left: null,
     right: null,
   });
-  /// Тело дока — то же состояние, что у окна `F3`: идущий ответ прежнего файла обязан
-  /// быть отброшен токеном, иначе шаг по списку показал бы текст прошлого объекта.
-  const [quickViewBody, setQuickViewBody] = useState<PreviewView>({ status: 'loading' });
-  const quickViewToken = useRef(0);
-  /// Занятость каталога под курсором дока (TC 3.2, #331 (а)): отдельное состояние,
-  /// потому что файл читается байтами, а каталог — обходом, и у них разные отказы.
-  const [quickViewFootprint, setQuickViewFootprint] = useState<FootprintState>({ status: 'idle' });
-  const footprintToken = useRef(0);
+  /// Отдельное окно быстрого просмотра (TC 3.2, #331 (в)): окно живёт поверх обеих панелей и
+  /// берёт строку под курсором активной панели, поэтому ему нужна только сторона-источник.
+  /// Режим независим от дока: донор держит `Ctrl+Q` и `Ctrl+Shift+Q` разными переключателями.
+  const [quickWindow, setQuickWindow] = useState<{ side: PanelSide } | null>(null);
   const [orientation, setOrientation] = useState<PanelOrientation>(layoutInit.orientation);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
   const [renameTemplates, setRenameTemplates] = useState<RenameTemplate[]>(loadRenameTemplates);
@@ -479,69 +540,20 @@ export default function App() {
     ? null
     : quickViewSource === 'left' ? 'right' : 'left';
 
-  /// Чтение тела дока. Отказ (каталог, удалённый путь, пустой список) док называет сам по
-  /// строке слоя, поэтому сюда приходят только читаемые файлы; токен снимает идущий ответ
-  /// после шага курсора и после выключения режима.
-  useEffect(() => {
-    if (quickViewSource === null || quickViewEntry === null) return;
-    if (quickViewEntry.isDir || quickViewEntry.remote) return;
-    const token = quickViewToken.current + 1;
-    quickViewToken.current = token;
-    setQuickViewBody({ status: 'loading' });
-    void readPreviewBytes(quickViewEntry.path)
-      .then((bytes) => {
-        if (quickViewToken.current !== token) return;
-        setQuickViewBody({ status: 'ready', bytes });
-      })
-      .catch((error: unknown) => {
-        if (quickViewToken.current !== token) return;
-        setQuickViewBody({
-          status: 'error',
-          message: error instanceof Error ? error.message : String(error),
-        });
-      });
-  }, [quickViewEntry, quickViewSource]);
-
-  /// Занятость каталога под курсором (TC 3.2, #331 (а)). Строка панели отдаёт размер
-  /// только файла, поэтому директория считается отдельным обходом с бюджетом времени:
-  /// док обязан появиться, пока пользователь читает предыдущую строку. Токен снимает
-  /// идущий обход на шаге курсора, на выключении режима и при размонтировании, иначе
-  /// большой каталог продолжал бы читать диск уже скрытого дока.
-  useEffect(() => {
-    const token = footprintToken.current + 1;
-    footprintToken.current = token;
-    if (quickViewSource === null || quickViewEntry === null || !quickViewEntry.isDir || quickViewEntry.remote) {
-      setQuickViewFootprint({ status: 'idle' });
-      return;
-    }
-    const requestId = `qv-fp-${token}`;
-    setQuickViewFootprint({ status: 'loading' });
-    void directoryFootprint(quickViewEntry.path, requestId)
-      .then((footprint) => {
-        if (footprintToken.current !== token) return;
-        setQuickViewFootprint({ status: 'ready', footprint });
-      })
-      .catch((error: unknown) => {
-        if (footprintToken.current !== token) return;
-        setQuickViewFootprint({
-          status: 'failed',
-          message: error instanceof Error ? error.message : String(error),
-        });
-      });
-    return () => {
-      // Возврат снятия не проверяется: живой обход уже найден флагом, а завершившийся
-      // больше не читает диск, и повторный вызов — не ошибка пользователя.
-      void cancelDirectoryFootprint(requestId).catch(() => {});
-    };
-  }, [quickViewEntry, quickViewSource]);
+  /// Чтение тела и занятости каталога живут в `useQuickViewBody` (TC 3.2, #331 (в)): у дока и
+  /// окна независимые токены, поэтому идущий ответ прежней строки одной поверхности не
+  /// глушит чтение другой, и обе обязаны следовать за своими курсорами одновременно.
+  const dockQuickView = useQuickViewBody(quickViewEntry);
+  const quickWindowSource = quickWindow?.side ?? null;
+  const quickWindowEntry = quickWindowSource === null ? null : cursorEntries[quickWindowSource];
+  const windowQuickView = useQuickViewBody(quickWindowEntry);
 
   /// `Ctrl+Q`: включить док над строкой под курсором активной панели и выключить повтором —
   /// «The shortcut key to enable Quick view is CTRL+Q. To disable Quick view press CTRL+Q
   /// again» (`.sandbox/tc-help/quick_view.htm`).
-  /// Ожидание чтения ставит эффект ниже, а не эта функция: включение всегда меняет
+  /// Ожидание чтения ставит эффект выше, а не эта функция: включение всегда меняет
   /// `quickViewSource`, поэтому сброс тела здесь дублировал бы эффект.
   const toggleQuickView = useCallback(() => {
-    quickViewToken.current += 1;
     if (quickView !== null) {
       setQuickView(null);
       addLog(quickViewLog(false, null), 'info');
@@ -551,6 +563,33 @@ export default function App() {
     setQuickView({ side: activePanel });
     addLog(quickViewLog(true, entry), 'info');
   }, [activePanel, addLog, cursorEntries, quickView]);
+
+  /// Возврат фокуса списку панели-источника (TC 3.2, #331 (в)): окно обязано отдавать фокус
+  /// обратно, иначе `Tab` и закрытие оставили бы его на `<body>`, и следующие стрелки не
+  /// двигали бы курсор — тот же класс, что у дока в #331 (б).
+  const focusQuickViewSource = useCallback((source: PanelSide) => {
+    document
+      .querySelector<HTMLElement>(`[data-file-panel="${source}"] [data-panel-focus]`)
+      ?.focus();
+  }, []);
+
+  /// `Ctrl+Shift+Q`: отдельное окно поверх панелей (TC 3.2, #331 (в)) — у донора
+  /// «CTRL+SHIFT+Q displays a Separate Quick view window, which is also based on Lister».
+  /// Окно не перехватывает фокус при открытии: пока курсор живёт в списке панели, окно
+  /// следует за ним, а файловые операции остаются за активной панелью. Источник — активная
+  /// панель на момент включения, поэтому окно переживает смену активной панели так же, как док.
+  const toggleQuickWindow = useCallback(() => {
+    if (quickWindow !== null) {
+      const source = quickWindow.side;
+      setQuickWindow(null);
+      addLog(quickWindowLog(false, null), 'info');
+      focusQuickViewSource(source);
+      return;
+    }
+    const entry = cursorEntries[activePanel];
+    setQuickWindow({ side: activePanel });
+    addLog(quickWindowLog(true, entry), 'info');
+  }, [activePanel, addLog, cursorEntries, focusQuickViewSource, quickWindow]);
 
   /// Клавиши дока, которые док не исполняет сам (TC 3.2, #331 (б)). `deactivate` выключает
   /// режим и возвращает фокус списку источника: после скрытия дока фокус остался бы на
@@ -563,11 +602,9 @@ export default function App() {
       if (action === 'deactivate') {
         toggleQuickView();
       }
-      document
-        .querySelector<HTMLElement>(`[data-file-panel="${source}"] [data-panel-focus]`)
-        ?.focus();
+      focusQuickViewSource(source);
     },
-    [activePanel, quickView, toggleQuickView],
+    [activePanel, focusQuickViewSource, quickView, toggleQuickView],
   );
 
   const otherSide: PanelSide = activePanel === 'left' ? 'right' : 'left';
@@ -1708,6 +1745,7 @@ export default function App() {
           { label: 'Shift+F7', value: 'Новый каталог в панели-приёмнике' },
           { label: 'F3', value: 'Просмотр файла под курсором во внутреннем окне; соседние файлы — n и p, кодировка — цифры, закрытие — Esc или q' },
           { label: 'Ctrl+Q', value: 'Быстрый просмотр: содержимое строки под курсором в панели напротив; повтор выключает; Tab — фокус в док и обратно, Esc в доке выключает' },
+          { label: 'Ctrl+Shift+Q', value: 'Отдельное окно быстрого просмотра поверх панелей: та же строка под курсором; повтор выключает, Tab — фокус панели, Esc в окне закрывает окно' },
           { label: 'F4', value: 'Правка файла под курсором: своя программа из настроек, иначе редактор ОС; строка обновляется по возврату' },
           { label: 'Shift+F4', value: 'Новый файл (имя спрашивается)' },
           { label: 'Delete', value: 'В корзину' },
@@ -1830,11 +1868,16 @@ export default function App() {
           // отсекается явно — `Ctrl+Shift+F8` (отдельная колонка) приходит шагом 4.
           event.preventDefault();
           runPanelCommand('tree');
+        } else if (event.key.toLowerCase() === 'q' && event.shiftKey) {
+          // Ctrl+Shift+Q (TC 3.2, #331 (в)): отдельное окно быстрого просмотра поверх
+          // панелей. У донора это соседняя, но независимая клавиша: «CTRL+SHIFT+Q displays a
+          // Separate Quick view window» (`.sandbox/tc-help/quick_view.htm`), поэтому док от
+          // неё не зависит — оба могут быть показаны одновременно.
+          event.preventDefault();
+          toggleQuickWindow();
         } else if (event.key.toLowerCase() === 'q' && !event.shiftKey) {
           // Ctrl+Q (TC 3.2, #331): быстрый просмотр — док над строкой под курсором
-          // активной панели, повтор выключает. Сдвиг не перехватывается: отдельное окно
-          // `Ctrl+Shift+Q` — следующий шаг той же строки, а глушить клавишу без действия
-          // нельзя.
+          // активной панели, повтор выключает. Сдвиг разбирается веткой выше.
           event.preventDefault();
           toggleQuickView();
         } else if (event.key.toLowerCase() === 'v') {
@@ -1938,7 +1981,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
-  }, [activePanel, activeJob, applyOrientation, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, orientation, pasteClipboard, putSelectionOnClipboard, refreshPanels, toggleQuickView, transfer]);
+  }, [activePanel, activeJob, applyOrientation, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, orientation, pasteClipboard, putSelectionOnClipboard, refreshPanels, toggleQuickView, toggleQuickWindow, transfer]);
 
   /// Действия сводки сравнения в панели и пунктов меню. Объявлены до обработчика
   /// меню: `handleMenuAction` берёт их в зависимости, а ссылка на позднюю константу
@@ -2171,9 +2214,14 @@ export default function App() {
         case 'view.quickView':
           toggleQuickView();
           break;
+        // TC 3.2 (#331 (в)): пункт меню повторяет `Ctrl+Shift+Q` — тот же переключатель,
+        // иначе меню и клавиша разошлись бы по состоянию окна.
+        case 'view.quickWindow':
+          toggleQuickWindow();
+          break;
       }
     },
-    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, closeActivePanel, compareState, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, runPanelCommand, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleSelectedOnly, transfer],
+    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, closeActivePanel, compareState, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, runPanelCommand, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -2384,6 +2432,7 @@ export default function App() {
           orientation={orientation}
           selectedOnly={selectedOnly[activePanel]}
           quickView={quickView !== null}
+          quickWindow={quickWindow !== null}
         />
         <div className="ml-auto flex items-center gap-3">
           <span className="rounded-full border border-blue-400/15 bg-blue-500/8 px-2 py-0.5 text-[10px] font-medium text-blue-300">
@@ -2521,11 +2570,24 @@ export default function App() {
           <QuickViewPane
             side={quickViewPaneSide ?? 'right'}
             entry={quickViewEntry}
-            view={quickViewBody}
-            footprint={quickViewFootprint}
+            view={dockQuickView.view}
+            footprint={dockQuickView.footprint}
             className={layout.pane}
             onClose={toggleQuickView}
             onDockKey={handleQuickViewDockKey}
+          />
+        )}
+        {/* Отдельное окно быстрого просмотра (TC 3.2, #331 (в)): `fixed`, поэтому не
+            занимает ячейку сетки и не схлопывает панели — в отличие от дока, которому нужна
+            дорожка противоположной панели. */}
+        {quickWindow !== null && (
+          <QuickViewWindow
+            side={quickWindow.side}
+            entry={quickWindowEntry}
+            view={windowQuickView.view}
+            footprint={windowQuickView.footprint}
+            onClose={toggleQuickWindow}
+            onFocusPanel={() => focusQuickViewSource(quickWindow.side)}
           />
         )}
       </main>

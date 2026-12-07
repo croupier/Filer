@@ -47,9 +47,20 @@ export function quickViewEntryOf(
   return { name: entry.name, path: entry.path, size: entry.size, isDir: entry.isDir, remote: isRemote(entry.path) };
 }
 
-/// Что док показывает вместо содержимого и почему. `null` — читать можно.
-export function quickViewRefusal(entry: QuickViewEntry | null): string | null {
-  if (!entry) return 'под курсором нет строки — док показывает файл из списка панели';
+/// Кому принадлежит показ: доку в ячейке панели или отдельному окну (TC 3.2, #331 (в)).
+/// Имя намеренно не `surface`: `QuickViewSurface` выше — это форма показа тела.
+export type QuickViewOwner = 'dock' | 'window';
+
+/// Что док или отдельное окно показывают вместо содержимого и почему. `null` — читать
+/// можно. Слово о поверхности попадает в первую строку: «нет строки под курсором» значит
+/// для дока и окна одно и то же, но называть отказ обязан тот, кто его показывает
+/// (TC 3.2, #331 (в)).
+export function quickViewRefusal(
+  entry: QuickViewEntry | null,
+  owner: QuickViewOwner = 'dock',
+): string | null {
+  const word = owner === 'dock' ? 'док' : 'окно';
+  if (!entry) return `под курсором нет строки — ${word} показывает файл из списка панели`;
   if (entry.isDir) return `${entry.name} — каталог: быстрый просмотр показывает файлы`;
   if (entry.remote) return `${entry.name} — удалённый файл: быстрый просмотр не реализован`;
   return null;
@@ -201,10 +212,41 @@ export function quickViewLog(on: boolean, entry: QuickViewEntry | null): string 
     : `быстрый просмотр включён: ${refusal}`;
 }
 
+/// Заголовок отдельного окна быстрого просмотра (TC 3.2, #331 (в)). Донор: «In the title
+/// bar of a Separate Quick view window, an asterisk (*) is displayed after the text
+/// "Lister" to differentiate it from normal Lister windows»
+/// (`.sandbox/tc-help/quick_view.htm`). У нас нет окна Lister — есть окно `F3`, и знак
+/// отличает именно его соседа: звёздочка стоит после названия режима.
+export const QUICK_WINDOW_MARK = '*';
+
+export function quickWindowTitle(): string {
+  return `Быстрый просмотр ${QUICK_WINDOW_MARK}`;
+}
+
+/// Строка журнала на открытие и закрытие отдельного окна: действие называет поверхность,
+/// иначе запись неотличима от включения дока по `Ctrl+Q`.
+export function quickWindowLog(on: boolean, entry: QuickViewEntry | null): string {
+  if (!on) return 'отдельное окно быстрого просмотра закрыто';
+  const refusal = quickViewRefusal(entry, 'window');
+  return refusal === null
+    ? `отдельное окно быстрого просмотра открыто: ${entry?.name ?? ''}`.trimEnd()
+    : `отдельное окно быстрого просмотра открыто: ${refusal}`;
+}
+
+/// Плашка имени, когда в списке нечего показывать: имени файла нет, и строка обязана
+/// остаться понятной, а не схлопнуться в пустой заголовок. Общая у дока и окна: обе
+/// поверхности берут строку из списка панели.
+export const QUICK_VIEW_EMPTY_BAR = 'быстрый просмотр — список пуст';
+
 /// Подсказка в подвале дока: чем выключить и почему список продолжает слушаться.
 /// Строка называет и активацию (TC 3.2, #331 (б)): док принимает фокус по `Tab`,
 /// а его клавиши действуют только пока фокус в доке.
 export const QUICK_VIEW_HINT = 'Ctrl+Q — выключить; стрелки панели листают список, док следует за курсором; Tab — войти в док, в доке: стрелки и PgUp/PgDn листают тело, Esc и Tab — выход';
+
+/// Подсказка в подвале отдельного окна (TC 3.2, #331 (в)). Окно не мешает панели: у донора
+/// это окно Lister, открытое поверх, а список продолжает вести показ, поэтому строка
+/// называет и клавишу закрытия, и независимость от дока.
+export const QUICK_WINDOW_HINT = 'Ctrl+Shift+Q — закрыть окно; стрелки панели листают список, окно следует за курсором; в окне: стрелки и PgUp/PgDn листают тело, Esc — закрытие, Tab — фокус панели';
 
 /// Шаг прокрутки тела дока, когда фокус в нём (TC 3.2, #331 (б)). Пиксели, а не
 /// строки: у дока нет модели строк для картинки и медиа, а прокрутка одна для всех
@@ -234,7 +276,9 @@ export function quickViewDockKey(signal: QuickViewKeySignal): QuickViewDockKey {
   if (signal.altKey) return 'none';
   const cmd = signal.ctrlKey || signal.metaKey;
   if (!cmd && signal.key === 'Escape') return 'deactivate';
-  if (cmd && signal.key.toLowerCase() === 'q') return 'deactivate';
+  // Голый `Ctrl+Q` выключает поверхность, но не со сдвигом: `Ctrl+Shift+Q` — отдельное окно
+  // (TC 3.2, #331 (в)), и перехват клавиши сдвигом доком лишил бы её настоящего владельца.
+  if (cmd && !signal.shiftKey && signal.key.toLowerCase() === 'q') return 'deactivate';
   // `Ctrl+Tab` остаётся системным переходом по контролам: док отвечает на голый `Tab`
   // и на `Shift+Tab`, которые в списке ничем другим не заняты.
   if (!cmd && signal.key === 'Tab') return 'return';
