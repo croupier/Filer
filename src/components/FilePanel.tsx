@@ -264,6 +264,11 @@ interface FilePanelProps {
    *  когда настройка включена. Значение приходит из настроек `App`, как ширина
    *  hex: замок при скрытом знаке действует — настройка меняет оформление. */
   showTabLockMark?: boolean;
+  /** Возврат мягко закреплённой вкладки на сохранённый каталог при смене вкладки
+   *  (TC 2.7, #332 (в) шаг 3): значение живёт в настройках `App`, как знак вкладки.
+   *  Снятое отключает только автоматический возврат — клик по активной вкладке,
+   *  кнопка `\` и `Ctrl+\` остаются. */
+  tabLockReturnOnSwitch?: boolean;
   /** Команда «Расширенный поиск» (TC 2.5): условия собирает диалог в `App`, а
    *  обход запускает панель — там живут результат и счётчики. */
   searchCommand?: { side: PanelSide; request: SearchRequest; token: number };
@@ -559,6 +564,7 @@ export function FilePanel({
   hexWidth = HEX_DEFAULT_WIDTH,
   onHexWidth,
   showTabLockMark = true,
+  tabLockReturnOnSwitch = true,
   searchCommand,
   searchPatch,
   compare,
@@ -2417,6 +2423,26 @@ export function FilePanel({
 
   const activateTab = (tab: PanelTab) => {
     stashActiveView();
+    // Клик по уже активной вкладке — ручной вектор донора: «you have to click on the
+    // already active tab or the "\" button, or press Ctrl+\ to return to the locked
+    // directory» (`.sandbox/tc-help/dlg_configfoldertabs.htm`). Он действует при любой
+    // настройке: смена вкладки тут ни при чём, пользователь вернулся сам.
+    // Собственно смена вкладки возвращается только со включённой опцией.
+    const manual = tab.id === activeTabId;
+    enterTab(manual || tabLockReturnOnSwitch ? revertLockedTab(tab) : tab);
+  };
+
+  /// Ручной возврат активной вкладки (TC 2.7, #332 (в) шаг 3): кнопка `\` в полосе
+  /// вкладок и `Ctrl+\`. Работает при любой настройке — донор перечисляет его как
+  /// способ вернуться именно тогда, когда автоматический возврат снят. Отказ назван
+  /// в журнале: на вкладке без сохранённого каталога клавиша иначе молчала бы, а её
+  /// нажимают, чтобы перейти к другому списку.
+  const revertActiveTabLock = () => {
+    const tab = tabs.find((item) => item.id === activeTabId);
+    if (!tab || tab.lockRoot === undefined || tab.path === tab.lockRoot) {
+      onLog(`${panelName}: возврат не выполнен — активная вкладка не закреплена с сохранением каталога`, 'warning');
+      return;
+    }
     enterTab(revertLockedTab(tab));
   };
 
@@ -2528,8 +2554,9 @@ export function FilePanel({
       // `enterTab`, а не `activateTab`: активная вкладка умирает, и её живое
       // состояние некуда сохранять — снимок вернул бы в реестр удалённый id.
       // Возврат мягкого замка остаётся: переход на соседнюю вкладку — это смена
-      // вкладки, а не перезаход в ту же.
-      enterTab(revertLockedTab(nextTab));
+      // вкладки, а не перезаход в ту же. Снятая опция его отключает на том же
+      // основании, что и обычный переход: преемник держит свой путь.
+      enterTab(tabLockReturnOnSwitch ? revertLockedTab(nextTab) : nextTab);
     }
   };
 
@@ -2719,6 +2746,10 @@ export function FilePanel({
       setTabsDialog(true);
     } else if (command.kind === 'lock-tab') {
       toggleTabLock();
+    } else if (command.kind === 'tab-revert') {
+      // `Ctrl+\` (TC 2.7, #332 (в) шаг 3): ручной возврат активной вкладки. Команда
+      // идёт панели, а не разбирается в `App`: сохранённый путь знает только её список.
+      revertActiveTabLock();
     } else if (command.kind === 'tree') {
       // Обход по SSH — отдельная работа (#205): по удалённому пути дерево не
       // открывается, иначе панель зависнет на рекурсии без статуса и отмены.
@@ -2745,7 +2776,7 @@ export function FilePanel({
     } else if (command.kind === 'columns-custom') {
       toggleCustomColumns();
     }
-  }, [editUnderCursor, goUp, loadDirectory, moveInHistory, onLog, openHistoryDialog, panelName, previewUnderCursor, side, toggleCustomColumns, toggleTabLock, treeOn]);
+  }, [editUnderCursor, goUp, loadDirectory, moveInHistory, onLog, openHistoryDialog, panelName, previewUnderCursor, revertActiveTabLock, side, toggleCustomColumns, toggleTabLock, treeOn]);
 
   // Диалог «Расширенный поиск» открыт из `App`: панель применяет условия как их
   // задал пользователь, включая список каталогов.
@@ -3700,6 +3731,22 @@ export function FilePanel({
                     </span>
                   )}
                   <span className="truncate">{shownTabLabel(tab)}</span>
+                </button>
+              )}
+              {/* Ручной вектор возврата (TC 2.7, #332 (в) шаг 3) — донорская кнопка
+                  `\`. Показана у активной вкладки и только когда путь разошёлся:
+                  постоянная кнопка обещала бы действие без дела, а у неактивной
+                  вкладки возврат делает сам вход. */}
+              {tab.id === activeTabId && tabDivergesFromLock(tab) && (
+                <button
+                  type="button"
+                  data-tab-revert-button={tab.id}
+                  aria-label={`Вернуть вкладку ${shownTabLabel(tab)} на закреплённый каталог`}
+                  title="Вернуться на закреплённый каталог (Ctrl+\)"
+                  onClick={revertActiveTabLock}
+                  className="ml-0.5 shrink-0 rounded p-0.5 font-mono text-[12px] text-amber-300 hover:bg-white/8"
+                >
+                  {'\\'}
                 </button>
               )}
               {tabs.length > 1 && (

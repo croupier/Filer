@@ -66,7 +66,10 @@ export type DragScope = SelectionScope & { path: string };
 /// `cmd-history` — окно истории команд строки панели (`Alt+F8`, TC 3.7, #255 (а)
 /// шаг 2): список общий и живёт в `App`, но подставить строку может только та
 /// панель, у которой поле.
-export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab' | 'tree' | 'history-recent' | 'history-frequent' | 'cmd-history' | 'edit' | 'preview' | 'columns-custom';
+/// `tab-revert` — ручной возврат активной вкладки на закреплённый каталог
+/// (`Ctrl+\`, TC 2.7, #332 (в) шаг 3): сохранённый путь живёт в её `lockRoot`,
+/// а список вкладок знает только панель.
+export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab' | 'tab-revert' | 'tree' | 'history-recent' | 'history-frequent' | 'cmd-history' | 'edit' | 'preview' | 'columns-custom';
 
 export interface PanelCommand {
   side: PanelSide;

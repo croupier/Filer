@@ -1750,6 +1750,7 @@ export default function App() {
             { label: 'Ctrl+Shift+A', value: 'Список вкладок активной панели' },
             { label: 'Ctrl+Shift+O', value: 'Панели: рядом ↔ одна над другой' },
             { label: 'Ctrl+Shift+L', value: 'Закрепить вкладку: вход в другой каталог уйдёт в новую' },
+            { label: 'Ctrl+\\', value: 'Вернуть активную вкладку на закреплённый каталог (режим «Закрепить с возвратом каталога»)' },
             { label: 'Ctrl+F8', value: 'Дерево каталогов вместо списка активной панели' },
             { label: 'Alt+F4', value: 'Закрыть окно (Файл → «Закрыть»): клавишу держит оболочка окна, приложение её не перехватывает' },
             { label: 'Alt+S', value: 'Синхронизация' },
@@ -1812,6 +1813,13 @@ export default function App() {
           // Команда идёт панели: замки живут в её списке вкладок.
           event.preventDefault();
           runPanelCommand('lock-tab');
+        } else if (event.key === '\\') {
+          // Ctrl+\ (TC 2.7, #332 (в) шаг 3): ручной возврат активной вкладки на
+          // закреплённый каталог. Донорский третий вектор возврата, действует и при
+          // снятой настройке автоматического возврата — иначе способ вернуться был
+          // бы только у мыши.
+          event.preventDefault();
+          runPanelCommand('tab-revert');
         } else if (event.key.toLowerCase() === 'o' && event.shiftKey) {
           // Ctrl+Shift+O (TC 2.10): панели рядом ↔ одна над другой. У донора это
           // внутренняя команда cm_VerticalPanels без клавиши по умолчанию.
@@ -2436,6 +2444,7 @@ export default function App() {
           clipboardFilled={fileClipboard !== null}
           editorProgram={settings.editor}
           showTabLockMark={settings.showTabLockMark}
+          tabLockReturnOnSwitch={settings.tabLockReturnOnSwitch}
           columnKeys={settings.columns.left}
           columnWidths={settings.columnWidths.left}
           onColumnWidth={applyColumnWidth}
@@ -2489,6 +2498,7 @@ export default function App() {
           clipboardFilled={fileClipboard !== null}
           editorProgram={settings.editor}
           showTabLockMark={settings.showTabLockMark}
+          tabLockReturnOnSwitch={settings.tabLockReturnOnSwitch}
           columnKeys={settings.columns.right}
           columnWidths={settings.columnWidths.right}
           onColumnWidth={applyColumnWidth}

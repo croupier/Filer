@@ -83,7 +83,7 @@ describe('SettingsPanel', () => {
     fireEvent.change(field(), { target: { value: '  code  ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
 
-    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true });
+    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true });
     expect(onClose).toHaveBeenCalledOnce();
   });
 
@@ -101,6 +101,7 @@ describe('SettingsPanel', () => {
       saveCmdHistory: false,
       cmdHistory: [],
       showTabLockMark: true,
+      tabLockReturnOnSwitch: true,
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -199,6 +200,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       saveCmdHistory: false,
       cmdHistory: [],
       showTabLockMark: true,
+      tabLockReturnOnSwitch: true,
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -233,6 +235,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       saveCmdHistory: false,
       cmdHistory: [],
       showTabLockMark: true,
+      tabLockReturnOnSwitch: true,
     });
   });
 
@@ -251,6 +254,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       saveCmdHistory: false,
       cmdHistory: [],
       showTabLockMark: true,
+      tabLockReturnOnSwitch: true,
     });
   });
 
@@ -414,6 +418,7 @@ describe('порядок колонок в окне настроек (TC 3.6 ш�
       saveCmdHistory: false,
       cmdHistory: [],
       showTabLockMark: true,
+      tabLockReturnOnSwitch: true,
     });
   });
 
@@ -508,7 +513,7 @@ describe('страница «Вкладки»: знак закреплённой
     const { onApplySettings } = renderPanel('', NO_COLUMNS, 'tabs');
     expect(markBox()).toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
-    expect(onApplySettings).toHaveBeenCalledWith(expect.objectContaining({ showTabLockMark: true }));
+    expect(onApplySettings).toHaveBeenCalledWith(expect.objectContaining({ showTabLockMark: true, tabLockReturnOnSwitch: true }));
   });
 
   it('снятая галка уходит в настройки и названа в сводке', () => {
@@ -537,5 +542,55 @@ describe('страница «Вкладки»: знак закреплённой
     expect(screen.queryByRole('checkbox', { name: /Показывать звёздочку/ })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Вкладки' }));
     expect(markBox()).toBeChecked();
+  });
+});
+
+describe('страница «Вкладки»: возврат при смене вкладки (TC 2.7, #332 (в) шаг 3)', () => {
+  const returnBox = () => screen.getByRole('checkbox', { name: /Возвращать закреплённую вкладку/ });
+  const markBox = () => screen.getByRole('checkbox', { name: /Показывать звёздочку/ });
+  const state = () => document.querySelector('[data-tab-lock-return-state]')?.getAttribute('data-tab-lock-return-state') ?? '';
+  const summary = () => document.querySelector('[data-settings-summary]')?.getAttribute('data-settings-summary') ?? '';
+
+  it('галка штатно включена, состояние названо автоматическим', () => {
+    renderPanel('', NO_COLUMNS, 'tabs');
+    expect(returnBox()).toBeChecked();
+    expect(state()).toBe('auto');
+    expect(summary()).not.toContain('возврат при смене');
+  });
+
+  it('снятая галка уходит в настройки, названа в сводке и переворачивает состояние', () => {
+    const { onApplySettings } = renderPanel('', NO_COLUMNS, 'tabs');
+    fireEvent.click(returnBox());
+    // Чекбокс обязан читать состояние черновика: фиксированный `checked` дал бы
+    // зелёную проверку там, где переключатель не слушает пользователя.
+    expect(returnBox()).not.toBeChecked();
+    expect(state()).toBe('manual');
+    expect(screen.getByText(/Возврат только по клику на активной вкладке/)).toBeTruthy();
+    expect(summary()).toContain('вкладки: возврат при смене снят — кнопка \\ и Ctrl+\\');
+    fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
+    expect(onApplySettings).toHaveBeenCalledWith(expect.objectContaining({ tabLockReturnOnSwitch: false }));
+  });
+
+  it('снятие возврата не трогает знак вкладки', () => {
+    const { onApplySettings } = renderPanel('', NO_COLUMNS, 'tabs');
+    fireEvent.click(returnBox());
+    fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
+    expect(onApplySettings).toHaveBeenCalledWith(expect.objectContaining({ tabLockReturnOnSwitch: false, showTabLockMark: true }));
+  });
+
+  it('снятие знака не трогает возврат', () => {
+    const { onApplySettings } = renderPanel('', NO_COLUMNS, 'tabs');
+    fireEvent.click(markBox());
+    fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
+    expect(onApplySettings).toHaveBeenCalledWith(expect.objectContaining({ showTabLockMark: false, tabLockReturnOnSwitch: true }));
+    expect(state()).toBe('auto');
+  });
+
+  it('отмена не пишет снятый возврат в приложение', () => {
+    const { onApplySettings, onClose } = renderPanel('', NO_COLUMNS, 'tabs');
+    fireEvent.click(returnBox());
+    fireEvent.click(screen.getByRole('button', { name: 'Отмена' }));
+    expect(onApplySettings).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledOnce();
   });
 });

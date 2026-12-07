@@ -13,6 +13,7 @@ import {
   setColumnWidth,
   setHexWidth,
   setTabLockMark,
+  setTabLockReturn,
   settingsSummary,
 } from './settings';
 
@@ -87,7 +88,7 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
   it('сохранение пишет наружу ровно то, что читает', () => {
     saveSettings({ ...DEFAULT_SETTINGS, editor: '  notepad2.exe  ', columnWidths: { left: { size: 140 }, right: {} } });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true}',
+      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true}',
     );
     expect(loadSettings()).toEqual({
       editor: 'notepad2.exe',
@@ -97,13 +98,14 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
       saveCmdHistory: false,
       cmdHistory: [],
       showTabLockMark: true,
+      tabLockReturnOnSwitch: true,
     });
   });
 
   it('сохранение не оставляет в хранилище ничего кроме схемы', () => {
-    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true });
+    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true}',
     );
     expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
   });
@@ -213,9 +215,10 @@ describe('наборы колонок по панелям в настройка�
       saveCmdHistory: false,
       cmdHistory: [],
       showTabLockMark: true,
+      tabLockReturnOnSwitch: true,
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true}',
+      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true}',
     );
     expect(loadSettings()).toEqual({
       ...DEFAULT_SETTINGS,
@@ -334,7 +337,7 @@ describe('ширины колонок по панелям в настройка�
   it('ширины доживают до перезапуска кругом через хранилище', () => {
     saveSettings(setColumnWidth(setColumnWidth(DEFAULT_SETTINGS, 'right', 'extension', 80), 'left', 'size', 140));
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true}',
     );
     expect(loadSettings().columnWidths).toEqual({ left: { size: 140 }, right: { extension: 80 } });
   });
@@ -351,6 +354,7 @@ describe('ширины колонок по панелям в настройка�
       saveCmdHistory: false,
       cmdHistory: [],
       showTabLockMark: true,
+      tabLockReturnOnSwitch: true,
     });
   });
 });
@@ -365,9 +369,10 @@ describe('порядок набора в хранилище (TC 3.6 шаг 5, #2
       saveCmdHistory: false,
       cmdHistory: [],
       showTabLockMark: true,
+      tabLockReturnOnSwitch: true,
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true}',
+      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true}',
     );
     expect(loadSettings().columns.left).toEqual(['name', 'extension', 'size']);
   });
@@ -463,6 +468,7 @@ describe('сохранение истории команд (TC 3.7, #255 (а), �
       saveCmdHistory: false,
       cmdHistory: [],
       showTabLockMark: true,
+      tabLockReturnOnSwitch: true,
     });
   });
 
@@ -517,5 +523,39 @@ describe('знак закреплённой вкладки как настрой
     expect(settingsSummary(parseSettings({}))).not.toContain('звёздочк');
     expect(settingsSummary(setTabLockMark(DEFAULT_SETTINGS, false)))
       .toContain('вкладки: без звёздочки, замок действует');
+  });
+});
+
+describe('возврат при смене вкладки как настройка (TC 2.7, #332 (в) шаг 3)', () => {
+  it('штатно включён: пустое хранилище и отсутствующее поле дают включённое', () => {
+    expect(DEFAULT_SETTINGS.tabLockReturnOnSwitch).toBe(true);
+    expect(parseSettings({}).tabLockReturnOnSwitch).toBe(true);
+    // Старые сборки поля не писали: отсутствие ключа — не битое хранилище, и
+    // панель обязана остаться на автоматическом возврате, а не на ручном.
+    localStorage.setItem(SETTINGS_KEY, '{"editor":"micro"}');
+    expect(loadSettings().tabLockReturnOnSwitch).toBe(true);
+  });
+
+  it('испорченное значение даёт штатное включённое, снятое переживает перезапуск', () => {
+    for (const bad of ['нет', 0, 1, null, 'false', [], {}]) {
+      expect(parseSettings({ tabLockReturnOnSwitch: bad }).tabLockReturnOnSwitch).toBe(true);
+    }
+    expect(parseSettings({ tabLockReturnOnSwitch: false }).tabLockReturnOnSwitch).toBe(false);
+
+    saveSettings(setTabLockReturn(DEFAULT_SETTINGS, false));
+    expect(localStorage.getItem(SETTINGS_KEY)).toContain('"tabLockReturnOnSwitch":false');
+    expect(loadSettings().tabLockReturnOnSwitch).toBe(false);
+  });
+
+  it('правка трогает одно поле и не задевает знак вкладки', () => {
+    const base = { ...DEFAULT_SETTINGS, showTabLockMark: false };
+    expect(setTabLockReturn(base, false)).toEqual({ ...base, tabLockReturnOnSwitch: false });
+    expect(setTabLockReturn(base, true)).toEqual(base);
+  });
+
+  it('сводка молчит о возврате, пока он включён, и называет ручные векторы', () => {
+    expect(settingsSummary(parseSettings({}))).not.toContain('возврат при смене');
+    expect(settingsSummary(setTabLockReturn(DEFAULT_SETTINGS, false)))
+      .toContain('вкладки: возврат при смене снят — кнопка \\ и Ctrl+\\');
   });
 });

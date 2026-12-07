@@ -144,6 +144,10 @@ function renderPanel(options: {
   onHexWidth?: (width: HexWidth) => void;
   /// TC 2.7, #332 (а): показывать ли звёздочку у закреплённой вкладки.
   showTabLockMark?: boolean;
+  /// TC 2.7, #332 (в) шаг 3: возвращать ли мягкую вкладку на сохранённый каталог
+  /// при смене вкладки. Снятое оставляет возврат ручным — клик по активной,
+  /// кнопка `\` в полосе и команда `tab-revert`.
+  tabLockReturnOnSwitch?: boolean;
   searchCommand?: { side: 'left' | 'right'; request: SearchRequest; token: number };
   panelCommand?: PanelCommand;
   showHidden?: boolean;
@@ -2415,7 +2419,9 @@ describe('FilePanel', () => {
       expect(strip()[0]?.textContent).toBe('*a');
       await go('/tmp/elsewhere');
       expect(mark()?.textContent?.trim()).toBe('!');
-      expect(strip()[0]?.textContent).toBe('*!elsewhere');
+      // Конец строки — кнопка ручного возврата `\` (Этап 190): она стоит в том же
+      // ряду и читается текстом строки.
+      expect(strip()[0]?.textContent).toBe('*!elsewhere\\');
     });
 
     it('возврат на сохранённый каталог снимает знак', async () => {
@@ -2488,7 +2494,7 @@ describe('FilePanel', () => {
       // молчала бы о том, что вкладка стоит не на сохранённом каталоге.
       expect(strip()[0]?.querySelector('[data-tab-lock-mark]')).toBeNull();
       expect(mark()?.textContent?.trim()).toBe('!');
-      expect(strip()[0]?.textContent).toBe('!elsewhere');
+      expect(strip()[0]?.textContent).toBe('!elsewhere\\');
     });
 
     it('знак не попадает в доступное имя вкладки', async () => {
@@ -2525,6 +2531,192 @@ describe('FilePanel', () => {
       expect(dialog.querySelectorAll('[data-tab-diverge-mark]')).toHaveLength(1);
       expect(dialog.querySelector('[data-tab-diverge-mark]')?.textContent?.trim()).toBe('!');
       expect(dialog.querySelector('[data-tab-diverge-mark]')?.parentElement?.textContent).toContain('elsewhere');
+    });
+  });
+
+  describe('возврат при смене вкладки и ручные векторы (TC 2.7, #332 (в) шаг 3)', () => {
+    // Донор: «Return to locked tab root directory on tab change … If this option is not
+    // checked, you have to click on the already active tab or the "\" button, or press
+    // Ctrl+\ to return to the locked directory» (`.sandbox/tc-help/dlg_configfoldertabs.htm`).
+    const strip = () => Array.from(document.querySelectorAll('[data-tab-id]'));
+    const lastLoad = () => mocks.listDirectory.mock.calls.at(-1)?.[0] as string;
+    const mark = (index = 0) => strip()[index]?.querySelector('[data-tab-diverge-mark]') ?? null;
+    const revertButton = (index = 0) => strip()[index]?.querySelector('[data-tab-revert-button]') ?? null;
+
+    const lockRevert = async (index = 0) => {
+      rightClick(strip()[index]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /^Закрепить с возвратом каталога$/ }));
+    };
+
+    const go = async (path: string) => {
+      const field = screen.getByRole('textbox', { name: 'Путь' });
+      fireEvent.change(field, { target: { value: path } });
+      fireEvent.keyDown(field, { key: 'Enter' });
+      await waitFor(() => expect(lastLoad()).toBe(path));
+      await waitFor(() => expect(field).toHaveValue(path));
+    };
+
+    it('включённая настройка возвращает вкладку при входе', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/b'));
+      fireEvent.click(strip()[0].querySelector('button')!);
+      // Штатное значение настройки — то же поведение, что было до появления флажка.
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/a'));
+      expect(mark(0)).toBeNull();
+    });
+
+    it('снятая настройка держит вкладку на чужом пути при входе', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], tabLockReturnOnSwitch: false });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/b'));
+      const calls = mocks.listDirectory.mock.calls.length;
+      fireEvent.click(strip()[0].querySelector('button')!);
+      await waitFor(() => expect(strip()[0]?.getAttribute('data-active')).toBe('true'));
+      // Вход остаётся на том пути, где вкладка стоит: возврат теперь дело рук
+      // пользователя, а не следствие смены вкладки. Сохранённый каталог после клика
+      // не запрашивается ни разу — на это и смотрит срез вызовов.
+      expect(mocks.listDirectory.mock.calls.slice(calls).map((call) => call[0])).not.toContain('/tmp/a');
+      expect(screen.getByRole('textbox', { name: 'Путь' })).toHaveValue('/tmp/elsewhere');
+      expect(strip()[0]?.textContent).toBe('*!elsewhere\\');
+    });
+
+    it('снятая настройка не возвращает и преемника закрытой вкладки', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], tabLockReturnOnSwitch: false });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/b'));
+      const calls = mocks.listDirectory.mock.calls.length;
+      fireEvent.click(screen.getByRole('button', { name: 'Закрыть вкладку b' }));
+      // Переход на соседа — тоже смена вкладки: без настройки он приходит на своём
+      // пути, и «!» остаётся видимым.
+      await waitFor(() => expect(strip()[0]?.getAttribute('data-active')).toBe('true'));
+      expect(mocks.listDirectory.mock.calls.slice(calls).map((call) => call[0])).not.toContain('/tmp/a');
+      expect(mark(0)?.textContent?.trim()).toBe('!');
+      expect(screen.getByRole('textbox', { name: 'Путь' })).toHaveValue('/tmp/elsewhere');
+    });
+
+    it('клик по активной вкладке возвращает и при снятой настройке', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'], tabLockReturnOnSwitch: false });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      fireEvent.click(strip()[0].querySelector('button')!);
+      // Донорский первый ручной вектор: вкладка уже активна, и переход — не смена
+      // вкладки, поэтому настройка его не отключает.
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/a'));
+      expect(mark()).toBeNull();
+      expect(revertButton()).toBeNull();
+    });
+
+    it('кнопка «\\» показана у активной ушедшей вкладки и названа', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], tabLockReturnOnSwitch: false });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      expect(revertButton(0)?.textContent?.trim()).toBe('\\');
+      expect(revertButton(0)?.getAttribute('aria-label')).toBe('Вернуть вкладку elsewhere на закреплённый каталог');
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/b'));
+      // Кнопка принадлежит активной вкладке: у ушедшей, но невидимой сейчас, возврат
+      // делает вход, а две кнопки в полосе обещали бы действие не там, где курсор.
+      expect(revertButton(1)).toBeNull();
+      expect(revertButton(0)).toBeNull();
+      expect(mark(0)?.textContent?.trim()).toBe('!');
+    });
+
+    it('клик по кнопке возвращает на сохранённый каталог и убирает знак', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'], tabLockReturnOnSwitch: false });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      fireEvent.click(revertButton(0)!);
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/a'));
+      await waitFor(() => expect(mark()).toBeNull());
+      // Возврат снимает и саму кнопку: расхождения больше нет.
+      expect(revertButton()).toBeNull();
+      expect(strip()[0]?.textContent).toBe('*a');
+    });
+
+    it('кнопка работает и при включённой настройке', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      // Пока вкладка активна, настройка её не возвращает — возврат происходит при
+      // смене, а ручный вектор доступен в любой момент.
+      expect(revertButton(0)?.textContent?.trim()).toBe('\\');
+      fireEvent.click(revertButton(0)!);
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/a'));
+      expect(mark()).toBeNull();
+    });
+
+    it('команда tab-revert возвращает активную вкладку', async () => {
+      const panel = renderPanel({ initialPaths: ['/tmp/a'], tabLockReturnOnSwitch: false });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      panel.rerender(<FilePanel {...panel.props} panelCommand={{ side: 'left', kind: 'tab-revert', token: 1 }} />);
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/a'));
+      expect(mark()).toBeNull();
+    });
+
+    it('повторная команда tab-revert на вкладке дома названа в журнале', async () => {
+      const panel = renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      panel.rerender(<FilePanel {...panel.props} panelCommand={{ side: 'left', kind: 'tab-revert', token: 1 }} />);
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/a'));
+      panel.rerender(<FilePanel {...panel.props} panelCommand={{ side: 'left', kind: 'tab-revert', token: 2 }} />);
+      // Вкладка уже дома: второй вызов обязан отказаться словом в журнале, а не
+      // промолчать, перерисовав тот же список под видом действия.
+      await waitFor(() => expect(panel.props.onLog).toHaveBeenCalledWith(
+        expect.stringContaining('возврат не выполнен'),
+        'warning',
+      ));
+      expect(revertButton()).toBeNull();
+    });
+
+    it('команда tab-revert на вкладке без сохранённого каталога названа в журнале', async () => {
+      const panel = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], initialActiveIndex: 1 });
+      await screen.findByRole('button', { name: 'b' });
+      panel.rerender(<FilePanel {...panel.props} panelCommand={{ side: 'left', kind: 'tab-revert', token: 1 }} />);
+      // Отказ назван, а не проглочен: клавишу нажимают, чтобы перейти, и молчание
+      // читалось бы как сбой.
+      await waitFor(() => expect(panel.props.onLog).toHaveBeenCalledWith(
+        expect.stringContaining('возврат не выполнен'),
+        'warning',
+      ));
+      expect(lastLoad()).toBe('/tmp/b');
+      expect(strip()[1]?.querySelector('[data-tab-revert-button]')).toBeNull();
+    });
+
+    it('жёсткий замок не даёт ни кнопки, ни возврата по команде', async () => {
+      const panel = renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      rightClick(strip()[0]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /^Закрепить вкладку/ }));
+      await waitFor(() => expect(strip()[0]?.getAttribute('data-tab-locked')).toBe('true'));
+      await go('/tmp/elsewhere');
+      await waitFor(() => expect(strip()).toHaveLength(2));
+      // Сохранённого каталога у жёсткой вкладки нет: `lockRoot` пишется только
+      // мягким замком, и возврат по команде обязан отказаться, а не вести в `undefined`.
+      expect(strip()[1]?.querySelector('[data-tab-revert-button]')).toBeNull();
+      panel.rerender(<FilePanel {...panel.props} panelCommand={{ side: 'left', kind: 'tab-revert', token: 1 }} />);
+      await waitFor(() => expect(panel.props.onLog).toHaveBeenCalledWith(
+        expect.stringContaining('возврат не выполнен'),
+        'warning',
+      ));
+      expect(lastLoad()).toBe('/tmp/elsewhere');
     });
   });
   it('сообщает о недоступном родительском каталоге вместо молчаливого «Наверх»', async () => {

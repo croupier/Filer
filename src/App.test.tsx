@@ -74,7 +74,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth, onCursorChange, onTransferEntries, showTabLockMark }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth, onCursorChange, onTransferEntries, showTabLockMark, tabLockReturnOnSwitch }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -100,6 +100,7 @@ vi.mock('./components/FilePanel', () => ({
     /// TC 2.7, #332 (а): панель рисует знак по настройке, приложение обязано
     /// передать её обеим сторонам — значение видно атрибутом ряда.
     showTabLockMark?: boolean;
+    tabLockReturnOnSwitch?: boolean;
     /// TC 3.2, #331 шаг 1: курсор живёт в списке панели, а док — в сетке приложения,
     /// поэтому проверка ставит курсор вызовом того же обработчика.
     onCursorChange?: (
@@ -128,6 +129,7 @@ vi.mock('./components/FilePanel', () => ({
       data-column-widths={JSON.stringify(columnWidths ?? null)}
       data-hex-width={String(hexWidth ?? null)}
       data-show-tab-lock-mark={showTabLockMark === false ? 'off' : 'on'}
+      data-tab-lock-return={tabLockReturnOnSwitch === false ? 'manual' : 'auto'}
     >
       {/* TC 3.2, #331 (б): приложение переносит фокус по селектору списка панели, поэтому
           мок обязан отдавать тот же якорь — без него перенос фокуса не проверяем. Поле
@@ -1352,6 +1354,21 @@ describe('окно списка вкладок (TC 2.7)', () => {
     expect(command()).toBe('left:lock-tab:1');
   });
 
+  it('Ctrl+\\ уходит активной панели как команда возврата вкладки', async () => {
+    render(<App />);
+    const command = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
+    expect(command()).toBe('left:refresh:0');
+
+    fireEvent.keyDown(window, { key: '\\', ctrlKey: true });
+    await waitFor(() => expect(command()).toBe('left:tab-revert:1'));
+
+    // Shift поверх `\` — это `|` на штатной раскладке: команда не уходит на клавишу,
+    // которую пользователь не просил.
+    fireEvent.keyDown(window, { key: '|', ctrlKey: true, shiftKey: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(command()).toBe('left:tab-revert:1');
+  });
+
   it('Ctrl+A без Shift остаётся выделением каталога', async () => {
     render(<App />);
 
@@ -1831,6 +1848,7 @@ describe('App editor settings', () => {
       saveCmdHistory: false,
       cmdHistory: [],
       showTabLockMark: true,
+      tabLockReturnOnSwitch: true,
     });
     expect(gear().getAttribute('title')).toBe('Настройки — правка: notepad2.exe');
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -3412,5 +3430,38 @@ describe('настройка знака закреплённой вкладки 
     localStorage.setItem(SETTINGS_KEY, JSON.stringify({ showTabLockMark: false }));
     render(<App />);
     expect(markInPanels()).toEqual(['off', 'off']);
+  });
+});
+
+describe('настройка возврата вкладки при смене доходит до панелей (TC 2.7, #332 (в) шаг 3)', () => {
+  const returnInPanels = () =>
+    ['left', 'right'].map((side) =>
+      document.querySelector(`[data-panel="${side}"]`)?.getAttribute('data-tab-lock-return'),
+    );
+
+  it('штатно включена: обе панели получают автоматический возврат', () => {
+    render(<App />);
+    expect(returnInPanels()).toEqual(['auto', 'auto']);
+  });
+
+  it('справка называет Ctrl+\\ для ручного возврата вкладки', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.navigation' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+    // Рядом с закреплением: пользователь ищет способ вернуться именно там, где уже
+    // читает про мягкий замок, а без строки справки клавиша остаётся находкой из
+    // журнала или подсказки кнопки.
+    expect(within(dialog).getByText('Ctrl+\\').parentElement?.textContent)
+      .toContain('Вернуть активную вкладку на закреплённый каталог');
+    expect(within(dialog).getByText('Ctrl+Shift+L').parentElement?.textContent)
+      .toContain('Закрепить вкладку');
+  });
+
+  it('снятая в хранилище уходит обеим панелям как ручной возврат', () => {
+    // Одна величина на обе панели: у донора опция стоит в общем окне настроек
+    // вкладок, а не в настройках левой или правой стороны.
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ tabLockReturnOnSwitch: false }));
+    render(<App />);
+    expect(returnInPanels()).toEqual(['manual', 'manual']);
   });
 });

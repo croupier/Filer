@@ -63,6 +63,14 @@ export interface AppSettings {
   /// включена, пока пользователь не снял. Знак — только оформление: замок и
   /// отказ закрывать вкладку от него не зависят.
   showTabLockMark: boolean;
+  /// Возвращать ли мягко закреплённую вкладку на сохранённый каталог при смене
+  /// вкладки (строка 2.7 плана TC, #332 (в) шаг 3). Донорская опция «Return to
+  /// locked tab root directory on tab change» со страницы Configuration → Folder
+  /// tabs (`.sandbox/tc-help/dlg_configfoldertabs.htm`): снятая оставляет возврат
+  /// ручным — клик по активной вкладке, кнопка `\` и `Ctrl+\`. Штатно включена:
+  /// это поведение Этапа 188, а донорский штатный флажок по странице помощи не
+  /// замеряется, поэтому за основу взято то, что уже работает в панели.
+  tabLockReturnOnSwitch: boolean;
 }
 
 /// Стороны панелей: те же слова, что `side` у `FilePanel`, и те же ключи, что у
@@ -92,6 +100,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   saveCmdHistory: false,
   cmdHistory: [],
   showTabLockMark: true,
+  tabLockReturnOnSwitch: true,
 };
 
 /// Потолок значения: путь длиннее почти наверняка вставлен случайно, и показывать
@@ -142,6 +151,7 @@ export function parseSettings(value: unknown): AppSettings {
   const raw = value as {
     editor?: unknown; columns?: unknown; columnWidths?: unknown; hexBytesPerLine?: unknown;
     saveCmdHistory?: unknown; cmdHistory?: unknown; showTabLockMark?: unknown;
+    tabLockReturnOnSwitch?: unknown;
   };
   // Флаг читается строго как `true`: всё остальное — «не сохранять», иначе
   // «история: null» или «история: "включи"» в файле включила бы запись секретов
@@ -153,6 +163,12 @@ export function parseSettings(value: unknown): AppSettings {
   const showTabLockMark = typeof raw.showTabLockMark === 'boolean'
     ? raw.showTabLockMark
     : DEFAULT_SETTINGS.showTabLockMark;
+  // Возврат при смене вкладки читается так же, как знак: испорченное значение
+  // садится на штатное включённое, а не выключает автоматический возврат.
+  // Выключение — намеренное действие пользователя через галку в окне настроек.
+  const tabLockReturnOnSwitch = typeof raw.tabLockReturnOnSwitch === 'boolean'
+    ? raw.tabLockReturnOnSwitch
+    : DEFAULT_SETTINGS.tabLockReturnOnSwitch;
   return {
     editor: cleanProgram(raw.editor),
     columns: parsePanelColumns(raw.columns),
@@ -161,6 +177,7 @@ export function parseSettings(value: unknown): AppSettings {
     saveCmdHistory,
     cmdHistory: saveCmdHistory ? cleanStoredHistory(raw.cmdHistory) : [],
     showTabLockMark,
+    tabLockReturnOnSwitch,
   };
 }
 
@@ -226,12 +243,29 @@ export function setTabLockMark(settings: AppSettings, on: boolean): AppSettings 
   return { ...settings, showTabLockMark: on };
 }
 
+/// Возврат мягко закреплённой вкладки при смене вкладки (TC 2.7, #332 (в) шаг 3).
+/// Одна величина на обе панели — по той же причине, что и знак: у донора опция
+/// лежит в общем окне настроек вкладок. Ручные векторы (клик по активной вкладке,
+/// кнопка `\`, `Ctrl+\`) настройка не отключает: снятый флажок обязан оставлять
+/// способ вернуться, иначе закреплённый путь становится недостижим.
+export function setTabLockReturn(settings: AppSettings, on: boolean): AppSettings {
+  return { ...settings, tabLockReturnOnSwitch: on };
+}
+
 /// Часть сводки про знак вкладки. Включённый — штатное значение, и в журнале он
 /// ничего не добавляет: строка «Настройки: …» на каждое переключение не должна
 /// утверждать, что изменилось то, что не менялось. Скрытый назван словами,
 /// потому что пользователь смотрит на полосу вкладок и не находит знака.
 export function tabLockMarkNote(settings: AppSettings): string {
   return settings.showTabLockMark ? '' : ' · вкладки: без звёздочки, замок действует';
+}
+
+/// Часть сводки про возврат при смене вкладки. Включённый — штатное значение, и
+/// в журнале оно ничего не добавляет. Снятое называет ручные векторы словами:
+/// пользователь выключил автоматический возврат и смотрит на «!» — сводка обязана
+/// сказать, чем возвращаться.
+export function tabLockReturnNote(settings: AppSettings): string {
+  return settings.tabLockReturnOnSwitch ? '' : ' · вкладки: возврат при смене снят — кнопка \\ и Ctrl+\\';
 }
 
 /// Подпись для журнала и подсказки: пользователь должен видеть, что именно
@@ -250,7 +284,7 @@ export function cmdHistoryNote(settings: AppSettings): string {
 
 export function settingsSummary(settings: AppSettings): string {
   const { left, right } = settings.columns;
-  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}${tabLockMarkNote(settings)}`;
+  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}${tabLockMarkNote(settings)}${tabLockReturnNote(settings)}`;
 }
 
 /// Часть сводки про ширину hex-строки. Штатное значение ничего не добавляет — по той

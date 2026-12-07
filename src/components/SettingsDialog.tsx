@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { LimitsPanel } from './LimitsDialog';
-import { DEFAULT_SETTINGS, PANEL_SIDES, parseSettings, setCmdHistoryPersistence, setTabLockMark, settingsSummary, type AppSettings, type PanelSide } from '../lib/settings';
+import { DEFAULT_SETTINGS, PANEL_SIDES, parseSettings, setCmdHistoryPersistence, setTabLockMark, setTabLockReturn, settingsSummary, type AppSettings, type PanelSide } from '../lib/settings';
 import {
   COLUMN_CHOICES,
   COLUMN_LIBRARY,
@@ -208,6 +208,35 @@ export function SettingsPanel({
                 data-tab-lock-mark-state={draft.showTabLockMark ? 'shown' : 'hidden'}
               >
                 {draft.showTabLockMark ? 'Знак показан у закреплённых вкладок.' : 'Знак скрыт, замок действует.'}
+              </p>
+
+              <label className="flex items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={draft.tabLockReturnOnSwitch}
+                  aria-label="Возвращать закреплённую вкладку на сохранённый каталог при смене вкладки"
+                  onChange={(event) => setDraft(setTabLockReturn(draft, event.target.checked))}
+                  className="mt-0.5 h-3.5 w-3.5 accent-blue-500"
+                />
+                <span className="text-[11px] font-medium text-slate-300">
+                  Возвращать закреплённую вкладку на сохранённый каталог при смене вкладки
+                </span>
+              </label>
+
+              <p className="text-[10px] leading-4 text-slate-500">
+                Опция действует для режима «Закрепить с возвратом каталога»: вход во вкладку
+                отдаёт ей сохранённый путь. Снятая, она оставляет возврат ручным — клик по уже
+                активной вкладке, кнопка \ в полосе вкладок и Ctrl+\; о чужом пути по-прежнему
+                сообщает знак «!» перед именем вкладки.
+              </p>
+
+              <p
+                className="text-[11px] text-slate-400"
+                data-tab-lock-return-state={draft.tabLockReturnOnSwitch ? 'auto' : 'manual'}
+              >
+                {draft.tabLockReturnOnSwitch
+                  ? 'Возврат выполняется при смене вкладки.'
+                  : 'Возврат только по клику на активной вкладке, кнопке \\ и Ctrl+\\.'}
               </p>
             </>
           ) : (
