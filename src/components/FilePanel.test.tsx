@@ -2192,6 +2192,195 @@ describe('FilePanel', () => {
       expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('закреплена — закрытие снято'), 'warning');
     });
   });
+
+  describe('мягкий замок вкладки: смена каталога разрешена (TC 2.7, #332 (в))', () => {
+    // Донор разделяет два замка: «Lock this tab: You cannot change dirs on locked
+    // tabs» и «Locked, but directory changes allowed: Reverts to the saved dir when
+    // switching to a different tab and back, or when clicking … on the tab header
+    // when the tab is already active» (`.sandbox/tc-help/foldertabs.htm`). Второй
+    // режим здесь: вкладка принимает чужой каталог и возвращается на сохранённый.
+    const strip = () => Array.from(document.querySelectorAll('[data-tab-id]'));
+    const lockedAttr = (index = 0) => strip()[index]?.getAttribute('data-tab-locked') ?? null;
+    const lastLoad = () => mocks.listDirectory.mock.calls.at(-1)?.[0] as string;
+
+    const lockRevert = async (index = 0) => {
+      rightClick(strip()[index]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /^Закрепить с возвратом каталога$/ }));
+    };
+
+    const go = async (path: string) => {
+      const field = screen.getByRole('textbox', { name: 'Путь' });
+      fireEvent.change(field, { target: { value: path } });
+      fireEvent.keyDown(field, { key: 'Enter' });
+      await waitFor(() => expect(lastLoad()).toBe(path));
+      // Правило 4 (`FilePanel.tsx`): навигация закрывает меню эффектом по сменившемуся
+      // пути. Ждать только запроса мало — коммит приходит позже правого клика и снимает
+      // уже открытое меню, поэтому ждём, пока панель применит каталог.
+      await waitFor(() => expect(field).toHaveValue(path));
+    };
+
+    it('второй пункт закрепляет с сохранённым каталогом и не мешает входу', async () => {
+      const { props } = renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      expect(props.onLog).toHaveBeenCalledWith(
+        expect.stringContaining('закреплена с возвратом каталога — сохранён /tmp/a'),
+      );
+      // Вкладка не плодится: донор разрешает смену каталога, и возврат будет по
+      // сохранённому пути, а не через новую вкладку.
+      await go('/tmp/elsewhere');
+      expect(strip()).toHaveLength(1);
+      expect(lockedAttr()).toBe('true');
+      expect(screen.getByRole('button', { name: 'elsewhere' })).toBeTruthy();
+    });
+
+    it('вход в мягкую вкладку возвращает её на сохранённый каталог', async () => {
+      const { props } = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await screen.findByRole('button', { name: 'b' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/b'));
+      fireEvent.click(screen.getByRole('button', { name: 'elsewhere' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/a'));
+      expect(props.onLog).toHaveBeenCalledWith(
+        expect.stringContaining('вернулась на закреплённый каталог /tmp/a'),
+      );
+      // Метка снова авто-имя сохранённого пути: вкладка физически вернулась.
+      expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
+    });
+
+    it('клик по уже активной мягкой вкладке возвращает её на сохранённый каталог', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      fireEvent.click(screen.getByRole('button', { name: 'elsewhere' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/a'));
+    });
+
+    it('клик по активной мягкой вкладке на своём пути не сбрасывает вид', async () => {
+      const { props } = renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      // Снимок снимается только вместе с настоящей сменой каталога: клик по вкладке,
+      // которая уже стоит на сохранённом пути, не имеет права выглядеть возвратом и
+      // терять выделение — иначе один лишний клик сбрасывает подготовку операции.
+      fireEvent.click(screen.getByRole('option', { name: /file-0/ }));
+      await waitFor(() => expect(lastSelection(props.onSelectionChange)).toHaveLength(1));
+      fireEvent.click(screen.getByRole('button', { name: 'a' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/a'));
+      expect(props.onLog).not.toHaveBeenCalledWith(
+        expect.stringContaining('вернулась на закреплённый каталог'),
+      );
+      await waitFor(() => expect(lastSelection(props.onSelectionChange)).toHaveLength(1));
+    });
+
+    it('возврат называет вкладку по сохранённому пути, пока листинг в пути', async () => {
+      // Первая загрузка не приходит: у вкладки нет снимка списка, и возврат обязан
+      // перечитать путь. Иначе проверка подтверждала бы готовую страницу из кэша, а не
+      // метку, которую ставит сам возврат (замер 07.12.2026, m06).
+      mocks.listDirectory.mockRejectedValueOnce(new Error('ssh: closed'));
+      const { props } = renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      let release: (value: DirectoryPage) => void = () => {};
+      mocks.listDirectory.mockImplementationOnce(
+        () => new Promise<DirectoryPage>((resolve) => {
+          release = resolve;
+        }),
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'elsewhere' }));
+      await waitFor(() => expect(props.onLog).toHaveBeenCalledWith(
+        expect.stringContaining('вернулась на закреплённый каталог /tmp/a')));
+      // Пока страница не пришла, метка уже честная: чужое имя врёт о том, где стоит
+      // вкладка, и живому пользователю это видно весь медленный ssh-листинг.
+      expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
+      expect(strip()[0]?.getAttribute('data-active')).toBe('true');
+      release(page());
+      await waitFor(() => expect(screen.getByRole('option', { name: /file-0/ })).toBeTruthy());
+      expect(screen.getByRole('button', { name: 'a' })).toBeTruthy();
+    });
+
+    it('возврат снимает выделение чужого каталога', async () => {
+      const { props } = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await screen.findByRole('button', { name: 'b' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      // Строки мока живут под `/tmp/home` независимо от запрошенного каталога,
+      // поэтому выделение берём из единственной доступной строки.
+      fireEvent.click(screen.getByRole('option', { name: /file-0/ }));
+      await waitFor(() => expect(lastSelection(props.onSelectionChange)).toHaveLength(1));
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/b'));
+      fireEvent.click(screen.getByRole('button', { name: 'elsewhere' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/a'));
+      // Снимок чужого каталога не переносится: выделение относится к тому списку,
+      // из которого вкладка ушла, и живым оно ушло бы в операцию над другими путями.
+      expect(lastSelection(props.onSelectionChange)).toHaveLength(0);
+    });
+
+    it('жёсткий замок вторым пунктом переводится в мягкий', async () => {
+      const { props } = renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      rightClick(strip()[0]);
+      // Доступное имя пункта держит `Ctrl+Shift+L`, поэтому поиск без якоря по
+      // концу: «Закрепить с возвратом каталога» и «Закрепить без смены каталога»
+      // клавиши не обещают и различаются началом.
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Закрепить вкладку/ }));
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      // Второй режим сохраняет тот каталог, где вкладка стоит в момент выбора.
+      await go('/tmp/elsewhere');
+      expect(strip()).toHaveLength(2);
+      rightClick(strip()[1]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /^Закрепить с возвратом каталога$/ }));
+      await waitFor(() => expect(lockedAttr(1)).toBe('true'));
+      expect(props.onLog).toHaveBeenCalledWith(
+        expect.stringContaining('закреплена с возвратом каталога — сохранён /tmp/elsewhere'),
+      );
+      // После перевода вход остаётся в этой вкладке: жёсткая ветка больше не действует.
+      await go('/tmp/deeper');
+      expect(strip()).toHaveLength(2);
+    });
+
+    it('повторный пункт снимает мягкий замок', async () => {
+      const { props } = renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      rightClick(strip()[0]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /^Открепить возврат каталога$/ }));
+      await waitFor(() => expect(lockedAttr()).toBeNull());
+      expect(props.onLog).toHaveBeenCalledWith(expect.stringContaining('откреплена'));
+    });
+
+    it('закрытие активной вкладки возвращает мягкий замок соседней', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await screen.findByRole('button', { name: 'b' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/b'));
+      // Закрытие «b» делает активной соседнюю: это смена вкладки, и мягкий замок
+      // обязан показаться на своём сохранённом пути, а не на чужом.
+      fireEvent.click(screen.getByRole('button', { name: 'Закрыть вкладку b' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/a'));
+    });
+
+    it('мягкий замок не закрывается и остаётся при «Закрыть другие»', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await screen.findByRole('button', { name: 'b' });
+      await lockRevert();
+      expect((screen.getByRole('button', { name: 'Закрыть вкладку a' }) as HTMLButtonElement).disabled).toBe(true);
+      rightClick(strip()[0]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Закрыть другие/ }));
+      await waitFor(() => expect(strip()).toHaveLength(1));
+      expect(lockedAttr()).toBe('true');
+    });
+  });
   it('сообщает о недоступном родительском каталоге вместо молчаливого «Наверх»', async () => {
     mocks.parentDirectory.mockRejectedValue(new Error('ssh: connection closed'));
     const { props } = renderPanel();

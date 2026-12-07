@@ -21,6 +21,7 @@ import {
   Pin,
   PinOff,
   RefreshCw,
+  RotateCcw,
   Scissors,
   Search,
   Settings2,
@@ -72,6 +73,10 @@ export interface ContextMenuInput {
   /// Вкладка закреплена (TC 2.7, #229 (а)): состояние влияет только на
   /// подпись и знак, действие остаётся одно.
   tabLocked?: boolean;
+  /// Режим замка вкладки (TC 2.7, #332 (в)): `keep` — донорское «Lock this tab»,
+  /// `revert` — «Locked, but directory changes allowed», `null` — замок снят.
+  /// Второй режим меняет подпись пункта и галочку, но не запрет закрытия.
+  tabLockMode?: 'keep' | 'revert' | null;
 }
 
 /// Один вызов на панель: `FilePanel` знает контекст клика, а `App` получает уже
@@ -347,10 +352,24 @@ function tabMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     { label: 'Обновить', action: 'tab.refresh', icon: RefreshCw },
     { label: 'Открыть в новой вкладке', action: 'tab.new-here', icon: Folder },
     {
-      label: input.tabLocked ? 'Открепить вкладку' : 'Закрепить вкладку',
+      // Донор держит в меню обе команды закрепления: «Lock this tab» и «Locked, but
+      // directory changes allowed» (`.sandbox/tc-help/foldertabs.htm`). Подпись
+      // пункта говорит, что произойдёт с вкладкой: снятие своего режима или перевод
+      // в другой.
+      label:
+        input.tabLockMode === 'keep'
+          ? 'Открепить вкладку'
+          : input.tabLockMode === 'revert'
+            ? 'Закрепить без смены каталога'
+            : 'Закрепить вкладку',
       shortcut: 'Ctrl+Shift+L',
       action: 'tab.lock',
-      icon: input.tabLocked ? PinOff : Pin,
+      icon: input.tabLockMode === 'keep' ? PinOff : Pin,
+    },
+    {
+      label: input.tabLockMode === 'revert' ? 'Открепить возврат каталога' : 'Закрепить с возвратом каталога',
+      action: 'tab.lock-revert',
+      icon: input.tabLockMode === 'revert' ? PinOff : RotateCcw,
     },
     { label: 'Переименовать вкладку', action: 'tab.rename', icon: Pencil },
     { label: 'Список вкладок', action: 'tab.list', icon: ListChecks },

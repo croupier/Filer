@@ -326,6 +326,14 @@ interface PanelTab {
   /// вход в другой уходит в новую вкладку. Флаг живёт только в панели —
   /// рабочее пространство пишет пути, без замков.
   locked?: boolean;
+  /// Мягкий замок (TC 2.7, #332 (в)): путь, сохранённый при закреплении. Если он
+  /// есть, вкладка принимает другой каталог, но возвращается к этому пути, когда в
+  /// неё входят снова или когда по ней кликают, будучи активной: «Locked, but
+  /// directory changes allowed: Reverts to the saved dir when switching to a
+  /// different tab and back, or when clicking the root button, or when clicking on
+  /// the tab header when the tab is already active»
+  /// (`.sandbox/tc-help/foldertabs.htm`).
+  lockRoot?: string;
 }
 
 type SortDirection = DirectorySortDirection;
@@ -1004,7 +1012,14 @@ export function FilePanel({
       // двойному клику, уходит в новую незакреплённую вкладку. Молча отказать
       // нельзя — панель выглядела бы зависшей, а повторный клик по дереву так и
       // вовсе привёл бы к «закреплённая вкладка уехала».
-      const locked = tabsRef.current.find((tab) => tab.id === targetTabId && tab.locked);
+      //
+      // Мягкий замок (TC 2.7, #332 (в)) в этом правиле не участвует: донор прямо
+      // разделяет «You cannot change dirs on locked tabs» и «Locked, but directory
+      // changes allowed», поэтому вкладка с сохранённым корнем принимает каталог
+      // себя, а возвращается на него позже.
+      const locked = tabsRef.current.find(
+        (tab) => tab.id === targetTabId && tab.locked && tab.lockRoot === undefined,
+      );
       if (locked && locked.path !== path) {
         if (tabsRef.current.length >= WORKSPACE_TAB_LIMIT) {
           onLog(`${panelName}: вход в ${path} не выполнен — вкладок уже ${WORKSPACE_TAB_LIMIT}, а закреплённая держит ${locked.path}`, 'warning');
@@ -2367,9 +2382,32 @@ export function FilePanel({
     });
   };
 
+  /// Возврат мягко закреплённой вкладки на сохранённый каталог (TC 2.7, #332 (в)).
+  /// Снимок вкладки снимается вместе с путём: курсор и выделение относятся к
+  /// каталогу, из которого вкладка ушла, а оставшись живыми они перенеслись бы в
+  /// другой список — выделение невидимых путей превратило бы `F5` в копию того, что
+  /// пользователь не видит.
+  const revertLockedTab = (tab: PanelTab): PanelTab => {
+    const root = tab.lockRoot;
+    if (root === undefined || tab.path === root) return tab;
+    const reverted: PanelTab = { ...tab, path: root };
+    // Метка пересчитывается по свежему списку: здесь вкладка уже могла лишиться
+    // соседней, и авто-имя «projects» обязано учесть то, что осталось в полосе.
+    setTabs((current) =>
+      current.map((item) =>
+        item.id === tab.id
+          ? { ...item, path: root, label: uniqueTabLabel(root, current, item.id, homeRef.current) }
+          : item,
+      ),
+    );
+    tabViewsRef.current.delete(tab.id);
+    onLog(`${panelName}: вкладка ${shownTabLabel(reverted)} вернулась на закреплённый каталог ${root}`);
+    return reverted;
+  };
+
   const activateTab = (tab: PanelTab) => {
     stashActiveView();
-    enterTab(tab);
+    enterTab(revertLockedTab(tab));
   };
 
   /// Вкладка по любому пути: `addTab` открывает текущий каталог, контекстное
@@ -2401,15 +2439,40 @@ export function FilePanel({
   /// бывает именем каталога или полным путём — переключатель в окне `Ctrl+Shift+A`.
   const shownTabLabel = (tab: PanelTab) => tab.custom ?? (showTabPaths ? tab.path : tab.label);
 
-  /// Закрепление вкладки (TC 2.7, #229 (а)): пункт меню вкладки и `Ctrl+Shift+L`.
-  /// Закрепляем ту вкладку, по которой пришёл клик, а не активную: правый клик по
-  /// соседней вкладке иначе закреплял бы чужую.
-  const toggleTabLock = (tabId?: string) => {
+  /// Закрепление вкладки (TC 2.7, #229 (а) и #332 (в)): пункт меню вкладки и
+  /// `Ctrl+Shift+L`. Закрепляем ту вкладку, по которой пришёл клик, а не активную:
+  /// правый клик по соседней вкладке иначе закреплял бы чужую.
+  ///
+  /// Режим `keep` — донорское «Lock this tab: You cannot change dirs on locked
+  /// tabs», вход уходит в новую вкладку. Режим `revert` — «Locked, but directory
+  /// changes allowed»: вкладка принимает другой каталог, а сохранённый путь
+  /// возвращается при входе в неё и по клику на активной. Выбор режима — одно
+  /// переключение: повторный вызов того же режима снимает замок, другой режим
+  /// заменяет его, поэтому у вкладки не бывает двух состояний сразу.
+  const toggleTabLock = (tabId?: string, mode: 'keep' | 'revert' = 'keep') => {
     const target = tabs.find((tab) => tab.id === (tabId ?? activeTabId));
     if (!target) return;
-    const next = target.locked !== true;
-    setTabs((current) => current.map((tab) => (tab.id === target.id ? { ...tab, locked: next } : tab)));
-    onLog(`${panelName}: вкладка ${shownTabLabel(target)} ${next ? 'закреплена — держит каталог' : 'откреплена'}`);
+    const modeNow = target.locked === true ? (target.lockRoot !== undefined ? 'revert' : 'keep') : null;
+    const next = modeNow === mode ? null : mode;
+    setTabs((rows) =>
+      rows.map((tab) =>
+        tab.id === target.id
+          ? {
+              ...tab,
+              locked: next !== null,
+              lockRoot: next === 'revert' ? tab.path : undefined,
+            }
+          : tab,
+      ),
+    );
+    const label = shownTabLabel(target);
+    const message =
+      next === null
+        ? 'откреплена'
+        : next === 'revert'
+          ? `закреплена с возвратом каталога — сохранён ${target.path}`
+          : 'закреплена — держит каталог';
+    onLog(`${panelName}: вкладка ${label} ${message}`);
   };
 
   const startTabRename = (tabId: string) => {
@@ -2454,7 +2517,9 @@ export function FilePanel({
       const nextTab = nextTabs[Math.min(index, nextTabs.length - 1)];
       // `enterTab`, а не `activateTab`: активная вкладка умирает, и её живое
       // состояние некуда сохранять — снимок вернул бы в реестр удалённый id.
-      enterTab(nextTab);
+      // Возврат мягкого замка остаётся: переход на соседнюю вкладку — это смена
+      // вкладки, а не перезаход в ту же.
+      enterTab(revertLockedTab(nextTab));
     }
   };
 
@@ -3363,6 +3428,7 @@ export function FilePanel({
     let tabId: string | undefined;
     let isActiveTab = false;
     let tabLocked = false;
+    let tabLockMode: 'keep' | 'revert' | null = null;
     let localPanel = !remote;
 
     if (tabNode) {
@@ -3373,6 +3439,10 @@ export function FilePanel({
       targets = [{ path: tab.path, isDir: true }];
       isActiveTab = tab.id === activeTabId;
       tabLocked = tab.locked === true;
+      // Режим замка (TC 2.7, #332 (в)): свободная вкладка остаётся без режима,
+      // иначе пункт меню предложил бы «закрепить без смены каталога» там, где нужно
+      // обычное «Закрепить вкладку». Мягкий замок отличается сохранённым корнем.
+      tabLockMode = tab.locked !== true ? null : tab.lockRoot !== undefined ? 'revert' : 'keep';
       localPanel = !isRemotePath(tab.path);
     } else if (hitNode) {
       const path = hitNode.getAttribute('data-search-hit-path') ?? '';
@@ -3420,6 +3490,7 @@ export function FilePanel({
         activeTab: isActiveTab,
         duplicateTabs: doomedDuplicateTabs().length,
         tabLocked,
+        tabLockMode,
       }),
       x: event.clientX,
       y: event.clientY,
@@ -3483,6 +3554,9 @@ export function FilePanel({
         break;
       case 'tab.lock':
         toggleTabLock(tab?.id);
+        break;
+      case 'tab.lock-revert':
+        toggleTabLock(tab?.id, 'revert');
         break;
       case 'tab.rename':
         if (tab) startTabRename(tab.id);

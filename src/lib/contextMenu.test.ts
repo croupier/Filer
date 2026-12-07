@@ -257,6 +257,7 @@ describe('контекстное меню вкладки', () => {
       'tab.refresh',
       'tab.new-here',
       'tab.lock',
+      'tab.lock-revert',
       'tab.rename',
       'tab.list',
       'tab.close',
@@ -297,15 +298,44 @@ describe('контекстное меню вкладки', () => {
     expect(item(0)?.disabled).toBeFalsy();
   });
 
-  it('«Закрепить вкладку» меняет подпись по состоянию вкладки', () => {
+  it('«Закрепить вкладку» меняет подпись по режиму замка', () => {
     // Действие одно, знак разный: пользователь должен видеть, куда его
     // вернёт нажатие, а не угадывать по галочке.
-    expect(build({ ...tab, tabLocked: false }).find((node) => node.action === 'tab.lock')?.label).toBe('Закрепить вкладку');
-    const locked = build({ ...tab, tabLocked: true }).find((node) => node.action === 'tab.lock');
-    expect(locked?.label).toBe('Открепить вкладку');
+    const lock = (input: Partial<ContextMenuInput>) =>
+      build({ ...tab, ...input }).find((node) => node.action === 'tab.lock');
+    expect(lock({})?.label).toBe('Закрепить вкладку');
+    expect(lock({ tabLocked: true, tabLockMode: 'keep' })?.label).toBe('Открепить вкладку');
+    // Мягкий замок первой командой не снимается: он переводится в жёсткий, и
+    // подпись обязана это называть.
+    expect(lock({ tabLocked: true, tabLockMode: 'revert' })?.label).toBe('Закрепить без смены каталога');
     // Пункт не гаснет ни у активной вкладки, ни у SSH: закрепление держит
     // путь, а это работает на обеих панелях.
-    expect(locked?.disabled).toBeFalsy();
+    expect(lock({ tabLocked: true, tabLockMode: 'keep' })?.disabled).toBeFalsy();
+    // Оба режима меняют и знак: меню вкладок целиком иконное, а пункт со снятым
+    // знаком читается как разделитель, не как команда.
+    expect(lock({})?.icon).toBeTruthy();
+    expect(lock({ tabLocked: true, tabLockMode: 'keep' })?.icon).not.toBe(lock({})?.icon);
+  });
+
+  it('второй донорский режим замка — отдельный пункт', () => {
+    // «Lock this tab» и «Locked, but directory changes allowed» — две команды
+    // донора (`.sandbox/tc-help/foldertabs.htm`), поэтому и пунктов два: одним
+    // переключателем три состояния не выразить без потери подписи.
+    const revert = (mode: 'keep' | 'revert' | null) =>
+      build({ ...tab, tabLocked: mode !== null, tabLockMode: mode }).find((node) => node.action === 'tab.lock-revert');
+    expect(revert(null)?.label).toBe('Закрепить с возвратом каталога');
+    expect(revert('keep')?.label).toBe('Закрепить с возвратом каталога');
+    expect(revert('revert')?.label).toBe('Открепить возврат каталога');
+    // У режима нет донорской горячей клавиши, поэтому и `shortcut` нет: выдуманное
+    // сочетание стало бы отличием, которое паритет не оправдывает.
+    expect(revert(null)?.shortcut).toBeUndefined();
+    expect(revert(null)?.icon).toBeTruthy();
+    expect(revert('revert')?.icon).not.toBe(revert(null)?.icon);
+    // Оба режима снимают вкладку с удаления: донор запрещает закрывать закреплённую,
+    // а не только ту, что держит каталог.
+    expect(
+      build({ ...tab, activeTab: false, tabLocked: true, tabLockMode: 'revert' }).find((node) => node.action === 'tab.close')?.disabled,
+    ).toBe(true);
   });
 
   it('для SSH-вкладки нет подменю «Система»', () => {
