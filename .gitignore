@@ -1,10 +1,35 @@
+# Фронтенд: сборка vite, кэш проверки типов и отчёт покрытия vitest.
 node_modules/
 dist/
+dist-ssr/
+coverage/
+*.tsbuildinfo
+
+# Бэкенд: cargo и бандлы Tauri, генерируемые build.rs схемы команд.
 target/
 src-tauri/target/
 src-tauri/gen/schemas/
+
+# Репо-вики: из неё в индексе только план генерации, остальное пишет приложение.
+.qoder/repowiki/en/
+.qoder/repowiki/knowledge/
+
+# Референс иконки от пользователя: вне индекса по правилам проекта (AGENTS.md).
+src-tauri/icons/_icon.png
+src-tauri/icons/_icon.psd
+src-tauri/icons/icon.iconset/
+
+# Рабочие файлы этапов: черновики текстов, драйверы мутантов, снимки GUI-прогонов.
+.sandbox/
+
+# Обвязка скриптов на Python.
+__pycache__/
+*.pyc
+
+# Логи, временные файлы и настройки редакторов.
 *.log
+*.tmp
 .DS_Store
 Thumbs.db
-.sandbox/
-__pycache__/
+desktop.ini
+.idea/
