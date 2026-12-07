@@ -233,3 +233,26 @@ describe('окно «Вкладки панели»', () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 });
+
+describe('знак закреплённой вкладки как настройка (TC 2.7, #332 (а))', () => {
+  const lockedRows: TabListRow[] = [
+    { id: 't1', label: 'a', path: '/tmp/a', active: true, locked: true },
+    { id: 't2', label: 'b', path: '/tmp/b', active: false },
+  ];
+
+  it('по умолчанию показан перед заголовком закреплённой вкладки', () => {
+    renderDialog({ rows: lockedRows });
+    expect(document.querySelector('[data-tab-row="t1"] [data-tab-lock-mark]')?.textContent?.trim()).toBe('*');
+    expect(document.querySelector('[data-tab-row="t2"] [data-tab-lock-mark]')).toBeNull();
+  });
+
+  it('выключенная настройка снимает знак и оставляет замок', () => {
+    renderDialog({ rows: lockedRows, showLockMark: false });
+    expect(document.querySelectorAll('[data-tab-lock-mark]')).toHaveLength(0);
+    // Оформление уходит, защита остаётся: ряд помечен, кнопка ряда отключена и
+    // объясняет причину, а имя кнопки не зависело от знака.
+    expect(document.querySelector('[data-tab-row="t1"]')?.getAttribute('data-tab-locked')).toBe('true');
+    expect((screen.getByRole('button', { name: 'Убрать вкладку a' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole('button', { name: 'Перейти на вкладку a' }).textContent).toContain('a');
+  });
+});

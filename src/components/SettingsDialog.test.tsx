@@ -83,7 +83,7 @@ describe('SettingsPanel', () => {
     fireEvent.change(field(), { target: { value: '  code  ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
 
-    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [] });
+    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true });
     expect(onClose).toHaveBeenCalledOnce();
   });
 
@@ -100,6 +100,7 @@ describe('SettingsPanel', () => {
       hexBytesPerLine: 16,
       saveCmdHistory: false,
       cmdHistory: [],
+      showTabLockMark: true,
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -197,6 +198,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       hexBytesPerLine: 16,
       saveCmdHistory: false,
       cmdHistory: [],
+      showTabLockMark: true,
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -230,6 +232,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       hexBytesPerLine: 16,
       saveCmdHistory: false,
       cmdHistory: [],
+      showTabLockMark: true,
     });
   });
 
@@ -247,6 +250,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       hexBytesPerLine: 16,
       saveCmdHistory: false,
       cmdHistory: [],
+      showTabLockMark: true,
     });
   });
 
@@ -409,6 +413,7 @@ describe('порядок колонок в окне настроек (TC 3.6 ш�
       hexBytesPerLine: 16,
       saveCmdHistory: false,
       cmdHistory: [],
+      showTabLockMark: true,
     });
   });
 
@@ -492,5 +497,45 @@ describe('SettingsPanel: сохранение истории команд (TC 3.
     expect(onApplySettings).toHaveBeenCalledWith(
       expect.objectContaining({ saveCmdHistory: true, cmdHistory: [] }),
     );
+  });
+});
+
+describe('страница «Вкладки»: знак закреплённой вкладки (TC 2.7, #332 (а))', () => {
+  const markBox = () => screen.getByRole('checkbox', { name: /Показывать звёздочку/ });
+  const summary = () => document.querySelector('[data-settings-summary]')?.getAttribute('data-settings-summary') ?? '';
+
+  it('галка штатно включена, применение без правки ничего не меняет', () => {
+    const { onApplySettings } = renderPanel('', NO_COLUMNS, 'tabs');
+    expect(markBox()).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
+    expect(onApplySettings).toHaveBeenCalledWith(expect.objectContaining({ showTabLockMark: true }));
+  });
+
+  it('снятая галка уходит в настройки и названа в сводке', () => {
+    const { onApplySettings } = renderPanel('', NO_COLUMNS, 'tabs');
+    expect(summary()).not.toContain('звёздочк');
+    fireEvent.click(markBox());
+    // Галка обязана отразить снятие: проверка с фиксированным `checked`
+    // выглядела бы зелёной, даже если чекбокс не слушает состояние.
+    expect(markBox()).not.toBeChecked();
+    expect(summary()).toContain('вкладки: без звёздочки, замок действует');
+    fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
+    expect(onApplySettings).toHaveBeenCalledWith(expect.objectContaining({ showTabLockMark: false }));
+  });
+
+  it('отмена не пишет снятый знак в приложение', () => {
+    const { onApplySettings, onClose } = renderPanel('', NO_COLUMNS, 'tabs');
+    fireEvent.click(markBox());
+    fireEvent.click(screen.getByRole('button', { name: 'Отмена' }));
+    expect(onApplySettings).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it('страница открывается по вкладке из общего списка страниц', () => {
+    renderPanel();
+    // Стартовая страница — «Правка»: пока своя вкладка не открыта, галки нет.
+    expect(screen.queryByRole('checkbox', { name: /Показывать звёздочку/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Вкладки' }));
+    expect(markBox()).toBeChecked();
   });
 });

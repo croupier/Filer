@@ -16,6 +16,9 @@ export interface TabListDialogProps {
   rows: TabListRow[];
   /// Показывать вместо имени каталога полный путь — и в окне, и на вкладках.
   showPaths: boolean;
+  /// Показывать звёздочку у закреплённой вкладки (TC 2.7, #332 (а)) — то же
+  /// значение, что у полосы вкладок: окно и полоса обязаны знак соглашать.
+  showLockMark?: boolean;
   onActivate: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onRename: (tabId: string) => void;
@@ -37,6 +40,7 @@ export interface TabListDialogProps {
 export function TabListDialog({
   rows,
   showPaths,
+  showLockMark = true,
   onActivate,
   onCloseTab,
   onRename,
@@ -194,7 +198,7 @@ export function TabListDialog({
                 <Folder size={13} className={`shrink-0 ${item.active ? 'text-amber-300' : 'text-slate-500'}`} />
                 {/* Тот же донорский знак, что в полосе вкладок: «Locked tabs … are shown
                     with a * in front of them» (`.sandbox/tc-help/dlg_configfoldertabs.htm`). */}
-                {item.locked && (
+                {showLockMark && item.locked && (
                   <span data-tab-lock-mark className="shrink-0 font-mono text-[12px] text-emerald-300" aria-hidden>
                     *
                   </span>

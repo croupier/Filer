@@ -142,6 +142,8 @@ function renderPanel(options: {
   /// приложении, панель только передаёт их окну.
   hexWidth?: HexWidth;
   onHexWidth?: (width: HexWidth) => void;
+  /// TC 2.7, #332 (а): показывать ли звёздочку у закреплённой вкладки.
+  showTabLockMark?: boolean;
   searchCommand?: { side: 'left' | 'right'; request: SearchRequest; token: number };
   panelCommand?: PanelCommand;
   showHidden?: boolean;
@@ -2106,6 +2108,35 @@ describe('FilePanel', () => {
       // где каталог можно менять.
       expect(strip()[1].querySelector('[data-tab-lock-mark]')).toBeNull();
       expect(strip()[1].textContent).toBe('b');
+    });
+
+    it('скрытый настройкой знак не трогает замок', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], showTabLockMark: false });
+      await screen.findByRole('button', { name: 'b' });
+      await lock(/Закрепить вкладку/);
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      // Настройка убирает оформление, а не защиту: ряд помечен, крестик отключён
+      // и подсказка называет причину, клик по крестику вкладку не закрывает.
+      expect(document.querySelectorAll('[data-tab-lock-mark]')).toHaveLength(0);
+      expect(strip()[0].textContent).toBe('a');
+      const closeBtn = screen.getByRole('button', { name: 'Закрыть вкладку a' }) as HTMLButtonElement;
+      expect(closeBtn.disabled).toBe(true);
+      expect(closeBtn.getAttribute('title')).toContain('не закрывается');
+      fireEvent.click(closeBtn);
+      expect(strip()).toHaveLength(2);
+    });
+
+    it('окно списка вкладок уважает ту же настройку знака', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], showTabLockMark: false });
+      await screen.findByRole('button', { name: 'b' });
+      await lock(/Закрепить вкладку/);
+      await waitFor(() => expect(lockedAttr()).toBe('true'));
+      rightClick(strip()[0]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Список вкладок/ }));
+      const dialog = await screen.findByRole('dialog', { name: 'Вкладки панели' });
+      expect(dialog.querySelectorAll('[data-tab-locked="true"]')).toHaveLength(1);
+      expect(dialog.querySelectorAll('[data-tab-lock-mark]')).toHaveLength(0);
+      expect((screen.getByRole('button', { name: 'Убрать вкладку a' }) as HTMLButtonElement).disabled).toBe(true);
     });
 
     it('мышью закреплённую вкладку не закрыть: крестик, пункт меню и кнопка окна отключены', async () => {

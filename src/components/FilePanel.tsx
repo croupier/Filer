@@ -260,6 +260,10 @@ interface FilePanelProps {
   /** Запись ширины: как `onColumnWidth`, пишет `App`, потому что там хранилище и
    *  строка журнала настроек. */
   onHexWidth?: (width: HexWidth) => void;
+  /** Знак закреплённой вкладки (TC 2.7, #332 (а)): звёздочка показана, только
+   *  когда настройка включена. Значение приходит из настроек `App`, как ширина
+   *  hex: замок при скрытом знаке действует — настройка меняет оформление. */
+  showTabLockMark?: boolean;
   /** Команда «Расширенный поиск» (TC 2.5): условия собирает диалог в `App`, а
    *  обход запускает панель — там живут результат и счётчики. */
   searchCommand?: { side: PanelSide; request: SearchRequest; token: number };
@@ -536,6 +540,7 @@ export function FilePanel({
   onColumnWidth,
   hexWidth = HEX_DEFAULT_WIDTH,
   onHexWidth,
+  showTabLockMark = true,
   searchCommand,
   searchPatch,
   compare,
@@ -3597,7 +3602,7 @@ export function FilePanel({
                       (`.sandbox/tc-help/dlg_configfoldertabs.htm`). Показан и у неактивной
                       вкладки: именно она продолжит держать каталог, когда панель уйдёт
                       смотреть другое. */}
-                  {tab.locked && (
+                  {showTabLockMark && tab.locked && (
                     <span data-tab-lock-mark className="shrink-0 font-mono text-[12px] text-emerald-300" aria-hidden>
                       *
                     </span>
@@ -4339,6 +4344,7 @@ export function FilePanel({
         <TabListDialog
           rows={tabs.map((tab) => ({ id: tab.id, label: shownTabLabel(tab), path: tab.path, active: tab.id === activeTabId, locked: tab.locked === true }))}
           showPaths={showTabPaths}
+          showLockMark={showTabLockMark}
           onActivate={(tabId) => {
             const target = tabs.find((tab) => tab.id === tabId);
             setTabsDialog(false);

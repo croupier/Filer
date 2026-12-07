@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { LimitsPanel } from './LimitsDialog';
-import { DEFAULT_SETTINGS, PANEL_SIDES, parseSettings, setCmdHistoryPersistence, settingsSummary, type AppSettings, type PanelSide } from '../lib/settings';
+import { DEFAULT_SETTINGS, PANEL_SIDES, parseSettings, setCmdHistoryPersistence, setTabLockMark, settingsSummary, type AppSettings, type PanelSide } from '../lib/settings';
 import {
   COLUMN_CHOICES,
   COLUMN_LIBRARY,
@@ -13,7 +13,7 @@ import {
 } from '../lib/columns';
 import type { TransferLimits } from '../lib/jobLimits';
 
-export type SettingsPage = 'editor' | 'columns' | 'commands' | 'transfer';
+export type SettingsPage = 'editor' | 'columns' | 'commands' | 'tabs' | 'transfer';
 
 /// Заголовки групп состава колонок и форма названия панели в доступном имени
 /// чекбокса: две группы дают одинаковые подписи колонок, поэтому без панели в
@@ -28,6 +28,7 @@ const PAGES: { id: SettingsPage; label: string }[] = [
   { id: 'editor', label: 'Правка' },
   { id: 'columns', label: 'Колонки' },
   { id: 'commands', label: 'Команды' },
+  { id: 'tabs', label: 'Вкладки' },
   { id: 'transfer', label: 'Передача' },
 ];
 
@@ -178,6 +179,35 @@ export function SettingsPanel({
                 приложение, назначенное для типа файла, в Linux — переменные среды VISUAL и EDITOR, иначе
                 назначенная для типа программа. Значение с расширением .app на macOS запускается через
                 «open -a», остальные — напрямую.
+              </p>
+            </>
+          ) : page === 'tabs' ? (
+            <>
+              <label className="flex items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={draft.showTabLockMark}
+                  aria-label="Показывать звёздочку перед заголовком закреплённой вкладки"
+                  onChange={(event) => setDraft(setTabLockMark(draft, event.target.checked))}
+                  className="mt-0.5 h-3.5 w-3.5 accent-blue-500"
+                />
+                <span className="text-[11px] font-medium text-slate-300">
+                  Показывать звёздочку перед заголовком закреплённой вкладки
+                </span>
+              </label>
+
+              <p className="text-[10px] leading-4 text-slate-500">
+                Знак — только оформление: вкладка остаётся закреплённой и не закрывается,
+                даже когда звёздочка скрыта. Закрепление и снятие — в меню вкладки, список
+                открывает Ctrl+Shift+A. Донор держит эту опцию на странице Configuration
+                Folder tabs, поэтому знак общий для обеих панелей.
+              </p>
+
+              <p
+                className="text-[11px] text-slate-400"
+                data-tab-lock-mark-state={draft.showTabLockMark ? 'shown' : 'hidden'}
+              >
+                {draft.showTabLockMark ? 'Знак показан у закреплённых вкладок.' : 'Знак скрыт, замок действует.'}
               </p>
             </>
           ) : (

@@ -68,7 +68,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth, onCursorChange, onTransferEntries }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth, onCursorChange, onTransferEntries, showTabLockMark }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -91,6 +91,9 @@ vi.mock('./components/FilePanel', () => ({
     onColumnWidth?: (side: 'left' | 'right', key: ColumnKey, px: number | null) => void;
     hexWidth?: HexWidth;
     onHexWidth?: (width: HexWidth) => void;
+    /// TC 2.7, #332 (а): панель рисует знак по настройке, приложение обязано
+    /// передать её обеим сторонам — значение видно атрибутом ряда.
+    showTabLockMark?: boolean;
     /// TC 3.2, #331 шаг 1: курсор живёт в списке панели, а док — в сетке приложения,
     /// поэтому проверка ставит курсор вызовом того же обработчика.
     onCursorChange?: (
@@ -118,6 +121,7 @@ vi.mock('./components/FilePanel', () => ({
       data-cmd-history={JSON.stringify(cmdHistory ?? [])}
       data-column-widths={JSON.stringify(columnWidths ?? null)}
       data-hex-width={String(hexWidth ?? null)}
+      data-show-tab-lock-mark={showTabLockMark === false ? 'off' : 'on'}
     >
       {/* Кнопка отдаёт строку в общий список: проверка видит, что правая панель
           получает тот же список, а не свой собственный. */}
@@ -1791,6 +1795,7 @@ describe('App editor settings', () => {
       hexBytesPerLine: 16,
       saveCmdHistory: false,
       cmdHistory: [],
+      showTabLockMark: true,
     });
     expect(gear().getAttribute('title')).toBe('Настройки — правка: notepad2.exe');
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -3060,5 +3065,23 @@ describe('закрытие активной панели и окна (строк
         }]),
       ),
     );
+  });
+});
+
+describe('настройка знака закреплённой вкладки доходит до панелей (TC 2.7, #332 (а))', () => {
+  const markInPanels = () =>
+    ['left', 'right'].map((side) =>
+      document.querySelector(`[data-panel="${side}"]`)?.getAttribute('data-show-tab-lock-mark'),
+    );
+
+  it('штатно включена: обе панели получают знак', () => {
+    render(<App />);
+    expect(markInPanels()).toEqual(['on', 'on']);
+  });
+
+  it('снятая в хранилище уходит обеим панелям при запуске', () => {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ showTabLockMark: false }));
+    render(<App />);
+    expect(markInPanels()).toEqual(['off', 'off']);
   });
 });

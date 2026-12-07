@@ -2380,6 +2380,7 @@ export default function App() {
           onMenuAction={handleMenuAction}
           clipboardFilled={fileClipboard !== null}
           editorProgram={settings.editor}
+          showTabLockMark={settings.showTabLockMark}
           columnKeys={settings.columns.left}
           columnWidths={settings.columnWidths.left}
           onColumnWidth={applyColumnWidth}
@@ -2432,6 +2433,7 @@ export default function App() {
           onMenuAction={handleMenuAction}
           clipboardFilled={fileClipboard !== null}
           editorProgram={settings.editor}
+          showTabLockMark={settings.showTabLockMark}
           columnKeys={settings.columns.right}
           columnWidths={settings.columnWidths.right}
           onColumnWidth={applyColumnWidth}

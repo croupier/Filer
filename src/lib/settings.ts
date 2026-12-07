@@ -56,6 +56,13 @@ export interface AppSettings {
   /// `parseSettings` отдаёт пустой список, поэтому снятие флага стирает строки из
   /// хранилища, а не прячет их до следующего включения.
   cmdHistory: string[];
+  /// Показывать ли звёздочку перед заголовком закреплённой вкладки (строка 2.7
+  /// плана TC, #332 (а)). Донорская опция «Show locked tabs with an asterisk *»
+  /// со страницы Configuration → Folder tabs
+  /// (`.sandbox/tc-help/dlg_configfoldertabs.htm`); штатно включена, и у нас
+  /// включена, пока пользователь не снял. Знак — только оформление: замок и
+  /// отказ закрывать вкладку от него не зависят.
+  showTabLockMark: boolean;
 }
 
 /// Стороны панелей: те же слова, что `side` у `FilePanel`, и те же ключи, что у
@@ -84,6 +91,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   hexBytesPerLine: HEX_DEFAULT_WIDTH,
   saveCmdHistory: false,
   cmdHistory: [],
+  showTabLockMark: true,
 };
 
 /// Потолок значения: путь длиннее почти наверняка вставлен случайно, и показывать
@@ -133,12 +141,18 @@ export function parseSettings(value: unknown): AppSettings {
   if (typeof value !== 'object' || value === null) return DEFAULT_SETTINGS;
   const raw = value as {
     editor?: unknown; columns?: unknown; columnWidths?: unknown; hexBytesPerLine?: unknown;
-    saveCmdHistory?: unknown; cmdHistory?: unknown;
+    saveCmdHistory?: unknown; cmdHistory?: unknown; showTabLockMark?: unknown;
   };
   // Флаг читается строго как `true`: всё остальное — «не сохранять», иначе
   // «история: null» или «история: "включи"» в файле включила бы запись секретов
   // на диск без ведома пользователя.
   const saveCmdHistory = raw.saveCmdHistory === true;
+  // Знак вкладки — наоборот: отсутствующее и испорченное значение даёт штатное
+  // включённое. Строгое `=== false` спрятало бы звёздочку от «showTabLockMark:
+  // "нет"», а это только оформление, и молча терять его нельзя.
+  const showTabLockMark = typeof raw.showTabLockMark === 'boolean'
+    ? raw.showTabLockMark
+    : DEFAULT_SETTINGS.showTabLockMark;
   return {
     editor: cleanProgram(raw.editor),
     columns: parsePanelColumns(raw.columns),
@@ -146,6 +160,7 @@ export function parseSettings(value: unknown): AppSettings {
     hexBytesPerLine: isHexWidth(raw.hexBytesPerLine) ? raw.hexBytesPerLine : HEX_DEFAULT_WIDTH,
     saveCmdHistory,
     cmdHistory: saveCmdHistory ? cleanStoredHistory(raw.cmdHistory) : [],
+    showTabLockMark,
   };
 }
 
@@ -204,6 +219,21 @@ export function setCmdHistoryPersistence(
   return { ...settings, saveCmdHistory: on, cmdHistory: on ? [...live] : [] };
 }
 
+/// Показ знака закреплённой вкладки (TC 2.7, #332 (а)). Одна величина на обе
+/// панели: у донора опция стоит в общем окне Configuration → Folder tabs, а не
+/// в настройках левой или правой панели.
+export function setTabLockMark(settings: AppSettings, on: boolean): AppSettings {
+  return { ...settings, showTabLockMark: on };
+}
+
+/// Часть сводки про знак вкладки. Включённый — штатное значение, и в журнале он
+/// ничего не добавляет: строка «Настройки: …» на каждое переключение не должна
+/// утверждать, что изменилось то, что не менялось. Скрытый назван словами,
+/// потому что пользователь смотрит на полосу вкладок и не находит знака.
+export function tabLockMarkNote(settings: AppSettings): string {
+  return settings.showTabLockMark ? '' : ' · вкладки: без звёздочки, замок действует';
+}
+
 /// Подпись для журнала и подсказки: пользователь должен видеть, что именно
 /// сохранено, а не что «настройка задана».
 export function editorLabel(settings: AppSettings): string {
@@ -220,7 +250,7 @@ export function cmdHistoryNote(settings: AppSettings): string {
 
 export function settingsSummary(settings: AppSettings): string {
   const { left, right } = settings.columns;
-  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}`;
+  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}${tabLockMarkNote(settings)}`;
 }
 
 /// Часть сводки про ширину hex-строки. Штатное значение ничего не добавляет — по той
