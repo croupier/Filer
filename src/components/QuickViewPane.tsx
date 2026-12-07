@@ -1,10 +1,12 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { FileText, X } from 'lucide-react';
 import {
   footprintLabel,
   planQuickView,
   quickViewBar,
+  quickViewDockKey,
   quickViewRefusal,
+  quickViewScrollTop,
   quickViewSizeLabel,
   QUICK_VIEW_HINT,
   type FootprintState,
@@ -17,10 +19,10 @@ import type { PanelSide } from '../types';
 /// Этап 174 (TC 3.2, #331 шаг 1): док быстрого просмотра — содержимое строки под курсором
 /// панели-источника в ячейке противоположной панели.
 ///
-/// Док не модальный и фокуса не берёт: список обязан оставаться владельцем клавиш, иначе
-/// стрелки перестали бы листать каталог, а быстрый просмотр у донора именно про это.
-/// Клавиши самого листа Lister (поиск, зум, переключение кодировки) живут в окне `F3` —
-/// перенос их в док требует активации дока и оформлен шагом строки плана (#331 (б)).
+/// Этап 187 (TC 3.2, #331 (б)): док принимает фокус по `Tab` и сам отвечает на свои
+/// клавиши — выключение, возврат к списку и прокрутку тела. Пока фокус в списке, док
+/// остаётся ведомым: стрелки панели листают каталог, и док следует за курсором. Активная
+/// панель при этом не меняется — файловые операции по-прежнему относятся к источнику.
 
 /// Плашка имени, когда в списке нечего показывать: имени файла нет, и строка обязана
 /// остаться понятной, а не схлопнуться в пустой заголовок.
@@ -42,6 +44,9 @@ export interface QuickViewPaneProps {
   /// иначе скрытая панель освобождает свою колонку, и док уезжает на рельс.
   className?: string;
   onClose: () => void;
+  /// Клавиша дока, которую компонент не может исполнить сам: выключение и возврат фокуса
+  /// к списку панели-источника (TC 3.2, #331 (б)).
+  onDockKey: (action: 'deactivate' | 'return') => void;
 }
 
 /// Адрес объекта для `<img>`/`<audio>`/`<video>`: байты дока живут в памяти, а вебвью
@@ -61,10 +66,11 @@ function useBodyUrl(surface: QuickViewSurface | null): string | null {
   }, [bytes, mime]);
 }
 
-export function QuickViewPane({ side, entry, view, footprint, className, onClose }: QuickViewPaneProps) {
+export function QuickViewPane({ side, entry, view, footprint, className, onClose, onDockKey }: QuickViewPaneProps) {
   const refusal = quickViewRefusal(entry);
   /// Плашка занятого места: `null` для файла, удалённого пути и пока обход не запускался.
   const footprintText = footprintLabel(entry, footprint);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const surface: QuickViewSurface | null = refusal !== null || entry === null
     ? { kind: 'notice', bar: 'быстрый просмотр', text: refusal ?? '' }
     : planQuickView(entry, view);
@@ -82,12 +88,45 @@ export function QuickViewPane({ side, entry, view, footprint, className, onClose
     return () => URL.revokeObjectURL(url);
   }, [url]);
 
+  /// Клавиши дока, пока фокус в нём (TC 3.2, #331 (б)). Прокрутку док исполняет сам,
+  /// выключение и возврат фокуса отдаёт вызывающей стороне; прочие клавиши идут дальше,
+  /// чтобы не отрывать `Ctrl+F` поиска и акселераторы окна от их владельцев.
+  const handleKeyDown = (event: {
+    key: string;
+    ctrlKey: boolean;
+    metaKey: boolean;
+    altKey: boolean;
+    shiftKey: boolean;
+    preventDefault: () => void;
+    stopPropagation: () => void;
+  }) => {
+    const action = quickViewDockKey({
+      key: event.key,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      altKey: event.altKey,
+      shiftKey: event.shiftKey,
+    });
+    if (action === 'none') return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (action === 'scroll') {
+      const body = bodyRef.current;
+      if (body === null) return;
+      body.scrollTop = quickViewScrollTop(event.key, body.scrollTop, body.scrollHeight, body.clientHeight);
+      return;
+    }
+    onDockKey(action);
+  };
+
   return (
     <section
-      data-quick-view={side}
+      data-quick-view-dock={side}
       role="region"
+      tabIndex={0}
       aria-label={`Быстрый просмотр, панель ${side === 'left' ? 'левая' : 'правая'}`}
-      className={`flex min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border border-white/8 bg-[#121720] text-[12px] text-slate-200${className ? ` ${className}` : ''}`}
+      onKeyDown={handleKeyDown}
+      className={`flex min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border border-white/8 bg-[#121720] text-[12px] text-slate-200 outline-none focus-visible:border-blue-400/60 focus-visible:ring-2 focus-visible:ring-blue-400/30${className ? ` ${className}` : ''}`}
     >
       <div className="flex shrink-0 items-center gap-2 border-b border-white/8 px-3 py-2">
         <FileText size={14} className="shrink-0 text-slate-500" />
@@ -109,7 +148,7 @@ export function QuickViewPane({ side, entry, view, footprint, className, onClose
         </button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto bg-[#0e1219] p-3">
+      <div ref={bodyRef} data-qv-body className="min-h-0 flex-1 overflow-auto bg-[#0e1219] p-3">
         {surface.kind === 'notice' && (
           <p className="text-amber-300" data-qv-notice>{surface.text}</p>
         )}

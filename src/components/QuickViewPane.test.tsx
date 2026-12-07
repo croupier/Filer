@@ -73,6 +73,7 @@ afterEach(() => {
 
 function renderPane(over: Partial<ComponentProps<typeof QuickViewPane>> = {}) {
   const onClose = vi.fn();
+  const onDockKey = vi.fn();
   const props: ComponentProps<typeof QuickViewPane> = {
     side: 'right',
     entry: file(),
@@ -81,11 +82,14 @@ function renderPane(over: Partial<ComponentProps<typeof QuickViewPane>> = {}) {
     // и кейсы ниже подставляют то состояние, которое проверяют.
     footprint: { status: 'idle' },
     onClose,
+    // Клавиши, которые док не исполняет сам (шаг #331 (б)): вызовobservable — проверки
+    // считают, какие из них док отдаёт наружу, а какие держит при себе.
+    onDockKey,
   };
   mounted = render(<QuickViewPane {...props} {...over} />);
   const rerenderProps = (next: Partial<ComponentProps<typeof QuickViewPane>> = {}) =>
     mounted?.rerender(<QuickViewPane {...props} {...over} {...next} />);
-  return { ...mounted, rerenderProps, onClose };
+  return { ...mounted, rerenderProps, onClose, onDockKey };
 }
 
 const shell = () => screen.getByRole('region', { name: 'Быстрый просмотр, панель правая' });
@@ -112,16 +116,16 @@ const measured = (
 });
 
 describe('док быстрого просмотра (TC 3.2, шаг 1)', () => {
-  it('это область, а не окно: список остаётся владельцем клавиш', () => {
+  it('это область, а не окно: список остаётся владельцем клавиш, пока фокус не в доке', () => {
     renderPane();
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(shell().getAttribute('data-quick-view')).toBe('right');
+    expect(shell().getAttribute('data-quick-view-dock')).toBe('right');
   });
 
   it('сторона дока отличается в разметке и в доступном имени', () => {
     renderPane({ side: 'left' });
     expect(screen.getByRole('region', { name: 'Быстрый просмотр, панель левая' })
-      .getAttribute('data-quick-view')).toBe('left');
+      .getAttribute('data-quick-view-dock')).toBe('left');
   });
 
   it('сеточная ячейка из разметки приложения попадает на оболочку дока', () => {
@@ -304,5 +308,72 @@ describe('док быстрого просмотра (TC 3.2, шаг 1)', () => 
     const hint = query('[data-qv-hint]')?.textContent ?? '';
     expect(hint).toContain('Ctrl+Q');
     expect(hint).toContain('док следует за курсором');
+    // Шаг #331 (б): подписи у собственных клавиш дока — без них пользователь не узнает,
+    // что фокус перешёл в док и что листать тело можно не мышью.
+    expect(hint).toContain('Tab — войти в док');
+    expect(hint).toContain('PgUp/PgDn');
+    expect(hint).toContain('Esc и Tab — выход');
+  });
+
+  /// Шаг #331 (б) (Этап 187): собственные клавиши дока, пока фокус в нём.
+  it('оболочка дока принимает фокус', () => {
+    renderPane();
+    expect(shell().getAttribute('tabindex')).toBe('0');
+    shell().focus();
+    expect(document.activeElement).toBe(shell());
+  });
+
+  it('Esc и Ctrl+Q в доке отдаются наружу как выключение, прочие клавиши — нет', () => {
+    const { onDockKey } = renderPane();
+
+    expect(fireEvent.keyDown(shell(), { key: 'Escape' })).toBe(false);
+    expect(onDockKey).toHaveBeenLastCalledWith('deactivate');
+    expect(fireEvent.keyDown(shell(), { key: 'q', ctrlKey: true })).toBe(false);
+    expect(fireEvent.keyDown(shell(), { key: 'Q', metaKey: true })).toBe(false);
+    expect(onDockKey).toHaveBeenCalledTimes(3);
+
+    // Голый `Ctrl+S` и `F3` принадлежат другим владельцам: док их не глотает.
+    expect(fireEvent.keyDown(shell(), { key: 's', ctrlKey: true })).toBe(true);
+    expect(fireEvent.keyDown(shell(), { key: 'F3' })).toBe(true);
+    expect(onDockKey).toHaveBeenCalledTimes(3);
+  });
+
+  it('Tab в доке возвращает фокус наружу, а не выходит из режима', () => {
+    const { onDockKey } = renderPane();
+    expect(fireEvent.keyDown(shell(), { key: 'Tab' })).toBe(false);
+    expect(onDockKey).toHaveBeenCalledWith('return');
+    expect(onDockKey).not.toHaveBeenCalledWith('deactivate');
+  });
+
+  it('стрелки и страницы листают тело дока сами, без вызова наружу', () => {
+    const { onDockKey } = renderPane();
+    const box = query('[data-qv-body]') as HTMLElement;
+    // jsdom не считает геометрию прокрутки, поэтому размеры подставляются: слой
+    // `quickViewScrollTop` получает именно их.
+    Object.defineProperty(box, 'scrollHeight', { configurable: true, value: 2000 });
+    Object.defineProperty(box, 'clientHeight', { configurable: true, value: 400 });
+
+    const steps: [string, number][] = [
+      ['ArrowDown', 24], ['ArrowDown', 48], ['PageDown', 448], ['End', 1600],
+      ['ArrowUp', 1576], ['PageUp', 1176], ['Home', 0], [' ', 400],
+    ];
+    for (const [key, next] of steps) {
+      expect(fireEvent.keyDown(shell(), { key })).toBe(false);
+      expect(box.scrollTop).toBe(next);
+    }
+    expect(onDockKey).not.toHaveBeenCalled();
+  });
+
+  it('модифицированные стрелки остаются панели: док их не прокручивает', () => {
+    const { onDockKey } = renderPane();
+    const box = query('[data-qv-body]') as HTMLElement;
+    Object.defineProperty(box, 'scrollHeight', { configurable: true, value: 2000 });
+    Object.defineProperty(box, 'clientHeight', { configurable: true, value: 400 });
+
+    expect(fireEvent.keyDown(shell(), { key: 'ArrowDown', ctrlKey: true })).toBe(true);
+    expect(fireEvent.keyDown(shell(), { key: 'PageDown', shiftKey: true })).toBe(true);
+    expect(fireEvent.keyDown(shell(), { key: 'Tab', altKey: true })).toBe(true);
+    expect(box.scrollTop).toBe(0);
+    expect(onDockKey).not.toHaveBeenCalled();
   });
 });

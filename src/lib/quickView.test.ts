@@ -3,13 +3,18 @@ import {
   footprintLabel,
   planQuickView,
   quickViewBar,
+  quickViewDockKey,
   quickViewEntryOf,
   quickViewLog,
   quickViewRefusal,
+  quickViewScrollTop,
   quickViewSizeLabel,
   QUICK_VIEW_HINT,
+  QUICK_VIEW_PAGE_STEP,
+  QUICK_VIEW_SCROLL_STEP,
   type FootprintState,
   type QuickViewEntry,
+  type QuickViewKeySignal,
 } from './quickView';
 import type { DirectoryFootprint } from './files';
 import type { PreviewView } from './preview';
@@ -214,14 +219,16 @@ describe('подписи дока', () => {
     expect(quickViewLog(true, dir)).toContain('каталог');
   });
 
-  it('подвал дока называет клавишу выключения', () => {
+  it('подвал дока называет клавишу выключения и клавиши самого дока', () => {
     expect(QUICK_VIEW_HINT).toContain('Ctrl+Q');
+    expect(QUICK_VIEW_HINT).toContain('Tab — войти в док');
+    expect(QUICK_VIEW_HINT).toContain('Esc и Tab — выход');
   });
 });
 
 // Шаг #331 (а) (Этап 186): донор показывает сведения о занятом месте, когда курсор
 // стоит на папке. Ответ обхода приходит одним числом и двумя флагами, а форма строки —
-// здесь: у слоя нет ни Tauri, ниDOM, и проверка обязана видеть текст целиком.
+// здесь: у слоя нет ни Tauri, ни DOM, и проверка обязана видеть текст целиком.
 describe('занятое место каталога под курсором (TC 3.2, #331 (а))', () => {
   const dir = entry({ name: 'src', path: '/tmp/src', size: null, isDir: true });
   const answer = (over: Partial<DirectoryFootprint> = {}): DirectoryFootprint => ({
@@ -273,5 +280,81 @@ describe('занятое место каталога под курсором (TC
       .toBe('занятое место неизвестно: обход прерван');
     expect(footprintLabel(dir, ready({ error: 'нет такого каталога', bytes: 0, files: 0, dirs: 0, scanned: 0 })))
       .toBe('занятое место неизвестно: нет такого каталога');
+  });
+});
+
+// Шаг #331 (б) (Этап 187): пока фокус в доке, его клавиши слушает док. Что отвечает
+// каждой клавише решает чистый слой: у компонента нет ни модификаторов от акселераторов
+// окна, ни раскладки, поэтому границы прокрутки проверяются числом.
+describe('клавиши дока, пока фокус в нём (TC 3.2, #331 (б))', () => {
+  const bare = (key: string): QuickViewKeySignal => ({
+    key,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+  });
+  const withCtrl = (key: string): QuickViewKeySignal => ({ ...bare(key), ctrlKey: true });
+
+  it('выключение отдаётся одной клавишей, а не случаем', () => {
+    expect(quickViewDockKey(bare('Escape'))).toBe('deactivate');
+    expect(quickViewDockKey(withCtrl('q'))).toBe('deactivate');
+    expect(quickViewDockKey(withCtrl('Q'))).toBe('deactivate');
+    expect(quickViewDockKey({ ...bare('q'), metaKey: true })).toBe('deactivate');
+    expect(quickViewDockKey(bare('q'))).toBe('none');
+    expect(quickViewDockKey(withCtrl('Escape'))).toBe('none');
+  });
+
+  it('возврат фокуса — только голый Tab и Shift+Tab', () => {
+    expect(quickViewDockKey(bare('Tab'))).toBe('return');
+    expect(quickViewDockKey({ ...bare('Tab'), shiftKey: true })).toBe('return');
+    // Системный переход по контролам и акселераторы окна принадлежат не доку.
+    expect(quickViewDockKey(withCtrl('Tab'))).toBe('none');
+    expect(quickViewDockKey({ ...bare('Tab'), metaKey: true })).toBe('none');
+    expect(quickViewDockKey({ ...bare('Tab'), altKey: true })).toBe('none');
+  });
+
+  it('прокрутка — голые клавиши списка, прочие остаются своим владельцам', () => {
+    for (const key of ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']) {
+      expect(quickViewDockKey(bare(key))).toBe('scroll');
+    }
+    expect(quickViewDockKey(withCtrl('ArrowDown'))).toBe('none');
+    expect(quickViewDockKey({ ...bare('PageDown'), shiftKey: true })).toBe('none');
+    expect(quickViewDockKey({ ...bare('ArrowDown'), altKey: true })).toBe('none');
+    expect(quickViewDockKey(bare('F3'))).toBe('none');
+    expect(quickViewDockKey(withCtrl('f'))).toBe('none');
+  });
+
+  it('шаг и страница берутся из констант слоя', () => {
+    expect(QUICK_VIEW_SCROLL_STEP).toBeGreaterThan(0);
+    expect(QUICK_VIEW_PAGE_STEP).toBeGreaterThan(QUICK_VIEW_SCROLL_STEP);
+  });
+
+  it('стрелка сдвигает на шаг, страница — на видимую высоту', () => {
+    expect(quickViewScrollTop('ArrowDown', 100, 2000, 400)).toBe(100 + QUICK_VIEW_SCROLL_STEP);
+    expect(quickViewScrollTop('ArrowUp', 100, 2000, 400)).toBe(100 - QUICK_VIEW_SCROLL_STEP);
+    expect(quickViewScrollTop('PageDown', 100, 2000, 400)).toBe(500);
+    expect(quickViewScrollTop(' ', 100, 2000, 400)).toBe(500);
+    expect(quickViewScrollTop('PageUp', 500, 2000, 400)).toBe(100);
+    // Пока высота окна не известна (док без макета), страницей считается константа.
+    expect(quickViewScrollTop('PageDown', 0, 2000, 0)).toBe(QUICK_VIEW_PAGE_STEP);
+    expect(quickViewScrollTop('PageUp', QUICK_VIEW_PAGE_STEP, 2000, 0)).toBe(0);
+  });
+
+  it('краи списка и выход за них', () => {
+    expect(quickViewScrollTop('Home', 900, 2000, 400)).toBe(0);
+    expect(quickViewScrollTop('End', 0, 2000, 400)).toBe(1600);
+    expect(quickViewScrollTop('ArrowUp', 10, 2000, 400)).toBe(0);
+    expect(quickViewScrollTop('ArrowDown', 1590, 2000, 400)).toBe(1600);
+    expect(quickViewScrollTop('PageDown', 1590, 2000, 400)).toBe(1600);
+    // Содержимое короче окна: нижней границы нет, и прокрутка обязана остаться на нуле.
+    expect(quickViewScrollTop('End', 0, 120, 400)).toBe(0);
+    expect(quickViewScrollTop('PageDown', 0, 120, 400)).toBe(0);
+    expect(quickViewScrollTop('ArrowDown', 0, 0, 0)).toBe(0);
+  });
+
+  it('клавиша вне списка не двигает тело', () => {
+    expect(quickViewScrollTop('a', 137, 2000, 400)).toBe(137);
+    expect(quickViewScrollTop('Enter', 137, 2000, 400)).toBe(137);
   });
 });

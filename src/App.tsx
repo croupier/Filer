@@ -415,11 +415,11 @@ export default function App() {
       if (!panel) return;
       event.preventDefault();
       const nextSide: PanelSide = panel.dataset.filePanel === 'left' ? 'right' : 'left';
-      // Док быстрого просмотра (TC 3.2) занимает ячейку противоположной панели и сам
-      // списком не владеет: переключение на него оставило бы пользователя без фокуса,
-      // поэтому Tab остаётся на панели-источнике, а молчание названо в журнале.
+      // Док быстрого просмотра (TC 3.2, #331 (б)) занимает ячейку противоположной панели,
+      // поэтому `Tab` из источника уходит в док, а активная панель не меняется: стрелки
+      // дока листают его тело, а F5/F6 относятся к каталогу, чью строку сейчас видно.
       if (quickView !== null && nextSide !== quickView.side) {
-        addLog('быстрый просмотр: панель занята доком — Tab остаётся на списке, Ctrl+Q выключает', 'warning');
+        document.querySelector<HTMLElement>(`[data-quick-view-dock="${nextSide}"]`)?.focus();
         return;
       }
       setActivePanel(nextSide);
@@ -429,7 +429,7 @@ export default function App() {
     };
     document.addEventListener('keydown', handlePanelTab);
     return () => document.removeEventListener('keydown', handlePanelTab);
-  }, [addLog, quickView]);
+  }, [quickView]);
 
   // Панель отдаёт новый объект выделения при каждом изменении списка, поэтому
   // состояние обновляем только по содержательным различиям. Записи сравниваем
@@ -551,6 +551,24 @@ export default function App() {
     setQuickView({ side: activePanel });
     addLog(quickViewLog(true, entry), 'info');
   }, [activePanel, addLog, cursorEntries, quickView]);
+
+  /// Клавиши дока, которые док не исполняет сам (TC 3.2, #331 (б)). `deactivate` выключает
+  /// режим и возвращает фокус списку источника: после скрытия дока фокус остался бы на
+  /// `<body>`, и следующие стрелки не двигали бы курсор. `return` оставляет режим включённым
+  /// и только отдаёт фокус назад — у донора так работает выход из окна по `Esc`, когда
+  /// содержимое остаётся на экране.
+  const handleQuickViewDockKey = useCallback(
+    (action: 'deactivate' | 'return') => {
+      const source = quickView?.side ?? activePanel;
+      if (action === 'deactivate') {
+        toggleQuickView();
+      }
+      document
+        .querySelector<HTMLElement>(`[data-file-panel="${source}"] [data-panel-focus]`)
+        ?.focus();
+    },
+    [activePanel, quickView, toggleQuickView],
+  );
 
   const otherSide: PanelSide = activePanel === 'left' ? 'right' : 'left';
   const targetPath = selections[otherSide].path;
@@ -1689,7 +1707,7 @@ export default function App() {
           { label: 'F7', value: 'Новый каталог' },
           { label: 'Shift+F7', value: 'Новый каталог в панели-приёмнике' },
           { label: 'F3', value: 'Просмотр файла под курсором во внутреннем окне; соседние файлы — n и p, кодировка — цифры, закрытие — Esc или q' },
-          { label: 'Ctrl+Q', value: 'Быстрый просмотр: содержимое строки под курсором в панели напротив; повтор выключает' },
+          { label: 'Ctrl+Q', value: 'Быстрый просмотр: содержимое строки под курсором в панели напротив; повтор выключает; Tab — фокус в док и обратно, Esc в доке выключает' },
           { label: 'F4', value: 'Правка файла под курсором: своя программа из настроек, иначе редактор ОС; строка обновляется по возврату' },
           { label: 'Shift+F4', value: 'Новый файл (имя спрашивается)' },
           { label: 'Delete', value: 'В корзину' },
@@ -2497,6 +2515,7 @@ export default function App() {
             footprint={quickViewFootprint}
             className={layout.pane}
             onClose={toggleQuickView}
+            onDockKey={handleQuickViewDockKey}
           />
         )}
       </main>

@@ -129,6 +129,11 @@ vi.mock('./components/FilePanel', () => ({
       data-hex-width={String(hexWidth ?? null)}
       data-show-tab-lock-mark={showTabLockMark === false ? 'off' : 'on'}
     >
+      {/* TC 3.2, #331 (б): приложение переносит фокус по селектору списка панели, поэтому
+          мок обязан отдавать тот же якорь — без него перенос фокуса не проверяем. Поле
+          нужно той же проверке: `Tab` в поле остаётся переходом по контролам. */}
+      <div data-panel-focus tabIndex={0} />
+      <input data-panel-field readOnly aria-label={`Поле панели ${side}`} />
       {/* Кнопка отдаёт строку в общий список: проверка видит, что правая панель
           получает тот же список, а не свой собственный. */}
       <button type="button" onClick={() => onCommandHistory?.('net use')}>
@@ -2550,10 +2555,16 @@ describe('ширина hex-строки через настройки прило
 /// (`quickView.test.ts`, `QuickViewPane.test.tsx`); здесь проверяется то, что принадлежит
 /// приложению: режим живёт поверх обеих панелей, док занимает ячейку панели напротив
 /// источника, читает строку под курсором, следует за её шагом, выключается повтором и не
-/// даёт `Tab` увести фокус на скрытую панель.
+/// даёт `Tab` увести фокус на скрытую панель и сама возвращает фокус списку, когда док
+/// выключается (этап 187, #331 (б)).
 describe('быстрый просмотр по Ctrl+Q (TC 3.2, #331 шаг 1)', () => {
   const utf8 = new TextEncoder();
   const panel = (side: 'left' | 'right') => document.querySelector(`[data-file-panel="${side}"]`) as HTMLElement;
+  /// Сам док и его список-источник: перенос фокуса проверяется по активному элементу,
+  /// поэтому обе точки нужны именованными (TC 3.2, #331 (б)).
+  const dock = () => document.querySelector('[data-quick-view-dock]');
+  const listFocus = (side: 'left' | 'right') =>
+    document.querySelector(`[data-file-panel="${side}"] [data-panel-focus]`);
   const mode = () => document.querySelector('main')?.getAttribute('data-quick-view');
   const bar = () => document.querySelector('[data-qv-bar]')?.textContent;
   const notice = () => document.querySelector('[data-qv-notice]')?.textContent;
@@ -2735,7 +2746,7 @@ describe('быстрый просмотр по Ctrl+Q (TC 3.2, #331 шаг 1)', 
     expect(bar()).toBe('a.txt — читаю файл');
   });
 
-  it('Tab уходит на соседнюю панель без дока и остаётся на списке с доком', async () => {
+  it('Tab уходит на соседнюю панель без дока и в док с доком', async () => {
     render(<App />);
     fireEvent.keyDown(panel('left'), { key: 'Tab' });
     await waitFor(() => expect(panel('right').getAttribute('data-active')).toBe('true'));
@@ -2746,9 +2757,88 @@ describe('быстрый просмотр по Ctrl+Q (TC 3.2, #331 шаг 1)', 
     enable();
     fireEvent.keyDown(panel('left'), { key: 'Tab' });
     await flush();
-    // Панель под доком списком не владеет: фокус обязан остаться у источника.
+    // Док занимает ячейку скрытой панели: `Tab` уходит в него, а активной остаётся
+    // панель-источник — иначе F5/F6 относились бы к панели без курсора.
+    expect(document.activeElement).toBe(dock());
     expect(panel('left').getAttribute('data-active')).toBe('true');
     expect(panel('right').getAttribute('data-active')).toBe('false');
+    expect(mode()).toBe('left');
+  });
+
+  it('Tab из дока возвращает фокус списку источника, режим остаётся включённым', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    fireEvent.keyDown(panel('left'), { key: 'Tab' });
+    await flush();
+    expect(document.activeElement).toBe(dock());
+
+    fireEvent.keyDown(dock()!, { key: 'Tab' });
+    await flush();
+    expect(mode()).toBe('left');
+    expect(document.activeElement).toBe(listFocus('left'));
+    expect(panel('left').getAttribute('data-active')).toBe('true');
+  });
+
+  it('Esc в доке выключает режим и возвращает фокус списку', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    fireEvent.keyDown(panel('left'), { key: 'Tab' });
+    await flush();
+    expect(document.activeElement).toBe(dock());
+
+    // Глобального слушателя `Esc` для режима нет: выключение обязано прийти из дока.
+    fireEvent.keyDown(dock()!, { key: 'Escape' });
+    await flush();
+    expect(mode()).toBe('off');
+    expect(document.activeElement).toBe(listFocus('left'));
+  });
+
+  it('Ctrl+Q в доке выключает режим и не оставляет фокус на скрытой панели', async () => {
+    render(<App />);
+    click('Курсор на файл right');
+    click('Курсор на файл left');
+    fireEvent.keyDown(panel('left'), { key: 'Tab' });
+    await waitFor(() => expect(panel('right').getAttribute('data-active')).toBe('true'));
+    enable();
+    fireEvent.keyDown(panel('right'), { key: 'Tab' });
+    await flush();
+    expect(document.activeElement).toBe(dock());
+    expect(panel('left').getAttribute('data-hidden')).toBe('true');
+
+    fireEvent.keyDown(dock()!, { key: 'q', ctrlKey: true });
+    await flush();
+    expect(mode()).toBe('off');
+    expect(document.activeElement).toBe(listFocus('right'));
+    expect(panel('right').getAttribute('data-active')).toBe('true');
+  });
+
+  it('Tab в модифицированном виде не трогает ни панель, ни док', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    fireEvent.keyDown(panel('left'), { key: 'Tab', ctrlKey: true });
+    await flush();
+    expect(document.activeElement).not.toBe(dock());
+    expect(panel('right').getAttribute('data-active')).toBe('false');
+    expect(mode()).toBe('left');
+  });
+
+  it('Tab в поле панели остаётся переходом по контролам', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    const field = screen.getByRole('textbox', { name: 'Поле панели left' });
+    field.focus();
+
+    // Фокус в поле пути или поиска значит, что пользователь печатает: переключение
+    // панелей и вход в док по `Tab` там запрещены.
+    fireEvent.keyDown(field, { key: 'Tab' });
+    await flush();
+    expect(document.activeElement).toBe(field);
+    expect(panel('right').getAttribute('data-active')).toBe('false');
+    expect(mode()).toBe('left');
   });
 
   it('пункт меню включает и выключает тот же режим, что и клавиша', async () => {
@@ -2783,6 +2873,9 @@ describe('быстрый просмотр по Ctrl+Q (TC 3.2, #331 шаг 1)', 
 
     const dialog = await screen.findByRole('dialog', { name: 'Горячие клавиши' });
     expect(dialog.textContent).toContain('Быстрый просмотр: содержимое строки под курсором в панели напротив');
+    // Шаг #331 (б): справка обязана называть и клавиши самого дока — пользователь читает
+    // список, а не подвал, и иначе про `Tab` и `Esc` он не узнает.
+    expect(dialog.textContent).toContain('Tab — фокус в док и обратно, Esc в доке выключает');
     // Просмотр по `F3` остаётся: док его не заменяет, а побайтовый показ — там же.
     expect(dialog.textContent).toContain('F3');
   });

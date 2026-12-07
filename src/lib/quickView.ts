@@ -202,4 +202,79 @@ export function quickViewLog(on: boolean, entry: QuickViewEntry | null): string 
 }
 
 /// Подсказка в подвале дока: чем выключить и почему список продолжает слушаться.
-export const QUICK_VIEW_HINT = 'Ctrl+Q — выключить; стрелки панели листают список, док следует за курсором';
+/// Строка называет и активацию (TC 3.2, #331 (б)): док принимает фокус по `Tab`,
+/// а его клавиши действуют только пока фокус в доке.
+export const QUICK_VIEW_HINT = 'Ctrl+Q — выключить; стрелки панели листают список, док следует за курсором; Tab — войти в док, в доке: стрелки и PgUp/PgDn листают тело, Esc и Tab — выход';
+
+/// Шаг прокрутки тела дока, когда фокус в нём (TC 3.2, #331 (б)). Пиксели, а не
+/// строки: у дока нет модели строк для картинки и медиа, а прокрутка одна для всех
+/// форм показа. `clientHeight` в теле отсутствует, поэтому страница — тоже константа.
+export const QUICK_VIEW_SCROLL_STEP = 24;
+export const QUICK_VIEW_PAGE_STEP = 400;
+
+/// Клавиши дока (TC 3.2, #331 (б)). Донор: «The Quick view pane is actually a Lister
+/// window, so when the Quick view panel is active, you can use the same keyboard
+/// shortcuts as in Lister. For example CTRL+F (or F7) to search»
+/// (`.sandbox/tc-help/quick_view.htm`). Здесь только то, что док делает сам:
+/// выключение (`Esc`, `Ctrl+Q`), возврат фокуса к списку (`Tab`) и прокрутка тела
+/// стрелками и страницами. Поиск и зум Lister — следующий шаг строки плана.
+export type QuickViewDockKey = 'deactivate' | 'return' | 'scroll' | 'none';
+
+export interface QuickViewKeySignal {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+}
+
+export function quickViewDockKey(signal: QuickViewKeySignal): QuickViewDockKey {
+  // `Alt` у донора держат акселераторы меню, а в браузере — системные переходы, поэтому
+  // док не отвечает ни на одну комбинацию с ним.
+  if (signal.altKey) return 'none';
+  const cmd = signal.ctrlKey || signal.metaKey;
+  if (!cmd && signal.key === 'Escape') return 'deactivate';
+  if (cmd && signal.key.toLowerCase() === 'q') return 'deactivate';
+  // `Ctrl+Tab` остаётся системным переходом по контролам: док отвечает на голый `Tab`
+  // и на `Shift+Tab`, которые в списке ничем другим не заняты.
+  if (!cmd && signal.key === 'Tab') return 'return';
+  // Модифицированные стрелки остаются панели: `Ctrl+↓` зовёт историю команд, а док
+  // перехватывает только голые клавиши прокрутки.
+  if (cmd || signal.shiftKey) return 'none';
+  if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(signal.key)) {
+    return 'scroll';
+  }
+  return 'none';
+}
+
+/// Новый `scrollTop` тела дока по клавише прокрутки. Считает чистая функция, потому что
+/// в jsdom нет настоящей раскладки: проверка задаёт высоту содержимого и окна и сверяет
+/// число, а не полагается на поведение браузера. Страница берётся из видимой высоты, а
+/// при нулевой — из константы: у дока без макета высота равна нулю.
+export function quickViewScrollTop(
+  key: string,
+  current: number,
+  content: number,
+  viewport: number,
+): number {
+  const bottom = Math.max(0, content - viewport);
+  const page = viewport > 0 ? viewport : QUICK_VIEW_PAGE_STEP;
+  const clamp = (value: number) => Math.max(0, Math.min(bottom, value));
+  switch (key) {
+    case 'ArrowUp':
+      return clamp(current - QUICK_VIEW_SCROLL_STEP);
+    case 'ArrowDown':
+      return clamp(current + QUICK_VIEW_SCROLL_STEP);
+    case 'PageUp':
+      return clamp(current - page);
+    case 'PageDown':
+    case ' ':
+      return clamp(current + page);
+    case 'Home':
+      return 0;
+    case 'End':
+      return bottom;
+    default:
+      return current;
+  }
+}
