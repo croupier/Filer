@@ -36,6 +36,11 @@ MASTER_FILTER = Image.BOX
 
 BG = (27, 36, 54, 255)
 RIM = (61, 79, 107, 255)
+# Светлая обводка передних граней: на тёмных обоях тёмная линия (#3d4f6b) сливается
+# с фоном рабочего стола, и от иконки остаётся пятно. Панель 16 px различима только
+# по краям, поэтому грань обязана быть светлой и тонкой.
+LIGHT_RIM = (147, 178, 222, 255)
+LIGHT_RIM_WIDTH = 3
 LEFT_PANEL = (37, 99, 235, 255)
 RIGHT_PANEL = (34, 48, 70, 255)
 LEFT_ROW = (191, 219, 254, 255)
@@ -50,13 +55,14 @@ RIM_INSET = 9                    # светлая линия внутри фон
 RIM_WIDTH = 9
 PANELS = [(81, 72, 487, 908), (544, 72, 946, 908)]
 PANEL_RADIUS = 48
-PANEL_RIM = 6                    # обводка правой панели
 ROWS_TOP = [137, 278, 415, 514, 654, 765]  # верхние грани строк, обе панели
 ROW_HEIGHT = 45
 ROW_X = {0: (144, 423, 343), 1: (612, 896, 815)}  # x0, x1 полной, x1 первой
-PLATE = (302, 852, 722, 1019)    # коробка BMF, выступает за нижний край фона
+PLATE = (305.5, 852, 725.5, 1019)  # коробка BMF: центр 515.5 — середина щели между
+                                   # передними гранями панелей (487 и 544), то есть от
+                                   # каждой грани до края плашки по 182.5 px
 PLATE_RADIUS = 36
-PLATE_RIM_WIDTH = 9
+PLATE_RIM_WIDTH = LIGHT_RIM_WIDTH
 PLATE_FONT_SIZE = 142
 
 # --- мастер без букв: прежний квадратный глиф -------------------------------
@@ -133,8 +139,9 @@ def master_letters() -> Image.Image:
 
     for index, panel in enumerate(PANELS):
         rr(panel, PANEL_RADIUS, fill=LEFT_PANEL if index == 0 else RIGHT_PANEL)
-        if index == 1:
-            rr(panel, PANEL_RADIUS, outline=RIM, width=PANEL_RIM)
+        # Обводка по передней грани каждой панели — светлая и тонкая: тёмная линия
+        # на тёмных обоях не оставляла от панелей ничего, кроме цвета.
+        rr(panel, PANEL_RADIUS, outline=LIGHT_RIM, width=LIGHT_RIM_WIDTH)
         x0, x1, x_first = ROW_X[index]
         color = LEFT_ROW if index == 0 else RIGHT_ROW
         for row, top in enumerate(ROWS_TOP):
@@ -142,7 +149,7 @@ def master_letters() -> Image.Image:
             rr([x0, top, right, top + ROW_HEIGHT], ROW_HEIGHT / 2, fill=color)
 
     p0, p1, p2, p3 = PLATE
-    rr(PLATE, PLATE_RADIUS, fill=PLATE_BG, outline=RIM, width=PLATE_RIM_WIDTH)
+    rr(PLATE, PLATE_RADIUS, fill=PLATE_BG, outline=LIGHT_RIM, width=PLATE_RIM_WIDTH)
     fnt = ImageFont.truetype(font_path(), PLATE_FONT_SIZE * SS)
     cx = (p0 + p2) / 2
     cy = (p1 + p3) / 2
@@ -189,8 +196,7 @@ def master_plain() -> Image.Image:
         x1 = x0 + panel_w
         panel = [x0, top, x1, bottom]
         rr(panel, SMALL_PANEL_RADIUS, fill=LEFT_PANEL if index == 0 else RIGHT_PANEL)
-        if index == 1:
-            rr(panel, SMALL_PANEL_RADIUS, outline=RIM, width=3)
+        rr(panel, SMALL_PANEL_RADIUS, outline=LIGHT_RIM, width=LIGHT_RIM_WIDTH)
         color = LEFT_ROW if index == 0 else RIGHT_ROW
         inner_left, inner_right = x0 + SMALL_ROW_PAD, x1 - SMALL_ROW_PAD
         for row in range(SMALL_ROW_COUNT):
@@ -224,8 +230,9 @@ def svg_master() -> str:
     # baseline = центр коробки минус половина высоты капители минус верхний
     # side-bearing, иначе Arial прижимает текст на пару пикселей вниз
     baseline = cy + th / 2 - ty0
-    colors = dict(bg="#1b2436", rim="#3d4f6b", left="#2563eb", right="#223046",
-                  lrow="#bfdbfe", rrow="#94a3b8", plate="#060a10", text="#96c8fe")
+    colors = dict(bg="#1b2436", rim="#3d4f6b", light="#93b2de", left="#2563eb",
+                  right="#223046", lrow="#bfdbfe", rrow="#94a3b8", plate="#060a10",
+                  text="#96c8fe")
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {S} {S}" width="{S}" height="{S}">',
         "<!-- Мастер иконки BMF. Координаты сняты с референса пользователя;",
@@ -241,7 +248,7 @@ def svg_master() -> str:
     ]
     for index, panel in enumerate(PANELS):
         color = colors["left"] if index == 0 else colors["right"]
-        extra = "" if index == 0 else f'stroke="{colors["rim"]}" stroke-width="{PANEL_RIM}"'
+        extra = f'stroke="{colors["light"]}" stroke-width="{LIGHT_RIM_WIDTH}"'
         lines.append(rect(*panel, PANEL_RADIUS, fill=color, extra=extra))
     lines.append("  </g>")
     for index, (x0, x1, x_first) in ROW_X.items():
@@ -254,7 +261,7 @@ def svg_master() -> str:
     lines += [
         "  <g id=\"plate\">",
         rect(*PLATE, PLATE_RADIUS, fill=colors["plate"],
-             stroke=colors["rim"], sw=PLATE_RIM_WIDTH),
+             stroke=colors["light"], sw=PLATE_RIM_WIDTH),
         f'  <text x="{cx:g}" y="{baseline:g}" text-anchor="middle"'
         f' font-family="Arial, Helvetica, sans-serif" font-weight="bold"'
         f' font-size="{PLATE_FONT_SIZE}" fill="{colors["text"]}">BMF</text>',
