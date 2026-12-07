@@ -9,6 +9,8 @@ import {
   orientationLabel,
   orientationMenuItem,
   parseLayout,
+  quickViewDragEdge,
+  quickViewGridStyle,
   saveLayout,
 } from './layout';
 
@@ -197,5 +199,60 @@ describe('ячейка дока быстрого просмотра (TC 3.2, ч�
         expect(layoutClasses(orientation, false, source).pane).not.toBe(cell);
       }
     }
+  });
+});
+
+describe('собственная ширина дока (TC 3.2, #331 (г), чистый слой)', () => {
+  it('грань дока смотрит на список: четыре комбинации ориентации и источника', () => {
+    expect(quickViewDragEdge('side-by-side', 'left')).toBe('left');
+    expect(quickViewDragEdge('side-by-side', 'right')).toBe('right');
+    expect(quickViewDragEdge('stacked', 'left')).toBe('top');
+    expect(quickViewDragEdge('stacked', 'right')).toBe('bottom');
+  });
+
+  it('без сохранённой ширины сетки нет: док остаётся в дорожке панели', () => {
+    expect(quickViewGridStyle('side-by-side', 'left', null)).toBeNull();
+    expect(quickViewGridStyle('stacked', 'left', null)).toBeNull();
+  });
+
+  it('рядом ширина уходит в колонки, рельс остаётся между панелями', () => {
+    expect(quickViewGridStyle('side-by-side', 'left', 437)).toEqual({
+      gridTemplateColumns: 'minmax(0px, 1fr) 46px 437px',
+    });
+    expect(quickViewGridStyle('side-by-side', 'right', 437)).toEqual({
+      gridTemplateColumns: '437px 46px minmax(0px, 1fr)',
+    });
+  });
+
+  it('в стопке то же число держит строки, а не колонки', () => {
+    expect(quickViewGridStyle('stacked', 'left', 300)).toEqual({
+      gridTemplateRows: 'minmax(0px, 1fr) 34px 300px',
+    });
+    expect(quickViewGridStyle('stacked', 'right', 300)).toEqual({
+      gridTemplateRows: '300px 34px minmax(0px, 1fr)',
+    });
+  });
+
+  it('сетка дока не трогает ось, которой она не управляет', () => {
+    const side = quickViewGridStyle('side-by-side', 'left', 437);
+    const stacked = quickViewGridStyle('stacked', 'left', 437);
+    // Рядом высоты дорожек остаются классовыми: иначе док задал бы и высоту окна.
+    expect(side?.gridTemplateRows).toBeUndefined();
+    expect(stacked?.gridTemplateColumns).toBeUndefined();
+  });
+
+  it('число за границами садится на границу, а не уезжает в стиль', () => {
+    expect(quickViewGridStyle('side-by-side', 'left', 20)?.gridTemplateColumns)
+      .toBe('minmax(0px, 1fr) 46px 160px');
+    expect(quickViewGridStyle('side-by-side', 'left', 9000)?.gridTemplateColumns)
+      .toBe('minmax(0px, 1fr) 46px 1200px');
+  });
+
+  it('классовая сетка дока остаётся упругой: инлайн стиль её заменяет, а не дополняет', () => {
+    // Проверка держит упругие дорожки в `layoutClasses`: если там появится фиксированная
+    // ширина, стиль ниже перестанет быть единственным источником числа.
+    expect(layoutClasses('side-by-side', false, 'left').main)
+      .toContain('grid-cols-[minmax(0,1fr)_46px_minmax(0,1fr)]');
+    expect(quickViewGridStyle('side-by-side', 'left', 437)).not.toBeNull();
   });
 });

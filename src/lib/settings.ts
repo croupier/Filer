@@ -9,6 +9,7 @@ import {
   type HexWidth,
 } from './hexdump';
 import { cleanStoredHistory } from './cmdHistory';
+import { clampQuickViewPx } from './quickView';
 import {
   clampColumnWidth,
   columnsLabel,
@@ -71,6 +72,14 @@ export interface AppSettings {
   /// это поведение Этапа 188, а донорский штатный флажок по странице помощи не
   /// замеряется, поэтому за основу взято то, что уже работает в панели.
   tabLockReturnOnSwitch: boolean;
+  /// Сохранённая ширина дока быстрого просмотра в пикселях (строка 3.2 плана TC,
+  /// #331 (г)). Донор: «If you make the Quick view panel larger and select the menu
+  /// option Configuration/Save position, Total Commander will use this width for the
+  /// Quick view panel independent from panel sizes» (`.sandbox/tc-help/quick_view.htm`),
+  /// то есть значение появляется только по команде сохранения, а не само по себе после
+  /// движения мыши. `null` — своей ширины нет, док делит дорожку противоположной панели.
+  /// В стопке то же число держит высоту дока: дорожки в стопке идут по вертикали.
+  quickViewWidth: number | null;
 }
 
 /// Стороны панелей: те же слова, что `side` у `FilePanel`, и те же ключи, что у
@@ -101,6 +110,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   cmdHistory: [],
   showTabLockMark: true,
   tabLockReturnOnSwitch: true,
+  quickViewWidth: null,
 };
 
 /// Потолок значения: путь длиннее почти наверняка вставлен случайно, и показывать
@@ -151,7 +161,7 @@ export function parseSettings(value: unknown): AppSettings {
   const raw = value as {
     editor?: unknown; columns?: unknown; columnWidths?: unknown; hexBytesPerLine?: unknown;
     saveCmdHistory?: unknown; cmdHistory?: unknown; showTabLockMark?: unknown;
-    tabLockReturnOnSwitch?: unknown;
+    tabLockReturnOnSwitch?: unknown; quickViewWidth?: unknown;
   };
   // Флаг читается строго как `true`: всё остальное — «не сохранять», иначе
   // «история: null» или «история: "включи"» в файле включила бы запись секретов
@@ -169,6 +179,11 @@ export function parseSettings(value: unknown): AppSettings {
   const tabLockReturnOnSwitch = typeof raw.tabLockReturnOnSwitch === 'boolean'
     ? raw.tabLockReturnOnSwitch
     : DEFAULT_SETTINGS.tabLockReturnOnSwitch;
+  // Строка вместо числа, `null` и не-конечное число — это «своей ширины нет», а не
+  // ширина: `NaNpx` уехал бы в `grid-template-columns` и обнулил бы сетку дока.
+  const quickViewWidth = typeof raw.quickViewWidth === 'number' && Number.isFinite(raw.quickViewWidth)
+    ? clampQuickViewPx(raw.quickViewWidth)
+    : null;
   return {
     editor: cleanProgram(raw.editor),
     columns: parsePanelColumns(raw.columns),
@@ -178,6 +193,7 @@ export function parseSettings(value: unknown): AppSettings {
     cmdHistory: saveCmdHistory ? cleanStoredHistory(raw.cmdHistory) : [],
     showTabLockMark,
     tabLockReturnOnSwitch,
+    quickViewWidth,
   };
 }
 
@@ -252,6 +268,23 @@ export function setTabLockReturn(settings: AppSettings, on: boolean): AppSetting
   return { ...settings, tabLockReturnOnSwitch: on };
 }
 
+/// Сохранённая ширина дока быстрого просмотра (TC 3.2, #331 (г)). Пишется только по
+/// команде «Сохранить ширину дока» — донорская `Configuration/Save position`, — а не по
+/// концу перетаскивания: движение мыши меняет сеанс, сохранение меняет хранилище.
+/// `null` снимает значение, и док возвращается в дорожку противоположной панели. Границы
+/// ставит `clampQuickViewPx` — состояние приложения и то, что уходит в хранилище, обязаны
+/// сходиться, иначе после перезапуска док сел бы на другую ширину.
+export function setQuickViewWidth(settings: AppSettings, px: number | null): AppSettings {
+  return { ...settings, quickViewWidth: px === null ? null : clampQuickViewPx(px) };
+}
+
+/// Часть сводки про ширину дока. Снятая — штатное значение, и в журнале она ничего не
+/// добавляет: строка «Настройки: …» на каждое движение мыши не должна утверждать, что
+/// что-то легло на диск. Сохранённая названа числом — пользователь сверяет его с доком.
+export function quickViewWidthNote(px: number | null): string {
+  return px === null ? '' : ` · док: ${px} px`;
+}
+
 /// Часть сводки про знак вкладки. Включённый — штатное значение, и в журнале он
 /// ничего не добавляет: строка «Настройки: …» на каждое переключение не должна
 /// утверждать, что изменилось то, что не менялось. Скрытый назван словами,
@@ -284,7 +317,7 @@ export function cmdHistoryNote(settings: AppSettings): string {
 
 export function settingsSummary(settings: AppSettings): string {
   const { left, right } = settings.columns;
-  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}${tabLockMarkNote(settings)}${tabLockReturnNote(settings)}`;
+  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}${tabLockMarkNote(settings)}${tabLockReturnNote(settings)}${quickViewWidthNote(settings.quickViewWidth)}`;
 }
 
 /// Часть сводки про ширину hex-строки. Штатное значение ничего не добавляет — по той

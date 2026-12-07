@@ -13,9 +13,11 @@ import {
   setColumnWidth,
   setHexWidth,
   setTabLockMark,
+  setQuickViewWidth,
   setTabLockReturn,
   settingsSummary,
 } from './settings';
+import { MAX_QUICK_VIEW_PX, MIN_QUICK_VIEW_PX } from './quickView';
 
 /// Оба набора пусты: стороны панели без своего набора остаются на пресете.
 const NO_COLUMNS = { left: null, right: null };
@@ -88,7 +90,7 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
   it('сохранение пишет наружу ровно то, что читает', () => {
     saveSettings({ ...DEFAULT_SETTINGS, editor: '  notepad2.exe  ', columnWidths: { left: { size: 140 }, right: {} } });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true}',
+      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null}',
     );
     expect(loadSettings()).toEqual({
       editor: 'notepad2.exe',
@@ -99,13 +101,14 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
       cmdHistory: [],
       showTabLockMark: true,
       tabLockReturnOnSwitch: true,
+      quickViewWidth: null,
     });
   });
 
   it('сохранение не оставляет в хранилище ничего кроме схемы', () => {
-    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true });
+    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true, quickViewWidth: null });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null}',
     );
     expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
   });
@@ -216,9 +219,10 @@ describe('наборы колонок по панелям в настройка�
       cmdHistory: [],
       showTabLockMark: true,
       tabLockReturnOnSwitch: true,
+      quickViewWidth: null,
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true}',
+      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null}',
     );
     expect(loadSettings()).toEqual({
       ...DEFAULT_SETTINGS,
@@ -337,7 +341,7 @@ describe('ширины колонок по панелям в настройка�
   it('ширины доживают до перезапуска кругом через хранилище', () => {
     saveSettings(setColumnWidth(setColumnWidth(DEFAULT_SETTINGS, 'right', 'extension', 80), 'left', 'size', 140));
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null}',
     );
     expect(loadSettings().columnWidths).toEqual({ left: { size: 140 }, right: { extension: 80 } });
   });
@@ -355,6 +359,7 @@ describe('ширины колонок по панелям в настройка�
       cmdHistory: [],
       showTabLockMark: true,
       tabLockReturnOnSwitch: true,
+      quickViewWidth: null,
     });
   });
 });
@@ -370,9 +375,10 @@ describe('порядок набора в хранилище (TC 3.6 шаг 5, #2
       cmdHistory: [],
       showTabLockMark: true,
       tabLockReturnOnSwitch: true,
+      quickViewWidth: null,
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true}',
+      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null}',
     );
     expect(loadSettings().columns.left).toEqual(['name', 'extension', 'size']);
   });
@@ -557,5 +563,50 @@ describe('возврат при смене вкладки как настрой�
     expect(settingsSummary(parseSettings({}))).not.toContain('возврат при смене');
     expect(settingsSummary(setTabLockReturn(DEFAULT_SETTINGS, false)))
       .toContain('вкладки: возврат при смене снят — кнопка \\ и Ctrl+\\');
+  });
+});
+
+/// Сохранённая ширина дока быстрого просмотра (TC 3.2, #331 (г)). Сама арифметика —
+/// слой `quickView.test.ts`; здесь проверяется хранилище: поле ездит туда и обратно,
+/// битое значение сворачивается в «не сохранено», а сводка настроек молчит, пока
+/// пользователь не закрепил ширину командой.
+describe('сохранённая ширина дока в настройках (TC 3.2, #331 (г))', () => {
+  it('число ездит в хранилище и обратно', () => {
+    saveSettings(setQuickViewWidth(DEFAULT_SETTINGS, 437));
+    expect(loadSettings().quickViewWidth).toBe(437);
+    expect(localStorage.getItem(SETTINGS_KEY)).toContain('"quickViewWidth":437');
+  });
+
+  it('старое хранилище без поля читается как «своей ширины нет»', () => {
+    localStorage.setItem(SETTINGS_KEY, '{"editor":"micro"}');
+    expect(loadSettings().quickViewWidth).toBeNull();
+    expect(parseSettings({}).quickViewWidth).toBeNull();
+  });
+
+  it('строка, нуль и не-конечное число сворачиваются в снятое значение', () => {
+    for (const bad of ['437', null, undefined, NaN, Infinity, -Infinity, {}, []]) {
+      expect(parseSettings({ quickViewWidth: bad }).quickViewWidth).toBeNull();
+    }
+  });
+
+  it('дробное и запредельное число садится на границу', () => {
+    expect(parseSettings({ quickViewWidth: 437.6 }).quickViewWidth).toBe(438);
+    expect(parseSettings({ quickViewWidth: 50 }).quickViewWidth).toBe(MIN_QUICK_VIEW_PX);
+    expect(parseSettings({ quickViewWidth: 9999 }).quickViewWidth).toBe(MAX_QUICK_VIEW_PX);
+  });
+
+  it('сеттер сохраняет то же число, что разбор, и снимает его нулём', () => {
+    expect(setQuickViewWidth(DEFAULT_SETTINGS, 40).quickViewWidth).toBe(MIN_QUICK_VIEW_PX);
+    expect(setQuickViewWidth(DEFAULT_SETTINGS, 4000).quickViewWidth).toBe(MAX_QUICK_VIEW_PX);
+    const fixed = setQuickViewWidth(DEFAULT_SETTINGS, 437);
+    expect(fixed.quickViewWidth).toBe(437);
+    expect(setQuickViewWidth(fixed, null).quickViewWidth).toBeNull();
+    // Копия, а не тот же буфер: состояние приложения и хранилище не имеют права делить один объект.
+    expect(fixed).not.toBe(DEFAULT_SETTINGS);
+  });
+
+  it('сводка называет ширину только когда она сохранена', () => {
+    expect(settingsSummary(DEFAULT_SETTINGS)).not.toContain('док:');
+    expect(settingsSummary(setQuickViewWidth(DEFAULT_SETTINGS, 437))).toContain(' · док: 437 px');
   });
 });

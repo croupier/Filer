@@ -16,7 +16,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { BottomDock } from './components/BottomDock';
 import { QuickViewPane } from './components/QuickViewPane';
 import { QuickViewWindow } from './components/QuickViewWindow';
-import { quickViewLog, quickWindowLog, type FootprintState, type QuickViewEntry } from './lib/quickView';
+import { quickViewLog, quickViewSizeLog, quickWindowLog, type FootprintState, type QuickViewEntry } from './lib/quickView';
 import type { PreviewView } from './lib/preview';
 import type { HexWidth } from './lib/hexdump';
 import { FilePanel } from './components/FilePanel';
@@ -43,13 +43,14 @@ import {
   type WorkspaceState,
   type WorkspaceTab,
 } from './lib/workspace';
-import { layoutClasses, loadLayout, nextOrientation, orientationLabel, saveLayout, type PanelOrientation } from './lib/layout';
+import { layoutClasses, loadLayout, nextOrientation, orientationLabel, quickViewDragEdge, quickViewGridStyle, saveLayout, type PanelOrientation } from './lib/layout';
 import { limitsAreDefault, limitsSummary, loadLimits, pushLimits, saveLimits, type TransferLimits } from './lib/jobLimits';
 import {
   loadSettings,
   saveSettings,
   setHexWidth,
   setColumnWidth,
+  setQuickViewWidth,
   settingsSummary,
   type AppSettings,
 } from './lib/settings';
@@ -540,6 +541,20 @@ export default function App() {
     ? null
     : quickViewSource === 'left' ? 'right' : 'left';
 
+  /// Собственная ширина дока (TC 3.2, #331 (г)). Живое значение сеанса начинается с
+  /// сохранённой настройки: перезапуск обязан дать тот же док, что пользователь закрепил.
+  /// Перетаскивание меняет только это состояние — в хранилище число попадает командой
+  /// «Вид → Сохранить ширину дока» (донорская `Configuration/Save position`), иначе
+  /// случайное движение мыши меняло бы конфигурацию между запусками.
+  const [dockWidth, setDockWidth] = useState<number | null>(() => settings.quickViewWidth);
+
+  /// Сетка дока: инлайн-стиль на `<main>`, потому что числа из настроек нет в классах
+  /// Tailwind. `null` — стиля нет: дока нет, или его ширина ещё идёт по дорожке панели.
+  const dockGrid = quickViewSource === null
+    ? null
+    : quickViewGridStyle(orientation, quickViewSource, dockWidth);
+  const dockEdge = quickViewSource === null ? 'left' : quickViewDragEdge(orientation, quickViewSource);
+
   /// Чтение тела и занятости каталога живут в `useQuickViewBody` (TC 3.2, #331 (в)): у дока и
   /// окна независимые токены, поэтому идущий ответ прежней строки одной поверхности не
   /// глушит чтение другой, и обе обязаны следовать за своими курсорами одновременно.
@@ -609,6 +624,30 @@ export default function App() {
 
   const otherSide: PanelSide = activePanel === 'left' ? 'right' : 'left';
   const targetPath = selections[otherSide].path;
+
+  /// Живая ширина из перетаскивания ручки дока (TC 3.2, #331 (г)). Отдельная функция,
+  /// потому что слушатели движения в доке переподписываются на каждую смену `onWidth`:
+  /// инлайн-стрелка в разметке пересоздавала бы их на каждый такт мыши.
+  const handleDockWidth = useCallback((px: number) => setDockWidth(px), []);
+
+  /// «Вид → Сохранить ширину дока» (TC 3.2, #331 (г)): живое значение уходит в настройки
+  /// тем же путём, что ширина колонки, — через `setQuickViewWidth` и `applySettings`,
+  /// поэтому состояние, хранилище и журнал не расходятся. Строка команды отдельная,
+  /// потому что `settingsSummary` называет ширину только когда она сохранена, а снять её
+  /// — тоже действие, которое журнал обязан назвать.
+  const saveDockWidth = useCallback(() => {
+    applySettings(setQuickViewWidth(settings, dockWidth));
+    addLog(quickViewSizeLog(dockWidth), 'info');
+  }, [addLog, applySettings, dockWidth, settings]);
+
+  /// «Вид → Вернуть ширину дока по панели» (TC 3.2, #331 (г)). Снимается и живое значение:
+  /// оставленное вернулось бы на экран при следующем включении дока, хотя настройка
+  /// говорит «по панели», — расхождение было бы видно сразу после `Ctrl+Q`.
+  const resetDockWidth = useCallback(() => {
+    applySettings(setQuickViewWidth(settings, null));
+    setDockWidth(null);
+    addLog(quickViewSizeLog(null), 'info');
+  }, [addLog, applySettings, settings]);
 
   const refreshPanels = useCallback(() => setReloadToken((token) => token + 1), []);
 
@@ -2219,9 +2258,17 @@ export default function App() {
         case 'view.quickWindow':
           toggleQuickWindow();
           break;
+        // TC 3.2 (#331 (г)): команда донорской `Configuration/Save position` — ширина,
+        // полученная перетаскиванием, закрепляется между запусками только по ней.
+        case 'view.saveQuickViewWidth':
+          saveDockWidth();
+          break;
+        case 'view.resetQuickViewWidth':
+          resetDockWidth();
+          break;
       }
     },
-    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, closeActivePanel, compareState, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, runPanelCommand, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, transfer],
+    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, closeActivePanel, compareState, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, resetDockWidth, runPanelCommand, saveDockWidth, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -2433,6 +2480,8 @@ export default function App() {
           selectedOnly={selectedOnly[activePanel]}
           quickView={quickView !== null}
           quickWindow={quickWindow !== null}
+          quickViewWidth={dockWidth}
+          quickViewWidthSaved={settings.quickViewWidth}
         />
         <div className="ml-auto flex items-center gap-3">
           <span className="rounded-full border border-blue-400/15 bg-blue-500/8 px-2 py-0.5 text-[10px] font-medium text-blue-300">
@@ -2469,7 +2518,7 @@ export default function App() {
 
       <Toolbar onAction={handleToolbarAction} />
 
-      <main className={layout.main} data-orientation={orientation} data-quick-view={quickViewSource ?? 'off'}>
+      <main className={layout.main} style={dockGrid ?? undefined} data-orientation={orientation} data-quick-view={quickViewSource ?? 'off'}>
         <FilePanel
           side="left"
           active={activePanel === 'left'}
@@ -2569,12 +2618,15 @@ export default function App() {
         {quickView !== null && (
           <QuickViewPane
             side={quickViewPaneSide ?? 'right'}
+            edge={dockEdge}
+            width={dockWidth}
             entry={quickViewEntry}
             view={dockQuickView.view}
             footprint={dockQuickView.footprint}
             className={layout.pane}
             onClose={toggleQuickView}
             onDockKey={handleQuickViewDockKey}
+            onWidth={handleDockWidth}
           />
         )}
         {/* Отдельное окно быстрого просмотра (TC 3.2, #331 (в)): `fixed`, поэтому не

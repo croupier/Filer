@@ -22,7 +22,9 @@ import {
   MonitorCog,
   PanelsTopLeft,
   Plus,
+  RotateCcw,
   Rows3,
+  Save,
   Scissors,
   ScanEye,
   Settings2,
@@ -150,6 +152,11 @@ const menus: MenuDefinition[] = [
       // TC 3.2, #331 (в): отдельное окно того же Lister — у донора соседняя клавиша и
       // независимый режим, поэтому пункты рядом, но каждый со своим флажком.
       { label: 'Отдельное окно быстрого просмотра', icon: ScanEye, shortcut: 'Ctrl+Shift+Q', action: 'view.quickWindow' },
+      // TC 3.2, #331 (г): донорская `Configuration/Save position` в объёме дока —
+      // перетащить границу можно и без неё, но между запусками остаётся только
+      // сохранённая ширина.
+      { label: 'Сохранить ширину дока', icon: Save, action: 'view.saveQuickViewWidth' },
+      { label: 'Вернуть ширину дока по панели', icon: RotateCcw, action: 'view.resetQuickViewWidth' },
       { label: 'Крупные значки', icon: LayoutPanelTop, checked: false, action: 'view.icons', disabled: true },
       // TC 3.6, шаг 2: первый пункт переключает активную панель, второй открывает
       // окно настроек сразу на странице «Колонки».
@@ -215,6 +222,10 @@ interface MenuBarProps {
   quickView?: boolean;
   /** TC 3.2 (#331 (в)): отдельное окно быстрого просмотра открыто — флажок второго пункта. */
   quickWindow?: boolean;
+  /** TC 3.2 (#331 (г)): живая ширина дока — перетаскивание уже было, сохранять есть что. */
+  quickViewWidth?: number | null;
+  /** TC 3.2 (#331 (г)): ширина, сохранённая в настройках — снимать есть что. */
+  quickViewWidthSaved?: number | null;
 }
 
 export function MenuBar({
@@ -227,6 +238,8 @@ export function MenuBar({
   selectedOnly = false,
   quickView = false,
   quickWindow = false,
+  quickViewWidth = null,
+  quickViewWidthSaved = null,
 }: MenuBarProps) {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const hoverOpenedRef = useRef<string | null>(null);
@@ -262,6 +275,10 @@ export function MenuBar({
           if (item.action === 'view.selectedOnly') return { ...item, checked: selectedOnly };
           if (item.action === 'view.quickView') return { ...item, checked: quickView };
           if (item.action === 'view.quickWindow') return { ...item, checked: quickWindow };
+          // TC 3.2, #331 (г): «Сохранить» активна, когда есть живая ширина (док открыт и
+          // её перетащили либо она пришла из настроек); «Вернуть» — когда есть что снимать.
+          if (item.action === 'view.saveQuickViewWidth') return { ...item, disabled: quickViewWidth === null };
+          if (item.action === 'view.resetQuickViewWidth') return { ...item, disabled: quickViewWidthSaved === null };
           if (item.action === 'view.stacked') {
             const next = orientationMenuItem(orientation);
             return { ...item, ...next, icon: orientation === 'stacked' ? Columns3 : Rows3, checked: orientation === 'stacked' };

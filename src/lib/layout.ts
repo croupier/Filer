@@ -8,6 +8,7 @@
 /// прежняя строка не читается, и приложение один раз стартует со штатной
 /// раскладки. Ветка «а если там старая строка» оставила бы в слое код, который
 /// ни стенд, ни пользователь вызвать не могут.
+import { clampQuickViewPx, type QuickViewEdge } from './quickView';
 import type { PanelSide } from '../types';
 
 export type PanelOrientation = 'side-by-side' | 'stacked';
@@ -131,5 +132,54 @@ export function layoutClasses(
     rail: 'flex flex-col items-center gap-1.5 pt-12 row-start-1 col-start-2',
     railHint: 'mt-auto mb-1 flex flex-col items-center gap-1',
     pane,
+  };
+}
+
+/// Грань дока (TC 3.2, #331 (г)): сторона, за которую тянут ширину. Док стоит в ячейке
+/// противоположной панели: при источнике слева он прижат к правому краю окна, поэтому
+/// граница между ним и списком — его левая грань; зеркально — правая; в стопке — верхняя
+/// и нижняя.
+export function quickViewDragEdge(
+  orientation: PanelOrientation,
+  sourceSide: PanelSide,
+): QuickViewEdge {
+  if (orientation === 'stacked') {
+    return sourceSide === 'left' ? 'top' : 'bottom';
+  }
+  return sourceSide === 'left' ? 'left' : 'right';
+}
+
+/// Собственная ширина дока (TC 3.2, #331 (г)). Донор: «If you make the Quick view panel
+/// larger and select the menu option Configuration/Save position, Total Commander will
+/// use this width for the Quick view panel independent from panel sizes»
+/// (`.sandbox/tc-help/quick_view.htm`).
+///
+/// Уходит инлайн-стилом, а не классом: Tailwind собирает классы из литералов исходника,
+/// поэтому `grid-cols-[…_437px]` под числом из настроек stylesheet не знает, и док
+/// вернулся бы к упругой дорожке. `null` — стиля нет: док живёт в дорожке
+/// противоположной панели, как было до этой строки плана.
+///
+/// В стопке то же число держит высоту дока: панель быстрая занимает ту же дорожку, что
+/// и противоположная панель, а дорожки в стопке идут по вертикали (уточнение названо в
+/// `docs/PARITY.md`).
+export function quickViewGridStyle(
+  orientation: PanelOrientation,
+  sourceSide: PanelSide,
+  px: number | null,
+): { gridTemplateColumns?: string; gridTemplateRows?: string } | null {
+  if (px === null) return null;
+  const size = `${clampQuickViewPx(px)}px`;
+  const elastic = 'minmax(0px, 1fr)';
+  if (orientation === 'stacked') {
+    return {
+      gridTemplateRows: sourceSide === 'left'
+        ? `${elastic} ${RAIL_ROW_PX}px ${size}`
+        : `${size} ${RAIL_ROW_PX}px ${elastic}`,
+    };
+  }
+  return {
+    gridTemplateColumns: sourceSide === 'left'
+      ? `${elastic} ${RAIL_COL_PX}px ${size}`
+      : `${size} ${RAIL_COL_PX}px ${elastic}`,
   };
 }

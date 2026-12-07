@@ -360,6 +360,8 @@ vi.mock('./components/MenuBar', () => ({
     selectedOnly,
     quickView,
     quickWindow,
+    quickViewWidth,
+    quickViewWidthSaved,
   }: {
     onAction: (action: string, path: string[]) => void;
     compareActive?: boolean;
@@ -368,6 +370,8 @@ vi.mock('./components/MenuBar', () => ({
     selectedOnly?: boolean;
     quickView?: boolean;
     quickWindow?: boolean;
+    quickViewWidth?: number | null;
+    quickViewWidthSaved?: number | null;
   }) => (
     <div
       data-menu={compareActive ? 'active' : 'idle'}
@@ -376,6 +380,11 @@ vi.mock('./components/MenuBar', () => ({
       data-menu-selected-only={selectedOnly ? 'on' : 'off'}
       data-menu-quick-view={quickView ? 'on' : 'off'}
       data-menu-quick-window={quickWindow ? 'on' : 'off'}
+      // TC 3.2, #331 (г): живая и сохранённая ширина дока — две величины, и проверка
+      // обязана отличить «перетащили» от «сохранено», иначе команда меню могла бы писать
+      // в хранилище то, чего пользователь не закреплял.
+      data-menu-quick-view-width={quickViewWidth ?? 'panel'}
+      data-menu-quick-view-saved={quickViewWidthSaved ?? 'none'}
     >
       {[
         'panel.compare',
@@ -399,6 +408,10 @@ vi.mock('./components/MenuBar', () => ({
         'view.quickView',
         // TC 3.2, #331 (в): отдельное окно — соседний пункт со своей галочкой.
         'view.quickWindow',
+        // TC 3.2, #331 (г): сохранение и снятие ширины дока — у команд нет клавиши, меню
+        // единственный вход, поэтому и состояние ширины наблюдаемо только через моки выше.
+        'view.saveQuickViewWidth',
+        'view.resetQuickViewWidth',
         // Справка вызывается только пунктом меню: клавиатурного входа у неё нет,
         // поэтому строки «Горячих клавиш» наблюдаемы через этот же список.
         'help.keys.files',
@@ -1854,6 +1867,7 @@ describe('App editor settings', () => {
       cmdHistory: [],
       showTabLockMark: true,
       tabLockReturnOnSwitch: true,
+      quickViewWidth: null,
     });
     expect(gear().getAttribute('title')).toBe('Настройки — правка: notepad2.exe');
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -3775,5 +3789,161 @@ describe('настройка возврата вкладки при смене �
     localStorage.setItem(SETTINGS_KEY, JSON.stringify({ tabLockReturnOnSwitch: false }));
     render(<App />);
     expect(returnInPanels()).toEqual(['manual', 'manual']);
+  });
+});
+
+/// Собственная ширина дока быстрого просмотра (TC 3.2, #331 (г)). Геометрию считает
+/// чистый слой (`quickView.test.ts`, `layout.test.ts`), ручку — док
+/// (`QuickViewPane.test.tsx`); здесь проверяется то, что принадлежит приложению: перетаскивание
+/// меняет сетку окна, но не хранилище, а число в хранилище появляется только по команде
+/// «Сохранить ширину дока» (донорская `Configuration/Save position`) и читается на старте.
+describe('собственная ширина дока (TC 3.2, #331 (г), приложение)', () => {
+  const main = () => document.querySelector('main') as HTMLElement;
+  const dock = () => document.querySelector('[data-quick-view-dock]') as HTMLElement;
+  const panel = (side: 'left' | 'right') =>
+    document.querySelector(`[data-file-panel="${side}"]`) as HTMLElement;
+  const handle = () => document.querySelector('[data-qv-resize]') as HTMLElement;
+  const stored = () => JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}');
+  const menu = (anchor: string) => document.querySelector(`[${anchor}]`)?.getAttribute(anchor);
+  // Инлайн-стиль, а не класс: Tailwind собирает дорожки из литералов исходника, поэтому
+  // число из настроек уходит в `style` — и проверка обязана читать его оттуда же.
+  const cols = () => (main().style.gridTemplateColumns ?? '').replace(/\s+/g, ' ');
+  const rows = () => (main().style.gridTemplateRows ?? '').replace(/\s+/g, ' ');
+  const logs = () => Array.from(document.querySelectorAll('[data-log]')).map((n) => n.textContent ?? '');
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const enable = () => fireEvent.keyDown(window, { key: 'q', ctrlKey: true });
+  const seed = (px: number) =>
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...DEFAULT_SETTINGS, quickViewWidth: px }));
+  const drag = (from: number, to: number, axis: 'x' | 'y' = 'x') => {
+    const at = (v: number) => ({
+      clientX: axis === 'x' ? v : 300,
+      clientY: axis === 'y' ? v : 240,
+    });
+    fireEvent.mouseDown(handle(), at(from));
+    fireEvent.mouseMove(window, at(to));
+    fireEvent.mouseUp(window);
+  };
+
+  it('док без сохранённой ширины не получает своей сетки', () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    expect(dock().getAttribute('data-qv-width')).toBe('panel');
+    expect(cols()).toBe('');
+    expect(menu('data-menu-quick-view-width')).toBe('panel');
+    expect(menu('data-menu-quick-view-saved')).toBe('none');
+  });
+
+  it('перетаскивание меняет сетку дока, но не закрепляет её', () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    // Растр дока в jsdom нулевой, поэтому базой первого движения становится
+    // `QUICK_VIEW_FIRST_DRAG_PX` (360), а курсор сместил левую грань на 80 px.
+    drag(500, 420);
+    expect(dock().getAttribute('data-qv-width')).toBe('440');
+    expect(cols()).toBe('minmax(0px, 1fr) 46px 440px');
+    expect(menu('data-menu-quick-view-width')).toBe('440');
+    expect(menu('data-menu-quick-view-saved')).toBe('none');
+    expect(stored().quickViewWidth ?? null).toBeNull();
+    expect(logs().some((line) => line.includes('ширина дока'))).toBe(false);
+  });
+
+  it('команда сохранения кладёт число в хранилище и в журнал', () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    drag(500, 420);
+    click('view.saveQuickViewWidth');
+    expect(stored().quickViewWidth).toBe(440);
+    expect(menu('data-menu-quick-view-saved')).toBe('440');
+    expect(logs().some((line) => line.includes('ширина дока сохранена — 440 px'))).toBe(true);
+  });
+
+  it('сохранённая ширина читается на старте, без перетаскивания', () => {
+    seed(437);
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    expect(dock().getAttribute('data-qv-width')).toBe('437');
+    expect(cols()).toBe('minmax(0px, 1fr) 46px 437px');
+    expect(menu('data-menu-quick-view-width')).toBe('437');
+    expect(menu('data-menu-quick-view-saved')).toBe('437');
+  });
+
+  it('старт с сохранённой шириной не переписывает хранилище', () => {
+    seed(437);
+    render(<App />);
+    expect(localStorage.getItem(SETTINGS_KEY)).toContain('"quickViewWidth":437');
+  });
+
+  it('сброс снимает и стиль, и запись', () => {
+    seed(437);
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    click('view.resetQuickViewWidth');
+    expect(dock().getAttribute('data-qv-width')).toBe('panel');
+    expect(cols()).toBe('');
+    expect(stored().quickViewWidth).toBeNull();
+    expect(menu('data-menu-quick-view-saved')).toBe('none');
+    expect(logs().some((line) => line.includes('ширина дока снята'))).toBe(true);
+  });
+
+  it('в стопке то же число держит высоту дока', () => {
+    seed(437);
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    click('view.stacked');
+    expect(rows()).toBe('minmax(0px, 1fr) 34px 437px');
+    expect(cols()).toBe('');
+    // Грань в стопке горизонтальная: иначе ручка тянула бы не по той оси.
+    expect(handle().getAttribute('data-qv-resize')).toBe('top');
+  });
+
+  it('источник справа: док прижат к левому краю, число — первой дорожкой', async () => {
+    render(<App />);
+    // Активная панель — левая по штатному состоянию, а источник дока берётся из неё,
+    // поэтому «курсор на правой» без перехода фокуса дал бы левую сторону.
+    fireEvent.keyDown(panel('left'), { key: 'Tab' });
+    await waitFor(() => expect(panel('right').getAttribute('data-active')).toBe('true'));
+    click('Курсор на файл right');
+    enable();
+    expect(handle().getAttribute('data-qv-resize')).toBe('right');
+    drag(300, 380);
+    expect(cols()).toBe('440px 46px minmax(0px, 1fr)');
+  });
+
+  it('одно-панельная раскладка сохраняет ширину дока', () => {
+    seed(437);
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    click('view.single');
+    // Донор держит ширину дока независимой от размеров панелей, поэтому свод панелей не
+    // снимает и не переопределяет сохранённое число.
+    expect(cols()).toBe('minmax(0px, 1fr) 46px 437px');
+    expect(dock().getAttribute('data-qv-width')).toBe('437');
+  });
+
+  it('выход из режима оставляет сохранённое число', () => {
+    seed(437);
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    click('view.quickView');
+    expect(document.querySelector('[data-quick-view-dock]')).toBeNull();
+    expect(stored().quickViewWidth).toBe(437);
+  });
+
+  it('дальнее движение упирается в границу слоя, а не в курсор', () => {
+    seed(500);
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    drag(1000, 0);
+    expect(dock().getAttribute('data-qv-width')).toBe('1200');
+    expect(cols()).toBe('minmax(0px, 1fr) 46px 1200px');
   });
 });

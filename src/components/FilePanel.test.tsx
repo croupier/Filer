@@ -2209,7 +2209,12 @@ describe('FilePanel', () => {
 
     const lockRevert = async (index = 0) => {
       rightClick(strip()[index]);
-      fireEvent.click(await screen.findByRole('menuitem', { name: /^Закрепить с возвратом каталога$/ }));
+      // `getByRole`, а не `findByRole`: контекстное меню рисуется синхронно в ответ на
+      // правый клик (тот же приём в проверках пунктов списка ниже по этому же файлу), а
+      // ожидание с таймером на 2 с превращает защиту от порядка отрисовки в защиту от
+      // загрузки машины — на полном стенде кейсы мягкого замка падали именно на таймере
+      // (класс #242, замер 08.12.2026).
+      fireEvent.click(screen.getByRole('menuitem', { name: /^Закрепить с возвратом каталога$/ }));
     };
 
     const go = async (path: string) => {
@@ -2396,7 +2401,12 @@ describe('FilePanel', () => {
 
     const lockRevert = async (index = 0) => {
       rightClick(strip()[index]);
-      fireEvent.click(await screen.findByRole('menuitem', { name: /^Закрепить с возвратом каталога$/ }));
+      // `getByRole`, а не `findByRole`: контекстное меню рисуется синхронно в ответ на
+      // правый клик (тот же приём в проверках пунктов списка ниже по этому же файлу), а
+      // ожидание с таймером на 2 с превращает защиту от порядка отрисовки в защиту от
+      // загрузки машины — на полном стенде кейсы мягкого замка падали именно на таймере
+      // (класс #242, замер 08.12.2026).
+      fireEvent.click(screen.getByRole('menuitem', { name: /^Закрепить с возвратом каталога$/ }));
     };
 
     const go = async (path: string) => {
@@ -2545,7 +2555,12 @@ describe('FilePanel', () => {
 
     const lockRevert = async (index = 0) => {
       rightClick(strip()[index]);
-      fireEvent.click(await screen.findByRole('menuitem', { name: /^Закрепить с возвратом каталога$/ }));
+      // `getByRole`, а не `findByRole`: контекстное меню рисуется синхронно в ответ на
+      // правый клик (тот же приём в проверках пунктов списка ниже по этому же файлу), а
+      // ожидание с таймером на 2 с превращает защиту от порядка отрисовки в защиту от
+      // загрузки машины — на полном стенде кейсы мягкого замка падали именно на таймере
+      // (класс #242, замер 08.12.2026).
+      fireEvent.click(screen.getByRole('menuitem', { name: /^Закрепить с возвратом каталога$/ }));
     };
 
     const go = async (path: string) => {

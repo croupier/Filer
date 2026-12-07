@@ -240,3 +240,41 @@ describe('MenuBar', () => {
     expect(onAction).toHaveBeenCalledWith('file.quit', ['Файл', 'Закрыть']);
   });
 });
+
+/// Пункты ширины дока (TC 3.2, #331 (г)). У команд нет горячей клавиши, меню — единственный
+/// вход, поэтому здесь проверяется, что пункт показывает состояние, а не притворяется
+/// живым: «Сохранить» бессмысленно, пока док не передвинули, «Вернуть» — пока ничего не
+/// закреплено.
+describe('пункты ширины дока в меню «Вид» (TC 3.2, #331 (г))', () => {
+  it('без перетащенной и без сохранённой ширины оба пункта недоступны', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    expect(screen.getByRole('menuitem', { name: /Сохранить ширину дока/ })).toBeDisabled();
+    expect(screen.getByRole('menuitem', { name: /Вернуть ширину дока/ })).toBeDisabled();
+  });
+
+  it('живое число включает сохранение, но не снятие', () => {
+    const onAction = vi.fn();
+    render(
+      <MenuBar onAction={onAction} showHidden bookmarks={[]} quickViewWidth={440} quickViewWidthSaved={null} />,
+    );
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    expect(screen.getByRole('menuitem', { name: /Сохранить ширину дока/ })).not.toBeDisabled();
+    expect(screen.getByRole('menuitem', { name: /Вернуть ширину дока/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole('menuitem', { name: /Сохранить ширину дока/ }));
+    expect(onAction).toHaveBeenCalledWith('view.saveQuickViewWidth', ['Вид', 'Сохранить ширину дока']);
+  });
+
+  it('сохранённое число включает снятие, даже если док вернулся к панели', () => {
+    const onAction = vi.fn();
+    render(
+      <MenuBar onAction={onAction} showHidden bookmarks={[]} quickViewWidth={null} quickViewWidthSaved={437} />,
+    );
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    expect(screen.getByRole('menuitem', { name: /Сохранить ширину дока/ })).toBeDisabled();
+    expect(screen.getByRole('menuitem', { name: /Вернуть ширину дока/ })).not.toBeDisabled();
+    fireEvent.click(screen.getByRole('menuitem', { name: /Вернуть ширину дока/ }));
+    expect(onAction).toHaveBeenCalledWith('view.resetQuickViewWidth', ['Вид', 'Вернуть ширину дока по панели']);
+  });
+});

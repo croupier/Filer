@@ -3,6 +3,11 @@ import type { RenderResult } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import { QuickViewPane } from './QuickViewPane';
+import {
+  MAX_QUICK_VIEW_PX,
+  MIN_QUICK_VIEW_PX,
+  QUICK_VIEW_FIRST_DRAG_PX,
+} from '../lib/quickView';
 import type { QuickViewEntry } from '../lib/quickView';
 import type { DirectoryFootprint } from '../lib/files';
 import type { PreviewView } from '../lib/preview';
@@ -74,8 +79,14 @@ afterEach(() => {
 function renderPane(over: Partial<ComponentProps<typeof QuickViewPane>> = {}) {
   const onClose = vi.fn();
   const onDockKey = vi.fn();
+  // Живая ширина (TC 3.2, #331 (г)): док отдаёт число владельцу раскладки, и кейсы ниже
+  // считают, на каких движениях оно уходит наружу.
+  const onWidth = vi.fn();
   const props: ComponentProps<typeof QuickViewPane> = {
     side: 'right',
+    // Док справа от источника: грань между ним и списком — левая (`quickViewDragEdge`).
+    edge: 'left',
+    width: null,
     entry: file(),
     view: textView(),
     // Занятость каталога док спрашивает отдельно (шаг #331 (а)): по умолчанию её нет,
@@ -85,11 +96,12 @@ function renderPane(over: Partial<ComponentProps<typeof QuickViewPane>> = {}) {
     // Клавиши, которые док не исполняет сам (шаг #331 (б)): вызов observable — проверки
     // считают, какие из них док отдаёт наружу, а какие держит при себе.
     onDockKey,
+    onWidth,
   };
   mounted = render(<QuickViewPane {...props} {...over} />);
   const rerenderProps = (next: Partial<ComponentProps<typeof QuickViewPane>> = {}) =>
     mounted?.rerender(<QuickViewPane {...props} {...over} {...next} />);
-  return { ...mounted, rerenderProps, onClose, onDockKey };
+  return { ...mounted, rerenderProps, onClose, onDockKey, onWidth };
 }
 
 const shell = () => screen.getByRole('region', { name: 'Быстрый просмотр, панель правая' });
@@ -381,5 +393,147 @@ describe('док быстрого просмотра (TC 3.2, шаг 1)', () => 
     expect(fireEvent.keyDown(shell(), { key: 'Tab', altKey: true })).toBe(true);
     expect(box.scrollTop).toBe(0);
     expect(onDockKey).not.toHaveBeenCalled();
+  });
+});
+
+describe('ширина дока быстрого просмотра (TC 3.2, #331 (г), компонент)', () => {
+  // Нативное событие окна: слушатель вешается на `window`, а не на ручку, иначе
+  // курсор, ушедший за 8-пиксельную полосу, рвал бы перетаскивание.
+  const handle = () => screen.getByRole('separator');
+
+  const measure = (px: number, py = px) => {
+    vi.spyOn(shell(), 'getBoundingClientRect').mockReturnValue({
+      width: px,
+      height: py,
+    } as DOMRect);
+  };
+
+  it('ручка называет грань и ось, по которой её тянут', () => {
+    const { rerenderProps } = renderPane({ edge: 'left' });
+    expect(handle().getAttribute('data-qv-resize')).toBe('left');
+    expect(handle().getAttribute('aria-orientation')).toBe('vertical');
+    expect(handle().className).toContain('cursor-col-resize');
+
+    rerenderProps({ edge: 'bottom' });
+    expect(handle().getAttribute('data-qv-resize')).toBe('bottom');
+    expect(handle().getAttribute('aria-orientation')).toBe('horizontal');
+    expect(handle().className).toContain('cursor-row-resize');
+  });
+
+  it('сохранённое число видно в разметке и в доступном имени ручки', () => {
+    const { rerenderProps } = renderPane({ width: null });
+    expect(shell().getAttribute('data-qv-width')).toBe('panel');
+    expect(handle().getAttribute('aria-label')).toBe('Ширина дока быстрого просмотра: по панели');
+
+    rerenderProps({ width: 437 });
+    expect(shell().getAttribute('data-qv-width')).toBe('437');
+    expect(handle().getAttribute('aria-label')).toBe('Ширина дока быстрого просмотра: 437 px');
+  });
+
+  it('перетаскивание считает ширину от измеренного дока', () => {
+    const { onWidth } = renderPane({ edge: 'left', width: null });
+    measure(420);
+    fireEvent.mouseDown(handle(), { clientX: 500, clientY: 220 });
+    fireEvent.mouseMove(window, { clientX: 460, clientY: 220 });
+    // Левая грань: курсор ушёл на 40 px влево — док стал шире на те же 40.
+    expect(onWidth).toHaveBeenLastCalledWith(460);
+  });
+
+  it('сохранённая ширина важнее измеренной: база берётся из настроек', () => {
+    const { onWidth } = renderPane({ edge: 'left', width: 500 });
+    // Растр 420 — это ширина дока, доведённая перетаскиванием в текущем сеансе, но
+    // базой обязана быть сохранённая 500: иначе второе движение отсчитывалось бы от
+    // первого и док «прыгал» бы при каждом нажатии.
+    measure(420);
+    fireEvent.mouseDown(handle(), { clientX: 500, clientY: 220 });
+    fireEvent.mouseMove(window, { clientX: 540, clientY: 220 });
+    expect(onWidth).toHaveBeenLastCalledWith(460);
+  });
+
+  it('первое движение при пустом растре стартует от константы, а не от нуля', () => {
+    const { onWidth } = renderPane({ edge: 'left', width: null });
+    // Без замера `getBoundingClientRect` даёт нуль, и нулевая база сделала бы из дока
+    // полосу в `MIN_QUICK_VIEW_PX` на первом же движении.
+    measure(0);
+    fireEvent.mouseDown(handle(), { clientX: 100, clientY: 220 });
+    fireEvent.mouseMove(window, { clientX: 40, clientY: 220 });
+    expect(onWidth).toHaveBeenLastCalledWith(QUICK_VIEW_FIRST_DRAG_PX + 60);
+  });
+
+  it('в стопке базой служит высота дока, а не его ширина', () => {
+    const { onWidth } = renderPane({ edge: 'top', width: null });
+    // Растр намеренно разный: 900 на 300. При перепутанной оси базой стала бы 900,
+    // и это число отличает одну ось от другой без сверки классов.
+    measure(900, 300);
+    fireEvent.mouseDown(handle(), { clientX: 300, clientY: 400 });
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 340 });
+    expect(onWidth).toHaveBeenLastCalledWith(360);
+  });
+
+  it('правая грань тянется вперёд, левая — назад', () => {
+    const { rerenderProps, onWidth } = renderPane({ edge: 'left', width: 500 });
+    measure(500);
+    fireEvent.mouseDown(handle(), { clientX: 100, clientY: 220 });
+    fireEvent.mouseMove(window, { clientX: 160, clientY: 220 });
+    expect(onWidth).toHaveBeenLastCalledWith(440);
+    fireEvent.mouseUp(window);
+
+    rerenderProps({ edge: 'right' });
+    fireEvent.mouseDown(handle(), { clientX: 100, clientY: 220 });
+    fireEvent.mouseMove(window, { clientX: 160, clientY: 220 });
+    expect(onWidth).toHaveBeenLastCalledWith(560);
+  });
+
+  it('в стопке координата читается по вертикали', () => {
+    const { onWidth } = renderPane({ edge: 'bottom', width: 300 });
+    measure(300);
+    fireEvent.mouseDown(handle(), { clientX: 120, clientY: 200 });
+    fireEvent.mouseMove(window, { clientX: 999, clientY: 200 });
+    // Горизонтальное движение при нижней грани ширину не меняет: иначе в стопке док
+    // реагировал бы на пронос курсора через окно.
+    expect(onWidth).toHaveBeenLastCalledWith(300);
+    fireEvent.mouseMove(window, { clientX: 999, clientY: 320 });
+    expect(onWidth).toHaveBeenLastCalledWith(420);
+  });
+
+  it('границы длины держит слой, а не курсор', () => {
+    const { onWidth } = renderPane({ edge: 'left', width: 500 });
+    measure(500);
+    fireEvent.mouseDown(handle(), { clientX: 1000, clientY: 220 });
+    fireEvent.mouseMove(window, { clientX: 0, clientY: 220 });
+    expect(onWidth).toHaveBeenLastCalledWith(MAX_QUICK_VIEW_PX);
+    fireEvent.mouseMove(window, { clientX: 3000, clientY: 220 });
+    expect(onWidth).toHaveBeenLastCalledWith(MIN_QUICK_VIEW_PX);
+  });
+
+  it('нажатие без движения ширину не меняет и не закрывает док', () => {
+    const { onWidth, onClose } = renderPane({ edge: 'left', width: 500 });
+    measure(500);
+    // `false` — событие помечено обработанным: без `preventDefault` движение мыши
+    // выделяло бы текст тела дока.
+    expect(fireEvent.mouseDown(handle(), { clientX: 500, clientY: 220 })).toBe(false);
+    fireEvent.mouseUp(window);
+    expect(onWidth).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('после отпускания движения окна владельца не зовут', () => {
+    const { onWidth } = renderPane({ edge: 'left', width: 500 });
+    measure(500);
+    fireEvent.mouseDown(handle(), { clientX: 500, clientY: 220 });
+    fireEvent.mouseMove(window, { clientX: 460, clientY: 220 });
+    expect(onWidth).toHaveBeenCalledTimes(1);
+    fireEvent.mouseUp(window);
+    fireEvent.mouseMove(window, { clientX: 200, clientY: 220 });
+    expect(onWidth).toHaveBeenCalledTimes(1);
+  });
+
+  it('снятие дока снимает и слушатели окна', () => {
+    const { onWidth, unmount } = renderPane({ edge: 'left', width: 500 });
+    measure(500);
+    fireEvent.mouseDown(handle(), { clientX: 500, clientY: 220 });
+    unmount();
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 220 });
+    expect(onWidth).not.toHaveBeenCalled();
   });
 });

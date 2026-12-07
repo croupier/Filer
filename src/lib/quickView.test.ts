@@ -1,14 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import {
+  clampQuickViewPx,
   footprintLabel,
+  HANDLE_CLASS,
+  MAX_QUICK_VIEW_PX,
+  MIN_QUICK_VIEW_PX,
   planQuickView,
+  QUICK_VIEW_FIRST_DRAG_PX,
   quickViewBar,
+  quickViewBasePx,
+  quickViewCoord,
   quickViewDockKey,
   quickViewEntryOf,
   quickViewLog,
+  quickViewPxLabel,
   quickViewRefusal,
+  quickViewResizePx,
   quickViewScrollTop,
   quickViewSizeLabel,
+  quickViewSizeLog,
   quickWindowLog,
   quickWindowTitle,
   QUICK_VIEW_EMPTY_BAR,
@@ -432,5 +442,74 @@ describe('отдельное окно быстрого просмотра (TC 3.
     expect(quickViewDockKey({ ...bare('q'), ctrlKey: true, shiftKey: true, metaKey: true })).toBe('none');
     // Голый `Ctrl+Q` по-прежнему выключает саму поверхность.
     expect(quickViewDockKey({ ...bare('q'), ctrlKey: true })).toBe('deactivate');
+  });
+});
+
+describe('ширина дока быстрого просмотра (TC 3.2, #331 (г))', () => {
+  it('границы ширины держат и чрезмерное число, и дробное от мыши', () => {
+    expect(clampQuickViewPx(10)).toBe(MIN_QUICK_VIEW_PX);
+    expect(clampQuickViewPx(9000)).toBe(MAX_QUICK_VIEW_PX);
+    // Дельта приходит из `clientX`, дробной она бывает при масштабировании экрана.
+    expect(clampQuickViewPx(437.4)).toBe(437);
+    expect(clampQuickViewPx(437.6)).toBe(438);
+  });
+
+  it('база перетаскивания: сохранённая ширина важнее измеренной', () => {
+    expect(quickViewBasePx(500, 300)).toBe(500);
+    // Измеренное дробное число округляется: в стиль уходит целое, а не `480.6px`.
+    expect(quickViewBasePx(null, 480.6)).toBe(481);
+    // Сохранённое за границами садится на границу, а не на константу первого движения:
+    // иначе «сохранено 9000» и «ничего не сохранено» дали бы один и тот же док.
+    expect(quickViewBasePx(9000, 300)).toBe(MAX_QUICK_VIEW_PX);
+  });
+
+  it('база первого движения берётся из константы, когда измерить нечего', () => {
+    expect(quickViewBasePx(null, 0)).toBe(QUICK_VIEW_FIRST_DRAG_PX);
+    expect(quickViewBasePx(null, Number.NaN)).toBe(QUICK_VIEW_FIRST_DRAG_PX);
+    // Отрицательная ширина невозможна: это «нет измерения», а не «схлопнуть док».
+    expect(quickViewBasePx(null, -400)).toBe(QUICK_VIEW_FIRST_DRAG_PX);
+  });
+
+  it('ось движения задаёт грань дока, а не порядок цифр в событии', () => {
+    expect(quickViewCoord('left', { clientX: 11, clientY: 22 })).toBe(11);
+    expect(quickViewCoord('right', { clientX: 11, clientY: 22 })).toBe(11);
+    expect(quickViewCoord('top', { clientX: 11, clientY: 22 })).toBe(22);
+    expect(quickViewCoord('bottom', { clientX: 11, clientY: 22 })).toBe(22);
+  });
+
+  it('левая и верхняя границы растут назад, правая и нижняя — вперёд', () => {
+    expect(quickViewResizePx('left', 400, 300, 260)).toBe(440);
+    expect(quickViewResizePx('top', 400, 300, 260)).toBe(440);
+    expect(quickViewResizePx('right', 400, 300, 340)).toBe(440);
+    expect(quickViewResizePx('bottom', 400, 300, 340)).toBe(440);
+    // Обратное движение сужает док теми же пикселями, а не оставляет его на месте.
+    expect(quickViewResizePx('left', 400, 300, 340)).toBe(360);
+    expect(quickViewResizePx('bottom', 400, 300, 260)).toBe(360);
+  });
+
+  it('перетаскивание не выносит ширину за границы окна', () => {
+    expect(quickViewResizePx('left', 200, 0, 1000)).toBe(MIN_QUICK_VIEW_PX);
+    expect(quickViewResizePx('right', 1000, 0, 1000)).toBe(MAX_QUICK_VIEW_PX);
+  });
+
+  it('подпись называет число или «по панели»', () => {
+    expect(quickViewPxLabel(null)).toBe('по панели');
+    expect(quickViewPxLabel(437)).toBe('437 px');
+  });
+
+  it('журнал называет сохранённое число, а снятие — целевым состоянием', () => {
+    expect(quickViewSizeLog(437)).toContain('437 px');
+    expect(quickViewSizeLog(437)).toContain('сохранена');
+    expect(quickViewSizeLog(null)).toContain('снята');
+    expect(quickViewSizeLog(null)).toContain('по панели');
+  });
+
+  it('ручка каждой грани своей оси и классы не повторяются', () => {
+    expect(HANDLE_CLASS.left).toContain('cursor-col-resize');
+    expect(HANDLE_CLASS.right).toContain('cursor-col-resize');
+    expect(HANDLE_CLASS.top).toContain('cursor-row-resize');
+    expect(HANDLE_CLASS.bottom).toContain('cursor-row-resize');
+    // Четыре разных набора: одинаковый класс на двух гранях схлопнул бы ручку внутрь дока.
+    expect(new Set(Object.values(HANDLE_CLASS)).size).toBe(4);
   });
 });

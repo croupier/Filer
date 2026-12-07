@@ -248,6 +248,83 @@ export const QUICK_VIEW_HINT = 'Ctrl+Q — выключить; стрелки п
 /// называет и клавишу закрытия, и независимость от дока.
 export const QUICK_WINDOW_HINT = 'Ctrl+Shift+Q — закрыть окно; стрелки панели листают список, окно следует за курсором; в окне: стрелки и PgUp/PgDn листают тело, Esc — закрытие, Tab — фокус панели';
 
+/// Подпись размера дока для подсказки и журнала: `null` — «по панели», потому что
+/// собственная ширина ещё не сохранена и док делит дорожку противоположной панели.
+export function quickViewPxLabel(px: number | null): string {
+  return px === null ? 'по панели' : `${px} px`;
+}
+
+/// Границы собственной ширины дока. Уже 160 px в строке имени не остаётся ни имени,
+/// ни подписи формата, а шире 1200 px док вытесняет панель-источник из окна разумной
+/// ширины. Число из битого хранилища обязано вернуться в эти границы, а не тянуть сетку.
+export const MIN_QUICK_VIEW_PX = 160;
+export const MAX_QUICK_VIEW_PX = 1200;
+
+/// База первого перетаскивания, когда измерить нечего: в jsdom у элемента нулевая
+/// ширина, и отсчитывать дельту было бы не от чего — док схлопнулся бы до минимума
+/// при первом же движении. В живом браузере берётся фактическая ширина элемента.
+export const QUICK_VIEW_FIRST_DRAG_PX = 360;
+
+export function clampQuickViewPx(px: number): number {
+  return Math.min(Math.max(Math.round(px), MIN_QUICK_VIEW_PX), MAX_QUICK_VIEW_PX);
+}
+
+/// Грань дока, за которую тянут: сторона зависит от ориентации панелей и от того, в
+/// чьей ячейке стоит док (см. `quickViewDragEdge` в `layout.ts`).
+export type QuickViewEdge = 'left' | 'right' | 'top' | 'bottom';
+
+/// Ширина дока, с которой начинается перетаскивание: сохранённая, иначе измеренная,
+/// иначе константа первого движения. `NaN` и нуль — это «не измерено», а не «нулевая
+/// ширина»: иначе случайный клик по границе схлопнул бы док до минимума.
+export function quickViewBasePx(saved: number | null, measured: number): number {
+  if (saved !== null) return clampQuickViewPx(saved);
+  return Number.isFinite(measured) && measured > 0 ? clampQuickViewPx(measured) : QUICK_VIEW_FIRST_DRAG_PX;
+}
+
+/// Координата мыши по оси грани: верхняя и нижняя границы считают `clientY`, левая и
+/// правая — `clientX`. Отдельная функция, потому что грань выбирается по ориентации
+/// панелей, а проверка обязана сверять ось, а не угадывать её по имени грани.
+export function quickViewCoord(
+  edge: QuickViewEdge,
+  event: { clientX: number; clientY: number },
+): number {
+  return edge === 'top' || edge === 'bottom' ? event.clientY : event.clientX;
+}
+
+/// Классы ручки на каждой грани: литералы, а не собранная строка — Tailwind берёт
+/// классы из исходника, и склейка `w-` + числа в stylesheet не появилась бы. Ручка
+/// широкая (10 px) и прозрачная: у дока тонкая рамка, и попадание по ней мышью было бы
+/// лотереей, а видимая линия меняла бы разметку дока при каждом включении режима.
+export const HANDLE_CLASS: Record<QuickViewEdge, string> = {
+  left: 'inset-y-0 left-0 w-2.5 cursor-col-resize',
+  right: 'inset-y-0 right-0 w-2.5 cursor-col-resize',
+  top: 'inset-x-0 top-0 h-2.5 cursor-row-resize',
+  bottom: 'inset-x-0 bottom-0 h-2.5 cursor-row-resize',
+};
+
+/// Новый размер по движению мыши. Знак дельты ставит грань: левая и верхняя границы
+/// растут, когда курсор уходит назад (док стоит справа или снизу), правая и нижняя —
+/// когда уходит вперёд. Живёт отдельной функцией, потому что в jsdom нет раскладки и
+/// проверка сверяет число, а не поведение сетки.
+export function quickViewResizePx(
+  edge: QuickViewEdge,
+  startPx: number,
+  startCoord: number,
+  coord: number,
+): number {
+  const delta = edge === 'left' || edge === 'top' ? startCoord - coord : coord - startCoord;
+  return clampQuickViewPx(startPx + delta);
+}
+
+/// Строка журнала на сохранение и снятие собственной ширины: результат действия.
+/// Снятие называет целевое состояние словами, потому что после него дока на экране
+/// может и не быть (режим выключен), и сверить «по панели» числом нечем.
+export function quickViewSizeLog(px: number | null): string {
+  return px === null
+    ? 'быстрый просмотр: ширина дока снята — док снова по панели'
+    : `быстрый просмотр: ширина дока сохранена — ${px} px`;
+}
+
 /// Шаг прокрутки тела дока, когда фокус в нём (TC 3.2, #331 (б)). Пиксели, а не
 /// строки: у дока нет модели строк для картинки и медиа, а прокрутка одна для всех
 /// форм показа. `clientHeight` в теле отсутствует, поэтому страница — тоже константа.
