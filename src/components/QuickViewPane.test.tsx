@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import { QuickViewPane } from './QuickViewPane';
 import type { QuickViewEntry } from '../lib/quickView';
+import type { DirectoryFootprint } from '../lib/files';
 import type { PreviewView } from '../lib/preview';
 
 /// Этап 174 (TC 3.2, #331 шаг 1): док быстрого просмотра.
@@ -76,6 +77,9 @@ function renderPane(over: Partial<ComponentProps<typeof QuickViewPane>> = {}) {
     side: 'right',
     entry: file(),
     view: textView(),
+    // Занятость каталога док спрашивает отдельно (шаг #331 (а)): по умолчанию её нет,
+    // и кейсы ниже подставляют то состояние, которое проверяют.
+    footprint: { status: 'idle' },
     onClose,
   };
   mounted = render(<QuickViewPane {...props} {...over} />);
@@ -89,6 +93,23 @@ const bar = () => document.querySelector('[data-qv-bar]')?.textContent;
 const bodyText = () => document.querySelector('[data-qv-text]')?.textContent;
 const notice = () => document.querySelector('[data-qv-notice]')?.textContent;
 const query = (selector: string) => document.querySelector(selector);
+
+// Ответ команды замера каталога (шаг #331 (а)) конструктором, а не литералом в каждом
+// кейсе: поле `scanned` в строку дока не входит вовсе, и его отсутствие в тесте не
+// должно означать, что его нет в ответе.
+const measured = (
+  over: Partial<Omit<DirectoryFootprint, 'path'>> = {},
+): DirectoryFootprint => ({
+  path: 'D:\\notes\\docs',
+  bytes: 4096,
+  files: 12,
+  dirs: 3,
+  scanned: 15,
+  incomplete: false,
+  cancelled: false,
+  error: null,
+  ...over,
+});
 
 describe('док быстрого просмотра (TC 3.2, шаг 1)', () => {
   it('это область, а не окно: список остаётся владельцем клавиш', () => {
@@ -143,6 +164,47 @@ describe('док быстрого просмотра (TC 3.2, шаг 1)', () => 
     expect(bar()).toContain('docs');
     expect(notice()).toContain('каталог');
     expect(query('[data-qv-text]')).toBeNull();
+    // Обход не запущен (`idle`), и строки о занятом месте в доке быть не должно.
+    expect(query('[data-qv-footprint]')).toBeNull();
+  });
+
+  /// Шаг #331 (а) (Этап 186): донор показывает занятое место, когда курсор на папке.
+  it('каталог показывает занятое место, файл — нет', () => {
+    const dir = file({ name: 'docs', isDir: true, size: null });
+    const { rerenderProps } = renderPane({
+      entry: dir,
+      footprint: { status: 'ready', footprint: measured() },
+    });
+    expect(query('[data-qv-footprint]')?.textContent)
+      .toBe('занятое место: 4.00 КиБ, 12 файлов, 3 каталога');
+
+    // Тот же ответ под файлом показать нельзя: у файла есть размер строки панели,
+    // и вторая цифра означала бы другой объект.
+    rerenderProps({ entry: file(), footprint: { status: 'ready', footprint: measured() } });
+    expect(query('[data-qv-footprint]')).toBeNull();
+  });
+
+  it('недошедший обход назван нижней границей, а не точным числом', () => {
+    renderPane({
+      entry: file({ name: 'docs', isDir: true, size: null }),
+      footprint: { status: 'ready', footprint: measured({ incomplete: true }) },
+    });
+    expect(query('[data-qv-footprint]')?.textContent)
+      .toBe('занятое место: не менее 4.00 КиБ, 12 файлов, 3 каталога');
+  });
+
+  it('ожидание обхода и его отказ названы строкой, а не пустотой', () => {
+    const dir = file({ name: 'docs', isDir: true, size: null });
+    const { rerenderProps } = renderPane({ entry: dir, footprint: { status: 'loading' } });
+    expect(query('[data-qv-footprint]')?.textContent).toBe('занятое место: считаю…');
+
+    rerenderProps({ footprint: { status: 'failed', message: 'В демо-режиме занятое место каталога не измеряется' } });
+    expect(query('[data-qv-footprint]')?.textContent)
+      .toBe('занятое место неизвестно: В демо-режиме занятое место каталога не измеряется');
+
+    // Команда вернула причину на своей стороне: она обязана дойти до пользователя.
+    rerenderProps({ footprint: { status: 'ready', footprint: measured({ error: 'отказ доступа' }) } });
+    expect(query('[data-qv-footprint]')?.textContent).toBe('занятое место неизвестно: отказ доступа');
   });
 
   it('удалённый файл назван нереализованным, а не пустым', () => {

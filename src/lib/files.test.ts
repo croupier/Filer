@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   cancelCommandLine,
+  cancelDirectoryFootprint,
   cancelRemoteListing,
   closeAppWindow,
   destroyAppWindow,
+  directoryFootprint,
   expandSelection,
   findLeftoverArtifacts,
   hostOnlyEntry,
@@ -624,5 +626,51 @@ describe('уничтожение окна и слушатель закрытия
     const unsubscribe = await onAppCloseRequested(() => true);
     expect(onCloseRequested).not.toHaveBeenCalled();
     expect(() => unsubscribe()).not.toThrow();
+  });
+});
+
+/// Шаг #331 (а) (Этап 186): занятость каталога под курсором дока. Имена аргументов —
+/// контракт с `src-tauri/src/capacity.rs`: `request_id` в теле доехал бы как `undefined`,
+/// обход не зарегистрировался бы, и снятие на шаге курсора молча вернуло бы `false`.
+describe('занятость каталога (TC 3.2, #331 (а))', () => {
+  const answer = {
+    path: '/tmp/src', bytes: 40, files: 2, dirs: 1, scanned: 3,
+    incomplete: false, cancelled: false, error: null,
+  };
+
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invoked.mockReset();
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('обход идёт своей командой и своими именами аргументов', async () => {
+    invoked.mockResolvedValue(answer);
+    await expect(directoryFootprint('/tmp/src', 'qv-fp-1')).resolves.toEqual(answer);
+    expect(JSON.stringify(invoked.mock.calls[0])).toBe(
+      '["directory_footprint",{"path":"/tmp/src","requestId":"qv-fp-1"}]',
+    );
+  });
+
+  it('снятие передаёт id своей формой', async () => {
+    invoked.mockResolvedValue(true);
+    await expect(cancelDirectoryFootprint('qv-fp-1')).resolves.toBe(true);
+    expect(invoked).toHaveBeenCalledWith('cancel_directory_footprint', { requestId: 'qv-fp-1' });
+  });
+
+  it('пустой id не улетает в бэкенд: под ним обход не регистрируется', async () => {
+    await expect(cancelDirectoryFootprint('')).resolves.toBe(false);
+    expect(invoked).not.toHaveBeenCalled();
+  });
+
+  it('в демо-режиме обход отказывает, а не показывает нули', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(directoryFootprint('/tmp/src', 'qv-fp-1'))
+      .rejects.toThrow('В демо-режиме занятое место каталога не измеряется');
+    await expect(cancelDirectoryFootprint('qv-fp-1')).resolves.toBe(false);
+    expect(invoked).not.toHaveBeenCalled();
   });
 });

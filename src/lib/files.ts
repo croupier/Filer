@@ -639,6 +639,43 @@ export async function readPreviewBytes(
   return new Uint8Array(body);
 }
 
+/// Занятость каталога под курсором (TC 3.2, #331 (а)) — зеркало `Footprint` из
+/// `src-tauri/src/capacity.rs`. `incomplete` значит, что показанные числа являются
+/// нижней границей: обход упёрся в бюджет времени или в потолок объектов либо не
+/// смог прочитать вложенный каталог.
+export interface DirectoryFootprint {
+  path: string;
+  bytes: number;
+  files: number;
+  dirs: number;
+  scanned: number;
+  incomplete: boolean;
+  cancelled: boolean;
+  error: string | null;
+}
+
+/// Сколько каталог занимает на диске. Строка панели отдаёт размер только файла,
+/// поэтому для каталога нужен отдельный обход, и он ограничен по времени: док
+/// обязан открыться, пока пользователь читает предыдущую строку.
+///
+/// Нечитаемые подкаталоги здесь терпятся, а не называют отказом: предпроверка
+/// передачи, которой нужен точный ответ, — другая команда
+/// (`local_transfer_capacity`), и она сдаётся на первой же ошибке.
+///
+/// `requestId` — ключ снятия: бэкенд регистрирует обход до старта фонового
+/// потока, поэтому снятие, пришедшее сразу после шага курсора, тоже находит его.
+export async function directoryFootprint(path: string, requestId: string): Promise<DirectoryFootprint> {
+  if (!isTauri()) throw new Error('В демо-режиме занятое место каталога не измеряется');
+  return invoke<DirectoryFootprint>('directory_footprint', { path, requestId });
+}
+
+/// Досрочное снятие обхода (шаг курсора, выключение дока). `false` — обход с этим
+/// id уже завершился, и это не ошибка отмены: диск больше не читается.
+export async function cancelDirectoryFootprint(requestId: string): Promise<boolean> {
+  if (!isTauri() || !requestId) return false;
+  return invoke<boolean>('cancel_directory_footprint', { requestId });
+}
+
 /// Ответ строки панели: что напечатано, с каким кодом завершилось и куда уйти.
 /// Формы совпадают с `CommandOutcome` из `src-tauri/src/cmdline.rs`: `exit` —
 /// `null`, когда кода нет (команда снята стеной или выполнена внутри), `directory`

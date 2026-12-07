@@ -2,8 +2,12 @@
 
 use crate::platform::quiet_command;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::async_runtime::spawn_blocking;
 
 const MAX_ESTIMATE_ENTRIES: u64 = 100_000;
@@ -238,6 +242,208 @@ pub fn estimate_path(path: &Path) -> Result<Option<SizeEstimate>, String> {
     Ok(Some(SizeEstimate { bytes, entries }))
 }
 
+/// Занятость каталога под курсором дока быстрого просмотра (TC 3.2, #331 (а)).
+///
+/// Отличие от `estimate_path` намеренное: предпроверка передачи обязана назвать
+/// точное требование к месту, поэтому она сдаётся на первом нечитаемом
+/// подкаталоге и на потолке объектов. Доку нужны числа сейчас, а не отказ через
+/// минуту, поэтому обход терпит ошибки чтения, упирается в бюджет времени и
+/// ставит `incomplete`, когда обошёл не всё: показанное число становится
+/// нижним, и фронт обязан назвать это словом.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Footprint {
+    /// Запрошенный путь: ответ обязан называть его, иначе фронт не отличит
+    /// замер, вернувшийся под уже другую строку дока.
+    pub path: String,
+    /// Сумма размеров файлов; сами каталоги в неё не входят.
+    pub bytes: u64,
+    pub files: u64,
+    /// Подкаталоги, в которые зашли.
+    pub dirs: u64,
+    /// Записей каталога прочитано — без самой запрошенной директории.
+    pub scanned: u64,
+    /// Обход не дошёл до конца: отказ чтения, потолок объектов или бюджет.
+    /// Число ниже истинного.
+    pub incomplete: bool,
+    /// Обход снят по `requestId`: часть чисел относится к оборванному дереву.
+    pub cancelled: bool,
+    /// Причина, по которой не читается сам запрошенный каталог. Ошибки
+    /// вложенных каталогов сюда не попадают: они оставляют `incomplete`.
+    pub error: Option<String>,
+}
+
+const MAX_FOOTPRINT_ENTRIES: u64 = 100_000;
+const FOOTPRINT_BUDGET: Duration = Duration::from_millis(2_000);
+/// Проверка флага и бюджета не должна стоить дороже самого обхода: атомарное
+/// чтение на каждой записи каталога заметнее на медленных томах, чем раз
+/// столько записей.
+const FOOTPRINT_POLL_STEP: u64 = 512;
+
+fn footprints() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+fn footprints_lock() -> MutexGuard<'static, HashMap<String, Arc<AtomicBool>>> {
+    footprints()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Запись реестра на время одного обхода — тот же контракт, что у поиска и
+/// командной строки: регистрация появляется до ухода в фоновый поток, поэтому
+/// снятие находит флаг, даже если диск ещё не начали читать. Повторный id
+/// перезаписывает запись, а прежний поток при своём выходе не выписывает чужую
+/// регистрацию — см. `Drop`.
+struct FootprintGuard {
+    key: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl FootprintGuard {
+    fn start(key: &str) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        footprints_lock().insert(key.to_string(), Arc::clone(&cancelled));
+        Self {
+            key: key.to_string(),
+            cancelled,
+        }
+    }
+}
+
+impl Drop for FootprintGuard {
+    fn drop(&mut self) {
+        let mut registry = footprints_lock();
+        let ours = registry
+            .get(&self.key)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &self.cancelled));
+        if ours {
+            registry.remove(&self.key);
+        }
+    }
+}
+
+/// Сумма размеров и числа объектов. Символическую ссылку считаем отдельным
+/// объектом и не разворачиваем: дерево со ссылкой на предка иначе не сходится.
+/// Отказа здесь нет как класса — вместо него числа и флаг `incomplete`, поэтому
+/// вызывающая сторона не может показать пустой док, не назвав причину.
+pub fn measure_footprint(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    max_entries: u64,
+    budget: Duration,
+) -> Footprint {
+    let stopped = |flag: Option<&AtomicBool>| flag.is_some_and(|flag| flag.load(Ordering::SeqCst));
+    let started = Instant::now();
+    let mut result = Footprint {
+        path: path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let root_metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            result.error = Some(format!("{}: {error}", path.display()));
+            result.incomplete = true;
+            return result;
+        }
+    };
+    if !root_metadata.is_dir() {
+        result.bytes = root_metadata.len();
+        result.files = 1;
+        result.scanned = 1;
+        return result;
+    }
+
+    let mut pending = vec![PathBuf::from(path)];
+    while let Some(directory) = pending.pop() {
+        if stopped(cancel) || started.elapsed() >= budget {
+            result.cancelled = stopped(cancel);
+            result.incomplete = true;
+            return result;
+        }
+        let read_dir = match fs::read_dir(&directory) {
+            Ok(read_dir) => read_dir,
+            Err(_) => {
+                result.incomplete = true;
+                continue;
+            }
+        };
+        for entry in read_dir {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    result.incomplete = true;
+                    continue;
+                }
+            };
+            result.scanned += 1;
+            if result.scanned > max_entries {
+                result.incomplete = true;
+                return result;
+            }
+            let polled = result.scanned % FOOTPRINT_POLL_STEP == 0;
+            if polled && (stopped(cancel) || started.elapsed() >= budget) {
+                result.cancelled = stopped(cancel);
+                result.incomplete = true;
+                return result;
+            }
+            let entry_path = entry.path();
+            match entry_path.symlink_metadata() {
+                Ok(metadata) if metadata.is_dir() => {
+                    result.dirs += 1;
+                    pending.push(entry_path);
+                }
+                Ok(metadata) => {
+                    result.files += 1;
+                    result.bytes = result.bytes.saturating_add(metadata.len());
+                }
+                Err(_) => result.incomplete = true,
+            }
+        }
+    }
+    result
+}
+
+/// Отмена обхода по id запроса. `true` — запись реестра найдена и флаг поднят.
+/// Запись не выписывается отсюда: её снимает выход потока, иначе снятие
+/// освободило бы id для нового обхода, а прежний поток затёр бы его флаг на
+/// выходе.
+fn cancel_footprint(key: &str) -> bool {
+    let Some(flag) = footprints_lock().get(key).cloned() else {
+        return false;
+    };
+    flag.store(true, Ordering::SeqCst);
+    true
+}
+
+/// Занятость каталога для дока быстрого просмотра. `requestId` — ключ снятия,
+/// пустой id означает обход без канала отмены (замер из теста или другой части
+/// программы): поток обязан дождаться того же обхода, который сам запустил.
+#[tauri::command]
+pub async fn directory_footprint(path: String, request_id: String) -> Result<Footprint, String> {
+    let guard = (!request_id.trim().is_empty()).then(|| FootprintGuard::start(&request_id));
+    let cancel = guard.as_ref().map(|guard| Arc::clone(&guard.cancelled));
+    spawn_blocking(move || {
+        measure_footprint(
+            Path::new(&path),
+            cancel.as_deref(),
+            MAX_FOOTPRINT_ENTRIES,
+            FOOTPRINT_BUDGET,
+        )
+    })
+    .await
+    .map_err(|error| format!("Замер каталога прерван: {error}"))
+}
+
+/// Снятие обхода по id: док зовёт его при шаге курсора, иначе прошлый замер
+/// большого дерева продолжает читать диск уже скрытого каталога. `false` —
+/// обход с таким id уже завершился, и это не ошибка отмены.
+#[tauri::command]
+pub fn cancel_directory_footprint(request_id: String) -> bool {
+    cancel_footprint(&request_id)
+}
+
 pub fn capacity_for_path(path: &str) -> Result<Capacity, String> {
     #[cfg(unix)]
     {
@@ -407,6 +613,167 @@ mod tests {
         assert_eq!(estimate.bytes, 168);
         assert_eq!(estimate.entries, 4);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn footprint_counts_files_dirs_and_survives_an_unreadable_directory() {
+        let root = crate::test_sandbox("footprint-tree");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub/deep")).unwrap();
+        fs::write(root.join("a.bin"), vec![0u8; 123]).unwrap();
+        fs::write(root.join("sub/b.bin"), vec![0u8; 45]).unwrap();
+        let plain = measure_footprint(&root, None, MAX_FOOTPRINT_ENTRIES, FOOTPRINT_BUDGET);
+        assert_eq!(plain.bytes, 168);
+        assert_eq!((plain.files, plain.dirs, plain.scanned), (2, 2, 4));
+        assert!(!plain.incomplete && !plain.cancelled && plain.error.is_none());
+
+        // Нечитаемый подкаталог не отменяет число: док показывает нижнюю границу
+        // и обязан назвать её таковой, а не молча соврать полным деревом.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root.join("sub/deep"), fs::Permissions::from_mode(0o000)).unwrap();
+            let blocked = measure_footprint(&root, None, MAX_FOOTPRINT_ENTRIES, FOOTPRINT_BUDGET);
+            // Под «root» каталог читается и при 0o000, поэтому сверяем флаг с тем,
+            // что ОС действительно отказала: правило «отказ ⇒ нижняя граница».
+            assert_eq!(
+                blocked.incomplete,
+                fs::read_dir(root.join("sub/deep")).is_err()
+            );
+            assert_eq!(blocked.bytes, 168);
+            assert!(!blocked.cancelled);
+            fs::set_permissions(&root.join("sub/deep"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn footprint_of_a_single_file_names_that_file_only() {
+        let root = crate::test_sandbox("footprint-file");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("one.bin");
+        fs::write(&file, vec![0u8; 7]).unwrap();
+        let plain = measure_footprint(&file, None, MAX_FOOTPRINT_ENTRIES, FOOTPRINT_BUDGET);
+        assert_eq!((plain.bytes, plain.files, plain.dirs, plain.scanned), (7, 1, 0, 1));
+        assert!(!plain.incomplete);
+        assert_eq!(plain.path, file.to_string_lossy());
+
+        // Ссылка — отдельный объект: обход предка через симлинк не сходился бы.
+        #[cfg(unix)]
+        {
+            let link = root.join("loop");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            let linked = measure_footprint(&root, None, MAX_FOOTPRINT_ENTRIES, FOOTPRINT_BUDGET);
+            // Ссылка на предка: разворот её содержимого дал бы бесконечный обход
+            // и упор в потолок объектов. Здесь засчитана сама ссылка.
+            assert_eq!((linked.files, linked.dirs, linked.scanned), (2, 0, 2));
+            assert!(!linked.incomplete);
+            assert_eq!(
+                linked.bytes,
+                7 + fs::symlink_metadata(&link).unwrap().len()
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn footprint_stops_on_the_entry_cap_and_on_a_spent_budget() {
+        let root = crate::test_sandbox("footprint-cap");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for index in 0..8 {
+            fs::write(root.join(format!("f{index}.bin")), vec![0u8; 10]).unwrap();
+        }
+
+        let capped = measure_footprint(&root, None, 3, FOOTPRINT_BUDGET);
+        assert_eq!(capped.scanned, 4);
+        assert!(capped.incomplete && !capped.cancelled);
+
+        // Нулевой бюджет читает только сам каталог: проверка обязана отличать
+        // «не успели» от «там пусто», иначе док соврёт нулём.
+        let rushed = measure_footprint(&root, None, MAX_FOOTPRINT_ENTRIES, Duration::ZERO);
+        assert_eq!(rushed.scanned, 0);
+        assert!(rushed.incomplete && !rushed.cancelled);
+
+        let flag = AtomicBool::new(true);
+        let stopped = measure_footprint(&root, Some(&flag), MAX_FOOTPRINT_ENTRIES, FOOTPRINT_BUDGET);
+        assert!(stopped.cancelled && stopped.incomplete);
+        assert_eq!(stopped.scanned, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn footprint_notices_cancellation_while_it_walks_one_directory() {
+        let root = crate::test_sandbox("footprint-poll");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // Каталог обязан заведомо читаться дольше задержки снятия: проверка флага
+        // только на выходе к следующему каталогу тут не сработала бы вовсе, и
+        // снятый обход дочитал бы всё дерево уже скрытого дока.
+        let entries = (FOOTPRINT_POLL_STEP * 24) as usize;
+        for index in 0..entries {
+            fs::write(root.join(format!("f{index}.bin")), b"x").unwrap();
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        let watcher = Arc::clone(&flag);
+        let signer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1));
+            watcher.store(true, Ordering::SeqCst);
+        });
+        let stopped = measure_footprint(
+            &root,
+            Some(&flag),
+            MAX_FOOTPRINT_ENTRIES,
+            Duration::from_secs(60),
+        );
+        signer.join().unwrap();
+        assert!(stopped.cancelled, "обход не заметил снятие внутри каталога");
+        assert!(stopped.incomplete);
+        assert!(
+            (stopped.scanned as usize) < entries,
+            "дочитан весь каталог: {stopped:?}",
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn footprint_of_a_missing_path_names_the_path_instead_of_failing() {
+        let root = crate::test_sandbox("footprint-missing");
+        let absent = root.join("нет-такого-каталога-186");
+        let plain = measure_footprint(&absent, None, MAX_FOOTPRINT_ENTRIES, FOOTPRINT_BUDGET);
+        assert_eq!(plain.bytes, 0);
+        assert!(plain.incomplete && !plain.cancelled);
+        let message = plain.error.unwrap_or_default();
+        assert!(message.contains("нет-такого-каталога-186"), "{message}");
+    }
+
+    #[test]
+    fn footprint_cancellation_targets_the_newest_request_id() {
+        let key = "footprint-186-collision";
+        let first = FootprintGuard::start(key);
+        let second = FootprintGuard::start(key);
+        assert!(!first.cancelled.load(Ordering::SeqCst));
+        assert!(cancel_footprint(key), "id не указывает на новый обход");
+        assert!(
+            !first.cancelled.load(Ordering::SeqCst),
+            "снятие ушло прежнему обходу с тем же id"
+        );
+        assert!(second.cancelled.load(Ordering::SeqCst), "новый обход не снят");
+        drop(first);
+        assert!(
+            cancel_footprint(key),
+            "выход прежнего обхода снял чужую регистрацию"
+        );
+        assert!(
+            !cancel_footprint("нет-такого-обхода-186"),
+            "отменён несуществующий id"
+        );
+        drop(second);
+        assert!(
+            !cancel_footprint(key),
+            "запись осталась в реестре после выхода обхода"
+        );
     }
 
     #[test]

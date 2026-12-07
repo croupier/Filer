@@ -89,6 +89,8 @@ pub fn run() {
             files::refresh_object,
             files::find_leftover_artifacts,
             capacity::local_transfer_capacity,
+            capacity::directory_footprint,
+            capacity::cancel_directory_footprint,
             files::resolve_local_selection,
             files::parent_directory,
             files::prepare_transfer,

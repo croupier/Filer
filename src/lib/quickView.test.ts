@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  footprintLabel,
   planQuickView,
   quickViewBar,
   quickViewEntryOf,
@@ -7,8 +8,10 @@ import {
   quickViewRefusal,
   quickViewSizeLabel,
   QUICK_VIEW_HINT,
+  type FootprintState,
   type QuickViewEntry,
 } from './quickView';
+import type { DirectoryFootprint } from './files';
 import type { PreviewView } from './preview';
 
 // Байты, как в соседних слоях, собираются литералами: подпись формата — ровно несколько
@@ -213,5 +216,62 @@ describe('подписи дока', () => {
 
   it('подвал дока называет клавишу выключения', () => {
     expect(QUICK_VIEW_HINT).toContain('Ctrl+Q');
+  });
+});
+
+// Шаг #331 (а) (Этап 186): донор показывает сведения о занятом месте, когда курсор
+// стоит на папке. Ответ обхода приходит одним числом и двумя флагами, а форма строки —
+// здесь: у слоя нет ни Tauri, ниDOM, и проверка обязана видеть текст целиком.
+describe('занятое место каталога под курсором (TC 3.2, #331 (а))', () => {
+  const dir = entry({ name: 'src', path: '/tmp/src', size: null, isDir: true });
+  const answer = (over: Partial<DirectoryFootprint> = {}): DirectoryFootprint => ({
+    path: '/tmp/src',
+    bytes: 4096,
+    files: 12,
+    dirs: 3,
+    scanned: 15,
+    incomplete: false,
+    cancelled: false,
+    error: null,
+    ...over,
+  });
+  const ready = (over: Partial<DirectoryFootprint> = {}): FootprintState => ({
+    status: 'ready',
+    footprint: answer(over),
+  });
+
+  it('строка относится к каталогу и появляется только с запрошенным обходом', () => {
+    expect(footprintLabel(dir, { status: 'idle' })).toBeNull();
+    expect(footprintLabel(dir, { status: 'loading' })).toBe('занятое место: считаю…');
+    expect(footprintLabel(entry(), ready())).toBeNull();
+    expect(footprintLabel(null, ready())).toBeNull();
+  });
+
+  it('дошедший обход назван точными числами', () => {
+    expect(footprintLabel(dir, ready())).toBe('занятое место: 4.00 КиБ, 12 файлов, 3 каталога');
+    expect(footprintLabel(dir, ready({ bytes: 1, files: 1, dirs: 1, scanned: 2 })))
+      .toBe('занятое место: 1 Б, 1 файл, 1 каталог');
+    expect(footprintLabel(dir, ready({ bytes: 0, files: 0, dirs: 0, scanned: 0 })))
+      .toBe('занятое место: 0 Б, 0 файлов, 0 каталогов');
+  });
+
+  it('недошедший обход назван нижней границей', () => {
+    expect(footprintLabel(dir, ready({ incomplete: true })))
+      .toBe('занятое место: не менее 4.00 КиБ, 12 файлов, 3 каталога');
+  });
+
+  it('разряды счётчиков разделяются тонким пробелом', () => {
+    // Разделитель берётся кодовой точкой, а не литералом: U+202f глазом не
+    // отличается от пробела, и напечатанный текст проверки молчал бы в обе стороны.
+    const thin = String.fromCharCode(0x202f);
+    expect(footprintLabel(dir, ready({ bytes: 1_536, files: 1004, dirs: 101 })))
+      .toBe(`занятое место: 1.50 КиБ, 1${thin}004 файла, 101 каталог`);
+  });
+
+  it('отказ команды и отказ самого каталога названы причиной, а не нулём', () => {
+    expect(footprintLabel(dir, { status: 'failed', message: 'обход прерван' }))
+      .toBe('занятое место неизвестно: обход прерван');
+    expect(footprintLabel(dir, ready({ error: 'нет такого каталога', bytes: 0, files: 0, dirs: 0, scanned: 0 })))
+      .toBe('занятое место неизвестно: нет такого каталога');
   });
 });

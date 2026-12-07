@@ -15,7 +15,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { BottomDock } from './components/BottomDock';
 import { QuickViewPane } from './components/QuickViewPane';
-import { quickViewLog, type QuickViewEntry } from './lib/quickView';
+import { quickViewLog, type FootprintState, type QuickViewEntry } from './lib/quickView';
 import type { PreviewView } from './lib/preview';
 import type { HexWidth } from './lib/hexdump';
 import { FilePanel } from './components/FilePanel';
@@ -23,7 +23,7 @@ import { Dialog, type DialogRequest } from './components/Dialog';
 import type { SettingsPage } from './components/SettingsDialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, type SearchRequest } from './lib/files';
+import { cancelDirectoryFootprint, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, type SearchRequest } from './lib/files';
 import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
 import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
 import { quitGuard, runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
@@ -247,6 +247,10 @@ export default function App() {
   /// быть отброшен токеном, иначе шаг по списку показал бы текст прошлого объекта.
   const [quickViewBody, setQuickViewBody] = useState<PreviewView>({ status: 'loading' });
   const quickViewToken = useRef(0);
+  /// Занятость каталога под курсором дока (TC 3.2, #331 (а)): отдельное состояние,
+  /// потому что файл читается байтами, а каталог — обходом, и у них разные отказы.
+  const [quickViewFootprint, setQuickViewFootprint] = useState<FootprintState>({ status: 'idle' });
+  const footprintToken = useRef(0);
   const [orientation, setOrientation] = useState<PanelOrientation>(layoutInit.orientation);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
   const [renameTemplates, setRenameTemplates] = useState<RenameTemplate[]>(loadRenameTemplates);
@@ -496,6 +500,39 @@ export default function App() {
           message: error instanceof Error ? error.message : String(error),
         });
       });
+  }, [quickViewEntry, quickViewSource]);
+
+  /// Занятость каталога под курсором (TC 3.2, #331 (а)). Строка панели отдаёт размер
+  /// только файла, поэтому директория считается отдельным обходом с бюджетом времени:
+  /// док обязан появиться, пока пользователь читает предыдущую строку. Токен снимает
+  /// идущий обход на шаге курсора, на выключении режима и при размонтировании, иначе
+  /// большой каталог продолжал бы читать диск уже скрытого дока.
+  useEffect(() => {
+    const token = footprintToken.current + 1;
+    footprintToken.current = token;
+    if (quickViewSource === null || quickViewEntry === null || !quickViewEntry.isDir || quickViewEntry.remote) {
+      setQuickViewFootprint({ status: 'idle' });
+      return;
+    }
+    const requestId = `qv-fp-${token}`;
+    setQuickViewFootprint({ status: 'loading' });
+    void directoryFootprint(quickViewEntry.path, requestId)
+      .then((footprint) => {
+        if (footprintToken.current !== token) return;
+        setQuickViewFootprint({ status: 'ready', footprint });
+      })
+      .catch((error: unknown) => {
+        if (footprintToken.current !== token) return;
+        setQuickViewFootprint({
+          status: 'failed',
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
+    return () => {
+      // Возврат снятия не проверяется: живой обход уже найден флагом, а завершившийся
+      // больше не читает диск, и повторный вызов — не ошибка пользователя.
+      void cancelDirectoryFootprint(requestId).catch(() => {});
+    };
   }, [quickViewEntry, quickViewSource]);
 
   /// `Ctrl+Q`: включить док над строкой под курсором активной панели и выключить повтором —
@@ -2457,6 +2494,7 @@ export default function App() {
             side={quickViewPaneSide ?? 'right'}
             entry={quickViewEntry}
             view={quickViewBody}
+            footprint={quickViewFootprint}
             className={layout.pane}
             onClose={toggleQuickView}
           />

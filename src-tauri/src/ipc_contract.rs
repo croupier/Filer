@@ -27,6 +27,8 @@ mod tests {
                 crate::files::prepare_create,
                 crate::files::find_leftover_artifacts,
                 crate::capacity::local_transfer_capacity,
+                crate::capacity::directory_footprint,
+                crate::capacity::cancel_directory_footprint,
                 crate::remote::remote_parent_directory,
                 crate::sync::sync_plan,
                 crate::tree::tree_children,
@@ -426,6 +428,53 @@ mod tests {
         let answer = invoke("cancel_command_line", json!({ "requestId": "нет-такого-запуска-157" }))
             .expect("cancel_command_line должен ответить");
         assert_eq!(answer, false, "несуществующий запуск отменён: {answer}");
+    }
+
+    /// Замер каталога для дока (TC 3.2): имена аргументов и поля ответа
+    /// проверяются здесь, потому что расхождение дало бы системный «missing
+    /// required key» вместо чисел, а пустой `requestId` обязан оставить обход
+    /// без регистрации — иначе снятие отменило бы чужой id.
+    #[test]
+    fn directory_footprint_answers_with_the_dock_shape() {
+        let root = crate::test_sandbox("ipc-footprint");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub")).expect("песочница проверки не создана");
+        fs::write(root.join("a.bin"), vec![0u8; 12]).expect("файл замера не создан");
+        fs::write(root.join("sub/b.bin"), vec![0u8; 5]).expect("вложенный файл не создан");
+
+        let answer = invoke(
+            "directory_footprint",
+            json!({ "path": root.to_string_lossy(), "requestId": "ipc-186-tree" }),
+        )
+        .expect("directory_footprint должен ответить");
+        assert_eq!(answer["path"], json!(root.to_string_lossy()));
+        assert_eq!(answer["bytes"], json!(17));
+        assert_eq!(answer["files"], json!(2));
+        assert_eq!(answer["dirs"], json!(1));
+        assert_eq!(answer["scanned"], json!(3));
+        assert_eq!(answer["incomplete"], json!(false));
+        assert_eq!(answer["cancelled"], json!(false));
+        assert_eq!(answer["error"], json!(null));
+
+        let anonymous = invoke(
+            "directory_footprint",
+            json!({ "path": root.to_string_lossy(), "requestId": "   " }),
+        )
+        .expect("анонимный замер не ответил");
+        assert_eq!(anonymous["bytes"], json!(17));
+        let orphan = invoke("cancel_directory_footprint", json!({ "requestId": "   " }))
+            .expect("снятие без ключа должно ответить");
+        assert_eq!(orphan, false, "анонимный обход оставил запись в реестре: {orphan}");
+        assert_eq!(
+            invoke(
+                "cancel_directory_footprint",
+                json!({ "requestId": "нет-такого-обхода-186" })
+            )
+            .expect("снятие должно ответить"),
+            false,
+            "несуществующий обход отменён"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

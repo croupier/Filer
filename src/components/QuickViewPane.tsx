@@ -1,11 +1,13 @@
 import { useEffect, useMemo } from 'react';
 import { FileText, X } from 'lucide-react';
 import {
+  footprintLabel,
   planQuickView,
   quickViewBar,
   quickViewRefusal,
   quickViewSizeLabel,
   QUICK_VIEW_HINT,
+  type FootprintState,
   type QuickViewEntry,
   type QuickViewSurface,
 } from '../lib/quickView';
@@ -33,6 +35,9 @@ export interface QuickViewPaneProps {
   entry: QuickViewEntry | null;
   /// Тело объекта: то же состояние, что у окна `F3` (`loading`/`error`/`ready` с байтами).
   view: PreviewView;
+  /// Занятость каталога под курсором (TC 3.2, #331 (а)). Строка появляется только над
+  /// директорией: для файла размер отдаёт строка панели, и второй цифры в доке не нужно.
+  footprint: FootprintState;
   /// Ячейка сетки приложения (`layoutClasses().pane`): док стоит в ней, а не в потоке —
   /// иначе скрытая панель освобождает свою колонку, и док уезжает на рельс.
   className?: string;
@@ -56,8 +61,10 @@ function useBodyUrl(surface: QuickViewSurface | null): string | null {
   }, [bytes, mime]);
 }
 
-export function QuickViewPane({ side, entry, view, className, onClose }: QuickViewPaneProps) {
+export function QuickViewPane({ side, entry, view, footprint, className, onClose }: QuickViewPaneProps) {
   const refusal = quickViewRefusal(entry);
+  /// Плашка занятого места: `null` для файла, удалённого пути и пока обход не запускался.
+  const footprintText = footprintLabel(entry, footprint);
   const surface: QuickViewSurface | null = refusal !== null || entry === null
     ? { kind: 'notice', bar: 'быстрый просмотр', text: refusal ?? '' }
     : planQuickView(entry, view);
@@ -138,6 +145,11 @@ export function QuickViewPane({ side, entry, view, className, onClose }: QuickVi
         )}
         {truncation !== null && (
           <p className="mt-2 text-amber-300" data-qv-truncated>{truncation}</p>
+        )}
+        {/* Занятость каталога (TC 3.2, #331 (а)): отдельная строка, потому что
+            размер строки панели у директории пустой, а эти числа считает обход. */}
+        {footprintText !== null && (
+          <p className="mt-2 text-slate-400" data-qv-footprint>{footprintText}</p>
         )}
       </div>
 

@@ -1,7 +1,8 @@
 import { decodePreview, PREVIEW_ENCODING_CHOICES, previewTruncationNotice, type PreviewView } from './preview';
 import { planImagePreview, rasterLabel } from './imagePreview';
 import { planMediaPreview, type MediaElement } from './mediaPreview';
-import { formatBytes } from './format';
+import { formatBytes, pluralize } from './format';
+import type { DirectoryFootprint } from './files';
 
 /// Этап 174 (TC 3.2, #331 шаг 1): быстрый просмотр — содержимое строки под курсором
 /// в панели напротив.
@@ -15,8 +16,8 @@ import { formatBytes } from './format';
 /// Плагинов Lister мы не делаем по правилу проекта (AGENTS.md: плагины доноров не
 /// рассматриваем), поэтому в строке над содержимым показывается то, что распознал наш
 /// собственный слой: страница разбора, формат растра, формат медиа или «двоичное тело».
-/// Имя трека и исполнитель требуют тегов — это #330. Сведения о занятом месте для
-/// каталога требуют отдельной команды измерения — шаг той же строки плана.
+/// Имя трека и исполнитель требуют тегов — это #330. Занятое место каталога считает
+/// отдельная команда измерения — `footprintLabel` ниже (Этап 186, #331 (а)).
 ///
 /// Курсор, а не отметка: и `F3`, и быстрый просмотр у донора берут строку под курсором,
 /// отметки списка при этом сохраняются. Отсюда же решение не показывать выделенное —
@@ -155,6 +156,39 @@ export function quickViewBar(entry: QuickViewEntry, surface: QuickViewSurface): 
 /// отдаёт только байты, а «показаны первые … из …» сравнивает прочитанное с полным размером.
 export function quickViewSizeLabel(size: number | null): string {
   return size === null ? 'размер неизвестен' : formatBytes(size);
+}
+
+/// Состояние замера занятого места (TC 3.2, #331 (а)).
+///
+/// `idle` — замер не запрашивался: док выключен, под курсором файл, удалённый путь
+/// или пустой список. Удалённый каталог остаётся `idle` намеренно: обход чужого
+/// диска через SSH — отдельная команда, её в плане нет. `failed` — команда
+/// отказала (демо-режим без файлового бэкенда, снятый поток), и строка обязана
+/// назвать причину, а не схлопнуться в пустоту.
+export type FootprintState =
+  | { status: 'idle' }
+  | { status: 'loading' }
+  | { status: 'ready'; footprint: DirectoryFootprint }
+  | { status: 'failed'; message: string };
+
+/// Строка о занятом месте каталога: донор показывает сведения о занятом месте, когда
+/// курсор стоит на папке («When the cursor is on a folder, information about the
+/// occupied space is displayed», `.sandbox/tc-help/quick_view.htm`).
+///
+/// Числа точны только если обход дошёл до конца: при `incomplete` показана нижняя
+/// граница, и «не менее» — единственное, что отличает её от точного значения. Ответ
+/// снятого обхода сюда не приходит: вызывающая сторона выбрасывает его вместе со
+/// старым токеном, и `cancelled` в тексте не участвует.
+export function footprintLabel(entry: QuickViewEntry | null, state: FootprintState): string | null {
+  if (entry === null || !entry.isDir || state.status === 'idle') return null;
+  if (state.status === 'loading') return 'занятое место: считаю…';
+  if (state.status === 'failed') return `занятое место неизвестно: ${state.message}`;
+  const footprint = state.footprint;
+  if (footprint.error !== null) return `занятое место неизвестно: ${footprint.error}`;
+  const bound = footprint.incomplete ? 'не менее ' : '';
+  return `занятое место: ${bound}${formatBytes(footprint.bytes)}, ${
+    pluralize(footprint.files, 'файл', 'файла', 'файлов')}, ${
+    pluralize(footprint.dirs, 'каталог', 'каталога', 'каталогов')}`;
 }
 
 /// Строка журнала на переключение режима. Результат действия, а не имя команды: журнал

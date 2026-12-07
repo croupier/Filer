@@ -19,6 +19,10 @@ const mocks = vi.hoisted(() => ({
   runTask: vi.fn(),
   syncPlan: vi.fn(),
   readPreviewBytes: vi.fn(),
+  // Строка 3.2 (шаг #331 (а)): занятость каталога — отдельный обход со снятием,
+  // и оба входа нужно видеть: запрос с id и снятие этого id на шаге курсора.
+  directoryFootprint: vi.fn(),
+  cancelDirectoryFootprint: vi.fn(),
   // Строка 3.7 (заказ 07.12): закрытие окна — системный вызов, и оба его входа нужно
   // видеть: отказ в демо-режиме и принятое командой оболочкой окно.
   isTauri: vi.fn(),
@@ -47,6 +51,8 @@ vi.mock('./lib/files', async (importOriginal) => {
     prepareRename: mocks.prepareRename,
     prepareCreate: mocks.prepareCreate,
     readPreviewBytes: mocks.readPreviewBytes,
+    directoryFootprint: mocks.directoryFootprint,
+    cancelDirectoryFootprint: mocks.cancelDirectoryFootprint,
   };
 });
 
@@ -255,6 +261,16 @@ vi.mock('./components/FilePanel', () => ({
       >
         Курсор на каталог {side}
       </button>
+      {/* Шаг #331 (а): второй локальный каталог нужен ради позднего ответа прежнего
+          обхода — под файлом его показывать негде, и проверка его не поймала бы. */}
+      <button
+        type="button"
+        onClick={() => onCursorChange?.(side, {
+          name: 'videos', path: `/tmp/${side}/videos`, size: null, isDir: true, remote: false,
+        })}
+      >
+        Курсор на другой каталог {side}
+      </button>
       <button
         type="button"
         onClick={() => onCursorChange?.(side, {
@@ -262,6 +278,16 @@ vi.mock('./components/FilePanel', () => ({
         })}
       >
         Курсор на удалённый {side}
+      </button>
+      {/* Шаг #331 (а): удалённый каталог — отдельный случай, локальный обход к нему
+          неприменим, и проверка обязана отличить его от локальной папки. */}
+      <button
+        type="button"
+        onClick={() => onCursorChange?.(side, {
+          name: 'share', path: 'mac:/tmp/share', size: null, isDir: true, remote: true,
+        })}
+      >
+        Курсор на удалённый каталог {side}
       </button>
       <button type="button" onClick={() => onCursorChange?.(side, null)}>
         Снять курсор {side}
@@ -434,6 +460,10 @@ beforeEach(() => {
   // Док быстрого просмотра читает тело той же командой, что окно `F3`: вне Tauri она
   // отказывается, и тесты дока обязаны видеть именно этот отказ, пока не подставят байты.
   mocks.readPreviewBytes.mockReset().mockRejectedValue(new Error('В демо-режиме просмотр объекта недоступен'));
+  // Занятость каталога док спрашивает отдельной командой: вне Tauri она отказывается
+  // тем же текстом, и тесты обязаны видеть отказ, пока не подставят свой ответ.
+  mocks.directoryFootprint.mockReset().mockRejectedValue(new Error('В демо-режиме занятое место каталога не измеряется'));
+  mocks.cancelDirectoryFootprint.mockReset().mockResolvedValue(false);
   mocks.syncPlan.mockReset().mockResolvedValue({
     engine: 'rsync',
     entries: [],
@@ -2528,6 +2558,7 @@ describe('быстрый просмотр по Ctrl+Q (TC 3.2, #331 шаг 1)', 
   const bar = () => document.querySelector('[data-qv-bar]')?.textContent;
   const notice = () => document.querySelector('[data-qv-notice]')?.textContent;
   const bodyText = () => document.querySelector('[data-qv-text]')?.textContent;
+  const footprint = () => document.querySelector('[data-qv-footprint]')?.textContent;
   const menuState = () => document.querySelector('[data-menu-quick-view]')?.getAttribute('data-menu-quick-view');
   const enable = () => fireEvent.keyDown(window, { key: 'q', ctrlKey: true });
   const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
@@ -2780,6 +2811,211 @@ describe('быстрый просмотр по Ctrl+Q (TC 3.2, #331 шаг 1)', 
     await flush();
     expect(mocks.readPreviewBytes).toHaveBeenCalledTimes(1);
     expect(bodyText()).toBe('тело A');
+  });
+
+  /// Шаг #331 (а) (Этап 186): занятость каталога. Донор показывает сведения о занятом
+  /// месте, когда курсор стоит на папке, а строка панели несёт размер только файла —
+  /// значит приложению нужна отдельная команда обхода, её снятие на шаге курсора и
+  /// отказ звать её для файла, удалённого пути и выключенного дока.
+  it('занятость каталога считается отдельной командой и показывается в доке', async () => {
+    mocks.directoryFootprint.mockResolvedValue({
+      path: '/tmp/left/docs', bytes: 4096, files: 12, dirs: 3, scanned: 15,
+      incomplete: false, cancelled: false, error: null,
+    });
+    render(<App />);
+    click('Курсор на каталог left');
+    enable();
+    await waitFor(() => expect(footprint()).toContain('4.00 КиБ'));
+
+    expect(footprint()).toBe('занятое место: 4.00 КиБ, 12 файлов, 3 каталога');
+    expect(mocks.directoryFootprint).toHaveBeenCalledTimes(1);
+    expect(mocks.directoryFootprint.mock.calls[0]?.[0]).toBe('/tmp/left/docs');
+    // Обход идёт под своим id: без него снятие на шаге курсора не нашло бы живой поток.
+    expect(typeof mocks.directoryFootprint.mock.calls[0]?.[1]).toBe('string');
+    expect(mocks.directoryFootprint.mock.calls[0]?.[1]).not.toBe('');
+    // Каталога как тела нет: байты у дока спрашивает файл, а не папка.
+    expect(mocks.readPreviewBytes).not.toHaveBeenCalled();
+  });
+
+  it('файл под курсором не просит обхода и строки о занятом месте не показывает', async () => {
+    mocks.readPreviewBytes.mockResolvedValue(utf8.encode('тело A'));
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    await waitFor(() => expect(bodyText()).toBe('тело A'));
+
+    expect(mocks.directoryFootprint).not.toHaveBeenCalled();
+    expect(footprint()).toBeUndefined();
+  });
+
+  it('удалённый каталог не обходится локальной командой', async () => {
+    mocks.directoryFootprint.mockResolvedValue({
+      path: '/tmp/left/docs', bytes: 4096, files: 12, dirs: 3, scanned: 15,
+      incomplete: false, cancelled: false, error: null,
+    });
+    render(<App />);
+    click('Курсор на удалённый каталог left');
+    enable();
+    await flush();
+
+    // Обход читает локальную файловую систему: под remote-путём он дал бы числа
+    // чужого каталога либо отказ, и то и другое док показал бы как своё.
+    expect(mocks.directoryFootprint).not.toHaveBeenCalled();
+    expect(footprint()).toBeUndefined();
+    // Отказ дока называет каталог раньше, чем удалённый путь: класс объекта важнее
+    // транспорта, и под доком всё равно нет ни тела, ни чисел.
+    expect(notice()).toContain('каталог');
+  });
+
+  it('прежний отказ не показывается под новой строкой', async () => {
+    // Отказ намеренно задержан: без токена в catch док назвал бы отсутствующим
+    // каталог, под курсором которого сейчас всё читается.
+    let rejectDocs: (error: Error) => void = () => {};
+    mocks.directoryFootprint.mockImplementation(() => new Promise((_resolve, reject) => {
+      rejectDocs = reject;
+    }));
+    render(<App />);
+    click('Курсор на каталог left');
+    enable();
+    await flush();
+
+    click('Курсор на другой файл left');
+    await flush();
+    expect(footprint()).toBeUndefined();
+
+    rejectDocs(new Error('обход прерван'));
+    await flush();
+    expect(footprint()).toBeUndefined();
+  });
+
+  it('шаг курсора с каталога снимает обход, и прежний ответ в док не попадает', async () => {
+    // Ответ намеренно задержан: без снятия и токена большой каталог дочитывал бы
+    // диск уже скрытого дока, а его числа показались бы под следующей строкой.
+    let releaseDocs: (value: {
+      path: string; bytes: number; files: number; dirs: number; scanned: number;
+      incomplete: boolean; cancelled: boolean; error: string | null;
+    }) => void = () => {};
+    let docsRequestId = '';
+    mocks.directoryFootprint.mockImplementation((_path: string, requestId: string) => {
+      docsRequestId = requestId;
+      return new Promise((resolve) => {
+        releaseDocs = resolve;
+      });
+    });
+    render(<App />);
+    click('Курсор на каталог left');
+    enable();
+    await flush();
+    expect(footprint()).toBe('занятое место: считаю…');
+
+    click('Курсор на другой файл left');
+    await flush();
+    expect(mocks.cancelDirectoryFootprint).toHaveBeenCalledWith(docsRequestId);
+    expect(docsRequestId).not.toBe('');
+    expect(mocks.directoryFootprint).toHaveBeenCalledTimes(1);
+    expect(footprint()).toBeUndefined();
+
+    releaseDocs({
+      path: '/tmp/left/docs', bytes: 4096, files: 12, dirs: 3, scanned: 15,
+      incomplete: false, cancelled: false, error: null,
+    });
+    await flush();
+    expect(footprint()).toBeUndefined();
+  });
+
+  it('поздний ответ прежнего каталога не подменяет числа нового', async () => {
+    // Шаг каталог → каталог: под файлом прежний ответ всё равно не показался бы,
+    // поэтому токен в `then` проверяется именно здесь.
+    let releaseFirst: (value: {
+      path: string; bytes: number; files: number; dirs: number; scanned: number;
+      incomplete: boolean; cancelled: boolean; error: string | null;
+    }) => void = () => {};
+    let firstId = '';
+    let calls = 0;
+    mocks.directoryFootprint.mockImplementation((_path: string, requestId: string) => {
+      calls += 1;
+      if (calls === 1) {
+        firstId = requestId;
+        return new Promise((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      // Новый обход идёт и не отвечает: док обязан показать ожидание, а не прошлое число.
+      return new Promise(() => {});
+    });
+    render(<App />);
+    click('Курсор на каталог left');
+    enable();
+    await flush();
+    expect(footprint()).toBe('занятое место: считаю…');
+
+    click('Курсор на другой каталог left');
+    await flush();
+    expect(firstId).not.toBe('');
+    expect(mocks.directoryFootprint).toHaveBeenCalledTimes(2);
+    expect(footprint()).toBe('занятое место: считаю…');
+
+    releaseFirst({
+      path: '/tmp/left/docs', bytes: 4096, files: 12, dirs: 3, scanned: 15,
+      incomplete: false, cancelled: false, error: null,
+    });
+    await flush();
+    expect(footprint()).toBe('занятое место: считаю…');
+  });
+
+  it('поздний отказ прежнего каталога не подменяет ожидание нового', async () => {
+    // Без токена в `catch` док назвал бы недоступным каталог, обход которого ещё идёт.
+    let rejectFirst: (error: Error) => void = () => {};
+    let calls = 0;
+    mocks.directoryFootprint.mockImplementation(() => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise((_resolve, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      return new Promise(() => {});
+    });
+    render(<App />);
+    click('Курсор на каталог left');
+    enable();
+    await flush();
+    expect(footprint()).toBe('занятое место: считаю…');
+
+    click('Курсор на другой каталог left');
+    await flush();
+    expect(footprint()).toBe('занятое место: считаю…');
+
+    rejectFirst(new Error('обход прерван'));
+    await flush();
+    expect(footprint()).toBe('занятое место: считаю…');
+  });
+
+  it('выключение дока снимает обход с тем же id, под которым он запрошен', async () => {
+    mocks.directoryFootprint.mockResolvedValue({
+      path: '/tmp/left/docs', bytes: 4096, files: 12, dirs: 3, scanned: 15,
+      incomplete: false, cancelled: false, error: null,
+    });
+    render(<App />);
+    click('Курсор на каталог left');
+    enable();
+    await waitFor(() => expect(footprint()).toContain('4.00 КиБ'));
+    const requestId = mocks.directoryFootprint.mock.calls[0]?.[1];
+
+    enable();
+    await flush();
+    expect(mode()).toBe('off');
+    expect(mocks.cancelDirectoryFootprint).toHaveBeenCalledWith(requestId);
+  });
+
+  it('обход без ответа показан названной причиной, а не пустой строкой', async () => {
+    mocks.directoryFootprint.mockRejectedValue(new Error('нет доступа к каталогу'));
+    render(<App />);
+    click('Курсор на каталог left');
+    enable();
+    await waitFor(() => expect(footprint()).toContain('нет доступа'));
+
+    expect(footprint()).toBe('занятое место неизвестно: нет доступа к каталогу');
   });
 });
 
