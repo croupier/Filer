@@ -31,6 +31,10 @@ const jobs: JobEvent[] = [{
   finishing: false,
 }];
 
+function jobWith(status: JobEvent['status'], id: string): JobEvent {
+  return { ...jobs[0], id, status };
+}
+
 describe('BottomDock', () => {
   it('переключается между журналом и задачами', () => {
     render(<BottomDock
@@ -65,5 +69,32 @@ describe('BottomDock', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Очистить' }));
     expect(onClearLogs).toHaveBeenCalledOnce();
+  });
+
+  // Счётчик живых задач на вкладке обязан совпадать с признаком подтверждения выхода
+  // (#333 (а)): одна копия списка статусов на диалог и док.
+  it('считает только живые задачи и прячет счётчик без них', () => {
+    const { rerender } = render(<BottomDock
+      logs={logs}
+      jobs={[jobWith('running', 'job-live'), jobWith('done', 'job-done'), jobWith('cancelled', 'job-cancel')]}
+      onClearLogs={vi.fn()}
+      onPause={vi.fn()}
+      onResume={vi.fn()}
+      onCancel={vi.fn()}
+      onFinishFile={vi.fn()}
+    />);
+
+    expect(screen.getByRole('button', { name: /Задачи/ }).textContent).toBe('Задачи1');
+
+    rerender(<BottomDock
+      logs={logs}
+      jobs={[jobWith('done', 'job-done'), jobWith('failed', 'job-fail')]}
+      onClearLogs={vi.fn()}
+      onPause={vi.fn()}
+      onResume={vi.fn()}
+      onCancel={vi.fn()}
+      onFinishFile={vi.fn()}
+    />);
+    expect(screen.getByRole('button', { name: /^Задачи$/ }).textContent).toBe('Задачи');
   });
 });

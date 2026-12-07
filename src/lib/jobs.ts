@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { isTauri } from './files';
+import { formatNumber, pluralize } from './format';
 import type { SyncPlan, Task } from '../types';
 
 export type JobStatus = 'queued' | 'started' | 'running' | 'pausing' | 'paused' | 'done' | 'failed' | 'cancelled';
@@ -37,6 +38,58 @@ export interface JobIdleEvent {
   id: string;
   label: string;
   quietSeconds: number;
+}
+
+/// Статусы, при которых задача ещё может трогать диск (TC 3.12, #333 (а)). Терминальные
+/// статусы — `done`, `failed`, `cancelled` — процесса ОС не оставляют, поэтому спрашивать
+/// при выходе не о чем.
+export const LIVE_JOB_STATUSES: readonly JobStatus[] = ['queued', 'started', 'running', 'pausing', 'paused'];
+
+export function isLiveJob(job: JobEvent): boolean {
+  return LIVE_JOB_STATUSES.includes(job.status);
+}
+
+export function liveJobs(jobs: readonly JobEvent[]): JobEvent[] {
+  return jobs.filter(isLiveJob);
+}
+
+export interface QuitGuard {
+  /// Спрашивать ли перед закрытием окна.
+  ask: boolean;
+  /// Живые задачи: их останавливаем, если пользователь подтвердил выход.
+  ids: string[];
+  /// Текст подтверждения. Пустой, когда спрашивать не о чём: `ask === false` — это
+  /// штатный путь пункта меню при пустой очереди.
+  message: string;
+}
+
+/// Чем занят шаг — для строки подтверждения. Очередь и пауза названы отдельно: у них
+/// нет номера шага, и «шаг 0 из 0» выглядел бы как оборванная передача.
+function jobStateText(job: JobEvent): string {
+  if (job.status === 'queued') return 'в очереди';
+  if (job.status === 'paused' || job.status === 'pausing') return 'на паузе';
+  if (job.total > 0) return `шаг ${formatNumber(job.step)} из ${formatNumber(job.total)}`;
+  return 'начата';
+}
+
+/// Выход при активной задаче (TC 3.12, #333 (а)). Подтверждение, а не отказ и не тихое
+/// закрытие: донор описывает диалоги только для файловых действий
+/// (`.sandbox/tc-help/dlg_configconfirmation.htm`), а тихий выход бросает передачу на
+/// середине без единой строки в журнале. Числа в тексте — про уже сделанное, потому что
+/// «остановлены будут» обещало бы откат, которого остановки не дают.
+export function quitGuard(jobs: readonly JobEvent[]): QuitGuard {
+  const live = liveJobs(jobs);
+  if (live.length === 0) return { ask: false, ids: [], message: '' };
+  const shown = live.slice(0, 3).map((job) => `«${job.title.trim() || job.label}» — ${jobStateText(job)}`);
+  const rest = live.length - shown.length;
+  const list = shown.join('; ') + (rest > 0 ? `; и ещё ${pluralize(rest, 'задача', 'задачи', 'задач')}` : '');
+  return {
+    ask: true,
+    ids: live.map((job) => job.id),
+    message:
+      `Выход остановит ${pluralize(live.length, 'задачу', 'задачи', 'задач')}: ${list}. `
+      + 'Объекты дописанных шагов останутся на диске, начатый шаг может остаться частичным.',
+  };
 }
 
 export async function runTask(task: Task, title: string): Promise<string> {

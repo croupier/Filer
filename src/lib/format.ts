@@ -52,11 +52,17 @@ export function formatDateTime(timestamp: number | null) {
   return `${day}.${month}.${year} ${hours}:${minutes}`;
 }
 
-export function formatCount(count: number) {
+/// Русская форма существительного при числе: разряды через тонкий пробел, слово
+/// по правилам согласования (1 — одна, 2–4 — несколько, 5+ — множественное).
+export function pluralize(count: number, one: string, few: string, many: string) {
   const mod10 = count % 10;
   const mod100 = count % 100;
-  let word = 'объектов';
-  if (mod10 === 1 && mod100 !== 11) word = 'объект';
-  else if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) word = 'объекта';
+  let word = many;
+  if (mod10 === 1 && mod100 !== 11) word = one;
+  else if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) word = few;
   return `${groupThousands(String(count))} ${word}`;
+}
+
+export function formatCount(count: number) {
+  return pluralize(count, 'объект', 'объекта', 'объектов');
 }

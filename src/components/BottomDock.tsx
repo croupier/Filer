@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ListTodo, TerminalSquare, X } from 'lucide-react';
-import type { JobEvent } from '../lib/jobs';
+import { liveJobs, type JobEvent } from '../lib/jobs';
 import type { LogEntry } from '../types';
 import { TasksPanel } from './TasksPanel';
 
@@ -18,9 +18,9 @@ interface BottomDockProps {
 export function BottomDock({ logs, jobs, onClearLogs, onPause, onResume, onCancel, onFinishFile }: BottomDockProps) {
   const [tab, setTab] = useState<'log' | 'tasks'>('log');
   const logEndRef = useRef<HTMLDivElement>(null);
-  const activeCount = jobs.filter((job) =>
-    job.status === 'queued' || job.status === 'started' || job.status === 'running' || job.status === 'pausing' || job.status === 'paused',
-  ).length;
+  // Живая задача — тот же признак, что у подтверждения выхода (#333 (а)): одна копия
+  // списка статусов, иначе счётчик дока и диалог разошлись бы.
+  const activeCount = liveJobs(jobs).length;
 
   useEffect(() => {
     if (tab === 'log') logEndRef.current?.scrollIntoView({ block: 'nearest' });

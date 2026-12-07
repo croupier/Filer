@@ -91,6 +91,26 @@ export async function closeAppWindow() {
   await getCurrentWindow().close();
 }
 
+/// Уничтожение окна без запроса на закрытие (TC 3.12, #333 (а)). Нужно после
+/// подтверждения: `closeAppWindow()` снова ушёл бы в обработчик и спросил бы ещё раз.
+export async function destroyAppWindow() {
+  if (!isTauri()) throw new Error('В демо-режиме окно приложения недоступно');
+  await getCurrentWindow().destroy();
+}
+
+/// Слушатель закрытия окна оболочкой: крестик, `Alt+F4`, `Cmd+Q` (TC 3.12, #333 (а)).
+/// Без слушателя Tauri закрывает окно сам; с слушателем закрытие снято, и API сам
+/// вызывает `destroy()`, если обработчик не позвал `preventDefault()` — поэтому окно
+/// обязано уметь уничтожаться (`core:window:allow-destroy`). `intercept` вызывается
+/// синхронно и читает свежее состояние через ref. Возвращает отписку; в демо-режиме —
+/// пустая, там окно закрывает браузер.
+export async function onAppCloseRequested(intercept: () => boolean): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  return getCurrentWindow().onCloseRequested((event) => {
+    if (intercept()) event.preventDefault();
+  });
+}
+
 /// Правка файла: `program` — своя программа из настроек (TC 3.5, шаг 1). Пустое
 /// значение уходит как `null`, и редактор выбирает сама ОС: Блокнот, `open -t`,
 /// `$VISUAL`/`$EDITOR`, иначе `xdg-open`.

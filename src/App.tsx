@@ -23,10 +23,10 @@ import { Dialog, type DialogRequest } from './components/Dialog';
 import type { SettingsPage } from './components/SettingsDialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, openTerminal, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, type SearchRequest } from './lib/files';
+import { checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, type SearchRequest } from './lib/files';
 import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
 import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
-import { runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
+import { quitGuard, runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from './lib/format';
 import { APP_VERSION } from './lib/version';
@@ -305,27 +305,6 @@ export default function App() {
       `${activePanel === 'left' ? 'Левая' : 'Правая'} панель закрыта — видна ${next === 'left' ? 'левая' : 'правая'}`,
     );
   }, [activePanel, addLog, singlePanel]);
-
-  /// «Закрыть» с напечатанной `Alt+F4` — донорский выход: «ALT+F4 Exit | Minimize
-  /// (with option MinimizeOnClose in wincmd.ini)» (`.sandbox/tc-help/keyboard.htm`) и
-  /// «Closes Total Commander and saves the current directories to the file wincmd.ini»
-  /// (`.sandbox/tc-help/proc_quit.htm`). Отдельного шага сохранения перед закрытием нет:
-  /// каталоги и вкладки панелей пишутся в `localStorage` при каждом изменении, поэтому
-  /// строка журнала называет уже сделанное, а не обещает его сделать.
-  /// `Alt+F4` при этом не перехватывается (`src/lib/hotkeys.ts`): клавишу держит оболочка
-  /// окна, а пункт меню только называет её, чтобы меню и клавиша не расходились.
-  const quitApp = useCallback(async () => {
-    if (!isTauri()) {
-      addLog('Закрытие окна доступно только в собранном приложении: в демо-режиме вкладку закрывает браузер', 'warning');
-      return;
-    }
-    try {
-      await closeAppWindow();
-      addLog('Выход: каталоги и вкладки панелей сохранены', 'success');
-    } catch (error) {
-      addLog(`Выход: ${error instanceof Error ? error.message : String(error)}`, 'error');
-    }
-  }, [addLog]);
 
   // Настройка переживает перезапуск и сразу уходит в очередь: иначе перезапущенное
   // приложение молча вернулось бы к значениям по умолчанию, а пользователь видел бы
@@ -610,6 +589,95 @@ export default function App() {
   }, [addLog]);
 
   const { jobs, activeJob, pause, resume, cancel, finishFile } = useJobs(handleJobEvent, handleJobIdle, handleJobError);
+
+  /// Выход при живой задаче (TC 3.12, #333 (а)). Подтверждение с числами, а не отказ и
+  /// не тихое закрытие: донор описывает диалоги только для файловых действий
+  /// (`.sandbox/tc-help/dlg_configconfirmation.htm`), а тихий выход бросал передачу на
+  /// середине и оставлял процесс живым вне окна. Отказ держать пользователя в
+  /// окне строже, чем нужно: остановка начатой передачи — законное действие.
+  const stopLiveJobsAndQuit = useCallback(async (ids: string[]) => {
+    try {
+      // Останавливаем до уничтожения окна: `destroy()` не даёт задаче шанса дописать
+      // шаг, а `cancel_job` в Rust поднимает сигнал процессу шага синхронно.
+      await Promise.all(ids.map((id) => cancel(id)));
+      await destroyAppWindow();
+      addLog('Выход: задачи остановлены, окно закрыто', 'success');
+    } catch (error) {
+      addLog(`Выход: ${error instanceof Error ? error.message : String(error)}`, 'error');
+    }
+  }, [addLog, cancel]);
+
+  /// `true` — выход отложен, пользователь видит подтверждение. Возврат нужен обоим
+  /// входам: пункту меню, чтобы не звать `close()` второй раз, и слушателю окна,
+  /// чтобы снять закрытие.
+  const askQuit = useCallback(() => {
+    const guard = quitGuard(jobs);
+    if (!guard.ask) return false;
+    setDialog({
+      kind: 'choice',
+      title: 'Выход при активных задачах',
+      message: guard.message,
+      actions: [
+        {
+          label: 'Закрыть и остановить',
+          danger: true,
+          onSubmit: () => void stopLiveJobsAndQuit(guard.ids),
+        },
+      ],
+    });
+    return true;
+  }, [jobs, setDialog, stopLiveJobsAndQuit]);
+
+  /// «Закрыть» с напечатанной `Alt+F4` — донорский выход: «ALT+F4 Exit | Minimize
+  /// (with option MinimizeOnClose in wincmd.ini)» (`.sandbox/tc-help/keyboard.htm`) и
+  /// «Closes Total Commander and saves the current directories to the file wincmd.ini»
+  /// (`.sandbox/tc-help/proc_quit.htm`). Отдельного шага сохранения перед закрытием нет:
+  /// каталоги и вкладки панелей пишутся в `localStorage` при каждом изменении, поэтому
+  /// строка журнала называет уже сделанное, а не обещает его сделать.
+  const quitApp = useCallback(async () => {
+    if (!isTauri()) {
+      addLog('Закрытие окна доступно только в собранном приложении: в демо-режиме вкладку закрывает браузер', 'warning');
+      return;
+    }
+    if (askQuit()) return;
+    try {
+      await closeAppWindow();
+      addLog('Выход: каталоги и вкладки панелей сохранены', 'success');
+    } catch (error) {
+      addLog(`Выход: ${error instanceof Error ? error.message : String(error)}`, 'error');
+    }
+  }, [addLog, askQuit]);
+
+  /// Слушатель закрытия окна: крестик, `Alt+F4` и `Cmd+Q` обязаны пройти через тот же
+  /// страж, что и пункт меню, иначе сочетание клавиш осталось бы дырявым входом. Ref
+  /// держит свежее замыкание: `onCloseRequested` регистрируется один раз при монтаже,
+  /// а список задач меняется на каждом событии передачи.
+  const askQuitRef = useRef(askQuit);
+  useEffect(() => {
+    askQuitRef.current = askQuit;
+  }, [askQuit]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unsubscribe: (() => void) | null = null;
+    void (async () => {
+      try {
+        unsubscribe = await onAppCloseRequested(() => askQuitRef.current());
+        if (disposed) unsubscribe();
+      } catch (error) {
+        // Без слушателя закрытие идёт мимо стража — об этом обязано сказать окно журнала.
+        addLog(
+          `Выход: закрытие окна не перехвачено — ${error instanceof Error ? error.message : String(error)}`,
+          'warning',
+        );
+      }
+    })();
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+    };
+  }, [addLog]);
 
   const runPanelCommand = useCallback(
     (kind: PanelCommand['kind'], path?: string) => {

@@ -3,11 +3,13 @@ import {
   cancelCommandLine,
   cancelRemoteListing,
   closeAppWindow,
+  destroyAppWindow,
   expandSelection,
   findLeftoverArtifacts,
   hostOnlyEntry,
   leftoverSummary,
   listDirectory,
+  onAppCloseRequested,
   openInEditor,
   openLink,
   readPreviewBytes,
@@ -37,10 +39,23 @@ const invoked = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invoked }));
 
 // Окно приложения тоже закрыто перехватом: у вызова нет ответа, по которому можно было бы
-// свериться, — остаётся видеть сам факт обращения к оболочке.
+// свериться, — остаётся видеть сам факт обращения к оболочке. `onCloseRequested` ловим
+// руками: он отдаёт обработчик, а не результат, и проверять надо именно его.
 const windowClose = vi.hoisted(() => vi.fn());
+const windowDestroy = vi.hoisted(() => vi.fn());
+const onCloseRequested = vi.hoisted(() => vi.fn());
+const windowUnlisten = vi.hoisted(() => vi.fn());
 
-vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({ close: windowClose }) }));
+vi.mock('@tauri-apps/api/window', () => ({
+  getCurrentWindow: () => ({
+    close: windowClose,
+    destroy: windowDestroy,
+    onCloseRequested: (handler: (event: { preventDefault: () => void }) => void) => {
+      onCloseRequested(handler);
+      return Promise.resolve(windowUnlisten);
+    },
+  }),
+}));
 
 // Демо-режим намеренно имитирует задержку IPC, поэтому используем виртуальное время.
 describe('демо-выборка каталога', () => {
@@ -551,5 +566,63 @@ describe('закрытие окна приложения (строка 3.7)', ()
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     await expect(closeAppWindow()).rejects.toThrow('окно приложения недоступно');
     expect(windowClose).not.toHaveBeenCalled();
+  });
+});
+
+// TC 3.12, #333 (а): подтверждение выхода. У убитого процесса окна нет ответа, по которому
+// сверились бы числа, поэтому проверка видит обращение к оболочке и решение слушателя.
+describe('уничтожение окна и слушатель закрытия (TC 3.12, #333 (а))', () => {
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    windowClose.mockReset();
+    windowDestroy.mockReset();
+    onCloseRequested.mockReset().mockResolvedValue(windowUnlisten);
+    windowUnlisten.mockReset();
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('уничтожение просит оболочку закрыть окно без запроса на закрытие', async () => {
+    await destroyAppWindow();
+    expect(windowDestroy).toHaveBeenCalledTimes(1);
+    expect(windowClose).not.toHaveBeenCalled();
+  });
+
+  it('отказ в уничтожении окна в демо-режиме назван причиной', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(destroyAppWindow()).rejects.toThrow('окно приложения недоступно');
+    expect(windowDestroy).not.toHaveBeenCalled();
+  });
+
+  it('слушатель снимает закрытие, когда страж отвечает „да“', async () => {
+    await onAppCloseRequested(() => true);
+    expect(onCloseRequested).toHaveBeenCalledTimes(1);
+    const handler = onCloseRequested.mock.calls[0][0] as (event: { preventDefault: () => void }) => void;
+    const preventDefault = vi.fn();
+    handler({ preventDefault });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+  });
+
+  it('слушатель оставляет закрытие, когда страж отвечает „нет“', async () => {
+    await onAppCloseRequested(() => false);
+    const handler = onCloseRequested.mock.calls[0][0] as (event: { preventDefault: () => void }) => void;
+    const preventDefault = vi.fn();
+    handler({ preventDefault });
+    expect(preventDefault).not.toHaveBeenCalled();
+  });
+
+  it('отписка возвращается оболочке как есть', async () => {
+    const unsubscribe = await onAppCloseRequested(() => false);
+    unsubscribe();
+    expect(windowUnlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it('в демо-режиме слушатель пустой и оболочку не трогает', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    const unsubscribe = await onAppCloseRequested(() => true);
+    expect(onCloseRequested).not.toHaveBeenCalled();
+    expect(() => unsubscribe()).not.toThrow();
   });
 });

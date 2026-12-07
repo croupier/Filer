@@ -23,6 +23,12 @@ const mocks = vi.hoisted(() => ({
   // видеть: отказ в демо-режиме и принятое командой оболочкой окно.
   isTauri: vi.fn(),
   closeAppWindow: vi.fn(),
+  destroyAppWindow: vi.fn(),
+  onAppCloseRequested: vi.fn(),
+  jobs: vi.fn(),
+  cancel: vi.fn(),
+  // Порядок системных вызовов значим: отмена обязана уйти до уничтожения окна.
+  seq: [] as string[],
 }));
 
 vi.mock('./lib/files', async (importOriginal) => {
@@ -31,6 +37,8 @@ vi.mock('./lib/files', async (importOriginal) => {
     ...actual,
     isTauri: () => mocks.isTauri(),
     closeAppWindow: mocks.closeAppWindow,
+    destroyAppWindow: mocks.destroyAppWindow,
+    onAppCloseRequested: mocks.onAppCloseRequested,
     expandSelection: mocks.expandSelection,
     findLeftoverArtifacts: mocks.findLeftoverArtifacts,
     checkTransferCapacity: mocks.checkTransferCapacity,
@@ -42,18 +50,20 @@ vi.mock('./lib/files', async (importOriginal) => {
   };
 });
 
-vi.mock('./lib/jobs', () => ({
-  runTask: mocks.runTask,
-  syncPlan: mocks.syncPlan,
-}));
+vi.mock('./lib/jobs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./lib/jobs')>();
+  return { ...actual, runTask: mocks.runTask, syncPlan: mocks.syncPlan };
+});
 
 vi.mock('./lib/useJobs', () => ({
+  // Список задач подаётся проверке: страж выхода читает его, а не выводит сам.
   useJobs: () => ({
-    jobs: [],
+    jobs: mocks.jobs(),
     activeJob: null,
     pause: vi.fn(),
     resume: vi.fn(),
-    cancel: vi.fn(),
+    cancel: mocks.cancel,
+    finishFile: vi.fn(),
   }),
 }));
 
@@ -383,6 +393,17 @@ beforeEach(() => {
   // Демо-режим по умолчанию: собранное приложение подставляется только проверкам закрытия окна.
   mocks.isTauri.mockReset().mockReturnValue(false);
   mocks.closeAppWindow.mockReset().mockResolvedValue(undefined);
+  mocks.seq.length = 0;
+  mocks.destroyAppWindow.mockReset().mockImplementation(() => {
+    mocks.seq.push('destroy');
+    return Promise.resolve();
+  });
+  mocks.onAppCloseRequested.mockReset().mockResolvedValue(() => {});
+  mocks.jobs.mockReset().mockReturnValue([]);
+  mocks.cancel.mockReset().mockImplementation((id: string) => {
+    mocks.seq.push(`cancel:${id}`);
+    return Promise.resolve();
+  });
   mocks.findLeftoverArtifacts.mockReset().mockResolvedValue([]);
   mocks.expandSelection.mockReset().mockResolvedValue([
     {
@@ -2899,6 +2920,144 @@ describe('закрытие активной панели и окна (строк
     await waitFor(() =>
       expect(logLines()).toEqual(
         expect.arrayContaining([{ level: 'error', text: 'Выход: оболочка не приняла команду' }]),
+      ),
+    );
+  });
+
+  // TC 3.12, #333 (а): выход при активной задаче. Диалог — настоящий, потому что
+  // проверять пришлось бы текст мока, а не то, что видит пользователь.
+  const liveJob = (over: Record<string, unknown> = {}) => ({
+    id: 'job-2', revision: 1, status: 'queued', label: 'Скопировать',
+    title: 'Скопировать: a.txt → /tmp/dst', step: 0, total: 0, errors: [], warnings: [],
+    output: [], succeeded: 0, failed: 0, activeMs: 0, pausedMs: 0, bytesDone: null,
+    bytesTotal: null, createdAt: 1, startedAt: null, finishedAt: null, finishing: false, ...over,
+  });
+  const quitDialog = async () =>
+    waitFor(() => screen.getByRole('dialog', { name: 'Выход при активных задачах' }));
+
+  it('живая задача превращает выход в подтверждение с числами', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.jobs.mockReturnValue([liveJob(), liveJob({ id: 'job-3', status: 'running', step: 2, total: 5 })]);
+    render(<App />);
+    menu('file.quit');
+
+    const dialog = await quitDialog();
+    expect(dialog.textContent).toContain('Выход остановит 2 задачи');
+    expect(dialog.textContent).toContain('«Скопировать: a.txt → /tmp/dst» — в очереди');
+    expect(dialog.textContent).toContain('шаг 2 из 5');
+    expect(mocks.closeAppWindow).not.toHaveBeenCalled();
+    expect(mocks.destroyAppWindow).not.toHaveBeenCalled();
+  });
+
+  it('подтверждение останавливает задачи и уничтожает окно', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.jobs.mockReturnValue([liveJob({ id: 'job-2' }), liveJob({ id: 'job-3', status: 'paused' })]);
+    render(<App />);
+    menu('file.quit');
+    await quitDialog();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Закрыть и остановить' }));
+
+    await waitFor(() => expect(mocks.destroyAppWindow).toHaveBeenCalledTimes(1));
+    expect(mocks.cancel).toHaveBeenCalledWith('job-2');
+    expect(mocks.cancel).toHaveBeenCalledWith('job-3');
+    // После `destroy()` JS-контекст умирает, поэтому команда отмены, ушедшая следом,
+    // до Rust уже не дошла бы: порядок вызовов проверяется прямо.
+    expect(mocks.seq).toEqual(['cancel:job-2', 'cancel:job-3', 'destroy']);
+    expect(mocks.closeAppWindow).not.toHaveBeenCalled();
+    expect(logLines()).toEqual(
+      expect.arrayContaining([{ level: 'success', text: 'Выход: задачи остановлены, окно закрыто' }]),
+    );
+    expect(screen.queryByRole('dialog', { name: 'Выход при активных задачах' })).toBeNull();
+  });
+
+  it('отказ в подтверждении оставляет окно и задачи в покое', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.jobs.mockReturnValue([liveJob()]);
+    render(<App />);
+    menu('file.quit');
+    await quitDialog();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Отмена' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Выход при активных задачах' })).toBeNull());
+    expect(mocks.cancel).not.toHaveBeenCalled();
+    expect(mocks.destroyAppWindow).not.toHaveBeenCalled();
+    expect(mocks.closeAppWindow).not.toHaveBeenCalled();
+  });
+
+  it('завершённые задачи не запрашивают подтверждения', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.jobs.mockReturnValue([
+      liveJob({ status: 'done' }), liveJob({ id: 'job-3', status: 'failed' }),
+      liveJob({ id: 'job-4', status: 'cancelled' }),
+    ]);
+    render(<App />);
+    menu('file.quit');
+
+    await waitFor(() => expect(mocks.closeAppWindow).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole('dialog', { name: 'Выход при активных задачах' })).toBeNull();
+  });
+
+  it('крестик окна проходит через тот же страж, что и пункт меню', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.jobs.mockReturnValue([liveJob()]);
+    render(<App />);
+
+    await waitFor(() => expect(mocks.onAppCloseRequested).toHaveBeenCalledTimes(1));
+    const intercept = mocks.onAppCloseRequested.mock.calls[0][0] as () => boolean;
+    expect(intercept()).toBe(true);
+    expect((await quitDialog()).textContent).toContain('Выход остановит 1 задачу');
+    expect(mocks.destroyAppWindow).not.toHaveBeenCalled();
+  });
+
+  it('без живой задачи слушатель не снимает закрытие', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    render(<App />);
+
+    await waitFor(() => expect(mocks.onAppCloseRequested).toHaveBeenCalledTimes(1));
+    const intercept = mocks.onAppCloseRequested.mock.calls[0][0] as () => boolean;
+    expect(intercept()).toBe(false);
+    expect(screen.queryByRole('dialog', { name: 'Выход при активных задачах' })).toBeNull();
+  });
+
+  // Слушатель регистрируется один раз при монтаже, поэтому страж обязан читать свежее
+  // состояние через ref: иначе задача, начатая после открытия окна, вышла бы без вопроса.
+  it('задача, появившаяся после монтирования, тоже спрашивает подтверждение', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    const { rerender } = render(<App />);
+
+    await waitFor(() => expect(mocks.onAppCloseRequested).toHaveBeenCalledTimes(1));
+    const intercept = mocks.onAppCloseRequested.mock.calls[0][0] as () => boolean;
+    expect(intercept()).toBe(false);
+
+    mocks.jobs.mockReturnValue([liveJob()]);
+    rerender(<App />);
+
+    expect(intercept()).toBe(true);
+    expect((await quitDialog()).textContent).toContain('Выход остановит 1 задачу');
+    expect(mocks.destroyAppWindow).not.toHaveBeenCalled();
+  });
+
+  it('в демо-режиме слушатель не регистрируется', async () => {
+    render(<App />);
+
+    expect(mocks.onAppCloseRequested).not.toHaveBeenCalled();
+    menu('file.quit');
+    expect(mocks.closeAppWindow).not.toHaveBeenCalled();
+  });
+
+  it('отказ слушателя назван в журнале: закрытие идёт мимо стража', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.onAppCloseRequested.mockRejectedValue(new Error('оболочка не даёт слушателя'));
+    render(<App />);
+
+    await waitFor(() =>
+      expect(logLines()).toEqual(
+        expect.arrayContaining([{
+          level: 'warning',
+          text: 'Выход: закрытие окна не перехвачено — оболочка не даёт слушателя',
+        }]),
       ),
     );
   });
