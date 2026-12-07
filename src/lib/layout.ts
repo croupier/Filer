@@ -2,33 +2,62 @@
 ///
 /// Классы считает функция, а не разметка: иначе проверка утверждала бы порядок
 /// строк в JSX, а не то, что сетка действительно делит окно по другой оси.
+///
+/// Этап 183 (TC 3.12, #333 (б)): вместе с ориентацией хранятся число панелей и
+/// сторона под курсором. Ключ поднят до `v2`, потому что запись стала объектом:
+/// прежняя строка не читается, и приложение один раз стартует со штатной
+/// раскладки. Ветка «а если там старая строка» оставила бы в слое код, который
+/// ни стенд, ни пользователь вызвать не могут.
 import type { PanelSide } from '../types';
 
 export type PanelOrientation = 'side-by-side' | 'stacked';
+/// Число видимых панелей: «Одна панель» и «Закрыть активную панель» дают одно и
+/// то же состояние сетки, поэтому и хранится оно одним значением.
+export type PanelMode = 'two' | 'single';
 
-export const LAYOUT_KEY = 'filer.layout.v1';
+export interface LayoutState {
+  orientation: PanelOrientation;
+  mode: PanelMode;
+  /// Сторона под курсором: под одной панелью это и есть видимая сторона.
+  active: PanelSide;
+}
+
+export const LAYOUT_KEY = 'filer.layout.v2';
 export const DEFAULT_ORIENTATION: PanelOrientation = 'side-by-side';
+
+export const DEFAULT_LAYOUT: LayoutState = {
+  orientation: DEFAULT_ORIENTATION,
+  mode: 'two',
+  active: 'left',
+};
 
 /// Тот же рельс с командой копирования: 46 px в ширину рядом, 34 px в высоту в стопке.
 export const RAIL_COL_PX = 46;
 export const RAIL_ROW_PX = 34;
 
-/// Неизвестное значение (битый JSON, чужая сборка, будущая третья ориентация)
-/// не роняет приложение и не остаётся в разметке: схема всегда известная.
-export function parseOrientation(value: unknown): PanelOrientation {
-  return value === 'stacked' ? 'stacked' : DEFAULT_ORIENTATION;
+/// Неизвестное значение на любой из трёх границ (битый JSON, чужая сборка,
+/// будущая третья сторона) сворачивается в штатное: сетка обязана описывать
+/// только те состояния, которые она умеет раскладывать.
+export function parseLayout(value: unknown): LayoutState {
+  if (typeof value !== 'object' || value === null) return DEFAULT_LAYOUT;
+  const candidate = value as { orientation?: unknown; mode?: unknown; active?: unknown };
+  return {
+    orientation: candidate.orientation === 'stacked' ? 'stacked' : DEFAULT_ORIENTATION,
+    mode: candidate.mode === 'single' ? 'single' : 'two',
+    active: candidate.active === 'right' ? 'right' : 'left',
+  };
 }
 
-export function loadOrientation(): PanelOrientation {
+export function loadLayout(): LayoutState {
   try {
-    return parseOrientation(JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? 'null'));
+    return parseLayout(JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? 'null'));
   } catch {
-    return DEFAULT_ORIENTATION;
+    return DEFAULT_LAYOUT;
   }
 }
 
-export function saveOrientation(orientation: PanelOrientation): void {
-  localStorage.setItem(LAYOUT_KEY, JSON.stringify(orientation));
+export function saveLayout(next: LayoutState): void {
+  localStorage.setItem(LAYOUT_KEY, JSON.stringify(next));
 }
 
 export function nextOrientation(current: PanelOrientation): PanelOrientation {

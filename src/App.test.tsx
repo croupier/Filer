@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { WORKSPACE_KEY } from './lib/workspace';
-import { LAYOUT_KEY } from './lib/layout';
+import { DEFAULT_LAYOUT, loadLayout, saveLayout } from './lib/layout';
 import { LIMITS_KEY } from './lib/jobLimits';
 import { DEFAULT_SETTINGS, SETTINGS_KEY } from './lib/settings';
 import type { ColumnKey, ColumnWidths } from './lib/columns';
@@ -1319,7 +1319,7 @@ describe('окно списка вкладок (TC 2.7)', () => {
     fireEvent.keyDown(window, { key: 'o', ctrlKey: true });
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('side-by-side');
-    expect(localStorage.getItem(LAYOUT_KEY)).not.toBe('"stacked"');
+    expect(loadLayout().orientation).toBe('side-by-side');
   });
 
   it('пункт меню ставит панели одна над другой, рельс становится строкой', async () => {
@@ -1329,26 +1329,26 @@ describe('окно списка вкладок (TC 2.7)', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('stacked');
-    expect(localStorage.getItem(LAYOUT_KEY)).toBe('"stacked"');
+    expect(loadLayout()).toEqual({ ...DEFAULT_LAYOUT, orientation: 'stacked' });
     expect(document.querySelector('[data-rail]')?.className).toContain('flex-row');
     expect(document.querySelector('[data-rail-hint]')?.textContent).toContain('L ↓ R');
     expect(document.querySelector('[data-layout-summary]')?.textContent).toContain('панели одна над другой');
   });
 
   it('обратный пункт возвращает панели рядом', async () => {
-    localStorage.setItem(LAYOUT_KEY, '"stacked"');
+    saveLayout({ ...DEFAULT_LAYOUT, orientation: 'stacked' });
     render(<App />);
 
     fireEvent.click(screen.getByRole('button', { name: 'view.sideBySide' }));
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('side-by-side');
-    expect(localStorage.getItem(LAYOUT_KEY)).toBe('"side-by-side"');
+    expect(loadLayout()).toEqual(DEFAULT_LAYOUT);
     expect(document.querySelector('[data-rail]')?.className).toContain('flex-col');
   });
 
   it('сохранённая ориентация читается при монтировании', async () => {
-    localStorage.setItem(LAYOUT_KEY, '"stacked"');
+    saveLayout({ ...DEFAULT_LAYOUT, orientation: 'stacked' });
 
     render(<App />);
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1358,7 +1358,7 @@ describe('окно списка вкладок (TC 2.7)', () => {
   });
 
   it('в стопке одна панель оставляет одну дорожку', async () => {
-    localStorage.setItem(LAYOUT_KEY, '"stacked"');
+    saveLayout({ ...DEFAULT_LAYOUT, orientation: 'stacked' });
 
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'view.single' }));
@@ -2829,6 +2829,42 @@ describe('закрытие активной панели и окна (строк
     menu('view.closeActivePanel');
     expect(panelState('right')).toEqual({ active: 'false', hidden: 'true' });
     expect(panelState('left')).toEqual({ active: 'true', hidden: 'false' });
+  });
+
+  // TC 3.12, #333 (б): ориентация (этап 133) хранилась, а число панелей и
+  // сторона под курсором нет. Запись одна на три значения, поэтому закрытие
+  // активной панели обязано принести в следующий запуск и вид, и курсор.
+  it('закрытая панель и сторона под курсором переживают перезапуск', () => {
+    saveLayout({ orientation: 'side-by-side', mode: 'single', active: 'right' });
+    render(<App />);
+
+    expect(panelState('left')).toEqual({ active: 'false', hidden: 'true' });
+    expect(panelState('right')).toEqual({ active: 'true', hidden: 'false' });
+    expect(document.querySelector('[data-layout-summary]')?.textContent).toContain('1 панель');
+  });
+
+  it('сторона под курсором в стопке тоже переживает перезапуск', () => {
+    saveLayout({ orientation: 'stacked', mode: 'two', active: 'right' });
+    render(<App />);
+
+    expect(document.querySelector('main')?.getAttribute('data-orientation')).toBe('stacked');
+    expect(panelState('right').active).toBe('true');
+    expect(panelState('left').active).toBe('false');
+  });
+
+  it('команда пишет и число панелей, и сторону одной записью', () => {
+    render(<App />);
+    menu('view.closeActivePanel');
+
+    expect(loadLayout()).toEqual({ orientation: 'side-by-side', mode: 'single', active: 'right' });
+  });
+
+  it('штатный запуск не находит записи и берёт две панели рядом с курсором на левой', () => {
+    render(<App />);
+
+    expect(loadLayout()).toEqual(DEFAULT_LAYOUT);
+    expect(panelState('left')).toEqual({ active: 'true', hidden: 'false' });
+    expect(panelState('right')).toEqual({ active: 'false', hidden: 'false' });
   });
 
   it('в демо-режиме выход назван отказом и окно не закрывается', () => {

@@ -42,7 +42,7 @@ import {
   type WorkspaceState,
   type WorkspaceTab,
 } from './lib/workspace';
-import { layoutClasses, loadOrientation, nextOrientation, orientationLabel, saveOrientation, type PanelOrientation } from './lib/layout';
+import { layoutClasses, loadLayout, nextOrientation, orientationLabel, saveLayout, type PanelOrientation } from './lib/layout';
 import { limitsAreDefault, limitsSummary, loadLimits, pushLimits, saveLimits, type TransferLimits } from './lib/jobLimits';
 import {
   loadSettings,
@@ -149,7 +149,12 @@ function loadWorkspaceState(): WorkspaceState {
 }
 
 export default function App() {
-  const [activePanel, setActivePanel] = useState<PanelSide>('left');
+  /// TC 3.12, #333 (б): состояние панелей читается при монтаже один раз. Три
+  /// ленивых инициализатора от одного снимка, а не три обращения к хранилищу:
+  /// иначе сторона под курсором могла бы встать из записи, уже изменённой
+  /// соседним полем этого же запуска.
+  const [layoutInit] = useState(loadLayout);
+  const [activePanel, setActivePanel] = useState<PanelSide>(layoutInit.active);
   const [selections, setSelections] = useState<Record<PanelSide, PanelSelection>>({
     left: emptySelection,
     right: emptySelection,
@@ -226,7 +231,7 @@ export default function App() {
   // несёт подписи и счётчики, но не пути, которые были в задании.
   const jobTasks = useRef(new Map<string, Task>());
   const [showHidden, setShowHidden] = useState(true);
-  const [singlePanel, setSinglePanel] = useState(false);
+  const [singlePanel, setSinglePanel] = useState(layoutInit.mode === 'single');
   /// Быстрый просмотр (TC 3.2, #331 шаг 1): режим принадлежит окну, а не панели, и хранит
   /// сторону-источник — док занимает ячейку противоположной панели и показывает строку под
   /// курсором источника. `null` — режима нет. Панель при этом не размонтируется: её `hidden`
@@ -242,7 +247,7 @@ export default function App() {
   /// быть отброшен токеном, иначе шаг по списку показал бы текст прошлого объекта.
   const [quickViewBody, setQuickViewBody] = useState<PreviewView>({ status: 'loading' });
   const quickViewToken = useRef(0);
-  const [orientation, setOrientation] = useState<PanelOrientation>(loadOrientation);
+  const [orientation, setOrientation] = useState<PanelOrientation>(layoutInit.orientation);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
   const [renameTemplates, setRenameTemplates] = useState<RenameTemplate[]>(loadRenameTemplates);
   const [workspace, setWorkspace] = useState<WorkspaceState>(loadWorkspaceState);
@@ -254,10 +259,14 @@ export default function App() {
   }, [workspace]);
 
   // TC 2.10: ориентация переживает перезапуск — у донора для неё есть
-  // ключ VerticalPanels в wincmd.ini.
+  // ключ VerticalPanels в wincmd.ini. TC 3.12 (#333 (б)): рядом кладутся число
+  // панелей и сторона под курсором; донор их не хранит, это наше решение
+  // (docs/PARITY.md). Запись одна на три значения: «Закрыть активную панель»
+  // меняет сторону и число в одном такте, и два отдельных эффекта оставили бы в
+  // хранилище состояние, которого на экране не было.
   useEffect(() => {
-    saveOrientation(orientation);
-  }, [orientation]);
+    saveLayout({ orientation, mode: singlePanel ? 'single' : 'two', active: activePanel });
+  }, [activePanel, orientation, singlePanel]);
 
   useEffect(() => {
     localStorage.setItem(BOOKMARK_KEY, JSON.stringify(bookmarks));

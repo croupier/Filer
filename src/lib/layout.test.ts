@@ -1,26 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_LAYOUT,
   DEFAULT_ORIENTATION,
   LAYOUT_KEY,
   layoutClasses,
-  loadOrientation,
+  loadLayout,
   nextOrientation,
   orientationLabel,
   orientationMenuItem,
-  parseOrientation,
-  saveOrientation,
+  parseLayout,
+  saveLayout,
 } from './layout';
 
 describe('ориентация панелей (TC 2.10, чистый слой)', () => {
-  it('в хранилище признаётся только стопка', () => {
-    expect(parseOrientation('stacked')).toBe('stacked');
-    expect(parseOrientation('side-by-side')).toBe('side-by-side');
-  });
-
-  it('неизвестное значение не проходит дальше', () => {
-    for (const value of [null, undefined, 'vertical', '', 'Stacked', 7, { orientation: 'stacked' }, ['stacked']]) {
-      expect(parseOrientation(value)).toBe(DEFAULT_ORIENTATION);
+  it('неизвестная ориентация не проходит дальше', () => {
+    for (const value of [null, undefined, 'vertical', '', 'Stacked', 7]) {
+      expect(parseLayout({ orientation: value }).orientation).toBe(DEFAULT_ORIENTATION);
     }
+    expect(parseLayout({ orientation: 'stacked' }).orientation).toBe('stacked');
   });
 
   it('переключение ходит по кругу из двух состояний', () => {
@@ -77,22 +74,55 @@ describe('ориентация панелей (TC 2.10, чистый слой)',
     }
   });
 
-  it('круг «сохранить → прочитать» держит обе ориентации', () => {
+  it('круг «сохранить → прочитать» держит все три значения', () => {
     localStorage.clear();
-    for (const orientation of ['side-by-side', 'stacked'] as const) {
-      saveOrientation(orientation);
-      expect(localStorage.getItem(LAYOUT_KEY)).toBe(JSON.stringify(orientation));
-      expect(loadOrientation()).toBe(orientation);
+    for (const state of [
+      DEFAULT_LAYOUT,
+      { orientation: 'stacked', mode: 'two', active: 'left' },
+      { orientation: 'side-by-side', mode: 'single', active: 'right' },
+      { orientation: 'stacked', mode: 'single', active: 'left' },
+    ] as const) {
+      saveLayout(state);
+      expect(JSON.parse(String(localStorage.getItem(LAYOUT_KEY)))).toEqual(state);
+      expect(loadLayout()).toEqual(state);
+    }
+  });
+});
+
+/// TC 3.12, #333 (б): состояние панелей между запусками.
+describe('состояние панелей между запусками (TC 3.12, чистый слой)', () => {
+  it('штатное состояние — две панели рядом с курсором на левой', () => {
+    expect(DEFAULT_LAYOUT).toEqual({ orientation: 'side-by-side', mode: 'two', active: 'left' });
+  });
+
+  it('каждое поле читается независимо: испорченное поле даёт штатное, а не всё сразу', () => {
+    expect(parseLayout({ orientation: 'stacked', mode: 'bogus', active: 'left' }))
+      .toEqual({ orientation: 'stacked', mode: 'two', active: 'left' });
+    expect(parseLayout({ orientation: 'side-by-side', mode: 'single', active: 'middle' }))
+      .toEqual({ orientation: 'side-by-side', mode: 'single', active: 'left' });
+    expect(parseLayout({ mode: 'single' })).toEqual({ orientation: 'side-by-side', mode: 'single', active: 'left' });
+  });
+
+  it('не объект — штатное состояние', () => {
+    for (const value of [null, undefined, '"stacked"', '["stacked"]', 7, 'single']) {
+      expect(parseLayout(value)).toEqual(DEFAULT_LAYOUT);
     }
   });
 
   it('пустое и испорченное хранилище дают дефолт вместо падения', () => {
     localStorage.clear();
-    expect(loadOrientation()).toBe(DEFAULT_ORIENTATION);
+    expect(loadLayout()).toEqual(DEFAULT_LAYOUT);
     localStorage.setItem(LAYOUT_KEY, '{не json');
-    expect(loadOrientation()).toBe(DEFAULT_ORIENTATION);
-    localStorage.setItem(LAYOUT_KEY, '"stacked-extra"');
-    expect(loadOrientation()).toBe(DEFAULT_ORIENTATION);
+    expect(loadLayout()).toEqual(DEFAULT_LAYOUT);
+    localStorage.setItem(LAYOUT_KEY, 'null');
+    expect(loadLayout()).toEqual(DEFAULT_LAYOUT);
+  });
+
+  it('запись одной командой не теряет соседние поля', () => {
+    localStorage.clear();
+    saveLayout({ orientation: 'stacked', mode: 'two', active: 'left' });
+    saveLayout({ orientation: 'stacked', mode: 'single', active: 'right' });
+    expect(loadLayout()).toEqual({ orientation: 'stacked', mode: 'single', active: 'right' });
   });
 });
 
