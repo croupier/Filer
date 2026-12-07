@@ -503,12 +503,17 @@ describe('выбор кодировки в окне просмотра (TC 3.1, 
   });
 });
 
-/// `window.getSelection` в jsdom нет, поэтому тест подставляет выделение сам: текст и
-/// узел-якорь. Окно берёт из DOM только номер строки (`data-hex-row`), а сопоставление
+/// `window.getSelection` в jsdom нет, поэтому тест подставляет выделение сам: текст,
+/// узел-якорь и сброс выделения (его зовёт «Снять выделение» из меню правого клика).
+/// Окно берёт из DOM только номер строки (`data-hex-row`), а сопоставление
 /// знаков с байтами делает слой — оно и проверяется здесь на тех же строках, что в юзите.
+let clearedSelection: (() => void)[] = [];
 function mockSelection(sel: string, row: number | null) {
   const host = row === null ? null : document.querySelector(`[data-hex-row="${row}"]`);
-  const value = { toString: () => sel, anchorNode: host?.firstChild ?? null };
+  const removeAllRanges = () => {
+    clearedSelection.push(removeAllRanges);
+  };
+  const value = { toString: () => sel, anchorNode: host?.firstChild ?? null, removeAllRanges };
   Object.defineProperty(window, 'getSelection', { value: () => value, configurable: true });
 }
 
@@ -1551,5 +1556,220 @@ describe('показ HTML без тегов (TC 3.1, #253 (д) шаг 1)', () =>
     Object.defineProperty(body, 'scrollHeight', { configurable: true, value: 420 });
     fireEvent.scroll(body);
     expect(onLoadMore).toHaveBeenCalledTimes(1);
+  });
+});
+
+/// Меню правого клика в hex-теле (TC 3.1, #253 (в) шаг 1). Наличие выделения, порядок
+/// глаголов и формулировки отказа проверяет `hexMenu.test.ts`; здесь проверяется то, чего
+/// слой не видит: что окно раскрывает меню по клику именно в теле, держит снимок выделения,
+/// отдаёт `Esc` меню, а не окну, и не отдаёт правый клик панели под окном.
+describe('меню правого клика в hex-теле (TC 3.1, #253 (в) шаг 1)', () => {
+  const hexBody = () => document.querySelector('[data-preview-hex]') as HTMLElement;
+  const menu = () => screen.queryByRole('menu');
+  const items = () => screen.getAllByRole('menuitem') as HTMLButtonElement[];
+  const item = (name: RegExp) => screen.getByRole('menuitem', { name }) as HTMLButtonElement;
+  const rightClick = (el: HTMLElement) => {
+    // Настоящий правый клик — это и `pointerdown`, и `contextmenu`: по первому тело
+    // снимало бы клавиатурное выделение, и проверка должна ловить именно такую пару.
+    fireEvent.pointerDown(el, { button: 2, clientX: 120, clientY: 64 });
+    return fireEvent.contextMenu(el, { clientX: 120, clientY: 64 });
+  };
+  const hexBytes = () => ({ hex: true, view: { status: 'ready' as const, bytes: utf8.encode('ABCD') } });
+
+  it('правый клик по телу раскрывает меню с тремя донорскими глаголами', () => {
+    renderDialog(hexBytes());
+    mockSelection('41 42', 0);
+    expect(menu()).toBeNull();
+    rightClick(hexBody());
+    expect(items()).toHaveLength(3);
+    expect(item(/как текст/).textContent).toContain('Ctrl+C');
+    expect(item(/шестнадцатеричными символами/).textContent).toContain('Ctrl+Shift+C');
+  });
+
+  it('меню забирает правый клик себе и не оставляет нативное меню вебвью', () => {
+    renderDialog(hexBytes());
+    mockSelection('41 42', 0);
+    // `fireEvent` возвращает `false`, когда обработчик снял действие по умолчанию: без
+    // `preventDefault` под своим меню окно подняло бы системное меню браузера.
+    expect(rightClick(hexBody())).toBe(false);
+    expect(menu()).not.toBeNull();
+  });
+
+  it('в текстовом показе правый клик меню не раскрывает', () => {
+    renderDialog({ view: { status: 'ready', bytes: utf8.encode('ABCD') } });
+    rightClick(document.querySelector('[data-preview-text]') as HTMLElement);
+    expect(menu()).toBeNull();
+  });
+
+  it('без выделения пункты неактивны, а причину называет плашка', async () => {
+    const { onCopyHex } = renderDialog(hexBytes());
+    mockSelection('', 0);
+    rightClick(hexBody());
+    expect(items().map((node) => node.disabled)).toEqual([true, true, true]);
+    // Текст отказа принадлежит плашке, а не правой колонке пункта: иначе в меню было бы
+    // три одинаковых длинных строки вместо трёх глаголов.
+    expect(items().every((node) => !node.textContent?.includes('Ничего не выделено'))).toBe(true);
+    expect(items().every((node) => !node.textContent?.includes('копировать нечего'))).toBe(true);
+    expect(hexCopyPlate()?.getAttribute('data-preview-hex-copy')).toBe('fail');
+    expect(hexCopyPlate()?.textContent).toBe('Ничего не выделено: в буфер обмена ничего не пошло');
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onCopyHex).not.toHaveBeenCalled();
+  });
+
+  it('выделение вне hex-тела отказывает другими словами', () => {
+    renderDialog(hexBytes());
+    mockSelection('Просмотр', null);
+    rightClick(hexBody());
+    expect(items().map((node) => node.disabled)).toEqual([true, true, true]);
+    expect(hexCopyPlate()?.textContent).toContain('не из hex-тела');
+    expect(items().every((node) => !node.textContent?.includes('не из hex-тела'))).toBe(true);
+  });
+
+  it('пункт «как текст» копирует снимок, даже когда вебвью уже сбросило выделение', async () => {
+    const { onCopyHex } = renderDialog(hexBytes());
+    mockSelection('41 42', 0);
+    rightClick(hexBody());
+    // Клик по пункту меню в настоящем браузере снимает нативное выделение до того, как
+    // до него дойдёт `onClick`: окно обязано копировать то, что показало в самих пунктах.
+    mockSelection('', null);
+    fireEvent.click(item(/как текст/));
+    await waitFor(() => expect(onCopyHex).toHaveBeenCalledWith('AB'));
+    expect(menu()).toBeNull();
+  });
+
+  it('пункт «шестнадцатеричными символами» отдаёт hex-форму', async () => {
+    const { onCopyHex } = renderDialog(hexBytes());
+    mockSelection('41 42', 0);
+    rightClick(hexBody());
+    fireEvent.click(item(/шестнадцатеричными символами/));
+    await waitFor(() => expect(onCopyHex).toHaveBeenCalledWith('41 42'));
+    expect(hexCopyPlate()?.textContent).toContain('шестнадцатеричными символами');
+  });
+
+  it('пункт меню держит номер строки-якоря: копия второй строки называет её смещение', async () => {
+    // Строки из нулей в теле различаются только колонкой смещения, поэтому снимок без
+    // номера строки скопировал бы первую строку вместо второй — и молча.
+    const { onCopyHex } = renderDialog({ hex: true, view: { status: 'ready', bytes: new Uint8Array(32) } });
+    mockSelection('00 00', 1);
+    rightClick(hexBody());
+    mockSelection('', null);
+    fireEvent.click(item(/шестнадцатеричными символами/));
+    await waitFor(() => expect(onCopyHex).toHaveBeenCalledWith('00 00'));
+    expect(hexCopyPlate()?.textContent).toContain('со смещения 00000010');
+  });
+
+  it('выделение через границу строк копируется байтами обеих строк', async () => {
+    const { onCopyHex } = renderDialog({
+      hex: true,
+      view: { status: 'ready', bytes: utf8.encode('ABCDEFGHIJKLMNOPQRSTUVWXYZ') },
+    });
+    const rows = Array.from(document.querySelectorAll('[data-hex-row]')).map((node) => node.textContent ?? '');
+    expect(rows).toHaveLength(2);
+    // Мышь тянет выделение через перенос строки, и `toString()` отдаёт обе строки сразу:
+    // окно обязано разложить их по рядам, а не искать совпадение в одной строке.
+    mockSelection(`${rows[0]}\n${rows[1]}`, 0);
+    rightClick(hexBody());
+    fireEvent.click(item(/как текст/));
+    await waitFor(() => expect(onCopyHex).toHaveBeenCalledWith('ABCDEFGHIJKLMNOP\nQRSTUVWXYZ'));
+  });
+
+  it('правый клик не снимает клавиатурное выделение, а «Снять выделение» снимает', async () => {
+    const { onCopyHex } = renderDialog(hexBytes());
+    clearedSelection = [];
+    mockSelection('', null);
+    fireEvent.keyDown(shell(), { key: 'a', ctrlKey: true });
+    expect(document.querySelector('[data-hex-sel]')).not.toBeNull();
+    rightClick(hexBody());
+    expect(document.querySelector('[data-hex-sel]')).not.toBeNull();
+    expect(items()[0]?.disabled).toBe(false);
+    fireEvent.click(item(/Снять выделение/));
+    expect(document.querySelector('[data-hex-sel]')).toBeNull();
+    expect(clearedSelection).toHaveLength(1);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onCopyHex).not.toHaveBeenCalled();
+    expect(menu()).toBeNull();
+  });
+
+  it('первый Esc закрывает меню, второй — окно', () => {
+    const { onClose } = renderDialog(hexBytes());
+    mockSelection('41 42', 0);
+    rightClick(hexBody());
+    fireEvent.keyDown(shell(), { key: 'Escape' });
+    expect(menu()).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(shell(), { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('Esc с фокусом на пункте закрывает меню и не трогает окно', () => {
+    const { onClose } = renderDialog(hexBytes());
+    mockSelection('41 42', 0);
+    rightClick(hexBody());
+    fireEvent.keyDown(items()[0] as HTMLElement, { key: 'Escape' });
+    expect(menu()).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('клик мимо тела закрывает меню, окно остаётся', () => {
+    const { onClose } = renderDialog(hexBytes());
+    mockSelection('41 42', 0);
+    rightClick(hexBody());
+    fireEvent.pointerDown(document.body, { button: 0 });
+    expect(menu()).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('шаг по списку файлов закрывает меню со снимком старого тела', async () => {
+    const { onCopyHex, rerenderProps } = renderDialog(hexBytes());
+    mockSelection('41 42', 0);
+    rightClick(hexBody());
+    rerenderProps({ entry: { name: 'other.txt', path: 'D:\notes\other.txt', size: 4 } });
+    expect(menu()).toBeNull();
+    mockSelection('', null);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onCopyHex).not.toHaveBeenCalled();
+  });
+
+  it('правый клик по телу не уходит панели под окном', () => {
+    let leaked = 0;
+    render(
+      <div onContextMenu={() => { leaked += 1; }}>
+        <PreviewDialog
+          entry={{ name: 'notes.txt', path: 'D:\notes\notes.txt', size: 4 }}
+          index={0}
+          total={2}
+          view={{ status: 'ready', bytes: utf8.encode('ABCD') }}
+          mode="auto"
+          hex={true}
+          html={false}
+          onNext={vi.fn()}
+          onPrev={vi.fn()}
+          onReload={vi.fn()}
+          onMode={vi.fn()}
+          onHex={vi.fn()}
+          onHtml={vi.fn()}
+          onOpenLink={vi.fn()}
+          onOpenUrl={async () => 'ок'}
+          onCopyHex={async () => true}
+          onLoadMore={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </div>,
+    );
+    mockSelection('41 42', 0);
+    rightClick(hexBody());
+    expect(leaked).toBe(0);
+    expect(menu()).not.toBeNull();
+  });
+
+  it('подсказка окна называет правый клик наравне с клавишами копирования', () => {
+    renderDialog(hexBytes());
+    expect(hint()).toContain('правый клик по телу — меню тех же глаголов');
   });
 });

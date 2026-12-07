@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type UIEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type UIEvent } from 'react';
 import { ChevronLeft, ChevronRight, FileText, RefreshCw, X } from 'lucide-react';
+import { ContextMenu } from './ContextMenu';
+import type { MenuNode } from './MenuSurface';
 import {
   buildHexDump,
   hexChunksAsHex,
@@ -16,6 +18,15 @@ import {
   type HexChunk,
   type HexSel,
 } from '../lib/hexdump';
+import {
+  HEX_REFUSAL_EMPTY,
+  HEX_REFUSAL_OUTSIDE,
+  hexHasSelection,
+  hexMenuItems,
+  hexMenuRefusal,
+  type HexMenuState,
+  type HexMenuVerb,
+} from '../lib/hexMenu';
 import {
   htmlCharsetNotice,
   htmlCharsetToPreview,
@@ -212,6 +223,11 @@ export function PreviewDialog({
   // Клавиатурное выделение hex-тела: `null` — выделения нет, и копирование берёт то, что
   // вытянуто мышью. Позиции — числа в показанных строках, а не `Range`: см. `hexdump.ts`.
   const [hexSel, setHexSel] = useState<HexSel | null>(null);
+  // Правый клик в hex-теле (TC 3.1, #253 (в)): меню раскрывается по координатам курсора и
+  // держит снимок выделения на момент клика. Снимок нужен, потому что `focus()` первого
+  // пункта меню снимает нативное выделение вебвью, а отказ меню обязан совпасть с отказом
+  // `Ctrl+C` на том же выделении.
+  const [hexMenu, setHexMenu] = useState<{ x: number; y: number; state: HexMenuState } | null>(null);
 
   useEffect(() => {
     shellRef.current?.focus();
@@ -224,6 +240,9 @@ export function PreviewDialog({
   useEffect(() => {
     setHexCopy(null);
     setHexSel(null);
+    // Меню держит снимок старого тела: на новом теле его пункты скопировали бы байты
+    // прошлой перечитки, поэтому смена файла, формы и тела закрывает меню.
+    setHexMenu(null);
   }, [entry.path, hex, hexDump]);
 
   // Растровый показ (TC 3.1, #253 (г)): решение «показывать или назвать причину» живёт в
@@ -348,6 +367,16 @@ export function PreviewDialog({
     });
   };
 
+  /// Мышиное выделение вебвью: его текст и номер строки hex-тела под началом. `row: null` —
+  /// начало вне тела (шапка окна, плашка, подсказка), и копирование обязано назвать это
+  /// отдельно от пустого выделения.
+  const readNativeSelection = (): { text: string; row: number | null } => {
+    const sel = window.getSelection?.() ?? null;
+    const host = sel?.anchorNode?.parentElement ?? null;
+    const marked = sel === null ? null : host?.closest('[data-hex-row]')?.getAttribute('data-hex-row');
+    return { text: sel?.toString() ?? '', row: marked === null || marked === undefined ? null : Number(marked) };
+  };
+
   /// Копирование выделения из hex-тела в одной из двух донорских форм.
   ///
   /// Выделение берётся как текст (`getSelection().toString()`), а слой находит его в
@@ -358,7 +387,14 @@ export function PreviewDialog({
   ///
   /// Клавиатурное выделение главнее мышиного: пока пользователь тянул его стрелками,
   /// случайный клик и нативный select-all окна не должны подменять то, что уйдёт в буфер.
-  const copyHexSelection = async (form: 'text' | 'hex') => {
+  ///
+  /// `taken` — снимок мышиного выделения, который передаёт меню: клик по пункту сбрасывает
+  /// выделение вебвью до того, как до него дойдёт `onClick`, и без снимка пункт отвечал бы
+  /// «ничего не выделено» на выделение, показанное в самих своих пунктах.
+  const copyHexSelection = async (
+    form: 'text' | 'hex',
+    taken?: { text: string; row: number | null },
+  ) => {
     if (!hexDump) return;
     if (hexSel !== null) {
       const chunks = hexRangeChunks(hexDump, hexSel);
@@ -366,7 +402,7 @@ export function PreviewDialog({
         setHexCopy({
           kind: 'fail',
           text: hexSel.anchor === hexSel.head
-            ? 'Ничего не выделено: в буфер обмена ничего не пошло'
+            ? HEX_REFUSAL_EMPTY
             : 'В выделении нет байтов (колонка смещения или пустой хвост строки): копировать нечего',
         });
         return;
@@ -374,23 +410,49 @@ export function PreviewDialog({
       await sendHexChunks(chunks, form);
       return;
     }
-    const sel = window.getSelection?.() ?? null;
-    const raw = sel?.toString() ?? '';
-    const host = sel?.anchorNode?.parentElement ?? null;
-    const marked = host?.closest('[data-hex-row]')?.getAttribute('data-hex-row');
-    const anchorRow = marked === null || marked === undefined ? null : Number(marked);
-    const chunks = hexSelectionChunks(hexDump, raw, anchorRow);
+    const native = taken ?? readNativeSelection();
+    const chunks = hexSelectionChunks(hexDump, native.text, native.row);
     if (chunks === null) {
       setHexCopy({
         kind: 'fail',
-        text: raw.length === 0
-          ? 'Ничего не выделено: в буфер обмена ничего не пошло'
-          : 'Выделение взято не из hex-тела (смещение или текст за пределами строк): копировать нечего',
+        text: native.text.length === 0 ? HEX_REFUSAL_EMPTY : HEX_REFUSAL_OUTSIDE,
       });
       return;
     }
     await sendHexChunks(chunks, form);
   };
+
+  /// Правый клик по hex-телу: меню раскрывается по координатам курсора и показывает три
+  /// донорских глагола. Неактивные пункты кликабельны быть не могут, поэтому причину
+  /// отказа берёт на себя плашка копирования — те же слова, что ответили бы на `Ctrl+C`.
+  const openHexMenu = (event: MouseEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const state: HexMenuState = { step: hexSel, native: readNativeSelection() };
+    setHexMenu({ x: event.clientX, y: event.clientY, state });
+    if (!hexHasSelection(state)) setHexCopy({ kind: 'fail', text: hexMenuRefusal(state) });
+  };
+
+  const runHexMenu = (verb: HexMenuVerb) => {
+    const snapshot = hexMenu?.state ?? null;
+    setHexMenu(null);
+    if (verb === 'clear') {
+      setHexSel(null);
+      window.getSelection?.()?.removeAllRanges();
+      return;
+    }
+    void copyHexSelection(verb === 'copy-hex' ? 'hex' : 'text', snapshot?.native);
+  };
+
+  const hexMenuNodes = (state: HexMenuState): MenuNode[] =>
+    hexMenuItems(state).map((item) => ({
+      label: item.label,
+      action: item.verb,
+      disabled: !item.enabled,
+      // Клавиша-дубликат показывается только у кликабельного пункта: у неактивного в
+      // `hint` лежит текст отказа, и в правой колонке меню он превратился бы в кашу.
+      shortcut: item.enabled ? item.hint : undefined,
+    }));
 
   /// Клавиша донорского текстового курсора в hex-форме. Возвращает `false`, когда окно
   /// клавишу не забрало: без активного выделения стрелки и `Home`/`End` обязаны остаться
@@ -412,6 +474,12 @@ export function PreviewDialog({
     event.stopPropagation();
     if (event.key === 'Escape') {
       event.preventDefault();
+      // Открытое меню забирает `Esc` первым: у донора клавиша снимает всплывающее меню,
+      // а окно остаётся на месте. Иначе первый `Esc` закрывал бы просмотрщик.
+      if (hexMenu !== null) {
+        setHexMenu(null);
+        return;
+      }
       onClose();
       return;
     }
@@ -811,12 +879,16 @@ export function PreviewDialog({
             <div
               data-preview-hex
               className="font-mono text-[11px] leading-4 text-slate-200"
-              onPointerDown={() => {
+              onPointerDown={(event) => {
                 // Мышь забирает тело себе: клавиатурное выделение снимается, иначе под
                 // новым мышиным осталась бы подсветка старой выборки, и копирование
                 // держало бы её главнее.
+                // Правая кнопка — исключение: она раскрывает меню, и выделение обязано
+                // дожить до его пунктов, иначе меню открылось бы уже без выборки.
+                if (event.button !== 0) return;
                 setHexSel(null);
               }}
+              onContextMenu={openHexMenu}
             >
               {hexDump.capped && (
                 <p className="mb-2 text-amber-300" data-preview-hex-notice>
@@ -876,7 +948,8 @@ export function PreviewDialog({
           {hex
             ? 'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать · Ctrl+H — обратно в текст · '
               + 'Ctrl+A — выделить всё тело, Shift+стрелки и Home/End — тянуть выделение · '
-              + 'Ctrl+C — копировать выделение текстом, Ctrl+Shift+C — шестнадцатеричными символами. '
+              + 'Ctrl+C — копировать выделение текстом, Ctrl+Shift+C — шестнадцатеричными символами · '
+              + 'правый клик по телу — меню тех же глаголов. '
             : html
               ? 'Esc или q — закрыть окно · n и p или Alt+←/→ — соседние файлы списка · F2 — перечитать · '
                 + '0 и цифры — кодировка · Ctrl+M — вернуть теги · клик по подчёркнутому — открыть связанный файл · '
@@ -888,6 +961,16 @@ export function PreviewDialog({
             : ''}
           {endReached && !loadError ? 'Файл прочитан до конца.' : 'Мультимедиа — следующий шаг просмотрщика (#253).'}
         </p>
+
+        {hexMenu !== null && (
+          <ContextMenu
+            items={hexMenuNodes(hexMenu.state)}
+            x={hexMenu.x}
+            y={hexMenu.y}
+            onAction={(action) => runHexMenu(action as HexMenuVerb)}
+            onClose={() => setHexMenu(null)}
+          />
+        )}
       </div>
     </div>
   );
