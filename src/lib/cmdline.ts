@@ -158,3 +158,94 @@ export function commandLineWithEntry(
   const gap = line.length === 0 || /\s$/.test(line) ? '' : ' ';
   return `${line}${gap}${piece}`;
 }
+
+/// Режим правки поля по донорской клавише (#255 (д), TC 3.7). Донор задаёт пять
+/// сочетаний именно для строки: «CTRL+A Select entire command line», «CTRL+Y Clears
+/// the command line, cursor stays in command line», «CTRL+K Delete to end of line»,
+/// «CTRL+W Delete the word to the left of the cursor», «CTRL+T Delete the word to the
+/// right of the cursor» (`.sandbox/tc-help/cmdline.htm`).
+///
+/// `Ctrl+Y` берётся у донора, а не у поля: в нативном редактировании это повтор
+/// отменённой правки, и у двух значений одного владельца нет. `Ctrl+A` оставлен полю:
+/// донор тоже выделяет всю строку, а «выделить файлы» живёт в панели и из поля не
+/// приходит (`src/App.tsx` пропускает события ввода). Сдвиг отсекается, чтобы
+/// `Ctrl+Shift+A` и `Ctrl+Shift+Z` остались тем, чем они заняты в окне.
+export type CommandLineEditMode = 'select' | 'clear' | 'killEnd' | 'killWordLeft' | 'killWordRight';
+
+export function commandLineEditMode(event: {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+}): CommandLineEditMode | null {
+  if (event.altKey || event.shiftKey) return null;
+  if (!event.ctrlKey && !event.metaKey) return null;
+  switch (event.key.toLowerCase()) {
+    case 'a':
+      return 'select';
+    case 'y':
+      return 'clear';
+    case 'k':
+      return 'killEnd';
+    case 'w':
+      return 'killWordLeft';
+    case 't':
+      return 'killWordRight';
+    default:
+      return null;
+  }
+}
+
+/// Граница слова для донорского удаления. Донор называет направление, но не слово:
+/// строку в обе оболочки режут пробелы (`cmd.exe /C`, POSIX-шел), поэтому слово — это
+/// подряд идущие непробельные символы. Сначала от каретки в нужную сторону
+/// пропускаются пробелы, потом снимается само слово: так `Ctrl+W` на «cd  dir» с
+/// кареткой в конце убирает `dir` вместе с пробелом перед кареткой, а пробел после
+/// слова `cd` остаётся — он относится к следующему шагу правки.
+function wordBoundary(line: string, at: number, direction: -1 | 1): number {
+  let i = at;
+  if (direction < 0) {
+    while (i > 0 && /\s/.test(line[i - 1])) i -= 1;
+    while (i > 0 && !/\s/.test(line[i - 1])) i -= 1;
+    return i;
+  }
+  while (i < line.length && /\s/.test(line[i])) i += 1;
+  while (i < line.length && !/\s/.test(line[i])) i += 1;
+  return i;
+}
+
+/// Что становится с полем после донорской клавиши: новый текст и выделение, где
+/// `from === to` — каретка, а `from < to` — выделенный кусок. Индексы схлопываются к
+/// границам строки, потому что `selectionStart` у поля может указывать и за конец
+/// после программной замены текста.
+///
+/// Выделение правит та же каретка, что и без него: `Ctrl+K` и `Ctrl+T` начинают
+/// справа от него, `Ctrl+W` — слева, и сам выделенный кусок снимается. Донор про
+/// выделение молчит, это наше правило, выбранное так, чтобы ни одна клавиша не
+/// оставляла висящий фрагмент.
+export function commandLineEditAction(
+  mode: CommandLineEditMode,
+  line: string,
+  start: number,
+  end: number,
+): { value: string; from: number; to: number } {
+  const lo = Math.min(Math.max(Math.min(start, end), 0), line.length);
+  const hi = Math.min(Math.max(Math.max(start, end), 0), line.length);
+  switch (mode) {
+    case 'select':
+      return { value: line, from: 0, to: line.length };
+    case 'clear':
+      return { value: '', from: 0, to: 0 };
+    case 'killEnd':
+      return { value: line.slice(0, lo), from: lo, to: lo };
+    case 'killWordLeft': {
+      const at = wordBoundary(line, lo, -1);
+      return { value: `${line.slice(0, at)}${line.slice(lo)}`, from: at, to: at };
+    }
+    case 'killWordRight': {
+      const at = wordBoundary(line, hi, 1);
+      return { value: `${line.slice(0, hi)}${line.slice(at)}`, from: hi, to: hi };
+    }
+  }
+}

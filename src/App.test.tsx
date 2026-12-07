@@ -1336,6 +1336,26 @@ describe('строка панели в справке (TC 3.7, шаг 1)', () =>
     const path = within(dialog).getByText('Ctrl+Shift+Enter в строке панели').parentElement;
     expect(path?.textContent).toContain('имя объекта под курсором вместе с путём');
   });
+
+  it('раздел навигации перечисляет донорскую правку строки', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.navigation' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+
+    // Клавиши живут только в поле: без строк в справке о них не узнать, а `Ctrl+Y`
+    // в нативном редактировании значит повтор отменённого, а не очистку строки.
+    const edit = within(dialog).getByText('Правка строки панели').parentElement;
+    expect(edit?.textContent).toContain('Ctrl+A — выделить всю строку');
+    expect(edit?.textContent).toContain('Ctrl+Y — очистить, оставаясь в поле');
+    expect(edit?.textContent).toContain('Ctrl+K — стереть до конца строки');
+    expect(edit?.textContent).toContain('Ctrl+W — слово слева от каретки');
+    expect(edit?.textContent).toContain('Ctrl+T — слово справа');
+    // У `Ctrl+A` два владельца по фокусу, и справка обязана называть оба.
+    const all = within(dialog).getByText('Ctrl+A').parentElement;
+    expect(all?.textContent).toContain('Выделить все объекты каталога');
+    expect(all?.textContent).toContain('та же клавиша выделяет саму строку');
+  });
 });
 
 describe('окно просмотра файла под курсором (TC 3.1, шаг 2)', () => {

@@ -80,6 +80,8 @@ import {
 } from '../lib/files';
 import {
   commandBodyRows,
+  commandLineEditAction,
+  commandLineEditMode,
   commandHiddenLines,
   commandLabel,
   commandLineInsertMode,
@@ -4189,6 +4191,30 @@ export function FilePanel({
               setCmdNavAt(step.at);
               return;
             }
+            const editMode = commandLineEditMode(event);
+            if (editMode) {
+              // Донорские клавиши правки строки (#255 (д)): выделить всё, очистить,
+              // оставаясь в поле, и три удаления. `preventDefault` нужен и там, где
+              // браузер ничего не делает: без него `Ctrl+W` и `Ctrl+T` уходят
+              // акселераторам WebView2, а `Ctrl+Y` — нативному повтору отменённого.
+              event.preventDefault();
+              const field = event.currentTarget;
+              const action = commandLineEditAction(
+                editMode,
+                cmdLine,
+                field.selectionStart ?? 0,
+                field.selectionEnd ?? 0,
+              );
+              // Текстовое поле пишем сами до сеттера: React видит совпадающий `value`
+              // и не трогает узел, поэтому каретка не уезжает на конец строки.
+              if (field.value !== action.value) field.value = action.value;
+              field.setSelectionRange(action.from, action.to);
+              setCmdLine(action.value);
+              // Правка снимает навигацию: следующая стрелка обязана идти от конца
+              // списка, а не от вызванной строки, которую пользователь укоротил.
+              setCmdNavAt(null);
+              return;
+            }
             if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
               // Навигация начинается с пустого поля и продолжается, пока в поле
               // стоит вызванная строка. На набранном тексте стрелка остаётся
@@ -4215,7 +4241,7 @@ export function FilePanel({
           aria-label="Командная строка"
           data-cmd-history={cmdHistory.length}
           data-cmd-recalled={cmdRecalled ? 'true' : undefined}
-          title={`Командная строка (TC 3.7): Enter — выполнить в каталоге панели, пустой Enter — запустить объект под курсором, Ctrl+Enter — подставить имя объекта под курсором, Ctrl+Shift+Enter — имя с путём, Esc — очистить и вернуться в список, Tab — вернуться в список. Стрелки над пустым полем листают историю (${COMMAND_HISTORY_LIMIT} последних команд), Ctrl+↓ и Alt+F8 открывают её окном, Ctrl+E подставляет последнюю команду, Ctrl+↑ показывает весь вывод последней команды. Выполняет оболочка ОС (cmd.exe, zsh, sh); cd выполняется внутри и меняет каталог панели.`}
+          title={`Командная строка (TC 3.7): Enter — выполнить в каталоге панели, пустой Enter — запустить объект под курсором, Ctrl+Enter — подставить имя объекта под курсором, Ctrl+Shift+Enter — имя с путём, Esc — очистить и вернуться в список, Tab — вернуться в список. Стрелки над пустым полем листают историю (${COMMAND_HISTORY_LIMIT} последних команд), Ctrl+↓ и Alt+F8 открывают её окном, Ctrl+E подставляет последнюю команду, Ctrl+↑ показывает весь вывод последней команды. Ctrl+A выделяет всю строку, Ctrl+Y очищает её, оставляя каретку в поле, Ctrl+K стирает до конца, Ctrl+W — слово слева от каретки, Ctrl+T — справа. Выполняет оболочка ОС (cmd.exe, zsh, sh); cd выполняется внутри и меняет каталог панели.`}
           spellCheck={false}
           autoComplete="off"
           disabled={!currentPath}

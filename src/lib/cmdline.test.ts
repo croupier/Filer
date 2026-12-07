@@ -3,6 +3,8 @@ import {
   commandBodyRows,
   commandHiddenLines,
   commandLabel,
+  commandLineEditAction,
+  commandLineEditMode,
   commandLineInsertMode,
   commandLineWithEntry,
   commandOutputNotice,
@@ -277,5 +279,97 @@ describe('подстановка объекта под курсором в ст�
     expect(commandLineWithEntry('git add ', undefined, 'name')).toBeNull();
     expect(commandLineWithEntry('git add ', { name: '', path: '' }, 'name')).toBeNull();
     expect(commandLineWithEntry('git add ', { name: 'x', path: '' }, 'path')).toBeNull();
+  });
+});
+
+describe('режимы донорской правки строки (TC 3.7, #255 (д))', () => {
+  const ev = (
+    key: string,
+    over: Partial<{ ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; altKey: boolean }> = {},
+  ) => ({ key, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...over });
+
+  it('пять донорских сочетаний дают пять режимов', () => {
+    expect(commandLineEditMode(ev('a', { ctrlKey: true }))).toBe('select');
+    expect(commandLineEditMode(ev('y', { ctrlKey: true }))).toBe('clear');
+    expect(commandLineEditMode(ev('k', { ctrlKey: true }))).toBe('killEnd');
+    expect(commandLineEditMode(ev('w', { ctrlKey: true }))).toBe('killWordLeft');
+    expect(commandLineEditMode(ev('t', { ctrlKey: true }))).toBe('killWordRight');
+  });
+
+  it('Cmd на macOS равен Ctrl', () => {
+    expect(commandLineEditMode(ev('k', { metaKey: true }))).toBe('killEnd');
+  });
+
+  it('регистр клавиши не меняет режим', () => {
+    // Caps Lock и русская раскладка отдают тот же `event.key` в другом регистре.
+    expect(commandLineEditMode(ev('K', { ctrlKey: true }))).toBe('killEnd');
+  });
+
+  it('без модификатора клавиша остаётся набором текста', () => {
+    expect(commandLineEditMode(ev('k'))).toBeNull();
+    expect(commandLineEditMode(ev('a', { altKey: true }))).toBeNull();
+  });
+
+  it('сдвиг и Alt оставляют клавишу окну', () => {
+    // `Ctrl+Shift+A` открывает окно закрепления вкладок, а связка с Alt занята другими окнами.
+    expect(commandLineEditMode(ev('a', { ctrlKey: true, shiftKey: true }))).toBeNull();
+    expect(commandLineEditMode(ev('k', { ctrlKey: true, altKey: true }))).toBeNull();
+  });
+
+  it('чужие буквы не режим', () => {
+    // `Ctrl+E` подставляет последнюю команду, и режим правки его не перехватывает.
+    expect(commandLineEditMode(ev('e', { ctrlKey: true }))).toBeNull();
+    expect(commandLineEditMode(ev('q', { ctrlKey: true }))).toBeNull();
+  });
+});
+
+describe('правки поля по донорским режимам (TC 3.7, #255 (д))', () => {
+  it('выделение накрывает строку целиком', () => {
+    expect(commandLineEditAction('select', 'dir /s', 2, 4)).toEqual({ value: 'dir /s', from: 0, to: 6 });
+  });
+
+  it('очистка оставляет каретку в начале и игнорирует выделение', () => {
+    expect(commandLineEditAction('clear', 'dir /s', 2, 4)).toEqual({ value: '', from: 0, to: 0 });
+  });
+
+  it('стереть до конца берёт левый край выделения', () => {
+    expect(commandLineEditAction('killEnd', 'cd /d D:\tmp', 6, 9)).toEqual({ value: 'cd /d ', from: 6, to: 6 });
+  });
+
+  it('стереть до конца с кареткой в конце не меняет строку', () => {
+    expect(commandLineEditAction('killEnd', 'git status', 10, 10)).toEqual({ value: 'git status', from: 10, to: 10 });
+  });
+
+  it('слово слева уходит вместе с пробелом у каретки', () => {
+    expect(commandLineEditAction('killWordLeft', 'git commit ', 11, 11)).toEqual({ value: 'git ', from: 4, to: 4 });
+  });
+
+  it('слово слева внутри слова оставляет хвост', () => {
+    expect(commandLineEditAction('killWordLeft', 'git commit', 6, 6)).toEqual({ value: 'git mmit', from: 4, to: 4 });
+  });
+
+  it('слово справа уходит вместе с пробелом у каретки', () => {
+    expect(commandLineEditAction('killWordRight', 'git commit -m', 3, 3)).toEqual({ value: 'git -m', from: 3, to: 3 });
+  });
+
+  it('слово справа перед словом убирает только слово', () => {
+    // Пробел со стороны каретки входит в правку, пробел за словом — уже хвост следующего.
+    expect(commandLineEditAction('killWordRight', 'git commit -m', 4, 4)).toEqual({ value: 'git  -m', from: 4, to: 4 });
+  });
+
+  it('слово справа при выделении берёт правый край', () => {
+    // Каретка для удаления вправо — конец выделения, иначе вырезанный кусок вернулся бы в строку.
+    expect(commandLineEditAction('killWordRight', 'git commit -m', 4, 10)).toEqual({ value: 'git commit', from: 10, to: 10 });
+  });
+
+  it('перевёрнутое выделение и индексы за границами схлопываются', () => {
+    expect(commandLineEditAction('killEnd', 'abc', 9, 1)).toEqual({ value: 'a', from: 1, to: 1 });
+    expect(commandLineEditAction('select', '', 0, 0)).toEqual({ value: '', from: 0, to: 0 });
+  });
+
+  it('пустая строка и одни пробелы не ломают правку', () => {
+    expect(commandLineEditAction('killWordLeft', '', 0, 0)).toEqual({ value: '', from: 0, to: 0 });
+    expect(commandLineEditAction('killWordLeft', '   ', 3, 3)).toEqual({ value: '', from: 0, to: 0 });
+    expect(commandLineEditAction('killWordRight', '   ', 0, 0)).toEqual({ value: '', from: 0, to: 0 });
   });
 });

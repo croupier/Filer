@@ -7566,3 +7566,162 @@ describe('строка под курсором для дока (TC 3.2, #331 ш�
   });
 });
 
+
+describe('донорские клавиши правки строки панели (TC 3.7, #255 (д))', () => {
+  const cmd = () => document.querySelector<HTMLInputElement>('[data-cmdline="left"]');
+  const type = (value: string) => fireEvent.change(cmd()!, { target: { value } });
+  // Каретку ставим сами: без этого поле после набора стоит в конце, и правка
+  // середины строки была бы непроверяемой.
+  const caret = (from: number, to = from) => {
+    const field = cmd()!;
+    field.focus();
+    field.setSelectionRange(from, to);
+  };
+  const sel = () => [cmd()?.selectionStart ?? -1, cmd()?.selectionEnd ?? -1];
+
+  it('Ctrl+A выделяет всю строку и не выпускает фокус из поля', async () => {
+    renderPanel({ cmdHistory: ['dir /s'] });
+    await screen.findByText('file-0');
+    type('net use \\srv\\share');
+    caret(3);
+
+    // preventDefault обязателен: без него клавиша ушла бы вверх, к «выделить файлы».
+    expect(fireEvent.keyDown(cmd()!, { key: 'a', ctrlKey: true })).toBe(false);
+    expect(sel()).toEqual([0, 'net use \\srv\\share'.length]);
+    expect(document.activeElement).toBe(cmd());
+  });
+
+  it('Ctrl+Y очищает строку, каретка остаётся в поле', async () => {
+    renderPanel({ cmdHistory: ['dir /s'] });
+    await screen.findByText('file-0');
+    type('net use pass=w0rd');
+    caret(4);
+
+    // Донор: «CTRL+Y Clears the command line, cursor stays in command line».
+    expect(fireEvent.keyDown(cmd()!, { key: 'y', ctrlKey: true })).toBe(false);
+    expect(cmd()?.value).toBe('');
+    expect(sel()).toEqual([0, 0]);
+    // Возврат в список — отдельная клавиша (Esc), сюда он уходить не должен.
+    expect(document.activeElement).toBe(cmd());
+  });
+
+  it('Ctrl+K стирает от каретки до конца строки', async () => {
+    renderPanel({ cmdHistory: [] });
+    await screen.findByText('file-0');
+    type('cd /d D:\\tmp');
+    caret(6);
+
+    expect(fireEvent.keyDown(cmd()!, { key: 'k', ctrlKey: true })).toBe(false);
+    expect(cmd()?.value).toBe('cd /d ');
+    expect(sel()).toEqual([6, 6]);
+  });
+
+  it('Ctrl+W убирает слово слева вместе с пробелом у каретки', async () => {
+    renderPanel({ cmdHistory: [] });
+    await screen.findByText('file-0');
+    type('git commit ');
+    caret(11);
+
+    expect(fireEvent.keyDown(cmd()!, { key: 'w', ctrlKey: true })).toBe(false);
+    expect(cmd()?.value).toBe('git ');
+    expect(sel()).toEqual([4, 4]);
+  });
+
+  it('Ctrl+T убирает слово справа вместе с пробелом у каретки', async () => {
+    renderPanel({ cmdHistory: [] });
+    await screen.findByText('file-0');
+    type('git commit -m');
+    caret(3);
+
+    expect(fireEvent.keyDown(cmd()!, { key: 't', ctrlKey: true })).toBe(false);
+    expect(cmd()?.value).toBe('git -m');
+    expect(sel()).toEqual([3, 3]);
+  });
+
+  it('Ctrl+K при выделении убирает выделенное и хвост', async () => {
+    renderPanel({ cmdHistory: [] });
+    await screen.findByText('file-0');
+    type('robocopy src dst /MIR');
+    caret(9, 16);
+
+    expect(fireEvent.keyDown(cmd()!, { key: 'k', ctrlKey: true })).toBe(false);
+    expect(cmd()?.value).toBe('robocopy ');
+    expect(sel()).toEqual([9, 9]);
+  });
+
+  it('правка снимает навигацию по истории', async () => {
+    renderPanel({ cmdHistory: ['старая', 'свежая'] });
+    await screen.findByText('file-0');
+
+    fireEvent.keyDown(cmd()!, { key: 'ArrowUp' });
+    expect(cmd()?.value).toBe('свежая');
+    expect(cmd()?.getAttribute('data-cmd-recalled')).toBe('true');
+
+    caret(3);
+    fireEvent.keyDown(cmd()!, { key: 'k', ctrlKey: true });
+    expect(cmd()?.value).toBe('све');
+    expect(cmd()?.getAttribute('data-cmd-recalled')).toBeNull();
+
+    // Сброс наблюдаем именно стрелкой: без него навигация осталась бы на индексе
+    // вызванной строки, и следующая `ArrowUp` вернула бы «старая» вместо каретки.
+    fireEvent.keyDown(cmd()!, { key: 'ArrowUp' });
+    expect(cmd()?.value).toBe('све');
+  });
+
+  it('Enter после правки берёт текст, который остался в поле', async () => {
+    renderPanel({ cmdHistory: [] });
+    await screen.findByText('file-0');
+    type('dir /s лишнее');
+    caret(6);
+
+    fireEvent.keyDown(cmd()!, { key: 'k', ctrlKey: true });
+    expect(cmd()?.value).toBe('dir /s');
+    // Состояние поля и напечатанное в нём обязаны совпадать: иначе Enter выполнил бы
+    // стёртый хвост, который пользователь уже не видит.
+    fireEvent.keyDown(cmd()!, { key: 'Enter' });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.runCommandLine.mock.calls[0]?.[1]).toBe('dir /s');
+  });
+
+  it('сдвиг и Alt оставляют клавишу нативному поведению', async () => {
+    renderPanel({ cmdHistory: ['dir /s'] });
+    await screen.findByText('file-0');
+    type('ping host');
+    caret(2);
+
+    // `Ctrl+Shift+A` открывает окно закрепления вкладок, `Ctrl+Alt+K` никем в поле
+    // не занят — ни одна из связок не имеет права править строку.
+    expect(fireEvent.keyDown(cmd()!, { key: 'a', ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(cmd()?.value).toBe('ping host');
+    expect(sel()).toEqual([2, 2]);
+
+    expect(fireEvent.keyDown(cmd()!, { key: 'k', ctrlKey: true, altKey: true })).toBe(true);
+    expect(cmd()?.value).toBe('ping host');
+    expect(sel()).toEqual([2, 2]);
+  });
+
+  it('буква без модификатора остаётся набором текста', async () => {
+    renderPanel({ cmdHistory: [] });
+    await screen.findByText('file-0');
+    type('dir k');
+    caret(3);
+
+    expect(fireEvent.keyDown(cmd()!, { key: 'k' })).toBe(true);
+    expect(cmd()?.value).toBe('dir k');
+    expect(sel()).toEqual([3, 3]);
+  });
+
+  it('подсказка поля называет пять донорских клавиш', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    const title = cmd()?.getAttribute('title') ?? '';
+    expect(title).toContain('Ctrl+A выделяет всю строку');
+    expect(title).toContain('Ctrl+Y очищает её, оставляя каретку в поле');
+    expect(title).toContain('Ctrl+K стирает до конца');
+    expect(title).toContain('Ctrl+W — слово слева от каретки');
+    expect(title).toContain('Ctrl+T — справа');
+  });
+});
