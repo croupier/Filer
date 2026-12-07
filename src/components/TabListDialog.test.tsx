@@ -256,3 +256,31 @@ describe('знак закреплённой вкладки как настрой
     expect(screen.getByRole('button', { name: 'Перейти на вкладку a' }).textContent).toContain('a');
   });
 });
+
+describe('знак «!» вкладки не на сохранённом каталоге (TC 2.7, #332 (б))', () => {
+  const rows: TabListRow[] = [
+    { id: 't1', label: 'elsewhere', path: '/tmp/elsewhere', active: true, locked: true, diverges: true },
+    { id: 't2', label: 'b', path: '/tmp/b', active: false, locked: true },
+    { id: 't3', label: 'c', path: '/tmp/c', active: false },
+  ];
+
+  it('расхождение помечено знаком перед именем, совпадение — нет', () => {
+    renderDialog({ rows });
+    expect(document.querySelector('[data-tab-row="t1"] [data-tab-diverge-mark]')?.textContent?.trim()).toBe('!');
+    // Мягкий замок на своём пути и свободная вкладка знака не получают: «!» описывает
+    // расхождение, а не замок.
+    expect(document.querySelector('[data-tab-row="t2"] [data-tab-diverge-mark]')).toBeNull();
+    expect(document.querySelector('[data-tab-row="t3"] [data-tab-diverge-mark]')).toBeNull();
+    expect(document.querySelector('[data-tab-row="t1"]')?.textContent).toBe('*!elsewhere/tmp/elsewhere');
+  });
+
+  it('настройка звёздочки не убирает знак расхождения и имя кнопки не меняется', () => {
+    renderDialog({ rows, showLockMark: false });
+    // Звёздочка — про замок, «!» — про другой путь: донор держит их в разных опциях,
+    // поэтому одна настройка не может спрятать другой признак.
+    expect(document.querySelectorAll('[data-tab-lock-mark]')).toHaveLength(0);
+    expect(document.querySelector('[data-tab-row="t1"] [data-tab-diverge-mark]')?.textContent?.trim()).toBe('!');
+    expect(document.querySelector('[data-tab-row="t1"] [data-tab-diverge-mark]')?.getAttribute('aria-hidden')).toBe('true');
+    expect(screen.getByRole('button', { name: 'Перейти на вкладку elsewhere' })).toBeTruthy();
+  });
+});

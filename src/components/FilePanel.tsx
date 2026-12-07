@@ -494,6 +494,16 @@ function uniqueTabLabel(path: string, tabs: PanelTab[], ownId: string, home: str
   return label;
 }
 
+/// Донорский второй знак полосы вкладок: «When the current directory differs from
+/// the locked tab, an exclamation mark "!" will be shown in front of the tab title»
+/// (`.sandbox/tc-help/dlg_configfoldertabs.htm`). `lockRoot` живёт только у мягкого
+/// замка — `toggleTabLock` пишет его вместе с признаком `locked` и снимает вместе с
+/// ним, поэтому отдельная проверка замка была бы мёртвым условием. Жёсткая вкладка
+/// расходиться не может: вход в чужой каталог уходит в новую вкладку.
+function tabDivergesFromLock(tab: PanelTab) {
+  return tab.lockRoot !== undefined && tab.path !== tab.lockRoot;
+}
+
 /// Ключ SSH-сессии, к которой принадлежит путь. Локальный каталог и каталог на
 /// другом хосте — разные миры: при смене сессии прежний снимок списка обязан
 /// быть сброшен, иначе панель покажет содержимое чужого сервера.
@@ -3681,6 +3691,14 @@ export function FilePanel({
                       *
                     </span>
                   )}
+                  {/* Второй донорский знак: «!» стоит там, где вкладка уже не на
+                      сохранённом каталоге. Настройку звёздочки не уважает — она про
+                      замок, а этот знак про расхождение пути. */}
+                  {tabDivergesFromLock(tab) && (
+                    <span data-tab-diverge-mark className="shrink-0 font-mono text-[12px] text-amber-300" aria-hidden>
+                      !
+                    </span>
+                  )}
                   <span className="truncate">{shownTabLabel(tab)}</span>
                 </button>
               )}
@@ -4416,7 +4434,7 @@ export function FilePanel({
       )}
       {tabsDialog && (
         <TabListDialog
-          rows={tabs.map((tab) => ({ id: tab.id, label: shownTabLabel(tab), path: tab.path, active: tab.id === activeTabId, locked: tab.locked === true }))}
+          rows={tabs.map((tab) => ({ id: tab.id, label: shownTabLabel(tab), path: tab.path, active: tab.id === activeTabId, locked: tab.locked === true, diverges: tabDivergesFromLock(tab) }))}
           showPaths={showTabPaths}
           showLockMark={showTabLockMark}
           onActivate={(tabId) => {

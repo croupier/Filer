@@ -2381,6 +2381,152 @@ describe('FilePanel', () => {
       expect(lockedAttr()).toBe('true');
     });
   });
+  describe('знак «!» у вкладки не на сохранённом каталоге (TC 2.7, #332 (б))', () => {
+    // Донор: «When the current directory differs from the locked tab, an exclamation
+    // mark "!" will be shown in front of the tab title»
+    // (`.sandbox/tc-help/dlg_configfoldertabs.htm`). Знак читает пару `lockRoot`/`path`,
+    // которая появилась на Этапе 188, поэтому относится только к мягкому замку.
+    const strip = () => Array.from(document.querySelectorAll('[data-tab-id]'));
+    const lastLoad = () => mocks.listDirectory.mock.calls.at(-1)?.[0] as string;
+    const mark = (index = 0) => strip()[index]?.querySelector('[data-tab-diverge-mark]') ?? null;
+
+    const lockRevert = async (index = 0) => {
+      rightClick(strip()[index]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /^Закрепить с возвратом каталога$/ }));
+    };
+
+    const go = async (path: string) => {
+      const field = screen.getByRole('textbox', { name: 'Путь' });
+      fireEvent.change(field, { target: { value: path } });
+      fireEvent.keyDown(field, { key: 'Enter' });
+      await waitFor(() => expect(lastLoad()).toBe(path));
+      // То же ожидание, что на Этапе 188: правило 4 закрывает меню эффектом по пути,
+      // поэтому только запрос `listDirectory` не подтверждает применённый каталог.
+      await waitFor(() => expect(field).toHaveValue(path));
+    };
+
+    it('знак появляется, когда мягкая вкладка ушла с сохранённого пути', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await waitFor(() => expect(strip()[0]?.getAttribute('data-tab-locked')).toBe('true'));
+      // На своём пути знака нет: вкладка ничего не потеряла, и «!» лгал бы.
+      expect(mark()).toBeNull();
+      expect(strip()[0]?.textContent).toBe('*a');
+      await go('/tmp/elsewhere');
+      expect(mark()?.textContent?.trim()).toBe('!');
+      expect(strip()[0]?.textContent).toBe('*!elsewhere');
+    });
+
+    it('возврат на сохранённый каталог снимает знак', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      await waitFor(() => expect(mark()).not.toBeNull());
+      fireEvent.click(screen.getByRole('button', { name: 'elsewhere' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/a'));
+      // Путь снова совпал с сохранённым — значит, и знака остаться не должно: он
+      // описывает расхождение, а не сам замок.
+      await waitFor(() => expect(mark()).toBeNull());
+      expect(strip()[0]?.textContent).toBe('*a');
+    });
+
+    it('жёсткий замок знака не получает', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      rightClick(strip()[0]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /^Закрепить вкладку/ }));
+      await waitFor(() => expect(strip()[0]?.getAttribute('data-tab-locked')).toBe('true'));
+      // Вход ушёл в новую вкладку, закреплённая стоит на своём пути: расхождения нет,
+      // и знак появился бы только у мягкой.
+      await go('/tmp/elsewhere');
+      await waitFor(() => expect(strip()).toHaveLength(2));
+      expect(mark(0)).toBeNull();
+      expect(mark(1)).toBeNull();
+      expect(strip()[0]?.textContent).toBe('*a');
+      expect(strip()[1]?.textContent).toBe('elsewhere');
+    });
+
+    it('снятие мягкого замка убирает знак', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      await waitFor(() => expect(mark()).not.toBeNull());
+      rightClick(strip()[0]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /^Открепить возврат каталога$/ }));
+      await waitFor(() => expect(strip()[0]?.getAttribute('data-tab-locked')).toBeNull());
+      // Без замка сохранённого пути нет, и знак остался бы висеть над обычной вкладкой.
+      expect(mark()).toBeNull();
+      expect(strip()[0]?.textContent).toBe('elsewhere');
+    });
+
+    it('неактивная мягкая вкладка держит знак, пока стоит на чужом пути', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await screen.findByRole('button', { name: 'b' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      await waitFor(() => expect(mark()).not.toBeNull());
+      fireEvent.click(screen.getByRole('button', { name: 'b' }));
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/b'));
+      // Возврат исполняется при входе во вкладку, а не при уходе из неё: полоска
+      // обязана показывать, какая из вкладок сейчас не дома.
+      expect(mark(0)?.textContent?.trim()).toBe('!');
+      expect(strip()[1]?.getAttribute('data-active')).toBe('true');
+      fireEvent.click(strip()[0].querySelector('button')!);
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/a'));
+      await waitFor(() => expect(mark(0)).toBeNull());
+    });
+
+    it('знак расхождения не зависит от настройки звёздочки', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'], showTabLockMark: false });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      // Настройка скрывает знак замка, а не факт расхождения пути: без «!» полоса
+      // молчала бы о том, что вкладка стоит не на сохранённом каталоге.
+      expect(strip()[0]?.querySelector('[data-tab-lock-mark]')).toBeNull();
+      expect(mark()?.textContent?.trim()).toBe('!');
+      expect(strip()[0]?.textContent).toBe('!elsewhere');
+    });
+
+    it('знак не попадает в доступное имя вкладки', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'] });
+      await screen.findByRole('button', { name: 'a' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      await waitFor(() => expect(mark()).not.toBeNull());
+      // Иначе поиск по имени и скринридер получили бы «! elsewhere»: знак —
+      // оформление, как звёздочка Этапа 175.
+      expect(screen.getByRole('button', { name: 'elsewhere' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: /!/ })).toBeNull();
+      expect(mark()?.getAttribute('aria-hidden')).toBe('true');
+    });
+
+    it('окно списка вкладок показывает тот же знак', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await screen.findByRole('button', { name: 'b' });
+      await lockRevert();
+      await go('/tmp/elsewhere');
+      await waitFor(() => expect(mark()).not.toBeNull());
+      // Вторая вкладка закрепляется на своём пути: у неё есть звёздочка, но нет
+      // расхождения. Без неё окно проверяло бы только количество рядов со знаком и
+      // не отличало бы «знак по замку» от «знака по другому пути».
+      rightClick(strip()[1]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /^Закрепить вкладку/ }));
+      await waitFor(() => expect(strip()[1]?.getAttribute('data-tab-locked')).toBe('true'));
+      rightClick(strip()[1]);
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Список вкладок/ }));
+      const dialog = await screen.findByRole('dialog', { name: 'Вкладки панели' });
+      // Рядов два, оба закреплённые, расхождение — у первого: окно обязано соглашать
+      // знак полосы, иначе оно показывает вкладку «дома», а панель — нет.
+      expect(dialog.querySelectorAll('[data-tab-lock-mark]')).toHaveLength(2);
+      expect(dialog.querySelectorAll('[data-tab-diverge-mark]')).toHaveLength(1);
+      expect(dialog.querySelector('[data-tab-diverge-mark]')?.textContent?.trim()).toBe('!');
+      expect(dialog.querySelector('[data-tab-diverge-mark]')?.parentElement?.textContent).toContain('elsewhere');
+    });
+  });
   it('сообщает о недоступном родительском каталоге вместо молчаливого «Наверх»', async () => {
     mocks.parentDirectory.mockRejectedValue(new Error('ssh: connection closed'));
     const { props } = renderPanel();

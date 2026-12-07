@@ -10,6 +10,8 @@ export interface TabListRow {
   /// Закреплённая вкладка (TC 2.7, #229 (а)): без знака окно вводит в
   /// заблуждение — путь у строки есть, а меняется он в другой вкладке.
   locked?: boolean;
+  /// Мягкий замок стоит на другом каталоге (TC 2.7, #332 (б)): донорский «!».
+  diverges?: boolean;
 }
 
 export interface TabListDialogProps {
@@ -201,6 +203,13 @@ export function TabListDialog({
                 {showLockMark && item.locked && (
                   <span data-tab-lock-mark className="shrink-0 font-mono text-[12px] text-emerald-300" aria-hidden>
                     *
+                  </span>
+                )}
+                {/* Тот же второй знак, что в полосе вкладок: окно обязано соглашать
+                    расхождение, иначе оно показывает вкладку «дома», а панель — нет. */}
+                {item.diverges && (
+                  <span data-tab-diverge-mark className="shrink-0 font-mono text-[12px] text-amber-300" aria-hidden>
+                    !
                   </span>
                 )}
                 <span className="truncate">{item.label}</span>
