@@ -455,7 +455,100 @@ fn parse_cd(command: &str) -> Option<String> {
             argument = tail.trim();
         }
     }
-    Some(strip_quotes(argument))
+    Some(expand_cd_argument(
+        &strip_quotes(argument),
+        dirs::home_dir().as_deref(),
+        &|name| std::env::var(name).ok(),
+    ))
+}
+
+/// Раскрытие аргумента внутреннего `cd`: волнистой черты и переменных окружения.
+///
+/// Донор разрешает переменные «in most places where directories are used, for
+/// example in the button bar, start menu, or command line» и перечисляет семь их
+/// видов (`.sandbox/tc-help/env_vars.htm`); из них здесь — обычные переменные
+/// окружения. `~` донором не назван (это не его площадка), но он есть у обеих
+/// оболочек наших Unix-площадок, поэтому поддержка названа нашим отличием в
+/// `docs/PARITY.md`, а не паритетом.
+///
+/// Синтаксис принимаем оба площадочных сразу: `%ИМЯ%` — как `cmd.exe`, `$ИМЯ` и
+/// `${ИМЯ}` — как `zsh`/`sh`. Это осознанно: `cd` выполняется внутри, без дочерней
+/// оболочки, и иначе одна и та же строка вела бы себя по-разному в `cd` и вокруг неё.
+/// Снятие кавычек происходит до раскрытия, поэтому `cd "%TEMP%\logs"` — тоже путь.
+///
+/// Неснятое по неясному имени остаётся как написано: `cmd.exe` так же оставляет
+/// `%НЕТ_ТАКОЙ%`, а `zsh` молча подставляет пусто, и тихая пустая подмена унесла бы
+/// панель в корень.
+fn expand_cd_argument(
+    value: &str,
+    home: Option<&std::path::Path>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let marks: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < marks.len() {
+        let head = marks[index];
+        // Волнистая черта — только отдельным элементом пути: `~`, `~/x`, `~\x`.
+        // `~user` и `a~b` остаются текстом: раскрытие по имени пользователя требует
+        // читать базу passwd, а донор про такую форму молчит.
+        if head == '~'
+            && index == 0
+            && matches!(marks.get(index + 1), None | Some('/') | Some('\\'))
+        {
+            if let Some(home) = home {
+                out.push_str(&home.to_string_lossy());
+                index += 1;
+                continue;
+            }
+        }
+        if head == '%' {
+            let tail = &marks[index + 1..];
+            let stop = tail.iter().position(|symbol| *symbol == '%');
+            let name: String = match stop {
+                Some(stop) => tail[..stop].iter().collect(),
+                None => String::new(),
+            };
+            if !name.is_empty() {
+                if let Some(text) = lookup(&name) {
+                    out.push_str(&text);
+                    // Плюс два: открывающая и закрывающая черта.
+                    index += name.chars().count() + 2;
+                    continue;
+                }
+            }
+            out.push('%');
+            index += 1;
+            continue;
+        }
+        if head == '$' {
+            let braced = marks.get(index + 1) == Some(&'{');
+            let start = index + if braced { 2 } else { 1 };
+            let mut cursor = start;
+            while cursor < marks.len()
+                && (marks[cursor] == '_' || marks[cursor].is_alphanumeric())
+            {
+                cursor += 1;
+            }
+            let name: String = marks[start..cursor].iter().collect();
+            let closed = !braced || marks.get(cursor) == Some(&'}');
+            let raw_end = if braced { cursor + 1 } else { cursor };
+            if !name.is_empty() && closed {
+                if let Some(text) = lookup(&name) {
+                    out.push_str(&text);
+                    index = raw_end;
+                    continue;
+                }
+            }
+            // Имя не найдено или форма битая — отдаём исходный кусок как есть.
+            out.extend(&marks[index..raw_end.max(index + 1)]);
+            index = raw_end.max(index + 1);
+            continue;
+        }
+        out.push(head);
+        index += 1;
+    }
+    out
 }
 
 /// Кавычки аргумента: `cd "Мои документы"/вложения` — это один путь с пробелом,
@@ -760,6 +853,119 @@ mod tests {
         assert_eq!(
             up.directory.as_deref(),
             Some(dir.join("Мои документы").to_string_lossy().as_ref())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Помощник раскрытия: домашний каталог и таблица переменных вместо живого
+    /// окружения, чтобы проверка не зависела от того, что задано на машине.
+    fn expand(value: &str, names: &[(&str, &str)]) -> String {
+        let home = PathBuf::from("/home/панель");
+        let table: std::collections::HashMap<String, String> = names
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        expand_cd_argument(value, Some(home.as_path()), &|name| table.get(name).cloned())
+    }
+
+    #[test]
+    fn tilde_expands_only_as_a_whole_first_element() {
+        assert_eq!(expand("~", &[]), "/home/панель");
+        assert_eq!(expand("~/Документы", &[]), "/home/панель/Документы");
+        assert_eq!(expand("~\\Документы", &[]), "/home/панель\\Документы");
+        // `~user` читал бы базу пользователей, а `a~b` и `./~` — просто имена.
+        assert_eq!(expand("~root", &[]), "~root");
+        assert_eq!(expand("a~b", &[]), "a~b");
+        assert_eq!(expand("./~", &[]), "./~");
+    }
+
+    #[test]
+    fn tilde_without_a_home_stays_as_written() {
+        let table = std::collections::HashMap::<String, String>::new();
+        assert_eq!(
+            expand_cd_argument("~/x", None, &|name| table.get(name).cloned()),
+            "~/x"
+        );
+    }
+
+    #[test]
+    fn both_environment_syntaxes_are_read() {
+        let names = [("FILER_TMP", "/tmp/файлы"), ("FILER_HOME", "/home/панель")];
+        assert_eq!(expand("%FILER_TMP%/logs", &names), "/tmp/файлы/logs");
+        assert_eq!(expand("$FILER_TMP/logs", &names), "/tmp/файлы/logs");
+        assert_eq!(expand("${FILER_TMP}-logs", &names), "/tmp/файлы-logs");
+        assert_eq!(expand("start-%FILER_HOME%", &names), "start-/home/панель");
+    }
+
+    #[test]
+    fn unknown_or_broken_names_stay_as_written() {
+        let names = [("FILER_TMP", "/tmp/файлы")];
+        assert_eq!(expand("%FILER_NOPE%/x", &names), "%FILER_NOPE%/x");
+        assert_eq!(expand("$FILER_NOPE/x", &names), "$FILER_NOPE/x");
+        assert_eq!(expand("${FILER_NOPE}/x", &names), "${FILER_NOPE}/x");
+        // Пустое имя, не закрытая скобка и одиночные знаки — текст, а не попытка.
+        assert_eq!(expand("%%/x", &names), "%%/x");
+        assert_eq!(expand("${FILER_TMP/x", &names), "${FILER_TMP/x");
+        assert_eq!(expand("%FILER_TMP", &names), "%FILER_TMP");
+        assert_eq!(expand("$/x", &names), "$/x");
+        assert_eq!(expand("$", &names), "$");
+        // Имя останавливается на первой закрывающей черте: `%A%B%` — это `A`.
+        assert_eq!(expand("%FILER_TMP%B%", &names), "/tmp/файлыB%");
+    }
+
+    #[test]
+    fn quotes_and_backticks_leave_the_name_readable() {
+        let names = [("FILER_TMP", "/tmp/файлы")];
+        assert_eq!(
+            expand(&strip_quotes("\"%FILER_TMP%/logs\""), &names),
+            "/tmp/файлы/logs"
+        );
+        // Обратные кавычки — не кавычки: их оболочка съест сама, а мы оставляем как есть.
+        assert_eq!(
+            expand(&strip_quotes("`%FILER_TMP%/logs`"), &names),
+            "`/tmp/файлы/logs`"
+        );
+    }
+
+    #[test]
+    fn internal_cd_expands_the_live_home() {
+        let dir = sandbox("cmdline-cd-home");
+        let home = dirs::home_dir().expect("домашний каталог не читается");
+        let outcome = run_command(&dir.to_string_lossy(), "cd ~").expect("cd ~ не выполнен");
+        assert_eq!(
+            outcome.directory.as_deref(),
+            Some(home.to_string_lossy().as_ref()),
+            "`cd ~` ушёл не в домашний каталог"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn internal_cd_expands_a_live_environment_variable() {
+        let dir = sandbox("cmdline-cd-env");
+        let child = dir.join("вложенный");
+        std::fs::create_dir_all(&child).expect("вложенный каталог не создан");
+        std::env::set_var("FILER_CD_ENV_DIR", &child);
+        let percent = run_command(&dir.to_string_lossy(), "cd %FILER_CD_ENV_DIR%")
+            .expect("cd с процентами не выполнен");
+        let dollar = run_command(&dir.to_string_lossy(), "cd $FILER_CD_ENV_DIR")
+            .expect("cd со знаком доллара не выполнен");
+        let braced = run_command(&dir.to_string_lossy(), "cd ${FILER_CD_ENV_DIR}")
+            .expect("cd с фигурной скобкой не выполнен");
+        std::env::remove_var("FILER_CD_ENV_DIR");
+        assert_eq!(
+            percent.directory.as_deref(),
+            Some(child.to_string_lossy().as_ref())
+        );
+        assert_eq!(dollar.directory, percent.directory);
+        assert_eq!(braced.directory, percent.directory);
+        // Неизвестное имя не съедается в пустоту: иначе отказ показал бы путь без
+        // переменной, и пользователь не понял бы, что имя просто не задано.
+        let missing = run_command(&dir.to_string_lossy(), "cd %FILER_CD_NO_SUCH%/x")
+            .expect_err("переход по неизвестной переменной не должен удаваться");
+        assert!(
+            missing.contains("%FILER_CD_NO_SUCH%"),
+            "отказ не называет неизвестную переменную: {missing}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

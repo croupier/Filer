@@ -7724,4 +7724,14 @@ describe('донорские клавиши правки строки панел
     expect(title).toContain('Ctrl+W — слово слева от каретки');
     expect(title).toContain('Ctrl+T — справа');
   });
+
+  it('подсказка поля называет раскрытие каталога перехода', async () => {
+    renderPanel();
+    await screen.findByText('file-0');
+    const title = cmd()?.getAttribute('title') ?? '';
+    expect(title).toContain('cd выполняется внутри');
+    // Подсказка — единственное место, где клавиша видит пользователь до ввода:
+    // без этой строки про ~ и переменные никто не узнает до ввода.
+    expect(title).toContain('~ и переменные окружения');
+  });
 });

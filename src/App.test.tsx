@@ -1293,6 +1293,7 @@ describe('строка панели в справке (TC 3.7, шаг 1)', () =>
     const row = within(dialog).getByText('Строка панели').parentElement;
     expect(row?.textContent).toContain('команда в каталоге панели');
     expect(row?.textContent).toContain('объект под курсором');
+    expect(row?.textContent).toContain('принимает ~ и переменные окружения');
     expect(row?.textContent).toContain('после Enter фокус остаётся в строке');
     expect(row?.textContent).toContain('возвращают в список Esc и Tab');
     // История называется отдельной строкой: без неё клавиши стрелок остались бы
