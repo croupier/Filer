@@ -819,6 +819,80 @@ export async function subscribeToSpaceProgress(
   return () => unlisten();
 }
 
+/// Одна строка сверки сумм (TC 1.12): объект из списка, ожидаемый отпечаток и то,
+/// что посчитал бэкенд. Зеркало `VerifyRow` из `src-tauri/src/checksums.rs`.
+///
+/// `state` — вердикт, а не булево «совпало»: «объекта нет на диске» и «нет
+/// доступа» значат разное для пользователя, и обе формы отличаются от «не
+/// посчитано» незакрытой сверки. `actual` заполнен только при расхождении и
+/// называется в строке: без посчитанного значения расхождение нечем проверить.
+export interface ChecksumRow {
+  path: string;
+  name: string;
+  algorithm: string;
+  expected: string;
+  actual: string | null;
+  state: 'pending' | 'ok' | 'fail' | 'missing' | 'error';
+  error: string | null;
+}
+
+/// Одна строка потока сверки. `remaining` нужен диалогу, а не бэкенду: снятая
+/// сверка обязана назвать, сколько объектов осталось несопоставленным.
+export interface VerifyProgress {
+  requestId: string;
+  row: ChecksumRow;
+  index: number;
+  remaining: number;
+}
+
+/// Итог сверки: строки по списку и сводка. `cancelled` ставится и со снятия, и с
+/// прерванного чтения, поэтому фронт обязан назвать показанное partial'ом.
+export interface VerifyOutcome {
+  requestId: string;
+  rows: ChecksumRow[];
+  ok: number;
+  failed: number;
+  missing: number;
+  errored: number;
+  cancelled: boolean;
+}
+
+/// Сверка списков контрольных сумм (`verify_checksums`). Промис разрешается в
+/// конце, строки приходят отдельным потоком — список на тысячи объектов не должен
+/// выглядеть зависшим диалогом.
+///
+/// Один объект сверки: путь, ожидаемый отпечаток и метод. Зеркало `VerifyEntry` из
+/// `src-tauri/src/checksums.rs`. Разрешение имён списка в пути делает фронтенд
+/// (`checksumPlan`): только он знает, где лежит сам список, и отказ по `..` обязан
+/// появиться до обращения к диску.
+export interface VerifyEntry {
+  name: string;
+  path: string;
+  digest: string;
+  algorithm: string;
+}
+
+export async function verifyChecksums(entries: VerifyEntry[], requestId: string): Promise<VerifyOutcome> {
+  if (!isTauri()) throw new Error('В демо-режиме сверка контрольных сумм недоступна');
+  return invoke<VerifyOutcome>('verify_checksums', { entries, requestId });
+}
+
+/// Снятие сверки по id запроса. `false` — сверка уже завершилась сама.
+export async function cancelVerifyChecksums(requestId: string): Promise<boolean> {
+  if (!isTauri() || !requestId) return false;
+  return invoke<boolean>('cancel_verify_checksums', { requestId });
+}
+
+/// Подписка на строки сверки. Отписка — промисом, как у листинга и подсчёта места:
+/// диалог закрывают кнопкой, а слушатель Tauri живёт до `unlisten`.
+export async function subscribeToVerifyProgress(
+  handler: (event: VerifyProgress) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const unlisten = await listen<VerifyProgress>('verify://progress', ({ payload }) => handler(payload));
+  return () => unlisten();
+}
+
 /// Ответ строки панели: что напечатано, с каким кодом завершилось и куда уйти.
 /// Формы совпадают с `CommandOutcome` из `src-tauri/src/cmdline.rs`: `exit` —
 /// `null`, когда кода нет (команда снята стеной или выполнена внутри), `directory`
