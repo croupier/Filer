@@ -100,7 +100,14 @@ export type PanelCommandKind =
   | 'invert-selection'
   | 'mark-by-extension'
   | 'mark-group'
-  | 'unmark-group';
+  | 'unmark-group'
+  /// Снимок отметки (TC 1.5, #348): `save-selection` — явная команда пункта меню,
+  /// `auto-save-selection` — то же молча перед файловой операцией, `restore-selection`
+  /// — возврат набора (`Num /`). Снимок живёт в панели: какие пути отмечены и что
+  /// лежит на загруженной странице знает только она.
+  | 'save-selection'
+  | 'auto-save-selection'
+  | 'restore-selection';
 
 export interface PanelCommand {
   side: PanelSide;

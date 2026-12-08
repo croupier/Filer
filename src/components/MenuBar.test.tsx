@@ -56,6 +56,23 @@ describe('MenuBar', () => {
     expect(onAction).toHaveBeenCalledWith('selection.unmark-group', ['Команды', 'Снять отметку с группы…']);
   });
 
+  it('подключает снимок отметки и её возврат (TC 1.5, #348)', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
+    expect(screen.getByText('Num/')).toBeTruthy();
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Сохранить выделение/ }));
+    expect(onAction).toHaveBeenCalledWith('selection.save', ['Команды', 'Сохранить выделение']);
+
+    // Клик по пункту закрывает список, поэтому второй вход обязан вернуть меню на
+    // экран: без этого клавиша уходит несуществующему элементу, и проверка
+    // утверждает закрытие вместо команды (Этап 193).
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Восстановить выделение/ }));
+    expect(onAction).toHaveBeenCalledWith('selection.restore', ['Команды', 'Восстановить выделение']);
+  });
+
   it('подключает внутренний буфер файлов', () => {
     const onAction = vi.fn();
     render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);

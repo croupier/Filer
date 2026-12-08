@@ -584,6 +584,13 @@ vi.mock('./components/MenuBar', () => ({
         'selection.by-ext',
         'selection.mark-group',
         'selection.unmark-group',
+        // #348: снимок и возврат отметки тоже считаются по странице каталога, и у
+        // команды два входа — пункт меню и `Num /`.
+        'selection.save',
+        'selection.restore',
+        // #348: нужен и не-файловый вход, чтобы отрицание читалось на том же канале:
+        // подсчёт суммы диска не меняет, и снимка после него быть не должно.
+        'file.hash',
         'bookmark.home',
         // TC 3.6, шаг 2: оба входа в свой набор живут в меню «Вид».
         'panel.columns-custom',
@@ -6586,5 +6593,88 @@ describe('команды группы из меню «Команды» (TC 1.5)'
     press('selection.none');
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(command()).toBe('left:refresh:0');
+  });
+});
+
+describe('снимок отметки перед файловой операцией (TC 1.5, #348)', () => {
+  const command = (side: 'left' | 'right' = 'left') =>
+    document.querySelector(`[data-panel="${side}"]`)?.getAttribute('data-command');
+  const press = (action: string) => fireEvent.click(screen.getByRole('button', { name: action }));
+  const copyButton = () => screen.getByRole('button', { name: /Копировать.*F5/ });
+
+  it('копирование поднимает снимок на запуске, а не на открытии подтверждения', async () => {
+    render(<App />);
+    press('Выделить всё слева');
+    press('Открыть правый приёмник');
+    fireEvent.click(copyButton());
+    const dialog = await screen.findByRole('dialog');
+
+    // До подтверждения диск не менялся, и снимка быть не должно: иначе автомат
+    // привязался бы к открытию диалога, а не к операции.
+    expect(command()).toBe('left:refresh:0');
+    expect(mocks.runTask).not.toHaveBeenCalled();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Скопировать' }));
+
+    await waitFor(() => expect(command()).toBe('left:auto-save-selection:1'));
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'copy' }),
+      expect.any(String),
+    ));
+  });
+
+  it('перетаскивание снимает панель-источник, а не левую', async () => {
+    render(<App />);
+    fireEvent.keyDown(document.querySelector('[data-panel="left"]')!, { key: 'Tab' });
+    await waitFor(() =>
+      expect(document.querySelector('[data-panel="right"]')?.getAttribute('data-active')).toBe('true'),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Перетащить страницу right' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Скопировать?' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Скопировать' }));
+
+    // Сторона стоит в самой команде: оба мока читают один объект, поэтому левая
+    // панель увидит ту же строку, и проверка читает поле, а не «кто её нарисовал».
+    await waitFor(() => expect(command('right')).toBe('right:auto-save-selection:1'));
+  });
+
+  it('подсчёт суммы снимка не поднимает: диск не менялся', async () => {
+    render(<App />);
+    press('Выделить один файл слева');
+
+    press('file.hash');
+
+    await waitFor(() => expect(mocks.runTask).toHaveBeenCalledWith(
+      { kind: 'hash', paths: ['/tmp/src/a.txt'], algorithm: 'sha256' },
+      'SHA-256: a.txt',
+    ));
+    expect(command()).toBe('left:refresh:0');
+  });
+
+  it('снимок и возврат отметки уходят активной панели каждым пунктом новым токеном', async () => {
+    render(<App />);
+
+    press('selection.save');
+    await waitFor(() => expect(command()).toBe('left:save-selection:1'));
+
+    press('selection.restore');
+    await waitFor(() => expect(command()).toBe('left:restore-selection:2'));
+
+    // Повтор того же пункта обязан поднять токен: с прежним значением панель
+    // проигнорировала бы вторую команду как уже исполненную.
+    press('selection.save');
+    await waitFor(() => expect(command()).toBe('left:save-selection:3'));
+  });
+
+  it('снимок и возврат идут активной панели, а не левой', async () => {
+    render(<App />);
+    fireEvent.keyDown(document.querySelector('[data-panel="left"]')!, { key: 'Tab' });
+    await waitFor(() =>
+      expect(document.querySelector('[data-panel="right"]')?.getAttribute('data-active')).toBe('true'),
+    );
+
+    press('selection.restore');
+    await waitFor(() => expect(command('right')).toBe('right:restore-selection:1'));
   });
 });

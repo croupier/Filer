@@ -35,6 +35,7 @@ import { APP_VERSION } from './lib/version';
 import { isUnmodifiedFileHotkey, quitHelpRow } from './lib/hotkeys';
 import { algorithmFromAction, DEFAULT_HASH_ALGORITHM, hashLabel } from './lib/hash';
 import { multicopyTargets, structureBase } from './lib/transfer';
+import { isFileOperation } from './lib/savedSelection';
 import { entriesFromDroppedPaths, panelSideAtPoint } from './lib/dragDrop';
 import {
   emptyWorkspace,
@@ -1077,6 +1078,10 @@ export default function App() {
   const startTask = useCallback(
     async (task: Task, description: string) => {
       try {
+        // Снимок отметки до операции (TC 1.5, #348): сторона — та панель, которая была
+        // активной, когда операцию запросили. Диалог держит свой `startTask`, поэтому
+        // смена фокуса, пока он открыт, снимок в чужую панель не уводит.
+        if (isFileOperation(task)) runPanelCommand('auto-save-selection');
         // `description` идёт и в журнал, и в задачу: панель задач обязана показывать
         // то же имя объекта, что пользователь видит в строке лога (#213).
         const id = await runTask(task, description);
@@ -1088,7 +1093,7 @@ export default function App() {
         addLog(`${description}: ${error instanceof Error ? error.message : String(error)}`, 'error');
       }
     },
-    [activeJob, addLog],
+    [activeJob, addLog, runPanelCommand],
   );
 
   const openKnownDirectory = useCallback(
@@ -2943,6 +2948,14 @@ export default function App() {
           break;
         case 'selection.unmark-group':
           runPanelCommand('unmark-group');
+          break;
+        // #348: снимок и возврат отметки тоже относятся к странице каталога, а её
+        // знает панель. Явная команда отличается от автоматической строкой журнала.
+        case 'selection.save':
+          runPanelCommand('save-selection');
+          break;
+        case 'selection.restore':
+          runPanelCommand('restore-selection');
           break;
         case 'panel.sync':
           void syncFlowRef.current(false);

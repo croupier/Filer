@@ -52,6 +52,9 @@ describe('контекстное меню локального файла', () =
       'selection.by-ext',
       'selection.mark-group',
       'selection.unmark-group',
+      // #348: снимок и возврат отметки — тот же блок, что и группы отметки.
+      'selection.save',
+      'selection.restore',
       'file.properties',
       'file.space',
       // TC 1.12: сверка сумм — последнее действие списка, перед группой «Система».
@@ -83,18 +86,26 @@ describe('контекстное меню локального файла', () =
     expect(at).toBeGreaterThan(-1);
     // Соседство читается по самому списку, а не по действиям: вставленный между
     // пунктами разделитель разорвал бы группу, и `actions()` этого не увидел бы.
-    expect(items.slice(at - 2, at + 3).map((item) => (item.separator ? 'разделитель' : item.action ?? ''))).toEqual([
+    expect(items.slice(at - 2, at + 5).map((item) => (item.separator ? 'разделитель' : item.action ?? ''))).toEqual([
       'разделитель',
       'selection.invert',
       'selection.by-ext',
       'selection.mark-group',
       'selection.unmark-group',
+      'selection.save',
+      'selection.restore',
     ]);
-    expect(items[at + 3]?.label).toBe('Фильтр');
+    expect(items[at + 5]?.label).toBe('Фильтр');
     expect(items[at + 1]?.shortcut).toBe('Num+');
     expect(items[at + 2]?.shortcut).toBe('Num-');
     expect(labels(items)).toContain('Отметить группу…');
     expect(labels(items)).toContain('Снять отметку с группы…');
+    // #348: у возврата отметки клавиша названа в пункте — иначе второй вход
+    // (`Num /`) выглядит недокументированным, а снятая метка ничего не ломает.
+    expect(labels(items)).toContain('Сохранить выделение');
+    expect(items[at + 3]?.label).toBe('Сохранить выделение');
+    expect(items[at + 4]?.label).toBe('Восстановить выделение');
+    expect(items[at + 4]?.shortcut).toBe('Num/');
 
     // Пустой список не получает пунктов группы: окно считает строки страницы, а
     // их нет — тот же список иначе принял бы правку не в своём меню.
@@ -213,13 +224,23 @@ describe('контекстное меню SSH-панели', () => {
       entries: [{ path: 'deploy@artsmolensk.ru:/var/log/app.txt', isDir: false }],
     });
     const at = items.findIndex((item) => item.action === 'selection.by-ext');
-    expect(items.slice(at, at + 3).map((item) => item.action ?? '')).toEqual([
+    expect(items.slice(at, at + 5).map((item) => item.action ?? '')).toEqual([
       'selection.by-ext',
       'selection.mark-group',
       'selection.unmark-group',
+      'selection.save',
+      'selection.restore',
     ]);
     expect(items[at + 1]?.shortcut).toBe('Num+');
     expect(items[at + 2]?.shortcut).toBe('Num-');
+    // Соседство обязано быть живым и здесь: снятая вставка ушла бы в локальное меню,
+    // где такой же блок из трёх строк (`Этап 203`, кейс c04).
+    expect(items[at + 3]?.label).toBe('Сохранить выделение');
+    expect(items[at + 4]?.label).toBe('Восстановить выделение');
+    // Клавиша названа и здесь: иначе снятая метка удалённого пункта разошлась бы с
+    // локальным, а два входа (`Num /` и пункт) остались бы с разными подписями.
+    expect(items[at + 4]?.shortcut).toBe('Num/');
+    expect(items[at + 5]?.label).toBe('Фильтр');
   });
 
   it('подсчёта занятого места в удалённом меню нет', () => {

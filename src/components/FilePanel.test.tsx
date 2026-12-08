@@ -9201,3 +9201,355 @@ describe('окно «Отметить группу» (TC 1.5, донорские
     );
   });
 });
+
+describe('снимок отметки и её возврат (TC 1.5, #348)', () => {
+  const rows = async (_path: string, query: { offset?: number }) => ({
+    entries: [entry('a.txt'), entry('b.txt'), entry('c.txt')],
+    total: 3,
+    offset: query.offset ?? 0,
+    limit: 200,
+  });
+  const row = (name: string) => document.querySelector(`[data-entry-path="/tmp/home/${name}"]`);
+  const payload = (onSelectionChange: ReturnType<typeof vi.fn>) =>
+    onSelectionChange.mock.calls.at(-1)?.[1] as { entries: FileEntry[]; scope?: unknown };
+  const names = (onSelectionChange: ReturnType<typeof vi.fn>) =>
+    payload(onSelectionChange).entries.map((item) => item.name);
+  const command = (token: number, kind: PanelCommand['kind']) => ({ side: 'left' as const, kind, token });
+  // Событие поднимается только по `code`: донорская клавиша — черта цифровой группы, и
+  // разбор по коду проверяется здесь, а не попутно. Мутант на `event.key === '/'` при
+  // обоих полях выжил бы (замер серии 205: мутант обязан менять наблюдаемый вход).
+  const restore = () => fireEvent.keyDown(screen.getByRole('listbox'), { code: 'NumpadDivide' });
+  // Отметка кликами, а не `Ctrl+A`: у «выделить всё» есть объявленная область, и её
+  // возврат печатается в строке журнала, мешая читать числа путей.
+  const markRows = (...items: string[]) =>
+    items.forEach((name, index) =>
+      fireEvent.click(row(name)!, index === 0 ? undefined : { ctrlKey: true }),
+    );
+
+  it('без снимка клавиша отказывает названием и не трогает отметку', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    const { props } = renderPanel();
+    await screen.findByText('b.txt');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']));
+
+    restore();
+
+    expect(props.onLog).toHaveBeenCalledWith('Левая панель: Выделение: восстанавливать нечего — снимка нет', 'warning');
+    // Отказ обязан держать и отметку: снятие выделения «заодно» стёрло бы набор,
+    // который пользователь только что собрал.
+    expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']);
+  });
+
+  it('клавиша возврата гасится списком и не включает быстрый переход', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    renderPanel();
+    await screen.findByText('b.txt');
+
+    // Утечка читается по возврату события: `false` доказывает `preventDefault`
+    // (замер серии 194, кейс b06). Всплытие наружу панель не гасит намеренно —
+    // так же ведут себя `Num+`, `Num−` и `Num*`, а приложения-слушателя на «/» нет.
+    const handled = fireEvent.keyDown(screen.getByRole('listbox'), { code: 'NumpadDivide', key: '/' });
+
+    expect(handled).toBe(false);
+    // Быстрый переход набранного символа не видит: плашка поиска не появляется.
+    expect(document.querySelector('[data-quick-search]')).toBeNull();
+  });
+
+  it('черта основной строки и модификаторы возврат не поднимают', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    markRows('a.txt', 'b.txt', 'c.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']));
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection')} />);
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith('Левая панель: Выделение: сохранено 3 объекта', 'info'),
+    );
+
+    fireEvent.click(row('c.txt')!);
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['c.txt']));
+    props.onLog.mockClear();
+
+    // Разбор идёт по `code` (TC 1.5, #348): без NumLock та же клавиша отдаёт «Delete»,
+    // а черта из основной строки — знак ввода, а не команда. Модификаторы у донора
+    // заняты другими действиями цифровой группы, поэтому и они возврат не поднимают.
+    const presses: KeyboardEventInit[] = [
+      { code: 'Slash', key: '/' },
+      { code: 'NumpadDivide', altKey: true },
+      { code: 'NumpadDivide', ctrlKey: true },
+      { code: 'NumpadDivide', metaKey: true },
+    ];
+    for (const init of presses) fireEvent.keyDown(screen.getByRole('listbox'), init);
+
+    expect(props.onLog).not.toHaveBeenCalled();
+    expect(names(props.onSelectionChange)).toEqual(['c.txt']);
+  });
+
+  it('команда сохранения молчит при автоматическом снимке и возвращает снятую отметку', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    markRows('a.txt', 'b.txt', 'c.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']));
+
+    rerender(<FilePanel {...props} panelCommand={command(1, 'auto-save-selection')} />);
+
+    // Автоматический снимок поднимается на каждую файловую операцию и молчит:
+    // строка на каждую `F5` затопила бы журнал.
+    expect(props.onLog).not.toHaveBeenCalled();
+
+    fireEvent.click(row('c.txt')!);
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['c.txt']));
+    props.onLog.mockClear();
+
+    restore();
+
+    expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']);
+    expect(props.onLog).toHaveBeenCalledWith('Левая панель: Выделение: восстановлено 3 объекта из 3 строк', 'info');
+  });
+
+  it('пустая отметка отказывает явной команде и сохраняет прежний снимок', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    markRows('a.txt', 'b.txt', 'c.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']));
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection')} />);
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith('Левая панель: Выделение: сохранено 3 объекта', 'info'),
+    );
+
+    // Снятие выделения тулбар-командой: панель показывает пустую отметку.
+    rerender(<FilePanel {...props} selectionCommand={{ side: 'left', kind: 'none', token: 1 }} />);
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual([]));
+    props.onLog.mockClear();
+
+    rerender(<FilePanel {...props} panelCommand={command(2, 'save-selection')} />);
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Левая панель: Выделение: сохранять нечего — объекты не отмечены',
+        'warning',
+      ),
+    );
+
+    // Отказ пустой команды не пишет поверх прежнего снимка: иначе вторая команда
+    // стёрла бы набор, к которому пользователь мог вернуться.
+    rerender(<FilePanel {...props} panelCommand={command(3, 'restore-selection')} />);
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']));
+  });
+
+  it('снимок из другого каталога восстанавливаться не уходит', async () => {
+    mocks.listDirectory.mockImplementation(async (path: string, query: { offset?: number }) =>
+      path === '/tmp/home'
+        ? {
+            entries: [entry('a.txt'), { ...entry('sub'), isDir: true, extension: null }],
+            total: 2,
+            offset: query.offset ?? 0,
+            limit: 200,
+          }
+        : { entries: [entry('deep.txt')], total: 1, offset: query.offset ?? 0, limit: 200 },
+    );
+    const { props, rerender } = renderPanel();
+    await screen.findByText('a.txt');
+    // Отметка кликами, а не `Ctrl+A`: снимок держится только на путях, и строка
+    // сохранения не смешивается с возвратом объявленной области.
+    markRows('a.txt', 'sub');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'sub']));
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection')} />);
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith('Левая панель: Выделение: сохранено 2 объекта', 'info'),
+    );
+    props.onLog.mockClear();
+
+    fireEvent.click(row('sub')!);
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'Enter' });
+    await screen.findByText('deep.txt');
+
+    restore();
+
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Выделение: снимок из другого каталога (/tmp/home), в списке (/tmp/home/sub) восстановление невозможно',
+      'warning',
+    );
+    expect(names(props.onSelectionChange)).toEqual([]);
+  });
+
+  it('пути, которых нет на странице, не возвращаются, но называются', async () => {
+    const full = async (_path: string, query: { offset?: number }) => ({
+      entries: [entry('a.txt'), entry('b.txt'), entry('c.txt')],
+      total: 3,
+      offset: query.offset ?? 0,
+      limit: 200,
+    });
+    // Перезагрузка без средней строки: так выглядит каталог после удаления файла,
+    // пока панель перечитывается после операции.
+    const shrunk = async (_path: string, query: { offset?: number }) => ({
+      entries: [entry('a.txt'), entry('c.txt')],
+      total: 2,
+      offset: query.offset ?? 0,
+      limit: 200,
+    });
+    mocks.listDirectory.mockImplementation(full);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    markRows('a.txt', 'b.txt', 'c.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']));
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection')} />);
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith('Левая панель: Выделение: сохранено 3 объекта', 'info'),
+    );
+    props.onLog.mockClear();
+
+    mocks.listDirectory.mockImplementation(shrunk);
+    rerender(<FilePanel {...props} panelCommand={command(2, 'refresh')} />);
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'c.txt']));
+    props.onLog.mockClear();
+
+    rerender(<FilePanel {...props} panelCommand={command(3, 'restore-selection')} />);
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Левая панель: Выделение: восстановлено 2 объекта из 2 строк · вне страницы 1 объект',
+        'info',
+      ),
+    );
+    // Удалённый файл обратно не отмечается: отметка невидимой строки ушла бы в `F5`.
+    expect(names(props.onSelectionChange)).toEqual(['a.txt', 'c.txt']);
+    expect(row('b.txt')).toBeNull();
+  });
+
+  it('пустое пересечение отказывает и оставляет отметку пустой', async () => {
+    const alpha = async (_path: string, query: { offset?: number }) => ({
+      entries: [entry('a.txt')],
+      total: 1,
+      offset: query.offset ?? 0,
+      limit: 200,
+    });
+    const beta = async (_path: string, query: { offset?: number }) => ({
+      entries: [entry('z.txt')],
+      total: 1,
+      offset: query.offset ?? 0,
+      limit: 200,
+    });
+    mocks.listDirectory.mockImplementation(alpha);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('a.txt');
+    markRows('a.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt']));
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection')} />);
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith('Левая панель: Выделение: сохранено 1 объект', 'info'),
+    );
+    props.onLog.mockClear();
+
+    // Тот же каталог, но страница состоит из других строк — отказа по стороне пути
+    // здесь нет, и решает только пересечение со страницей.
+    mocks.listDirectory.mockImplementation(beta);
+    rerender(<FilePanel {...props} panelCommand={command(2, 'refresh')} />);
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual([]));
+    props.onLog.mockClear();
+
+    rerender(<FilePanel {...props} panelCommand={command(3, 'restore-selection')} />);
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Левая панель: Выделение: ни одного объекта из снимка нет на загруженной странице (снимок: 1 объект)',
+        'warning',
+      ),
+    );
+    // Отказ не трогает отметку: пустая страница осталась пустой, а не «a.txt».
+    expect(names(props.onSelectionChange)).toEqual([]);
+  });
+
+  it('объявленная область возвращается при живых условиях фильтра', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() => expect(payload(props.onSelectionChange).scope).toEqual({
+      query: '',
+      showHidden: true,
+      total: 3,
+    }));
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection')} />);
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith('Левая панель: Выделение: сохранено 3 объекта, включая объявленную область', 'info'),
+    );
+
+    fireEvent.click(row('a.txt')!);
+    await waitFor(() => expect(payload(props.onSelectionChange).scope).toBeUndefined());
+    props.onLog.mockClear();
+
+    restore();
+
+    expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']);
+    expect(payload(props.onSelectionChange).scope).toEqual({ query: '', showHidden: true, total: 3 });
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Выделение: восстановлено 3 объекта из 3 строк · объявленная область возвращена',
+      'info',
+    );
+  });
+
+  it('изменённый фильтр возвращает пути, но не объявленную область', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']));
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection')} />);
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Левая панель: Выделение: сохранено 3 объекта, включая объявленную область',
+        'info',
+      ),
+    );
+
+    fireEvent.click(row('c.txt')!);
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['c.txt']));
+    props.onLog.mockClear();
+
+    rerender(<FilePanel {...props} showHidden={false} />);
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledTimes(2));
+    props.onLog.mockClear();
+
+    restore();
+
+    expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']);
+    expect(payload(props.onSelectionChange).scope).toBeUndefined();
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Выделение: восстановлено 3 объекта из 3 строк · область не возвращена: условия фильтра изменились',
+      'info',
+    );
+  });
+
+  it('незавершённая загрузка отказывает и оставляет отметку', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    // Тот же вход, что у остальных проверок блока: отметка кликами, иначе строка
+    // сохранения называет ещё и объявленную область.
+    markRows('a.txt', 'b.txt', 'c.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']));
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection')} />);
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith('Левая панель: Выделение: сохранено 3 объекта', 'info'),
+    );
+    props.onLog.mockClear();
+
+    fireEvent.click(row('c.txt')!);
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['c.txt']));
+    mocks.listDirectory.mockImplementationOnce(() => new Promise<DirectoryPage>(() => {}));
+    // Перезагрузка того же каталога, а не `Enter` по строке файла: курсор стоит на
+    // файле, и клавиша открыла бы объект вместо зависшего обхода списка.
+    rerender(<FilePanel {...props} panelCommand={command(2, 'refresh')} />);
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledTimes(2));
+    props.onLog.mockClear();
+
+    restore();
+
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: дождитесь завершения загрузки каталога',
+      'warning',
+    );
+    expect(names(props.onSelectionChange)).toEqual(['c.txt']);
+  });
+});

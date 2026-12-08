@@ -130,6 +130,14 @@ import {
   type MarkGroupDraft,
   type MarkGroupMode,
 } from '../lib/markGroup';
+import {
+  captureSnapshot,
+  planRestore,
+  restoreLog,
+  saveSnapshotLog,
+  type SaveSource,
+  type SelectionSnapshot,
+} from '../lib/savedSelection';
 import { PreviewDialog } from './PreviewDialog';
 import type { MenuNode } from './MenuSurface';
 import { SearchResults, type SearchState } from './SearchResults';
@@ -2265,6 +2273,44 @@ export function FilePanel({
     [closeMarkGroup, entries, onLog, panelName, selectedPaths],
   );
 
+  /// Снимок отметки (TC 1.5, #348): живёт в панели, потому что какие пути отмечены
+  /// и что лежит на загруженной странице знает только она. Автоматический снимок
+  /// поднимает `App` перед файловой операцией, явный — пункт меню.
+  const savedSelectionRef = useRef<SelectionSnapshot | null>(null);
+
+  const saveSelection = useCallback(
+    (source: SaveSource) => {
+      const snapshot = captureSnapshot(currentPathRef.current, selectedPaths, selectionScope);
+      const line = saveSnapshotLog(snapshot, source);
+      if (line) onLog(`${panelName}: ${line.text}`, line.level);
+      // Отказ явной команды прежний снимок не трогает: пустая отметка стёрла бы
+      // набор, к которому пользователь мог вернуться.
+      if (snapshot) savedSelectionRef.current = snapshot;
+    },
+    [onLog, panelName, selectionScope, selectedPaths],
+  );
+
+  /// «Восстановить выделение» (донорская `Num /`): пути берутся из снимка, но
+  /// отметку получают только строки загруженной страницы — иначе `F5` унёс бы то,
+  /// чего пользователь не видит.
+  const restoreSelection = useCallback(() => {
+    if (loading) {
+      onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
+      return;
+    }
+    const plan = planRestore(savedSelectionRef.current, {
+      dir: currentPathRef.current,
+      query: queryRef.current,
+      showHidden: showHiddenRef.current,
+      pagePaths: entries.map((entry) => entry.path),
+    });
+    const line = restoreLog(plan);
+    onLog(`${panelName}: ${line.text}`, line.level);
+    if (!plan.ok) return;
+    setSelectedPaths(new Set(plan.paths));
+    setSelectionScope(plan.scope);
+  }, [entries, loading, onLog, panelName]);
+
   /// Пресет фильтра (TC 1.4): маска ложится в поле фильтра, перезагрузку списка
   /// делает эффект `query`. «Все файлы» — пустая маска, то есть снятие фильтра.
   const applyFilterPreset = useCallback(
@@ -2874,6 +2920,14 @@ export function FilePanel({
       invertSelection();
     } else if (command.kind === 'mark-by-extension') {
       selectByExtension();
+    } else if (command.kind === 'save-selection') {
+      saveSelection('menu');
+    } else if (command.kind === 'auto-save-selection') {
+      // Снимок перед файловой операцией: тот же вход, что у явной команды, но без
+      // строки журнала — он поднимается на каждую `F5` и затопил бы журнал.
+      saveSelection('auto');
+    } else if (command.kind === 'restore-selection') {
+      restoreSelection();
     } else if (command.kind === 'file-next' || command.kind === 'file-prev') {
       // TC 3.2, #331 (б): `n`/`p` быстрого просмотра двигают курсор списка так же,
       // как стрелки самой панели, — с той же прокруткой и тем же сбросом отметок на
@@ -2881,7 +2935,7 @@ export function FilePanel({
       // покажут стрелки, и «следующий файл» зависел бы от того, где стоял фокус.
       moveCursor(command.kind === 'file-next' ? cursorIndex + 1 : cursorIndex - 1, false);
     }
-  }, [cursorIndex, editUnderCursor, goUp, invertSelection, loadDirectory, moveCursor, moveInHistory, onLog, openHistoryDialog, openMarkGroup, panelName, previewUnderCursor, revertActiveTabLock, selectByExtension, side, toggleCustomColumns, toggleTabLock, treeOn]);
+  }, [cursorIndex, editUnderCursor, goUp, invertSelection, loadDirectory, moveCursor, moveInHistory, onLog, openHistoryDialog, openMarkGroup, panelName, previewUnderCursor, restoreSelection, revertActiveTabLock, saveSelection, selectByExtension, side, toggleCustomColumns, toggleTabLock, treeOn]);
 
   // Диалог «Расширенный поиск» открыт из `App`: панель применяет условия как их
   // задал пользователь, включая список каталогов.
@@ -3251,6 +3305,14 @@ export function FilePanel({
     if (event.code === 'NumpadMultiply' && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault();
       invertSelection();
+      return;
+    }
+    // `Num /` (TC 1.5, #348): донорская клавиша «Restore selection». Разбор по
+    // `code` — тот же повод, что у `Num +`: без NumLock та клавиша отдаёт «/» и
+    // «Delete», а быстрый переход по «/» не должен мешать восстановлению.
+    if (event.code === 'NumpadDivide' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      restoreSelection();
       return;
     }
     // TC 3.6, шаг 2: Shift+F1 — свой набор колонок, повтор возвращает подробный.

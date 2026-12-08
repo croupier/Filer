@@ -23,6 +23,7 @@ import {
   PinOff,
   RefreshCw,
   RotateCcw,
+  Save,
   Scissors,
   Search,
   Settings2,
@@ -248,6 +249,11 @@ function localMenu(input: ContextMenuInput, flags: Flags, multi: boolean): MenuN
     // (`.sandbox/tc-help/options_mark.htm`), многоточие называет открытие окна.
     { label: 'Отметить группу…', shortcut: 'Num+', action: 'selection.mark-group', icon: Check },
     { label: 'Снять отметку с группы…', shortcut: 'Num-', action: 'selection.unmark-group', icon: X },
+    // #348: донорские «Save selection» и «Restore selection» (`.sandbox/tc-help/
+    // proc_select.htm`) стоят в том же семействе отметки. Многоточия нет: обе команды
+    // без окна, а отказ называется строкой журнала.
+    { label: 'Сохранить выделение', action: 'selection.save', icon: Save },
+    { label: 'Восстановить выделение', shortcut: 'Num/', action: 'selection.restore', icon: RotateCcw },
     // Пресеты фильтра (TC 1.4) — состояние списка, выполняет их сама панель.
     { ...filterSubmenu(), icon: Filter },
     DIVIDER,
@@ -300,6 +306,8 @@ function remoteMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     { label: 'Выделить по расширению', action: 'selection.by-ext', icon: Filter },
     { label: 'Отметить группу…', shortcut: 'Num+', action: 'selection.mark-group', icon: Check },
     { label: 'Снять отметку с группы…', shortcut: 'Num-', action: 'selection.unmark-group', icon: X },
+    { label: 'Сохранить выделение', action: 'selection.save', icon: Save },
+    { label: 'Восстановить выделение', shortcut: 'Num/', action: 'selection.restore', icon: RotateCcw },
     { ...filterSubmenu(), icon: Filter },
     DIVIDER,
     { label: 'Свойства', shortcut: 'Alt+Enter', action: 'file.properties', icon: Info },

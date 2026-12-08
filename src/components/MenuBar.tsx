@@ -137,6 +137,10 @@ const menus: MenuDefinition[] = [
       { label: 'Выделить по расширению', icon: ListChecks, shortcut: 'Alt+Num+', action: 'selection.by-ext' },
       { label: 'Отметить группу…', icon: ListChecks, shortcut: 'Num+', action: 'selection.mark-group' },
       { label: 'Снять отметку с группы…', icon: X, shortcut: 'Num-', action: 'selection.unmark-group' },
+      // #348: та же команда, что у контекстного пункта и у `Num /` — два входа у
+      // одной команды обязаны совпадать и по отказу, и по строке журнала.
+      { label: 'Сохранить выделение', icon: Save, action: 'selection.save' },
+      { label: 'Восстановить выделение', icon: RotateCcw, shortcut: 'Num/', action: 'selection.restore' },
       { label: 'Обновить', icon: PanelsTopLeft, shortcut: 'Ctrl+R', action: 'panel.refresh' },
       { label: 'Поиск', icon: ListTree, shortcut: 'Ctrl+F', action: 'panel.search' },
       { label: 'Расширенный поиск', icon: ListChecks, shortcut: 'Alt+F7', action: 'panel.searchAdvanced' },
