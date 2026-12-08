@@ -490,6 +490,36 @@ mod tests {
         assert_eq!(streamed, crc32_reader(data.as_slice(), 7, &never()).expect("чтение не снято"));
     }
 
+    /// Читатель, отдающий не больше `cap` байт за вызов — короткое чтение, которого у
+    /// `Cursor` нет: мутант «короткое чтение перезаписывает счётчик» на `Cursor`
+    /// эквивалентен, и ветка накопления не наблюдалась (серия 203, кейс r16).
+    struct ShortReader<'a> {
+        data: &'a [u8],
+        at: usize,
+        cap: usize,
+    }
+
+    impl<'a> Read for ShortReader<'a> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let room = self.cap.min(self.data.len() - self.at).min(buf.len());
+            let end = self.at + room;
+            let taken = &self.data[self.at..end];
+            buf[..taken.len()].copy_from_slice(taken);
+            self.at = end;
+            Ok(taken.len())
+        }
+    }
+
+    #[test]
+    fn crc32_of_a_short_reading_reader_equals_the_whole_buffer() {
+        // Короткое чтение накапливается, а не заменяет счётчик: иначе в код уходит
+        // только последние три байта куска, и вердикт считается по обрезанному буферу.
+        let data: Vec<u8> = (0..60u32).map(|value| (value * 7 % 251) as u8).collect();
+        let whole = crc32_reader(data.as_slice(), data.len(), &never()).expect("чтение не снято");
+        let short = ShortReader { data: &data, at: 0, cap: 3 };
+        assert_eq!(crc32_reader(short, 8, &never()).expect("короткое чтение не снято"), whole);
+    }
+
     #[test]
     fn crc32_cancellation_inside_a_single_read_names_the_failure() {
         // Кусок в один байт и снятие на четвёртом опросе: обход обязан быть заведомо
@@ -624,6 +654,27 @@ mod tests {
     }
 
     #[test]
+    fn verify_missing_object_with_an_external_tool_is_missing_not_refused() {
+        // Метод внешней утилиты: отсутствующий объект обязан быть вердиктом «нет на
+        // диске» до запуска утилиты. Без проверки метаданных пользователь читал бы
+        // «не совпало» или отказ утилиты там, где файла никогда не было.
+        let root = sandbox("checksums-absent-tool");
+        let entries = vec![entry(
+            &root.join("net.md5").to_string_lossy(),
+            "net.md5",
+            &"0".repeat(32),
+            "md5",
+        )];
+        let mut events = Vec::new();
+        let outcome = verify_entries("verify-1", &entries, &never(), |event| events.push(event));
+        assert_eq!(outcome.missing, 1, "отсутствие названо отказом утилиты");
+        assert_eq!(outcome.rows[0].state, Verdict::Missing);
+        assert_eq!(outcome.rows[0].error, None, "у отсутствия нет текста отказа");
+        assert_eq!(events.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn verify_bad_method_and_short_digest_are_errors_not_mismatches() {
         let root = sandbox("checksums-refusal");
         let file = root.join("a.bin");
@@ -694,6 +745,29 @@ mod tests {
             .error
             .as_deref()
             .is_some_and(|text| text.contains("снята")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_cancellation_inside_the_last_object_still_names_cancellation() {
+        // Снятие поднимается на последнем объекте: цикл не доходит до стража сверху, и
+        // признак приходит только из строки. Без него журнал написал бы «сверено»
+        // посреди отменённого чтения — единственный наблюдаемый след этой ветки.
+        let root = sandbox("checksums-last");
+        let file = root.join("big.bin");
+        fs::write(&file, vec![9u8; 4 * CRC_CHUNK]).expect("объект сверки не создан");
+        let calls = Cell::new(0usize);
+        let stopped = || {
+            calls.set(calls.get() + 1);
+            calls.get() >= 3
+        };
+        let entries = vec![entry(&file.to_string_lossy(), "big.bin", "00000000", "crc32")];
+        let mut events = Vec::new();
+        let outcome = verify_entries("verify-1", &entries, &stopped, |event| events.push(event));
+        assert!(outcome.cancelled, "снятие внутри последнего объекта не видно в итоге");
+        assert_eq!(outcome.rows.len(), 1);
+        assert_eq!(outcome.errored, 1, "снятая строка остаётся отказом с причиной");
+        assert_eq!(events[0].remaining, 0);
         let _ = fs::remove_dir_all(&root);
     }
 

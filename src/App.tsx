@@ -18,14 +18,14 @@ import { QuickViewPane } from './components/QuickViewPane';
 import { QuickViewWindow } from './components/QuickViewWindow';
 import type { QuickViewOwnerAction } from './components/QuickViewBody';
 import { quickViewLog, quickViewSizeLog, quickWindowLog, type FootprintState, type QuickViewEntry } from './lib/quickView';
-import type { PreviewView } from './lib/preview';
+import { decodePreview, type PreviewView } from './lib/preview';
 import type { HexWidth } from './lib/hexdump';
 import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
 import type { SettingsPage } from './components/SettingsDialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { applyWindowFrame, cancelDirectoryFootprint, cancelSelectionFootprint, captureWindowFrame, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, openSshClient, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, remoteHostOf, rootDirectory, selectionFootprint, subscribeToSpaceProgress, type SearchRequest } from './lib/files';
+import { applyWindowFrame, cancelDirectoryFootprint, cancelSelectionFootprint, cancelVerifyChecksums, captureWindowFrame, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, openSshClient, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, remoteHostOf, rootDirectory, selectionFootprint, subscribeToSpaceProgress, subscribeToVerifyProgress, verifyChecksums, type SearchRequest } from './lib/files';
 import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
 import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
 import { quitGuard, runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
@@ -71,6 +71,23 @@ import {
   spaceWithOutcome,
   type SpaceState,
 } from './lib/occupiedSpace';
+import {
+  CHECKSUM_LIST_MAX_BYTES,
+  checksumListDirectory,
+  checksumListsRequest,
+  checksumPlan,
+  mergeChecksumPlans,
+  parseChecksumList,
+  verifyCancelRequested,
+  verifyFailed,
+  verifyLogLine,
+  verifyStart,
+  verifyTotals,
+  verifyWithEvent,
+  verifyWithOutcome,
+  type ChecksumListPlan,
+  type VerifyState,
+} from './lib/checksums';
 import {
   browseRefusal,
   browseStep,
@@ -2108,12 +2125,122 @@ export default function App() {
     }
   }, [activePanel, addLog, cursorEntries, resolveSelection, selections]);
 
+  /// Сверка сумм по файлам списков (TC 1.12, «Verify Checksums (from checksum files)»,
+  /// `.sandbox/tc-help/dlg_verifysfv.htm`).
+  ///
+  /// Вход — файлы списков из выделения, а не объекты сверки: донор берёт помеченные
+  /// `.sfv`/`.md5`, имена из строк разрешает относительно каталога самого списка, и
+  /// именно поэтому форма отказа называется по строке списка, а не по индексу панели.
+  ///
+  /// Тело списка читается окном просмотра с потолком: «список прочитан не целиком»
+  /// обязан попасть в состояние (`truncated` → `incomplete`), иначе короткий ответ
+  /// команды выглядел бы как полное совпадение. Двоичное тело отказывает по имени —
+  /// UTF-16 без BOM неотличим от двоичного, и молча сравнить его по байтам нельзя.
+  const askVerifyChecksums = useCallback(async () => {
+    const marked = await resolveSelection(selections[activePanel]);
+    if (!marked) return;
+    const cursor = cursorEntries[activePanel];
+    const request = checksumListsRequest(
+      marked.map((entry) => ({ path: entry.path, name: entry.name, isDir: entry.isDir })),
+      cursor === null ? null : { path: cursor.path, name: cursor.name, isDir: cursor.isDir },
+    );
+    if ('refusal' in request) {
+      addLog(`сверка сумм: ${request.refusal}`, 'warning');
+      return;
+    }
+    const plans: ChecksumListPlan[] = [];
+    for (const list of request.lists) {
+      let bytes: Uint8Array;
+      try {
+        bytes = await readPreviewBytes(list.path, CHECKSUM_LIST_MAX_BYTES);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        addLog(`сверка сумм: список ${list.name} не читается — ${message}`, 'error');
+        return;
+      }
+      const decoded = decodePreview(bytes);
+      if (decoded.binary) {
+        addLog(`сверка сумм: ${list.name} не похож на текстовый список`, 'warning');
+        return;
+      }
+      const parse = parseChecksumList(decoded.text, {
+        fileName: list.name,
+        truncated: bytes.length >= CHECKSUM_LIST_MAX_BYTES,
+      });
+      plans.push({
+        list: list.name,
+        plan: checksumPlan(checksumListDirectory(list.path), parse),
+      });
+    }
+    const plan = mergeChecksumPlans(plans);
+    if (plan.targets.length === 0) {
+      // Окно с пустым списком показывать нечем: причина отказа называется строкой
+      // журнала, а не молчанием, иначе «0 совпало» читалось бы как результат.
+      const first = plan.refused[0];
+      addLog(
+        first
+          ? `сверка сумм: сверять нечего — ${first.text} — ${first.reason}`
+          : 'сверка сумм: сверять нечего — в списках нет объектов',
+        'warning',
+      );
+      return;
+    }
+    const requestId = `verify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const patch = (update: (state: VerifyState) => VerifyState) =>
+      setDialog((current) =>
+        current && current.kind === 'verify'
+          ? { ...current, state: update(current.state) }
+          : current,
+      );
+    // Диалог ставится до подписки на поток: первые вердикты приходят раньше, чем
+    // успевает перерисоваться окно, и пользователь увидел бы пустой список.
+    setDialog({
+      kind: 'verify',
+      title: 'Контрольные суммы',
+      state: verifyStart(requestId, plan.targets, plan),
+      onCancel: () => {
+        patch(verifyCancelRequested);
+        void cancelVerifyChecksums(requestId).catch(() => {});
+      },
+    });
+    const unsubscribe = await subscribeToVerifyProgress((event) => {
+      patch((state) => verifyWithEvent(state, event));
+    });
+    try {
+      const entries = plan.targets.map((target) => ({
+        name: target.name,
+        path: target.path,
+        digest: target.digest,
+        algorithm: target.algorithm,
+      }));
+      const outcome = await verifyChecksums(entries, requestId);
+      // Журнал считается по ответу бэкенда, а не по снимку диалога: окно могли закрыть,
+      // а результат сверки пользователь обязан увидеть в списке действий.
+      const final = verifyWithOutcome(verifyStart(requestId, plan.targets, plan), outcome);
+      const totals = verifyTotals(final.rows);
+      const bad = totals.failed + totals.missing + totals.errored;
+      addLog(verifyLogLine(final), outcome.cancelled || bad > 0 ? 'warning' : 'info');
+      patch((state) => verifyWithOutcome(state, outcome));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      addLog(`сверка сумм: ${message}`, 'error');
+      patch((state) => verifyFailed(state, message));
+    } finally {
+      unsubscribe();
+    }
+  }, [activePanel, addLog, cursorEntries, resolveSelection, selections]);
+
   /// Закрытие диалога. Для подсчёта занятого места это больше, чем снятие окна:
   /// обход читает диск в фоновом потоке, и без снятия он дочитывал бы выделение,
   /// которое пользователь уже перестал смотреть.
   const closeDialog = useCallback(() => {
     if (dialog && dialog.kind === 'space' && !dialog.state.finished) {
       void cancelSelectionFootprint(dialog.state.requestId).catch(() => {});
+    }
+    // Сверка читает диск по той же схеме: закрытие окна без снятия оставляло бы
+    // список на тысячи объектов читающимся, пока пользователь уже смотрит в другое.
+    if (dialog && dialog.kind === 'verify' && !dialog.state.finished) {
+      void cancelVerifyChecksums(dialog.state.requestId).catch(() => {});
     }
     setDialog(null);
   }, [dialog]);
@@ -2167,6 +2294,7 @@ export default function App() {
           { label: 'Shift+Delete', value: 'Удалить безвозвратно' },
           { label: 'Alt+Enter', value: 'Свойства' },
           { label: 'Ctrl+L', value: 'Подсчитать занимаемое место: помеченные файлы и каталоги целиком, без пометки — строка под курсором. Удалённый путь отказывает: обхода по SSH у команды нет' },
+          { label: 'Файлы → Проверить контрольные суммы…', value: 'Сверка списков сумм: помеченные файлы `.sfv`/`.md5`/`.sha*`, без пометки — строка под курсором. Имена из строк читаются относительно каталога самого списка; удалённый список и каталог отказывают. Донорская команда клавиши не называет, поэтому вход — только меню' },
           { label: 'Ctrl+F1', value: 'Краткий список колонок (Имя · Расширение)' },
           { label: 'Ctrl+F2', value: 'Подробный список колонок (Имя · Размер · Изменён)' },
           { label: 'Shift+F1', value: 'Свой набор колонок: панель переключается между сохранённым набором и подробным' },
@@ -2556,6 +2684,12 @@ export default function App() {
         case 'file.hash':
           askHash();
           break;
+        // TC 1.12: два входа — меню «Файлы» и контекстное меню панели; донорская команда
+        // клавишу не называет (`.sandbox/tc-help/dlg_verifysfv.htm`), поэтому и у нас
+        // ускорителя нет.
+        case 'file.verifyChecksums':
+          void askVerifyChecksums();
+          break;
         // WINSCP 1.5: подменю «Перейти». Родительский путь отдаётся панели — он её, и отказ
         // на корне она печатает тем же сообщением, что и `Backspace`.
         case 'goto.parent':
@@ -2723,7 +2857,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, askSpace, bookmarks, clearCompare, closeActivePanel, compareState, forgetWindowGeometries, goToHome, goToOtherPanelPath, goToRoot, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, resetDockWidth, runPanelCommand, saveDockWidth, saveWindowGeometry, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, toggleSyncBrowse, transfer],
+    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, askSpace, askVerifyChecksums, bookmarks, clearCompare, closeActivePanel, compareState, forgetWindowGeometries, goToHome, goToOtherPanelPath, goToRoot, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, resetDockWidth, runPanelCommand, saveDockWidth, saveWindowGeometry, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, toggleSyncBrowse, transfer],
   );
 
   const handleToolbarAction = useCallback(

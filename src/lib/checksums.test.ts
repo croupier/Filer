@@ -169,6 +169,9 @@ describe('разбор строк списка сумм', () => {
     const parse = parseChecksumList(`${CRC}\nreadme.txt\n`);
     expect(parse.entries).toEqual([]);
     expect(parse.refused.map((refusal) => refusal.line)).toEqual([1, 2]);
+    // Причина называется у обеих строк: одиночный отпечаток без стража доходит до
+    // GNU-ветки и отказал бы «имя объекта пустое» — не та причина.
+    expect(parse.refused[0].reason).toBe('в строке нет колонки с отпечатком');
     expect(parse.refused[1].reason).toContain('нет колонки с отпечатком');
   });
 
@@ -197,9 +200,16 @@ describe('разбор строк списка сумм', () => {
     expect(right.entries[0].algorithm).toBe('crc32');
   });
 
-  it('BOM не входит в имя первой строки', () => {
-    const parse = parseChecksumList(`﻿a.txt  ${CRC}`);
-    expect(parse.entries[0].name).toBe('a.txt');
+  it('обрамление строки снимается пробельными знаками, а не одними пробелами', () => {
+    // BOM и таб на границе имени не попадают в путь потому, что строка обрезается
+    // `trim()`: отдельное отсечение первого символа ничего не наблюдало и снято
+    // как мёртвый код (мутконтроль серии 203, кейс x01).
+    const head = parseChecksumList(`\uFEFFa.txt  ${CRC}`);
+    const tabbed = parseChecksumList(`\tb.txt  ${CRC}\n`);
+    expect(head.entries.map((entry) => entry.name)).toEqual(['a.txt']);
+    expect(tabbed.entries.map((entry) => entry.name)).toEqual(['b.txt']);
+    expect(head.refused).toEqual([]);
+    expect(tabbed.refused).toEqual([]);
   });
 
   it('разные переводы строк дают один и тот же список', () => {
@@ -282,6 +292,17 @@ describe('разрешение имён списка в пути', () => {
     expect(plan.refused[0].reason).toContain('строк больше');
   });
 
+  // Граница потолка: без второй ветки мутант `>` → `>=` молча отказывал бы списку
+  // ровно в потолок, и ни одна проверка не отличила бы «длиннее» от «не короче».
+  it('список ровно по потолку сверяется целиком, длиннее — нет', () => {
+    const atLimit = Array.from({ length: CHECKSUM_MAX_ENTRIES }, (_, i) => `f${i}  ${CRC}`).join('\n');
+    const whole = planned(atLimit);
+    expect(whole.targets).toHaveLength(CHECKSUM_MAX_ENTRIES);
+    expect(whole.incomplete).toBe(false);
+    expect(whole.refused).toEqual([]);
+    expect(planned(`${atLimit}\nextra  ${CRC}`).targets).toEqual([]);
+  });
+
   it('неполный список из-за обрезки помечен в плане', () => {
     const plan = planned(`a.txt  ${CRC}`, '/tmp/pkg', { truncated: true });
     expect(plan.targets).toHaveLength(1);
@@ -318,6 +339,16 @@ describe('слияние планов нескольких списков', () =
     expect(merged.duplicates).toEqual([
       { line: 1, text: 'b.sfv: one.txt', reason: 'такой объект уже сверяется из другого списка' },
     ]);
+
+    // Повторы внутри одного списка приходят уже готовыми и тоже обязаны получить
+    // имя источника: без префикса «one.txt» из `b.sfv` неотличим от `a.sfv`.
+    const inner = mergeChecksumPlans([
+      { list: 'a.sfv', plan: planned(`one.txt  ${CRC}`) },
+      { list: 'b.sfv', plan: planned(`one.txt  ${CRC}\none.txt  ${CRC}`) },
+    ]);
+    expect(inner.duplicates.map((duplication) => duplication.text))
+      .toEqual(['b.sfv: one.txt', 'b.sfv: one.txt']);
+    expect(inner.duplicates.map((duplication) => duplication.line)).toEqual([2, 1]);
   });
 
   it('объект второго списка с другим отпечатком отказывает', () => {
@@ -407,6 +438,10 @@ describe('состояние диалога сверки сумм', () => {
     expect(closed.finished).toBe(true);
     expect(closed.cancelled).toBe(true);
     expect(closed.rows[1].state).toBe('pending');
+    // Счётчик закрытия считается по вердиктам, а не по длине списка: иначе строка
+    // прогресса сообщила бы «снята на 2 из 2» там, где второй объект не закрыт.
+    expect(closed.seen).toBe(1);
+    expect(verifyProgressLabel(closed)).toBe('сверка сумм: снята на 1 из 2');
   });
 
   it('отказ команды показывает текст вместо чисел', () => {
@@ -484,6 +519,11 @@ describe('тексты диалога сверки сумм', () => {
     expect(verifyLogLine({ ...good, incomplete: true })).toContain('расхождение у 0 из 2');
     expect(verifyLogLine({ ...good, parseRefused: [{ line: 1, text: 'x', reason: 'нет' }] }))
       .toContain('расхождение у 0 из 2');
+    // Объект без доступа — тоже расхождение в строке журнала: без него «совпало 1»
+    // читалось бы как успешная сверка второго объекта.
+    const errored = started([row('/a', { state: 'ok' }), row('/b', { state: 'error', error: 'нет доступа' })],
+      { finished: true });
+    expect(verifyLogLine(errored)).toBe('сверка сумм: совпало 1, расхождение у 1 из 2');
   });
 
   it('снятая сверка отличается от расхождения', () => {
@@ -519,8 +559,15 @@ describe('отбор списков из выделения', () => {
   it('помеченные списки идут все', () => {
     const a = { path: '/tmp/pkg/a.sfv', name: 'a.sfv', isDir: false };
     const b = { path: '/tmp/pkg/b.md5', name: 'b.md5', isDir: false };
-    expect(checksumListsRequest([a, b], null)).toEqual({
-      lists: [{ path: '/tmp/pkg/a.sfv', name: 'a.sfv' }, { path: '/tmp/pkg/b.md5', name: 'b.md5' }],
+    // Строка панели без имени (свойство `name` пустое) обязана назваться путём:
+    // отказ «список … не читается» без имени ведёт пользователя не туда.
+    const c = { path: '/tmp/pkg/c.txt', name: '', isDir: false };
+    expect(checksumListsRequest([a, b, c], null)).toEqual({
+      lists: [
+        { path: '/tmp/pkg/a.sfv', name: 'a.sfv' },
+        { path: '/tmp/pkg/b.md5', name: 'b.md5' },
+        { path: '/tmp/pkg/c.txt', name: '/tmp/pkg/c.txt' },
+      ],
     });
   });
 

@@ -26,7 +26,10 @@ import {
   searchDirectory,
   selectionFootprint,
   subscribeToSpaceProgress,
+  subscribeToVerifyProgress,
   cancelSelectionFootprint,
+  cancelVerifyChecksums,
+  verifyChecksums,
   subscribeToListingProgress,
   treeChildren,
   type SearchFilter,
@@ -856,6 +859,82 @@ describe('подсчёт занятого места выделения чере
     await expect(cancelSelectionFootprint('space-1')).resolves.toBe(false);
     const unsubscribe = await subscribeToSpaceProgress(() => {
       throw new Error('в демо-режиме событий подсчёта не бывает');
+    });
+    expect(unsubscribe()).toBeUndefined();
+    expect(listened).not.toHaveBeenCalled();
+    expect(invoked).not.toHaveBeenCalled();
+  });
+});
+
+/// TC 1.12 («Проверить контрольные суммы…»): сверка списка — своя команда, своё снятие и
+/// свой поток строк. Имена аргументов приписаны литералами целиком: контракт с
+/// `src-tauri/src/checksums.rs` нельзя сверять со слоем, который его же и описывает
+/// (класс Этапа 201, мутанты r14–r19).
+describe('сверка контрольных сумм через IPC (TC 1.12)', () => {
+  const entries = [
+    { name: 'a.txt', path: '/tmp/pkg/a.txt', digest: '4a3f1b2c', algorithm: 'crc32' },
+  ];
+  const answer = {
+    requestId: 'verify-1',
+    rows: [{ name: 'a.txt', path: '/tmp/pkg/a.txt', digest: '4a3f1b2c', algorithm: 'crc32',
+      state: 'ok', actual: null, message: null }],
+    ok: 1, failed: 0, missing: 0, errored: 0, cancelled: false,
+  };
+
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invoked.mockReset();
+    listened.mockReset().mockResolvedValue(streamUnlisten);
+    streamUnlisten.mockReset();
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('список сумм сверяется своей командой и своими именами аргументов', async () => {
+    invoked.mockResolvedValue(answer);
+    await expect(verifyChecksums(entries, 'verify-1')).resolves.toEqual(answer);
+    expect(JSON.stringify(invoked.mock.calls[0])).toBe(
+      '["verify_checksums",{"entries":[{"name":"a.txt","path":"/tmp/pkg/a.txt",' +
+      '"digest":"4a3f1b2c","algorithm":"crc32"}],"requestId":"verify-1"}]',
+    );
+  });
+
+  it('снятие сверки передаёт id своей формой', async () => {
+    invoked.mockResolvedValue(true);
+    await expect(cancelVerifyChecksums('verify-1')).resolves.toBe(true);
+    expect(invoked).toHaveBeenCalledWith('cancel_verify_checksums', { requestId: 'verify-1' });
+  });
+
+  it('пустой id снятия не уходит в бэкенд: сверка под ним не регистрировалась', async () => {
+    await expect(cancelVerifyChecksums('')).resolves.toBe(false);
+    expect(invoked).not.toHaveBeenCalled();
+  });
+
+  it('подписка сверки берёт имя потока целиком и отдаёт отписку слушателя', async () => {
+    const seen: unknown[] = [];
+    const unsubscribe = await subscribeToVerifyProgress((event) => { seen.push(event); });
+    expect(listened).toHaveBeenCalledTimes(1);
+    expect(listened.mock.calls[0][0]).toBe('verify://progress');
+    // Мост получает конверт события, а панель читает тело: без распаковки `payload` в список
+    // лёг бы `{ event, payload }` вместо строки сверки, и строка не закрылась бы никогда.
+    (listened.mock.calls[0][1] as (envelope: unknown) => void)({
+      payload: { requestId: 'verify-1', row: entries[0], index: 0, remaining: 0 },
+    });
+    expect(seen).toEqual([{ requestId: 'verify-1', row: entries[0], index: 0, remaining: 0 }]);
+    expect(streamUnlisten).not.toHaveBeenCalled();
+    unsubscribe();
+    expect(streamUnlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it('в демо-режиме сверка отказывает, а подписка ничего не слушает', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(verifyChecksums(entries, 'verify-1'))
+      .rejects.toThrow('В демо-режиме сверка контрольных сумм недоступна');
+    await expect(cancelVerifyChecksums('verify-1')).resolves.toBe(false);
+    const unsubscribe = await subscribeToVerifyProgress(() => {
+      throw new Error('в демо-режиме событий сверки не бывает');
     });
     expect(unsubscribe()).toBeUndefined();
     expect(listened).not.toHaveBeenCalled();

@@ -481,3 +481,44 @@ describe('пункт «Подсчитать занимаемое место» (T
     expect(items.indexOf(item)).toBe(items.indexOf(properties) + 1);
   });
 });
+
+// TC 1.12: донор держит блок сумм перед «Quit» и ускорителя не называет
+// (`.sandbox/tc-help/menu_files.htm`, `dlg_verifysfv.htm`), поэтому порядок проверяется
+// по соседям, а отсутствие клавиши — по тексту пункта.
+describe('пункт «Проверить контрольные суммы…» (TC 1.12)', () => {
+  const openItem = () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Файл' }));
+    return screen.getByRole('menuitem', { name: /^Проверить контрольные суммы/ });
+  };
+
+  it('шлёт действие сверки без печати ускорителя', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    const item = openItem();
+    expect(item.textContent).toBe('Проверить контрольные суммы…');
+    expect(checkedMark(item)).toBe(false);
+
+    fireEvent.click(item);
+    expect(onAction).toHaveBeenCalledWith('file.verifyChecksums', ['Файл', 'Проверить контрольные суммы…']);
+  });
+
+  it('держит пункт соседом «Хеша» и перед «Закрыть»', () => {
+    render(<MenuBar onAction={vi.fn()} showHidden bookmarks={[]} />);
+
+    const item = openItem();
+    const items = screen.getAllByRole('menuitem');
+    const hash = screen.getByRole('menuitem', { name: /^Хеш SHA-256/ });
+    const quit = screen.getByRole('menuitem', { name: 'Закрыть' });
+    expect(items.indexOf(item)).toBe(items.indexOf(hash) + 1);
+    expect(items.indexOf(quit)).toBeGreaterThan(items.indexOf(item));
+
+    // Разделитель перед «Закрыть» — часть донорской группы, и по `menuitem` он не
+    // виден: перестановка пункта и разделителя местами остаётся незамеченной, пока
+    // проверка читает только роли «пункт» (мутконтроль серии 203, кейс m04).
+    const nodes = Array.from(screen.getByRole('menu').children);
+    const at = nodes.indexOf(item.parentElement as HTMLElement);
+    expect(nodes[at + 1]?.getAttribute('role')).toBe('separator');
+    expect(nodes[at + 2]?.textContent).toContain('Закрыть');
+  });
+});

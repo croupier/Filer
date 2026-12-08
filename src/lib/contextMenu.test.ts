@@ -52,6 +52,8 @@ describe('контекстное меню локального файла', () =
       'selection.by-ext',
       'file.properties',
       'file.space',
+      // TC 1.12: сверка сумм — последнее действие списка, перед группой «Система».
+      'file.verifyChecksums',
     ]);
     // «Хеш» стал подменю: на верхнем уровне действия нет, алгоритмы — внутри.
     expect(group(build(), 'Хеш').map((item) => item.action)).toEqual([
@@ -100,6 +102,19 @@ describe('контекстное меню локального файла', () =
     expect(item?.label).toBe('Подсчитать занимаемое место…');
     expect(item?.shortcut).toBe('Ctrl+L');
   });
+
+  it('проверка сумм идёт после хеш-подменю и клавиши не печатает', () => {
+    const items = build();
+    const flat = items.filter((node) => !node.separator);
+    const indexOfLabel = (label: string) => flat.findIndex((node) => node.label === label);
+    // TC 1.12: донор держит блок сумм после хешей (`.sandbox/tc-help/menu_files.htm`),
+    // а ускорителя команде не называет (`dlg_verifysfv.htm`).
+    expect(indexOfLabel('Проверить контрольные суммы…')).toBe(indexOfLabel('Хеш') + 1);
+    expect(flat.map((node) => node.label).slice(-2)).toEqual(['Проверить контрольные суммы…', 'Система']);
+    const item = flat[flat.length - 2];
+    expect(item?.action).toBe('file.verifyChecksums');
+    expect(item?.shortcut).toBeUndefined();
+  });
 });
 
 describe('контекстное меню нескольких объектов', () => {
@@ -143,6 +158,17 @@ describe('контекстное меню SSH-панели', () => {
     const items = build({ ...remote, entries: [{ path: 'deploy@artsmolensk.ru:/var/log', isDir: true }] });
     expect(actions(items)).not.toContain('file.space');
     expect(labels(items)).not.toContain('Подсчитать занимаемое место…');
+  });
+
+  it('сверки контрольных сумм в удалённом меню нет', () => {
+    // TC 1.12: тело списка читается локально, и пункт, который всегда отказывает,
+    // плодил бы ложный вход. Отказ называется и без пункта — строкой журнала.
+    const items = build({
+      ...remote,
+      entries: [{ path: 'deploy@artsmolensk.ru:/var/log/app.md5', isDir: false }],
+    });
+    expect(actions(items)).not.toContain('file.verifyChecksums');
+    expect(labels(items)).not.toContain('Проверить контрольные суммы…');
   });
 
   it('переименование есть у одного объекта, вход — только у каталога', () => {

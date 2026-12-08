@@ -26,6 +26,7 @@ import {
   Scissors,
   Search,
   Settings2,
+  ShieldCheck,
   SquareTerminal,
   Star,
   Trash,
@@ -252,6 +253,9 @@ function localMenu(input: ContextMenuInput, flags: Flags, multi: boolean): MenuN
     { label: 'Подсчитать занимаемое место…', shortcut: 'Ctrl+L', action: 'file.space', icon: Info },
     // Подменю вместо одного SHA-256: пользователь выбирает алгоритм (TC 1.12).
     { ...hashSubmenu(), icon: Hash },
+    // TC 1.12: тот же вход, что в меню «Файлы». В меню удалённой панели пункта нет:
+    // список сумм читается локально, а всегда отказывающий пункт плодил бы ложный вход.
+    { label: 'Проверить контрольные суммы…', action: 'file.verifyChecksums', icon: ShieldCheck },
     systemGroup(flags),
   );
   return items;

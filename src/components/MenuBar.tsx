@@ -35,6 +35,7 @@ import {
   Scissors,
   ScanEye,
   Settings2,
+  ShieldCheck,
   SquareTerminal,
   Terminal,
   Trash2,
@@ -87,6 +88,11 @@ const menus: MenuDefinition[] = [
       { label: 'Подсчитать занимаемое место…', icon: ListTree, shortcut: 'Ctrl+L', action: 'file.space' },
       { label: 'Показать в проводнике', icon: Folder, action: 'file.reveal' },
       { label: 'Хеш SHA-256', icon: Hash, action: 'file.hash' },
+      // TC 1.12: донор держит блок сумм перед разделителем и «Quit» («Create Checksum
+      // File(s) (CRC32, MD5, SHA1)...», «Verify CRC checksums (from SFV files)»,
+      // `.sandbox/tc-help/menu_files.htm`). Ускорителя в меню донора нет, поэтому и здесь
+      // клавиша не печатается. Название шире донорского: сверка читает не только SFV.
+      { label: 'Проверить контрольные суммы…', icon: ShieldCheck, action: 'file.verifyChecksums' },
       { separator: true },
       // Донорский «Quit» — последний пункт меню Files («Menu Files … Quit»,
       // `.sandbox/tc-help/menu_files.htm`). Клавишу выхода донор называет только для

@@ -130,8 +130,9 @@ export function parseChecksumList(
   options: { fileName?: string; truncated?: boolean } = {},
 ): ChecksumParse {
   const hint = options.fileName ? algorithmFromListName(options.fileName) : null;
-  const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const rows = body.split(/\r\n|\n|\r/);
+  // Отдельно отсекать BOM нечем: U+FEFF входит в пробельные знаки, и строка
+  // обрамляется `trim()` ниже (мутконтроль серии 203 снял ветку как мёртвый код).
+  const rows = text.split(/\r\n|\n|\r/);
   const entries: ChecksumEntry[] = [];
   const refused: ChecksumRefusal[] = [];
   let shared: ChecksumAlgorithmId | null = null;

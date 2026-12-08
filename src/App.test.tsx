@@ -36,6 +36,11 @@ const mocks = vi.hoisted(() => ({
   selectionFootprint: vi.fn(),
   cancelSelectionFootprint: vi.fn(),
   subscribeToSpaceProgress: vi.fn(),
+  // TC 1.12: сверка сумм — те же три входа, что у подсчёта места: какие строки ушли
+  // на площадку, сняло ли закрытие окна чтение, и как строки потока легли в список.
+  verifyChecksums: vi.fn(),
+  cancelVerifyChecksums: vi.fn(),
+  subscribeToVerifyProgress: vi.fn(),
   // Строка 3.7 (заказ 07.12): закрытие окна — системный вызов, и оба его входа нужно
   // видеть: отказ в демо-режиме и принятое командой оболочкой окно.
   isTauri: vi.fn(),
@@ -77,6 +82,9 @@ vi.mock('./lib/files', async (importOriginal) => {
     selectionFootprint: mocks.selectionFootprint,
     cancelSelectionFootprint: mocks.cancelSelectionFootprint,
     subscribeToSpaceProgress: mocks.subscribeToSpaceProgress,
+    verifyChecksums: mocks.verifyChecksums,
+    cancelVerifyChecksums: mocks.cancelVerifyChecksums,
+    subscribeToVerifyProgress: mocks.subscribeToVerifyProgress,
   };
 });
 
@@ -541,6 +549,9 @@ vi.mock('./components/MenuBar', () => ({
         // TC 1.11: у подсчёта занятого места два входа — клавиша и пункт меню «Файлы»,
         // и оба обязаны привести к одному запросу, поэтому меню проверяется здесь же.
         'file.space',
+        // TC 1.12: у сверки сумм два входа — меню «Файлы» и контекстное меню панели,
+        // и оба обязаны привести к одному запросу; клавиши у донора нет.
+        'file.verifyChecksums',
         'bookmark.home',
         // TC 3.6, шаг 2: оба входа в свой набор живут в меню «Вид».
         'panel.columns-custom',
@@ -631,6 +642,11 @@ beforeEach(() => {
   mocks.selectionFootprint.mockReset().mockRejectedValue(new Error('В демо-режиме занятое место выделения не измеряется'));
   mocks.cancelSelectionFootprint.mockReset().mockResolvedValue(false);
   mocks.subscribeToSpaceProgress.mockReset().mockResolvedValue(() => {});
+  // TC 1.12: тот же отказ по умолчанию — проверка обязана видеть, что приложение
+  // зовёт площадку, а не молча показывает пустой список.
+  mocks.verifyChecksums.mockReset().mockRejectedValue(new Error('В демо-режиме сверка контрольных сумм недоступна'));
+  mocks.cancelVerifyChecksums.mockReset().mockResolvedValue(false);
+  mocks.subscribeToVerifyProgress.mockReset().mockResolvedValue(() => {});
   mocks.syncPlan.mockReset().mockResolvedValue({
     engine: 'rsync',
     entries: [],
@@ -3074,6 +3090,496 @@ describe('подсчёт занятого места в приложении (TC
     expect(valuesOf(dialog)).toEqual(['нет доступа: Отказано в доступе', '2 Б, 2 файла, 0 каталогов']);
     expect(summaryOf(dialog)).toBe('итог: 2 Б, 2 файла, 0 каталогов, 1 объект без доступа');
     expect(progressOf(dialog)).toBe('занятое место: посчитано 2 из 2');
+  });
+});
+
+/// TC 1.12 («Проверить контрольные суммы…»). Панель и журнал в этом файле замоканы,
+/// поэтому здесь проверяется обвязка: какие строки ушли на площадку, чем отказывает
+/// каждый вход и как вердикты легли в окно. Разбор списка и сверка — в
+/// `src/lib/checksums.test.ts` и `src-tauri/src/checksums.rs`.
+describe('сверка контрольных сумм в приложении (TC 1.12)', () => {
+  const utf8 = new TextEncoder();
+  /// Строка ответа площадки заполняется литералами, а не берётся из слоя: иначе
+  /// проверка сверяла бы код сам с собой.
+  const vRow = (path: string, over: Record<string, unknown> = {}) => ({
+    path,
+    name: path.split('/').pop() ?? path,
+    algorithm: 'crc32',
+    expected: '4a3f1b2c',
+    actual: null,
+    state: 'ok',
+    error: null,
+    ...over,
+  });
+  const verifyAnswer = (
+    requestId: string,
+    rows: Array<Record<string, unknown>>,
+    over: Record<string, unknown> = {},
+  ) => ({
+    requestId,
+    rows: rows.map((row) => vRow(String(row.path ?? ''), row)),
+    ok: 0,
+    failed: 0,
+    missing: 0,
+    errored: 0,
+    cancelled: false,
+    ...over,
+  });
+  const stateOf = (root: HTMLElement) =>
+    root.querySelector('[data-verify-state]')?.getAttribute('data-verify-state') ?? '';
+  const rowsOf = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll('[data-verify-row]')).map((node) => node.getAttribute('data-verify-row'));
+  const namesOf = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll('[data-verify-name]')).map((node) => node.textContent ?? '');
+  const valuesOf = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll('[data-verify-value]')).map((node) => node.textContent ?? '');
+  const progressOf = (root: HTMLElement) => root.querySelector('[data-verify-progress]')?.textContent ?? '';
+  const summaryOf = (root: HTMLElement) => root.querySelector('[data-verify-summary]')?.textContent ?? '';
+  const refusedOf = (root: HTMLElement) => root.querySelector('[data-verify-refused]')?.textContent ?? '';
+  const logLines = () =>
+    Array.from(document.querySelectorAll('[data-log]')).map((node) => ({
+      level: node.getAttribute('data-log'),
+      text: node.textContent ?? '',
+    }));
+  const told = (text: string, level: string) =>
+    logLines().some((line) => line.level === level && line.text === text);
+  const flash = () => new Promise((resolve) => setTimeout(resolve, 0));
+  /// Один список с двумя объектами: второй файл пометки отдаёт пустое тело, чтобы
+  /// смешение строк двух списков не осталось незамеченным.
+  const twoObjects = (path: string) =>
+    utf8.encode(path.endsWith('x.txt') ? 'a.txt 4A3F1B2C\nb.txt deadbeef\n' : '');
+  const start = async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'file.verifyChecksums' }));
+    const panel = await screen.findByRole('dialog', { name: 'Контрольные суммы' });
+    await waitFor(() => expect(mocks.verifyChecksums).toHaveBeenCalledTimes(1));
+    return panel;
+  };
+
+  it('пункт меню читает списки пометки и держит строки открытыми до ответа', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) => twoObjects(path));
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.verifyChecksums.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    const panel = await start();
+
+    const [entries, requestId] = mocks.verifyChecksums.mock.calls[0];
+    // Имена разрешаются относительно каталога самого списка (`/tmp/src/one/x.txt` →
+    // `/tmp/src/one`), а не каталога панели: иначе сверка сравнила бы другие файлы.
+    // Регистр отпечатка SFV заглавный — в плане он обязан стать строчным.
+    expect(entries).toEqual([
+      { name: 'a.txt', path: '/tmp/src/one/a.txt', digest: '4a3f1b2c', algorithm: 'crc32' },
+      { name: 'b.txt', path: '/tmp/src/one/b.txt', digest: 'deadbeef', algorithm: 'crc32' },
+    ]);
+    expect(typeof requestId).toBe('string');
+    expect(stateOf(panel)).toBe('running');
+    expect(namesOf(panel)).toEqual(['a.txt', 'b.txt']);
+    expect(rowsOf(panel)).toEqual(['pending', 'pending']);
+    expect(valuesOf(panel)).toEqual(['сверяю…', 'сверяю…']);
+    expect(progressOf(panel)).toBe('сверка сумм: проверяю 0 из 2');
+    expect(refusedOf(panel)).toBe('');
+    expect(within(panel).getByRole('button', { name: 'Отмена' })).toBeEnabled();
+
+    held.finish?.(verifyAnswer(String(requestId), [
+      vRow('/tmp/src/one/a.txt'),
+      vRow('/tmp/src/one/b.txt', { expected: 'deadbeef' }),
+    ], { ok: 2 }));
+    await waitFor(() => expect(progressOf(panel)).toBe('сверка сумм: сверено 2 из 2'));
+    expect(stateOf(panel)).toBe('done');
+    expect(rowsOf(panel)).toEqual(['ok', 'ok']);
+    expect(valuesOf(panel)).toEqual(['CRC32: совпало', 'CRC32: совпало']);
+    expect(summaryOf(panel)).toBe('итог: совпало 2 объекта, не совпало 0 объектов');
+    expect(told('сверка сумм: всё сошлось — 2 объекта', 'info')).toBe(true);
+    // Обход закрыт: повторное снятие только стёрло бы слово «снята» из строки прогресса.
+    expect(within(panel).getByRole('button', { name: 'Отмена' })).toBeDisabled();
+  });
+
+  it('строка потока закрывает свою строку, чужой запрос список не трогает', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) => twoObjects(path));
+    const held: { finish?: (value: unknown) => void } = {};
+    const stream: { emit?: (event: unknown) => void } = {};
+    mocks.verifyChecksums.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    mocks.subscribeToVerifyProgress.mockImplementation(async (handler: (event: unknown) => void) => {
+      stream.emit = handler;
+      return () => {};
+    });
+    const panel = await start();
+    const requestId = String(mocks.verifyChecksums.mock.calls[0][1]);
+    await waitFor(() => expect(stream.emit).toBeDefined());
+
+    act(() => {
+      stream.emit?.({
+        requestId,
+        row: vRow('/tmp/src/one/a.txt', { state: 'fail', actual: 'ffffffff' }),
+        index: 0,
+        remaining: 1,
+      });
+    });
+    await flash();
+    // Позиция берётся из чисел бэкенда, а не из длины списка: снятие видно по строке
+    // раньше, чем разрешится промис команды.
+    expect(rowsOf(panel)).toEqual(['fail', 'pending']);
+    expect(valuesOf(panel)).toEqual(['CRC32: не совпало, посчитано ffffffff', 'сверяю…']);
+    expect(progressOf(panel)).toBe('сверка сумм: проверяю 1 из 2');
+    expect(summaryOf(panel)).toBe('итог: совпало 0 объектов, не совпало 1 объект, не сверено 1 объект');
+
+    // Чужой `requestId`: сверку можно перезапустить, не закрывая окно, и старый поток
+    // не имеет права писать в новые строки.
+    act(() => {
+      stream.emit?.({
+        requestId: 'другой-запрос',
+        row: vRow('/tmp/src/one/b.txt', { state: 'fail', actual: '11111111' }),
+        index: 1,
+        remaining: 0,
+      });
+    });
+    await flash();
+    expect(rowsOf(panel)).toEqual(['fail', 'pending']);
+    expect(progressOf(panel)).toBe('сверка сумм: проверяю 1 из 2');
+
+    held.finish?.(verifyAnswer(requestId, [vRow('/tmp/src/one/a.txt', { state: 'fail', actual: 'ffffffff' })]));
+    await waitFor(() => expect(summaryOf(panel)).toContain('не сверено 1 объект'));
+    expect(told('сверка сумм: совпало 0, расхождение у 1 из 2', 'warning')).toBe(true);
+  });
+
+  it('галка «Только ошибки» прячет совпавшие строки и держит незакрытые', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) => twoObjects(path));
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.verifyChecksums.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    const panel = await start();
+    const requestId = String(mocks.verifyChecksums.mock.calls[0][1]);
+    const filter = panel.querySelector('[data-verify-filter]') as HTMLInputElement;
+
+    fireEvent.click(filter);
+    await flash();
+    // Посреди сверки незакрытая строка обязана остаться: со снятой галкой окно
+    // выглядело бы пустым, а с фильтра без незакрытых — нечем, кроме расхождения.
+    expect(filter.checked).toBe(true);
+    expect(namesOf(panel)).toEqual(['a.txt', 'b.txt']);
+
+    held.finish?.(verifyAnswer(String(requestId), [
+      vRow('/tmp/src/one/a.txt'),
+      vRow('/tmp/src/one/b.txt', { expected: 'deadbeef', state: 'fail', actual: 'ffffffff' }),
+    ]));
+    // Галка включена до ответа: совпавшая строка обязана исчезнуть вместе с вердиктом,
+    // иначе фильтр показывал бы только незакрытые строки.
+    await waitFor(() => expect(rowsOf(panel)).toEqual(['fail']));
+    expect(namesOf(panel)).toEqual(['b.txt']);
+    expect(valuesOf(panel)).toEqual(['CRC32: не совпало, посчитано ffffffff']);
+
+    fireEvent.click(filter);
+    await flash();
+    expect(namesOf(panel)).toEqual(['a.txt', 'b.txt']);
+  });
+
+  it('без пометки и без курсора отказ назван журналом, окно не открыто', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'file.verifyChecksums' }));
+
+    await waitFor(() =>
+      expect(
+        told(
+          'сверка сумм: нечего сверять: ни один список не помечен и курсор не стоит на строке',
+          'warning',
+        ),
+      ).toBe(true),
+    );
+    expect(screen.queryByRole('dialog', { name: 'Контрольные суммы' })).toBeNull();
+    expect(mocks.readPreviewBytes).not.toHaveBeenCalled();
+    expect(mocks.verifyChecksums).not.toHaveBeenCalled();
+  });
+
+  it('курсор берёт список под строкой, каталог отказывает без чтения', async () => {
+    mocks.readPreviewBytes.mockResolvedValue(utf8.encode('a.txt 4a3f1b2c\n'));
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.verifyChecksums.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Курсор на файл left' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'file.verifyChecksums' }));
+
+    const panel = await screen.findByRole('dialog', { name: 'Контрольные суммы' });
+    await waitFor(() => expect(mocks.verifyChecksums).toHaveBeenCalledTimes(1));
+    expect(mocks.readPreviewBytes).toHaveBeenCalledWith('/tmp/left/a.txt', 4 * 1024 * 1024);
+    expect(mocks.verifyChecksums.mock.calls[0][0]).toEqual([
+      { name: 'a.txt', path: '/tmp/left/a.txt', digest: '4a3f1b2c', algorithm: 'crc32' },
+    ]);
+    held.finish?.(verifyAnswer(String(mocks.verifyChecksums.mock.calls[0][1]), []));
+    await waitFor(() => expect(stateOf(panel)).toBe('done'));
+
+    // Тот же вход на каталоге: список — файл, и читать каталог нельзя даже «на всякий
+    // случай»: отказ обязан называть строку, а не оставить окно пустым.
+    fireEvent.click(screen.getByRole('button', { name: 'Курсор на каталог left' }));
+    fireEvent.click(screen.getByRole('button', { name: 'file.verifyChecksums' }));
+    await waitFor(() =>
+      expect(told('сверка сумм: список должен быть файлом, а не каталогом: docs', 'warning')).toBe(true),
+    );
+    expect(mocks.readPreviewBytes).toHaveBeenCalledTimes(1);
+  });
+
+  it('двоичное тело отказывает без окна и без запроса', async () => {
+    mocks.readPreviewBytes.mockResolvedValue(new Uint8Array([0x61, 0x20, 0x00, 0x62]));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'file.verifyChecksums' }));
+
+    await waitFor(() =>
+      expect(told('сверка сумм: a.txt не похож на текстовый список', 'warning')).toBe(true),
+    );
+    expect(screen.queryByRole('dialog', { name: 'Контрольные суммы' })).toBeNull();
+    expect(mocks.verifyChecksums).not.toHaveBeenCalled();
+  });
+
+  it('удалённый список отказывает по имени, локальное чтение не начинается', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Курсор на удалённый left' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'file.verifyChecksums' }));
+
+    await waitFor(() =>
+      expect(
+        told('сверка сумм: сверка по списку на удалённом объекте не делается: onhost.txt', 'warning'),
+      ).toBe(true),
+    );
+    expect(mocks.readPreviewBytes).not.toHaveBeenCalled();
+    expect(mocks.verifyChecksums).not.toHaveBeenCalled();
+  });
+
+  it('список, который не читается, назван ошибкой со своим именем', async () => {
+    mocks.readPreviewBytes.mockImplementation((path: string) =>
+      path.endsWith('x.txt')
+        ? Promise.reject(new Error('Отказано в доступе'))
+        : Promise.resolve(utf8.encode('b.txt deadbeef\n')));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'file.verifyChecksums' }));
+
+    await waitFor(() =>
+      expect(told('сверка сумм: список x.txt не читается — Отказано в доступе', 'error')).toBe(true),
+    );
+    expect(screen.queryByRole('dialog', { name: 'Контрольные суммы' })).toBeNull();
+    expect(mocks.verifyChecksums).not.toHaveBeenCalled();
+  });
+
+  it('строки, которые не сверялись, показаны под списком и в итогах', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) =>
+      utf8.encode(path.endsWith('x.txt') ? 'a.txt 4a3f1b2c\na.txt 4A3F1B2C\nbroken\n' : ''));
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.verifyChecksums.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    const panel = await start();
+    const requestId = String(mocks.verifyChecksums.mock.calls[0][1]);
+
+    // Строка без отпечатка и строка с лишним полем — отказ по форме, а не молчание:
+    // «всё сошлось» при непроитогом остатке врёт пользователю.
+    expect(mocks.verifyChecksums.mock.calls[0][0]).toEqual([
+      { name: 'a.txt', path: '/tmp/src/one/a.txt', digest: '4a3f1b2c', algorithm: 'crc32' },
+    ]);
+    expect(refusedOf(panel)).toContain('Строки списка, которые не сверялись: 1');
+    expect(refusedOf(panel)).toContain('broken — в строке нет колонки с отпечатком');
+    // Повтор той же строки снят, а не сверяется дважды: без счётчика повторов пользователь
+    // иска бы вторую строку списка в списке сверки.
+    expect(panel.querySelector('[data-verify-duplicates]')?.textContent).toBe('Повторов снято: 1');
+    expect(summaryOf(panel)).toContain('отклонено 1 строка списка');
+
+    held.finish?.(verifyAnswer(requestId, [vRow('/tmp/src/one/a.txt')]));
+    await waitFor(() => expect(stateOf(panel)).toBe('done'));
+    // Полный список сошёл, но отклонённая строка не даёт сказать «всё сошлось».
+    expect(told('сверка сумм: совпало 1, расхождение у 0 из 1', 'info')).toBe(true);
+    expect(summaryOf(panel)).toBe(
+      'итог: совпало 1 объект, не совпало 0 объектов, отклонено 1 строка списка, снято 1 повтор',
+    );
+  });
+
+  it('снятие по кнопке помечает незакрытые строки и зовёт снятие площадки', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) => twoObjects(path));
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.verifyChecksums.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    const panel = await start();
+    const requestId = String(mocks.verifyChecksums.mock.calls[0][1]);
+
+    fireEvent.click(within(panel).getByRole('button', { name: 'Отмена' }));
+    await flash();
+    await waitFor(() => expect(mocks.cancelVerifyChecksums).toHaveBeenCalledWith(requestId));
+    expect(rowsOf(panel)).toEqual(['pending', 'pending']);
+    // Снятие уже подано: вторая кнопка отправила бы второй вызов на тот же id и стёрла бы
+    // слово «снята» из строки прогресса до ответа команды.
+    expect(within(panel).getByRole('button', { name: 'Отмена' })).toBeDisabled();
+    // Пока команда не ответила, «снято» обязано читаться по строке, а не по verdict'у:
+    // до ответа сверка всё ещё идёт.
+    expect(progressOf(panel)).toBe('сверка сумм: проверяю 0 из 2');
+
+    held.finish?.(verifyAnswer(requestId, [], { cancelled: true }));
+    await waitFor(() => expect(progressOf(panel)).toBe('сверка сумм: снята на 0 из 2'));
+    expect(valuesOf(panel)).toEqual(['не сверено: сверка снята', 'не сверено: сверка снята']);
+    expect(summaryOf(panel)).toBe('итог: совпало 0 объектов, не совпало 0 объектов, не сверено 2 объекта');
+    expect(told('сверка сумм: совпало 0, расхождение у 0 из 2 (снято)', 'warning')).toBe(true);
+    expect(within(panel).getByRole('button', { name: 'Отмена' })).toBeDisabled();
+  });
+
+  it('закрытие окна во время сверки снимает чтение', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) => twoObjects(path));
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.verifyChecksums.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    const panel = await start();
+    const requestId = String(mocks.verifyChecksums.mock.calls[0][1]);
+
+    fireEvent.click(within(panel).getByRole('button', { name: 'Закрыть' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Контрольные суммы' })).toBeNull());
+    // Сверка читает диск в фоновом потоке: без снятия она дочитала бы список, который
+    // пользователь уже закрыл, и журнал пишет бы результат невидимого действия.
+    expect(mocks.cancelVerifyChecksums).toHaveBeenCalledWith(requestId);
+    held.finish?.(verifyAnswer(requestId, []));
+  });
+
+  it('закрытие после ответа снятие не зовёт', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) => twoObjects(path));
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.verifyChecksums.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    const panel = await start();
+    const requestId = String(mocks.verifyChecksums.mock.calls[0][1]);
+    held.finish?.(verifyAnswer(requestId, [
+      vRow('/tmp/src/one/a.txt'),
+      vRow('/tmp/src/one/b.txt', { expected: 'deadbeef' }),
+    ]));
+    await waitFor(() => expect(stateOf(panel)).toBe('done'));
+    mocks.cancelVerifyChecksums.mockClear();
+
+    fireEvent.click(within(panel).getByRole('button', { name: 'Закрыть' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Контрольные суммы' })).toBeNull());
+    // Чтения уже нет: снятие чужого id вернуло бы `false`, но по смыслу означало бы, что
+    // приложение отличает закрытие отмены от закрытия результата только по окну.
+    expect(mocks.cancelVerifyChecksums).not.toHaveBeenCalled();
+  });
+
+  it('отказ площадки закрывает окно словом об отказе, а не пустым итогом', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) => twoObjects(path));
+    mocks.verifyChecksums.mockRejectedValue(new Error('Сверка прервана'));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'file.verifyChecksums' }));
+
+    const panel = await screen.findByRole('dialog', { name: 'Контрольные суммы' });
+    await waitFor(() => expect(stateOf(panel)).toBe('done'));
+    expect(summaryOf(panel)).toBe('итог неизвестен: Сверка прервана');
+    expect(progressOf(panel)).toBe('сверка сумм: сверено 0 из 2');
+    expect(told('сверка сумм: Сверка прервана', 'error')).toBe(true);
+    // Подписка обязана сняться: иначе следующий диалог принял бы строки прежнего потока.
+    expect(mocks.verifyChecksums).toHaveBeenCalledTimes(1);
+  });
+
+  it('фильтр без расхождений остаётся понятным, а не пустым списком', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) => twoObjects(path));
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.verifyChecksums.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    const panel = await start();
+    const requestId = String(mocks.verifyChecksums.mock.calls[0][1]);
+    held.finish?.(verifyAnswer(requestId, [
+      vRow('/tmp/src/one/a.txt'),
+      vRow('/tmp/src/one/b.txt', { expected: 'deadbeef' }),
+    ]));
+    await waitFor(() => expect(stateOf(panel)).toBe('done'));
+
+    fireEvent.click(panel.querySelector('[data-verify-filter]') as HTMLInputElement);
+    await flash();
+    // Пустой список без слова читается как «данные пропали», а не как «всё совпало».
+    expect(rowsOf(panel)).toEqual([]);
+    expect(panel.querySelector('[data-verify-empty]')?.textContent).toBe(
+      'расхождений нет — снимите галку, чтобы увидеть весь список',
+    );
+  });
+
+  it('справка называет вход меню и разрешение имён от каталога списка', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.files' }));
+    const panel = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+    // У донора клавиши нет, поэтому строка подписана путём меню — иначе пользователь
+    // искал бы сочетание, которого команда не имеет.
+    const row = within(panel).getByText('Файлы → Проверить контрольные суммы…').parentElement;
+    expect(row?.textContent).toContain('относительно каталога самого списка');
+    expect(row?.textContent).toContain('удалённый список и каталог отказывают');
+    expect(row?.textContent).toContain('вход — только меню');
+  });
+
+  it('смешанный список подписывает метод в каждой строке', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) =>
+      utf8.encode(path.endsWith('x.txt') ? 'a.txt 4a3f1b2c\nbig.bin 0123456789abcdef0123456789abcdef\n' : ''));
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.verifyChecksums.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    const panel = await start();
+    const requestId = String(mocks.verifyChecksums.mock.calls[0][1]);
+
+    expect(mocks.verifyChecksums.mock.calls[0][0]).toEqual([
+      { name: 'a.txt', path: '/tmp/src/one/a.txt', digest: '4a3f1b2c', algorithm: 'crc32' },
+      { name: 'big.bin', path: '/tmp/src/one/big.bin', digest: '0123456789abcdef0123456789abcdef', algorithm: 'md5' },
+    ]);
+    expect(namesOf(panel)).toEqual(['a.txt', 'big.bin']);
+
+    held.finish?.(verifyAnswer(requestId, [
+      vRow('/tmp/src/one/a.txt'),
+      vRow('/tmp/src/one/big.bin', { algorithm: 'md5', expected: '0123456789abcdef0123456789abcdef' }),
+    ]));
+    await waitFor(() => expect(rowsOf(panel)).toEqual(['ok', 'ok']));
+    // Подпись метода обязана браться из строки: общий метод списка у смешанного
+    // списка равен `null`, и одна подпись на все строки была бы неправдой.
+    expect(valuesOf(panel)).toEqual(['CRC32: совпало', 'MD5: совпало']);
+  });
+
+  it('ни одна строка не сверяется — окно не открыто, названа первая строка отказа', async () => {
+    mocks.readPreviewBytes.mockResolvedValue(utf8.encode('это не список\n'));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Курсор на файл left' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'file.verifyChecksums' }));
+
+    // Пустое окно сверки показывать нечем: отказ обязан назвать список, строку и причину,
+    // иначе «0 совпало» читалось бы как результат сверки.
+    await waitFor(() =>
+      expect(
+        told(
+          'сверка сумм: сверять нечего — a.txt: это не список — в строке нет колонки с отпечатком',
+          'warning',
+        ),
+      ).toBe(true),
+    );
+    expect(screen.queryByRole('dialog', { name: 'Контрольные суммы' })).toBeNull();
+    expect(mocks.verifyChecksums).not.toHaveBeenCalled();
+  });
+
+  it('пустой список без отказов назван отсутствием объектов', async () => {
+    mocks.readPreviewBytes.mockResolvedValue(utf8.encode('; только шапка списка\n\n'));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'file.verifyChecksums' }));
+
+    // Отказанных строк нет, целей тоже: список состоял из комментариев. Эта ветка
+    // отличается от прошлой и не имеет права называть чужую причину.
+    await waitFor(() =>
+      expect(told('сверка сумм: сверять нечего — в списках нет объектов', 'warning')).toBe(true),
+    );
+    expect(screen.queryByRole('dialog', { name: 'Контрольные суммы' })).toBeNull();
+    expect(mocks.verifyChecksums).not.toHaveBeenCalled();
+  });
+
+  it('окно сверки держит ширину и кнопки своей панели', async () => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) => twoObjects(path));
+    mocks.verifyChecksums.mockImplementation(() => new Promise(() => {}));
+    const panel = await start();
+    // Общий ряд кнопок и узкий корпус достаются только тем диалогам, у которых нет своих
+    // действий: «Проверить» рядом с «Закрыть» значило бы вторую команду на то же окно,
+    // а узкий корпус резал бы список путей.
+    expect(panel.className).toContain('w-[620px]');
+    expect(
+      within(panel)
+        .getAllByRole('button')
+        .map((node) => node.getAttribute('aria-label') ?? node.textContent),
+    ).toEqual(['Закрыть диалог', 'Отмена', 'Закрыть']);
+    // Подпись галки — доступное имя: без неё пользователь иска бы фильтр по случайному месту.
+    expect(within(panel).getByRole('checkbox', { name: 'Только ошибки' })).toBeInTheDocument();
   });
 });
 
