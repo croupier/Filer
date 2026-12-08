@@ -8,8 +8,9 @@ import { ConflictPanel, type ConflictDecision } from './ConflictDialog';
 import { SearchPanel } from './SearchDialog';
 import { SpacePanel } from './SpaceDialog';
 import { ChecksumPanel } from './ChecksumDialog';
+import { ChecksumBuildPanel } from './ChecksumBuildDialog';
 import type { SpaceState } from '../lib/occupiedSpace';
-import type { VerifyState } from '../lib/checksums';
+import type { BuildState, VerifyState } from '../lib/checksums';
 import { SettingsPanel, type SettingsPage } from './SettingsDialog';
 import type { TransferLimits } from '../lib/jobLimits';
 import type { AppSettings } from '../lib/settings';
@@ -118,6 +119,14 @@ export type DialogRequest =
       title: string;
       state: VerifyState;
       onCancel: () => void;
+    }
+  | {
+      /** Создание списка сумм (TC 1.12): расчёт идёт потоком, а итог обязан назвать
+       * записанный файл — «посчитано» и «записано» для пользователя разные результаты. */
+      kind: 'checksum_build';
+      title: string;
+      state: BuildState;
+      onCancel: () => void;
     };
 
 const ACTION_LABELS: Record<SyncPlan['entries'][number]['action'], { label: string; tone: string }> =
@@ -190,6 +199,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
     request.kind === 'search' ||
     request.kind === 'space' ||
     request.kind === 'verify' ||
+    request.kind === 'checksum_build' ||
     request.kind === 'settings';
 
   return (
@@ -257,6 +267,8 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
           <SpacePanel state={request.state} onCancel={request.onCancel} onClose={onClose} />
         ) : request.kind === 'verify' ? (
           <ChecksumPanel state={request.state} onCancel={request.onCancel} onClose={onClose} />
+        ) : request.kind === 'checksum_build' ? (
+          <ChecksumBuildPanel state={request.state} onCancel={request.onCancel} onClose={onClose} />
         ) : request.kind === 'settings' ? (
           <SettingsPanel
             initialSettings={request.settings}

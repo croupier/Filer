@@ -5,6 +5,7 @@ import { MenuList } from './MenuSurface';
 import { orientationMenuItem, type PanelOrientation } from '../lib/layout';
 import { currentPlatform } from '../lib/files';
 import { quitShortcutKey } from '../lib/hotkeys';
+import { checksumListSubmenu } from '../lib/checksums';
 import {
   ArrowLeftRight,
   ArrowUp,
@@ -92,6 +93,9 @@ const menus: MenuDefinition[] = [
       // File(s) (CRC32, MD5, SHA1)...», «Verify CRC checksums (from SFV files)»,
       // `.sandbox/tc-help/menu_files.htm`). Ускорителя в меню донора нет, поэтому и здесь
       // клавиша не печатается. Название шире донорского: сверка читает не только SFV.
+      // Метод выбирается подменю, а не диалогом: форма списка следует за методом, и
+      // пункты остаются в том же порядке, что `CHECKSUM_ALGORITHMS`.
+      { ...checksumListSubmenu(), icon: ShieldCheck },
       { label: 'Проверить контрольные суммы…', icon: ShieldCheck, action: 'file.verifyChecksums' },
       { separator: true },
       // Донорский «Quit» — последний пункт меню Files («Menu Files … Quit»,

@@ -510,7 +510,11 @@ describe('пункт «Проверить контрольные суммы…»
     const items = screen.getAllByRole('menuitem');
     const hash = screen.getByRole('menuitem', { name: /^Хеш SHA-256/ });
     const quit = screen.getByRole('menuitem', { name: 'Закрыть' });
-    expect(items.indexOf(item)).toBe(items.indexOf(hash) + 1);
+    // Между хешем и сверкой встал подменю-родитель «Создать список сумм»: у него нет
+    // действия, поэтому соседом по `menuitem` считается именно он.
+    const builder = screen.getByRole('menuitem', { name: /^Создать список сумм/ });
+    expect(items.indexOf(builder)).toBe(items.indexOf(hash) + 1);
+    expect(items.indexOf(item)).toBe(items.indexOf(builder) + 1);
     expect(items.indexOf(quit)).toBeGreaterThan(items.indexOf(item));
 
     // Разделитель перед «Закрыть» — часть донорской группы, и по `menuitem` он не
@@ -520,5 +524,58 @@ describe('пункт «Проверить контрольные суммы…»
     const at = nodes.indexOf(item.parentElement as HTMLElement);
     expect(nodes[at + 1]?.getAttribute('role')).toBe('separator');
     expect(nodes[at + 2]?.textContent).toContain('Закрыть');
+  });
+});
+
+// TC 1.12: «Create Checksum File(s) (CRC32, MD5, SHA1)...» — метод выбирается пунктом,
+// а не полем диалога (`menu_files.htm`), поэтому порядок и подписи проверяются здесь.
+describe('подменю «Создать список сумм» (TC 1.12)', () => {
+  const openSubmenu = () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Файл' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Создать список сумм/ }));
+  };
+
+  it('метод шлёт действие с идентификатором в хвосте', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    openSubmenu();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'MD5' }));
+    expect(onAction).toHaveBeenCalledWith('file.checksumList:md5', [
+      'Файл',
+      'Создать список сумм',
+      'MD5',
+    ]);
+  });
+
+  it('CRC32 подписывается форматом будущего списка', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    openSubmenu();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'CRC32 (SFV)' }));
+    expect(onAction).toHaveBeenCalledWith('file.checksumList:crc32', [
+      'Файл',
+      'Создать список сумм',
+      'CRC32 (SFV)',
+    ]);
+  });
+
+  it('перечисляет пять методов в порядке таблицы и не шлёт действия с родителя', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    openSubmenu();
+    const labels = screen.getAllByRole('menuitem').map((node) => node.textContent ?? '');
+    const builder = labels.findIndex((label) => label.startsWith('Создать список сумм'));
+    expect(labels.slice(builder + 1, builder + 6)).toEqual([
+      'CRC32 (SFV)',
+      'MD5',
+      'SHA-1',
+      'SHA-256',
+      'SHA-512',
+    ]);
+    // Родитель только раскрывает список: действие с него запустило бы расчёт без метода.
+    expect(onAction).not.toHaveBeenCalled();
   });
 });

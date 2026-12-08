@@ -109,11 +109,37 @@ describe('контекстное меню локального файла', () =
     const indexOfLabel = (label: string) => flat.findIndex((node) => node.label === label);
     // TC 1.12: донор держит блок сумм после хешей (`.sandbox/tc-help/menu_files.htm`),
     // а ускорителя команде не называет (`dlg_verifysfv.htm`).
-    expect(indexOfLabel('Проверить контрольные суммы…')).toBe(indexOfLabel('Хеш') + 1);
+    expect(indexOfLabel('Создать список сумм')).toBe(indexOfLabel('Хеш') + 1);
+    expect(indexOfLabel('Проверить контрольные суммы…')).toBe(indexOfLabel('Создать список сумм') + 1);
     expect(flat.map((node) => node.label).slice(-2)).toEqual(['Проверить контрольные суммы…', 'Система']);
     const item = flat[flat.length - 2];
     expect(item?.action).toBe('file.verifyChecksums');
     expect(item?.shortcut).toBeUndefined();
+  });
+
+  it('подменю создания списка несёт метод в действии, а родитель остаётся пустым', () => {
+    const items = build();
+    expect(group(items, 'Создать список сумм').map((item) => item.action)).toEqual([
+      'file.checksumList:crc32',
+      'file.checksumList:md5',
+      'file.checksumList:sha1',
+      'file.checksumList:sha256',
+      'file.checksumList:sha512',
+    ]);
+    // Подпись CRC32 называет формат: только он пишется в SFV, и расширение будущего
+    // файла пользователь обязан видеть до выбора.
+    expect(group(items, 'Создать список сумм').map((item) => item.label)).toEqual([
+      'CRC32 (SFV)',
+      'MD5',
+      'SHA-1',
+      'SHA-256',
+      'SHA-512',
+    ]);
+    const parent = items.find((node) => node.label === 'Создать список сумм');
+    expect(parent?.action).toBeUndefined();
+    // Родитель не входит в список действий: с него расчёт не запускается, а голое
+    // действие без метода ушло бы в расчёт с неизвестным алгоритмом.
+    expect(actions(items)).not.toContain('file.checksumList');
   });
 });
 
@@ -169,6 +195,18 @@ describe('контекстное меню SSH-панели', () => {
     });
     expect(actions(items)).not.toContain('file.verifyChecksums');
     expect(labels(items)).not.toContain('Проверить контрольные суммы…');
+  });
+
+  it('создания списка сумм в удалённом меню нет', () => {
+    // Отпечатки считаются площадкой, а файл списка пишется локально: пункт на SSH-
+    // панели отказывал бы всегда и плодил ложный вход (тот же повод, что у сверки).
+    const items = build({
+      ...remote,
+      entries: [{ path: 'deploy@artsmolensk.ru:/var/log/app.txt', isDir: false }],
+    });
+    expect(labels(items)).not.toContain('Создать список сумм');
+    expect(group(items, 'Создать список сумм')).toEqual([]);
+    expect(actions(items)).not.toContain('file.checksumList:md5');
   });
 
   it('переименование есть у одного объекта, вход — только у каталога', () => {

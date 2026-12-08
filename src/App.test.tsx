@@ -41,6 +41,16 @@ const mocks = vi.hoisted(() => ({
   verifyChecksums: vi.fn(),
   cancelVerifyChecksums: vi.fn(),
   subscribeToVerifyProgress: vi.fn(),
+  // TC 1.12 («Создать список сумм»): те же три входа, что у сверки, плюс запись готового
+  // текста. Проверке видно, что ушло на площадку, сняло ли закрытие окна чтение, каким
+  // текстом записался список и спросило ли приложение согласие поверх занятого имени.
+  buildChecksumLists: vi.fn(),
+  cancelBuildChecksumLists: vi.fn(),
+  subscribeToBuildProgress: vi.fn(),
+  saveChecksumList: vi.fn(),
+  // Занятость имени списка спрашивается до чтения дисков: подстановка нужна, чтобы
+  // «файла нет» и «файл есть» различались без живой площадки.
+  refreshObject: vi.fn(),
   // Строка 3.7 (заказ 07.12): закрытие окна — системный вызов, и оба его входа нужно
   // видеть: отказ в демо-режиме и принятое командой оболочкой окно.
   isTauri: vi.fn(),
@@ -85,6 +95,13 @@ vi.mock('./lib/files', async (importOriginal) => {
     verifyChecksums: mocks.verifyChecksums,
     cancelVerifyChecksums: mocks.cancelVerifyChecksums,
     subscribeToVerifyProgress: mocks.subscribeToVerifyProgress,
+    // TC 1.12: расчёт списка и его запись — системные вызовы. Без подмены приложение
+    // ушло бы в демо-отказ, и проверки видели бы его, а не поток и запись.
+    buildChecksumLists: mocks.buildChecksumLists,
+    cancelBuildChecksumLists: mocks.cancelBuildChecksumLists,
+    subscribeToBuildProgress: mocks.subscribeToBuildProgress,
+    saveChecksumList: mocks.saveChecksumList,
+    refreshObject: mocks.refreshObject,
   };
 });
 
@@ -552,6 +569,11 @@ vi.mock('./components/MenuBar', () => ({
         // TC 1.12: у сверки сумм два входа — меню «Файлы» и контекстное меню панели,
         // и оба обязаны привести к одному запросу; клавиши у донора нет.
         'file.verifyChecksums',
+        // TC 1.12 «Создать список сумм»: метод приходит из действия подменю, и моку
+        // нужны ровно те же строки, что печатает `checksumListSubmenu`, — иначе
+        // проверка перехода идёт через другой слой (замер 08.12, Этап 197).
+        'file.checksumList:md5',
+        'file.checksumList:crc32',
         'bookmark.home',
         // TC 3.6, шаг 2: оба входа в свой набор живут в меню «Вид».
         'panel.columns-custom',
@@ -647,6 +669,14 @@ beforeEach(() => {
   mocks.verifyChecksums.mockReset().mockRejectedValue(new Error('В демо-режиме сверка контрольных сумм недоступна'));
   mocks.cancelVerifyChecksums.mockReset().mockResolvedValue(false);
   mocks.subscribeToVerifyProgress.mockReset().mockResolvedValue(() => {});
+  // TC 1.12 («Создать список сумм»): тот же набор отказов по умолчанию — проверка обязана
+  // видеть вызов площадки, а не молчаливый пустой диалог. `refreshObject` по умолчанию
+  // отвечает «имени нет», иначе каждый прогон начинался бы с вопроса о перезаписи.
+  mocks.buildChecksumLists.mockReset().mockRejectedValue(new Error('В демо-режиме расчёт контрольных сумм недоступен'));
+  mocks.cancelBuildChecksumLists.mockReset().mockResolvedValue(false);
+  mocks.subscribeToBuildProgress.mockReset().mockResolvedValue(() => {});
+  mocks.saveChecksumList.mockReset().mockRejectedValue(new Error('В демо-режиме запись списка недоступна'));
+  mocks.refreshObject.mockReset().mockResolvedValue(null);
   mocks.syncPlan.mockReset().mockResolvedValue({
     engine: 'rsync',
     entries: [],
@@ -3580,6 +3610,448 @@ describe('сверка контрольных сумм в приложении (
     ).toEqual(['Закрыть диалог', 'Отмена', 'Закрыть']);
     // Подпись галки — доступное имя: без неё пользователь иска бы фильтр по случайному месту.
     expect(within(panel).getByRole('checkbox', { name: 'Только ошибки' })).toBeInTheDocument();
+  });
+});
+
+// TC 1.12, #343 первая половина: «Создать список сумм» считает отпечатки помеченных
+// объектов и пишет файл рядом с каталогом панели. Форма списка следует за методом,
+// поэтому проверки читают и текст записи, а не только факт вызова команды.
+describe('создание списка сумм в приложении (TC 1.12, #343)', () => {
+  const MD5_A = 'd41d8cd98f00b204e9800998ecf8427e';
+  const MD5_B = '098f6bcd4621d373cade4e832627b4f6';
+  const rowOf = (path: string, name: string, over: Record<string, unknown> = {}) => ({
+    path,
+    name,
+    digest: MD5_A,
+    error: null,
+    ...over,
+  });
+  const answer = (requestId: string, rows: unknown[] = [], over: Record<string, unknown> = {}) => ({
+    requestId,
+    rows,
+    counted: rows.length,
+    errored: 0,
+    cancelled: false,
+    ...over,
+  });
+  /// Ответ площадки обязан нести id этого же запроса: слияние итога отбрасывает чужой,
+  /// и подставный id превратил бы проверку в молчаливый отказ без отпечатков.
+  const settled = (rows: unknown[], over: Record<string, unknown> = {}) =>
+    mocks.buildChecksumLists.mockImplementation((_entries: unknown, requestId: string) =>
+      Promise.resolve(answer(requestId, rows, over)),
+    );
+  const attrOf = (root: HTMLElement, name: string) =>
+    root.querySelector(`[data-build-${name}]`)?.getAttribute(`data-build-${name}`) ?? '';
+  const textOf = (root: HTMLElement, name: string) =>
+    root.querySelector(`[data-build-${name}]`)?.textContent ?? '';
+  const namesOf = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll('[data-build-name]')).map((node) => node.textContent ?? '');
+  const valuesOf = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll('[data-build-value]')).map((node) => node.textContent ?? '');
+  const statesOf = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll('[data-build-row]')).map((node) => node.getAttribute('data-build-row'));
+  const logLines = () =>
+    Array.from(document.querySelectorAll('[data-log]')).map((node) => ({
+      level: node.getAttribute('data-log'),
+      text: node.textContent ?? '',
+    }));
+  const told = (text: string, level: string) =>
+    logLines().some((line) => line.level === level && line.text === text);
+  const flash = () => new Promise((resolve) => setTimeout(resolve, 0));
+  /// Помеченные объекты мока лежат в подкаталогах панели `/tmp/src` — имена в список
+  /// идут короткие, а путь списка строится по каталогу панели.
+  const start = async (action = 'file.checksumList:md5', calls = 1) => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.click(screen.getByRole('button', { name: action }));
+    const panel = await screen.findByRole('dialog', { name: 'Список контрольных сумм' });
+    await waitFor(() => expect(mocks.buildChecksumLists).toHaveBeenCalledTimes(calls));
+    return panel;
+  };
+
+  it('пункт подменю считает отпечатки и записывает GNU-список рядом с каталогом', async () => {
+    mocks.saveChecksumList.mockReset().mockResolvedValue(97);
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.buildChecksumLists.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    const panel = await start();
+
+    const [entries, requestId] = mocks.buildChecksumLists.mock.calls[0];
+    expect(entries).toEqual([
+      { name: 'x.txt', path: '/tmp/src/one/x.txt', algorithm: 'md5' },
+      { name: 'y.txt', path: '/tmp/src/two/y.txt', algorithm: 'md5' },
+    ]);
+    expect(typeof requestId).toBe('string');
+    expect(attrOf(panel, 'state')).toBe('running');
+    expect(namesOf(panel)).toEqual(['x.txt', 'y.txt']);
+    expect(statesOf(panel)).toEqual(['pending', 'pending']);
+    expect(valuesOf(panel)).toEqual(['считаю…', 'считаю…']);
+    expect(textOf(panel, 'progress')).toBe('список сумм: считаю 0 из 2');
+    expect(textOf(panel, 'method')).toBe('Метод: MD5 · список: /tmp/src.md5');
+    expect(textOf(panel, 'summary')).toBe('расчёт идёт: список ещё не записан');
+    // Строка журнала появляется вместе с итогом: до ответа команды «не записан» врал бы.
+    expect(panel.querySelector('[data-build-log]')).toBeNull();
+    // Пустая выборка — отдельная плашка: при живых строках её быть не должно, иначе
+    // перевёрнутый страж списка рисует «объектов не осталось» поверх строк расчёта.
+    expect(panel.querySelector('[data-build-empty]')).toBeNull();
+    expect(within(panel).getByRole('button', { name: 'Отмена' })).toBeEnabled();
+
+    held.finish?.(answer(String(requestId), [
+      rowOf('/tmp/src/one/x.txt', 'x.txt', { digest: MD5_A }),
+      rowOf('/tmp/src/two/y.txt', 'y.txt', { digest: MD5_B }),
+    ]));
+    await waitFor(() => expect(mocks.saveChecksumList).toHaveBeenCalledTimes(1));
+    expect(mocks.saveChecksumList).toHaveBeenCalledWith(
+      '/tmp/src.md5',
+      `${MD5_A}  x.txt\n${MD5_B}  y.txt\n`,
+      false,
+    );
+    await waitFor(() => expect(attrOf(panel, 'state')).toBe('done'));
+    expect(statesOf(panel)).toEqual(['ok', 'ok']);
+    expect(valuesOf(panel)).toEqual([`посчитано ${MD5_A}`, `посчитано ${MD5_B}`]);
+    expect(textOf(panel, 'progress')).toBe('список сумм: посчитано 2 из 2');
+    expect(textOf(panel, 'summary')).toBe('MD5-список записан в /tmp/src.md5 (2 объекта, 97 байт)');
+    expect(textOf(panel, 'log')).toBe('список сумм: MD5 записан в /tmp/src.md5 — 2 объекта');
+    expect(textOf(panel, 'counts')).toBe('посчитано 2, отказов 0, без ответа 0');
+    expect(told('список сумм: MD5 записан в /tmp/src.md5 — 2 объекта', 'info')).toBe(true);
+    expect(within(panel).getByRole('button', { name: 'Отмена' })).toBeDisabled();
+    // Готовое окно закрывается без снятия: расчёт уже ответил, и его id больше не
+    // принадлежит живой работе, поэтому закрытие не имеет права звать площадку.
+    fireEvent.click(within(panel).getByRole('button', { name: 'Закрыть диалог' }));
+    expect(mocks.cancelBuildChecksumLists).not.toHaveBeenCalled();
+  });
+
+  it('CRC32 пишет SFV: заглавные отпечатки, CRLF и своё расширение', async () => {
+    mocks.saveChecksumList.mockReset().mockResolvedValue(34);
+    // Отпечатки CRC32 приходят со строчными буквами: SFV донора печатает заглавные.
+    settled([
+      rowOf('/tmp/src/one/x.txt', 'x.txt', { digest: '4a3f1b2c' }),
+      rowOf('/tmp/src/two/y.txt', 'y.txt', { digest: 'deadbeef' }),
+    ]);
+    const panel = await start('file.checksumList:crc32');
+    // Метод из действия подменю доходит до площадки и до имени списка.
+    expect(mocks.buildChecksumLists.mock.calls[0][0]).toEqual([
+      { name: 'x.txt', path: '/tmp/src/one/x.txt', algorithm: 'crc32' },
+      { name: 'y.txt', path: '/tmp/src/two/y.txt', algorithm: 'crc32' },
+    ]);
+    expect(textOf(panel, 'method')).toBe('Метод: CRC32 · список: /tmp/src.sfv');
+    await waitFor(() => expect(mocks.saveChecksumList).toHaveBeenCalledTimes(1));
+    expect(mocks.saveChecksumList).toHaveBeenCalledWith(
+      '/tmp/src.sfv',
+      'x.txt  4A3F1B2C\r\ny.txt  DEADBEEF\r\n',
+      false,
+    );
+    await waitFor(() => expect(textOf(panel, 'log')).toBe('список сумм: CRC32 записан в /tmp/src.sfv — 2 объекта'));
+  });
+
+  it('строка потока списка сумм закрывает свою строку, чужой запрос её не трогает', async () => {
+    mocks.saveChecksumList.mockReset().mockResolvedValue(48);
+    const held: { finish?: (value: unknown) => void } = {};
+    const stream: { emit?: (event: unknown) => void } = {};
+    mocks.buildChecksumLists.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    mocks.subscribeToBuildProgress.mockImplementation(async (handler: (event: unknown) => void) => {
+      stream.emit = handler;
+      return () => {};
+    });
+    const panel = await start();
+    const requestId = String(mocks.buildChecksumLists.mock.calls[0][1]);
+    await waitFor(() => expect(stream.emit).toBeDefined());
+
+    act(() => {
+      stream.emit?.({
+        requestId,
+        row: rowOf('/tmp/src/one/x.txt', 'x.txt', { digest: MD5_B }),
+        index: 0,
+        remaining: 1,
+      });
+    });
+    await flash();
+    expect(statesOf(panel)).toEqual(['ok', 'pending']);
+    expect(valuesOf(panel)).toEqual([`посчитано ${MD5_B}`, 'считаю…']);
+    expect(textOf(panel, 'progress')).toBe('список сумм: считаю 1 из 2');
+
+    // Чужой `requestId`: расчёт можно перезапустить, не закрывая окно, и старый поток
+    // не имеет права писать в новые строки.
+    act(() => {
+      stream.emit?.({
+        requestId: 'другой-запрос',
+        row: rowOf('/tmp/src/two/y.txt', 'y.txt', { digest: null, error: 'объекта нет на диске' }),
+        index: 1,
+        remaining: 0,
+      });
+    });
+    await flash();
+    expect(statesOf(panel)).toEqual(['ok', 'pending']);
+    expect(textOf(panel, 'progress')).toBe('список сумм: считаю 1 из 2');
+
+    held.finish?.(answer(requestId, [
+      rowOf('/tmp/src/one/x.txt', 'x.txt', { digest: MD5_A }),
+      rowOf('/tmp/src/two/y.txt', 'y.txt', { digest: MD5_B }),
+    ]));
+    await waitFor(() => expect(mocks.saveChecksumList).toHaveBeenCalledTimes(1));
+    // Строка потока старше итога: подставлять под неё другой отпечаток нельзя.
+    expect(mocks.saveChecksumList.mock.calls[0][1]).toBe(`${MD5_B}  x.txt\n${MD5_B}  y.txt\n`);
+  });
+
+  it('объект без отпечатка остаётся отказом, а список называется частичным', async () => {
+    mocks.saveChecksumList.mockReset().mockResolvedValue(48);
+    settled([
+      rowOf('/tmp/src/one/x.txt', 'x.txt', { digest: MD5_A }),
+      rowOf('/tmp/src/two/y.txt', 'y.txt', { digest: null, error: 'объекта нет на диске' }),
+    ]);
+    const panel = await start();
+
+    await waitFor(() => expect(mocks.saveChecksumList).toHaveBeenCalledTimes(1));
+    expect(mocks.saveChecksumList.mock.calls[0][1]).toBe(`${MD5_A}  x.txt\n`);
+    expect(statesOf(panel)).toEqual(['ok', 'error']);
+    expect(valuesOf(panel)).toEqual([`посчитано ${MD5_A}`, 'отказ: объекта нет на диске']);
+    expect(textOf(panel, 'refused')).toContain('y.txt — объект прочитан без отпечатка: объекта нет на диске');
+    // Число пропусков считается по отказам, а не по числу объектов: иначе на годных
+    // строках показывало бы «не вошло 2».
+    expect(textOf(panel, 'refused')).toContain('Объектов не вошло в список: 1');
+    expect(textOf(panel, 'summary')).toBe(
+      'MD5-список записан в /tmp/src.md5 (2 объекта, 48 байт), не вошло 1 объект',
+    );
+    expect(textOf(panel, 'counts')).toBe('посчитано 1, отказов 1, без ответа 0');
+    // Уровень строки журнала значим: частичный список обязан читаться предупреждением.
+    expect(told('список сумм: MD5 записан в /tmp/src.md5 — 1 объект, 1 строка отклонено', 'warning')).toBe(true);
+  });
+
+  it('ни один объект не дал отпечатка: пустой список не уходит на запись', async () => {
+    mocks.saveChecksumList.mockReset().mockResolvedValue(0);
+    settled(
+      [
+        rowOf('/tmp/src/one/x.txt', 'x.txt', { digest: null, error: 'объекта нет на диске' }),
+        rowOf('/tmp/src/two/y.txt', 'y.txt', { digest: null, error: 'нет доступа' }),
+      ],
+      { counted: 0, errored: 2 },
+    );
+    const panel = await start();
+
+    // Пустое тело команда отвергает другой причиной, поэтому отказ обязан случиться до
+    // вызова записи: иначе проверка видела бы отказ площадки, а не страж фронта.
+    await waitFor(() => expect(attrOf(panel, 'state')).toBe('done'));
+    expect(mocks.saveChecksumList).not.toHaveBeenCalled();
+    expect(statesOf(panel)).toEqual(['error', 'error']);
+    expect(valuesOf(panel)).toEqual(['отказ: объекта нет на диске', 'отказ: нет доступа']);
+    expect(textOf(panel, 'progress')).toBe('список сумм: посчитано 2 из 2');
+    expect(textOf(panel, 'summary')).toBe('список не записан: 2 строки отклонено');
+    expect(textOf(panel, 'refused')).toContain('Объектов не вошло в список: 2');
+    expect(textOf(panel, 'counts')).toBe('посчитано 0, отказов 2, без ответа 0');
+    expect(told('список сумм: /tmp/src.md5 не записан — 2 строки отклонено', 'warning')).toBe(true);
+  });
+
+  it('кнопка снятия снимает чтение и не пишет файл', async () => {
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.buildChecksumLists.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    const panel = await start();
+    const requestId = String(mocks.buildChecksumLists.mock.calls[0][1]);
+
+    fireEvent.click(within(panel).getByRole('button', { name: 'Отмена' }));
+    await waitFor(() => expect(mocks.cancelBuildChecksumLists).toHaveBeenCalledWith(requestId));
+    expect(textOf(panel, 'summary')).toBe('снятие запрошено: список ещё не записан');
+    // Повторное нажатие стёрло бы признак снятия: кнопка гаснет сразу после первого.
+    expect(within(panel).getByRole('button', { name: 'Отмена' })).toBeDisabled();
+
+    held.finish?.(answer(requestId, [rowOf('/tmp/src/one/x.txt', 'x.txt')], {
+      counted: 1,
+      cancelled: true,
+    }));
+    await waitFor(() => expect(attrOf(panel, 'state')).toBe('done'));
+    expect(mocks.saveChecksumList).not.toHaveBeenCalled();
+    expect(textOf(panel, 'progress')).toBe('список сумм: расчёт снят на 1 из 2');
+    expect(textOf(panel, 'summary')).toBe('список не записан: расчёт снят');
+    expect(textOf(panel, 'log')).toBe('список сумм: /tmp/src.md5 не записан (расчёт снят) — 1 строка отклонено');
+    expect(textOf(panel, 'counts')).toBe('посчитано 1, отказов 0, без ответа 1');
+    expect(valuesOf(panel)[1]).toBe('не посчитано: расчёт снят');
+    expect(told('список сумм: /tmp/src.md5 не записан (расчёт снят) — 1 строка отклонено', 'warning')).toBe(true);
+  });
+
+  it('закрытие окна снимает расчёт, который ещё не ответил', async () => {
+    mocks.buildChecksumLists.mockImplementation(() => new Promise(() => {}));
+    const panel = await start();
+    const requestId = String(mocks.buildChecksumLists.mock.calls[0][1]);
+
+    fireEvent.click(within(panel).getByRole('button', { name: 'Закрыть диалог' }));
+    await waitFor(() => expect(mocks.cancelBuildChecksumLists).toHaveBeenCalledWith(requestId));
+    expect(screen.queryByRole('dialog', { name: 'Список контрольных сумм' })).toBeNull();
+  });
+
+  it('кнопка снятия держит отказ, когда бэкенд ответил без признака снятия', async () => {
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.buildChecksumLists.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    const panel = await start();
+    const requestId = String(mocks.buildChecksumLists.mock.calls[0][1]);
+
+    fireEvent.click(within(panel).getByRole('button', { name: 'Отмена' }));
+    await waitFor(() => expect(mocks.cancelBuildChecksumLists).toHaveBeenCalledWith(requestId));
+    // Снятие могло не дойти до площадки: она уже дочитала объекты и отвечает целым
+    // списком. Отказ пользователя обязана держать сторона фронта, а не только ответ Rust.
+    held.finish?.(answer(requestId, [
+      rowOf('/tmp/src/one/x.txt', 'x.txt'),
+      rowOf('/tmp/src/two/y.txt', 'y.txt'),
+    ], { cancelled: false }));
+    await waitFor(() => expect(attrOf(panel, 'state')).toBe('done'));
+    expect(mocks.saveChecksumList).not.toHaveBeenCalled();
+    expect(textOf(panel, 'summary')).toBe('список не записан: расчёт снят');
+    expect(told('список сумм: /tmp/src.md5 не записан (расчёт снят)', 'warning')).toBe(true);
+  });
+
+  it('итог снятого окна не попадает в список, открытый после него', async () => {
+    const first: { finish?: (value: unknown) => void } = {};
+    const second: { finish?: (value: unknown) => void } = {};
+    let phase = 0;
+    mocks.saveChecksumList.mockReset().mockResolvedValue(97);
+    mocks.buildChecksumLists.mockImplementation(() => {
+      phase += 1;
+      const box = phase === 1 ? first : second;
+      return new Promise((resolve) => { box.finish = resolve; });
+    });
+    const panel = await start();
+    const firstId = String(mocks.buildChecksumLists.mock.calls[0][1]);
+    fireEvent.click(within(panel).getByRole('button', { name: 'Закрыть диалог' }));
+    // Тот же корень: второй вход открывается в этом же дереве, иначе проверка видела бы
+    // два независимых приложения, а не гонку двух расчётов.
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'file.checksumList:md5' }));
+    const fresh = await screen.findByRole('dialog', { name: 'Список контрольных сумм' });
+    await waitFor(() => expect(mocks.buildChecksumLists).toHaveBeenCalledTimes(2));
+
+    // Ответ первого расчёта приходит, когда на экране уже другой запрос: чужой список
+    // обязан остаться «в пути», а не показать записанный файл.
+    first.finish?.(answer(firstId, [
+      rowOf('/tmp/src/one/x.txt', 'x.txt'),
+      rowOf('/tmp/src/two/y.txt', 'y.txt'),
+    ]));
+    await flash();
+    expect(mocks.saveChecksumList).not.toHaveBeenCalled();
+    expect(textOf(fresh, 'progress')).toBe('список сумм: считаю 0 из 2');
+    expect(fresh.querySelector('[data-build-log]')).toBeNull();
+    expect(attrOf(fresh, 'state')).toBe('running');
+
+    second.finish?.(answer(String(mocks.buildChecksumLists.mock.calls[1][1]), [
+      rowOf('/tmp/src/one/x.txt', 'x.txt'),
+      rowOf('/tmp/src/two/y.txt', 'y.txt'),
+    ]));
+    await waitFor(() => expect(mocks.saveChecksumList).toHaveBeenCalledTimes(1));
+    expect(textOf(fresh, 'progress')).toBe('список сумм: посчитано 2 из 2');
+  });
+
+  it('занятое имя списка спрашивает согласие до чтения дисков', async () => {
+    mocks.saveChecksumList.mockReset().mockResolvedValue(97);
+    mocks.refreshObject.mockResolvedValue({
+      name: 'src.md5', path: '/tmp/src.md5', isDir: false, size: 10, modified: 1,
+      readOnly: false, hidden: false, extension: 'md5', unavailable: false,
+    });
+    settled([
+      rowOf('/tmp/src/one/x.txt', 'x.txt', { digest: MD5_A }),
+      rowOf('/tmp/src/two/y.txt', 'y.txt', { digest: MD5_B }),
+    ]);
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'file.checksumList:md5' }));
+
+    const ask = await screen.findByRole('dialog', { name: 'Список уже существует' });
+    // Отпечатки ещё не считаны: вопрос обязан предшествовать команде, иначе согласие
+    // пришло бы после минут работы.
+    expect(mocks.refreshObject).toHaveBeenCalledWith('/tmp/src.md5');
+    expect(mocks.buildChecksumLists).not.toHaveBeenCalled();
+    expect(ask.textContent).toContain('/tmp/src.md5 уже есть');
+
+    fireEvent.click(within(ask).getByRole('button', { name: 'Перезаписать' }));
+    const panel = await screen.findByRole('dialog', { name: 'Список контрольных сумм' });
+    await waitFor(() => expect(mocks.saveChecksumList).toHaveBeenCalledTimes(1));
+    expect(mocks.saveChecksumList).toHaveBeenCalledWith(
+      '/tmp/src.md5',
+      `${MD5_A}  x.txt\n${MD5_B}  y.txt\n`,
+      true,
+    );
+    expect(told('список сумм: MD5 записан в /tmp/src.md5 — 2 объекта', 'info')).toBe(true);
+  });
+
+  it('отказ от перезаписи не начинает расчёт', async () => {
+    mocks.refreshObject.mockResolvedValue({
+      name: 'src.md5', path: '/tmp/src.md5', isDir: false, size: 10, modified: 1,
+      readOnly: false, hidden: false, extension: 'md5', unavailable: false,
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'file.checksumList:md5' }));
+
+    const ask = await screen.findByRole('dialog', { name: 'Список уже существует' });
+    fireEvent.click(within(ask).getByRole('button', { name: 'Отмена' }));
+    await flash();
+    expect(screen.queryByRole('dialog', { name: 'Список уже существует' })).toBeNull();
+    expect(mocks.buildChecksumLists).not.toHaveBeenCalled();
+    expect(mocks.saveChecksumList).not.toHaveBeenCalled();
+  });
+
+  it('отказ записи называется в диалоге и в журнале', async () => {
+    mocks.saveChecksumList.mockReset().mockRejectedValue(new Error('такой список уже существует'));
+    settled([
+      rowOf('/tmp/src/one/x.txt', 'x.txt', { digest: MD5_A }),
+      rowOf('/tmp/src/two/y.txt', 'y.txt', { digest: MD5_B }),
+    ]);
+    const panel = await start();
+
+    await waitFor(() => expect(attrOf(panel, 'state')).toBe('done'));
+    expect(textOf(panel, 'summary')).toBe('итог неизвестен: такой список уже существует');
+    expect(textOf(panel, 'log')).toBe('список сумм: такой список уже существует');
+    expect(told('список сумм: такой список уже существует', 'error')).toBe(true);
+    expect(panel.querySelector('[data-build-refused]')).toBeNull();
+  });
+
+  it('курсор без пометки даёт список из одной строки', async () => {
+    mocks.saveChecksumList.mockReset().mockResolvedValue(41);
+    settled([
+      rowOf('/tmp/left/a.txt', 'a.txt', { digest: MD5_A }),
+    ]);
+    render(<App />);
+    // Каталог панели нужен пути списка: без пометки список строится по курсору.
+    fireEvent.click(screen.getByRole('button', { name: 'Войти в подкаталог left' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Курсор на файл left' }));
+    fireEvent.click(screen.getByRole('button', { name: 'file.checksumList:md5' }));
+
+    const panel = await screen.findByRole('dialog', { name: 'Список контрольных сумм' });
+    await waitFor(() => expect(mocks.buildChecksumLists).toHaveBeenCalledTimes(1));
+    expect(mocks.buildChecksumLists.mock.calls[0][0]).toEqual([
+      { name: 'a.txt', path: '/tmp/left/a.txt', algorithm: 'md5' },
+    ]);
+    expect(textOf(panel, 'method')).toBe('Метод: MD5 · список: /tmp/src/deep.md5');
+    await waitFor(() => expect(mocks.saveChecksumList).toHaveBeenCalledWith('/tmp/src/deep.md5', `${MD5_A}  a.txt\n`, false));
+  });
+
+  it('курсор на каталоге отказывает, не начав чтение', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Войти в подкаталог left' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Курсор на каталог left' }));
+    fireEvent.click(screen.getByRole('button', { name: 'file.checksumList:md5' }));
+
+    await waitFor(() => expect(told('список сумм: объект должен быть файлом, а не каталогом: docs', 'warning')).toBe(true));
+    expect(screen.queryByRole('dialog', { name: 'Список контрольных сумм' })).toBeNull();
+    expect(mocks.buildChecksumLists).not.toHaveBeenCalled();
+  });
+
+  it('курсор на удалённом объекте отказывает по имени', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Войти в подкаталог left' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Курсор на удалённый left' }));
+    fireEvent.click(screen.getByRole('button', { name: 'file.checksumList:md5' }));
+
+    await waitFor(() =>
+      expect(told('список сумм: список сумм на удалённом объекте не пишется: onhost.txt', 'warning')).toBe(true),
+    );
+    expect(mocks.buildChecksumLists).not.toHaveBeenCalled();
+  });
+
+  it('ни пометки, ни курсора — отказ журнала без окна расчёта', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'file.checksumList:md5' }));
+
+    await waitFor(() =>
+      expect(told('список сумм: нечего записывать: ни один объект не помечен и курсор не стоит на строке', 'warning')).toBe(true),
+    );
+    expect(screen.queryByRole('dialog', { name: 'Список контрольных сумм' })).toBeNull();
+    expect(mocks.buildChecksumLists).not.toHaveBeenCalled();
   });
 });
 

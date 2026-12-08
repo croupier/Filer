@@ -25,7 +25,7 @@ import { Dialog, type DialogRequest } from './components/Dialog';
 import type { SettingsPage } from './components/SettingsDialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { applyWindowFrame, cancelDirectoryFootprint, cancelSelectionFootprint, cancelVerifyChecksums, captureWindowFrame, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, openSshClient, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, remoteHostOf, rootDirectory, selectionFootprint, subscribeToSpaceProgress, subscribeToVerifyProgress, verifyChecksums, type SearchRequest } from './lib/files';
+import { applyWindowFrame, buildChecksumLists, cancelBuildChecksumLists, cancelDirectoryFootprint, cancelSelectionFootprint, cancelVerifyChecksums, captureWindowFrame, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, openSshClient, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, refreshObject, remoteHostOf, rootDirectory, saveChecksumList, selectionFootprint, subscribeToBuildProgress, subscribeToSpaceProgress, subscribeToVerifyProgress, verifyChecksums, type SearchRequest } from './lib/files';
 import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
 import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
 import { quitGuard, runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
@@ -73,7 +73,18 @@ import {
 } from './lib/occupiedSpace';
 import {
   CHECKSUM_LIST_MAX_BYTES,
+  algorithmFromListAction,
+  buildCancelRequested,
+  buildFailed,
+  buildLogLine,
+  buildNotWritten,
+  buildStart,
+  buildWithEvent,
+  buildWithOutcome,
+  buildWritten,
+  checksumBuildRequest,
   checksumListDirectory,
+  checksumListText,
   checksumListsRequest,
   checksumPlan,
   mergeChecksumPlans,
@@ -85,8 +96,10 @@ import {
   verifyTotals,
   verifyWithEvent,
   verifyWithOutcome,
+  type ChecksumAlgorithmId,
   type ChecksumListPlan,
   type VerifyState,
+  type BuildState,
 } from './lib/checksums';
 import {
   browseRefusal,
@@ -2230,6 +2243,144 @@ export default function App() {
     }
   }, [activePanel, addLog, cursorEntries, resolveSelection, selections]);
 
+  /// Расчёт списка сумм, от которого пользователь отказался закрытием окна: команда
+  /// остаётся в пути, и без признака её итог записался бы на диск после отказа.
+  const closedBuilds = useRef(new Set<string>());
+
+  /// Расчёт отпечатков и запись файла списка. Отдельной функцией, потому что на него
+  /// идут и прямой вход (имя свободно), и согласие перезаписать занятый список.
+  const runChecksumBuild = useCallback(
+    async (
+      request: { files: { path: string; name: string }[]; listPath: string },
+      algorithm: ChecksumAlgorithmId,
+      overwrite: boolean,
+    ) => {
+      const requestId = `build-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      closedBuilds.current.delete(requestId);
+      const initial = buildStart(requestId, request.files, {
+        listPath: request.listPath,
+        algorithm,
+      });
+      const patch = (update: (state: BuildState) => BuildState) =>
+        setDialog((current) =>
+          // `requestId` в страже обязателен: окно можно закрыть и тут же открыть новое
+          // для другого выделения, а итог прежнего расчёта пришёл бы в чужой список.
+          current && current.kind === 'checksum_build' && current.state.requestId === requestId
+            ? { ...current, state: update(current.state) }
+            : current,
+        );
+      // Локальное зеркало держит и строки потока, и снятие: итог команды сливается с ним,
+      // поэтому отпечаток, пришедший раньше ответа, не подменяется поздней строкой ответа,
+      // а отказ пользователя не перезаписывается бэкендом без признака снятия.
+      let live = initial;
+      // Диалог ставится до подписки на поток: первые отпечатки приходят раньше, чем
+      // успевает перерисоваться окно, и пользователь увидел бы пустый список.
+      setDialog({
+        kind: 'checksum_build',
+        title: 'Список контрольных сумм',
+        state: initial,
+        onCancel: () => {
+          live = buildCancelRequested(live);
+          patch(buildCancelRequested);
+          void cancelBuildChecksumLists(requestId).catch(() => {});
+        },
+      });
+      const unsubscribe = await subscribeToBuildProgress((event) => {
+        live = buildWithEvent(live, event);
+        patch((state) => buildWithEvent(state, event));
+      });
+      try {
+        const outcome = await buildChecksumLists(
+          request.files.map((file) => ({ name: file.name, path: file.path, algorithm })),
+          requestId,
+        );
+        const counted = buildWithOutcome(live, outcome);
+        const write = checksumListText(
+          algorithm,
+          counted.rows.map((row) => ({ name: row.name, digest: row.digest, error: row.error })),
+        );
+        if (closedBuilds.current.has(requestId) || counted.cancelled || write.written === 0) {
+          // Снятый расчёт не записывается: файл с пропусками выглядит полным, а занятое
+          // имя при следующем входе спросил бы о перезаписи уже посреди работы.
+          const stopped = buildNotWritten(counted, write);
+          addLog(buildLogLine(stopped), 'warning');
+          patch((state) => buildNotWritten(buildWithOutcome(state, outcome), write));
+          return;
+        }
+        let bytes: number;
+        try {
+          bytes = await saveChecksumList(request.listPath, write.text, overwrite);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          addLog(`список сумм: ${message}`, 'error');
+          patch((state) => buildFailed(state, message));
+          return;
+        }
+        // Журнал считается по ответу бэкенда, а не по снимку диалога: окно могли закрыть,
+        // а имя записанного файла пользователь обязан увидеть в списке действий.
+        addLog(
+          buildLogLine(buildWritten(counted, write, bytes)),
+          write.refused.length > 0 ? 'warning' : 'info',
+        );
+        patch((state) => buildWritten(buildWithOutcome(state, outcome), write, bytes));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        addLog(`список сумм: ${message}`, 'error');
+        patch((state) => buildFailed(state, message));
+      } finally {
+        // Признак закрытия живёт до ответа команды: после него расчёт считать завершённым.
+        closedBuilds.current.delete(requestId);
+        unsubscribe();
+      }
+    },
+    [addLog],
+  );
+
+  /// «Создать список сумм» (TC 1.12, «Create Checksum File(s)»): помеченные объекты,
+  /// а без пометки — строка под курсором. Форма списка следует за методом, поэтому
+  /// диалога с выбором формата нет, а есть подменю метода.
+  const askChecksumList = useCallback(
+    async (algorithm: ChecksumAlgorithmId) => {
+      const marked = await resolveSelection(selections[activePanel]);
+      if (!marked) return;
+      const cursor = cursorEntries[activePanel];
+      const request = checksumBuildRequest(
+        marked.map((entry) => ({ path: entry.path, name: entry.name, isDir: entry.isDir })),
+        cursor === null ? null : { path: cursor.path, name: cursor.name, isDir: cursor.isDir },
+        selections[activePanel].path,
+        algorithm,
+      );
+      if ('refusal' in request) {
+        addLog(`список сумм: ${request.refusal}`, 'warning');
+        return;
+      }
+      // Согласие на перезапись спрашивается до чтения дисков: иначе снятая по занятому
+      // имени операция уже потратила минуты на отпечатки.
+      const existing = await refreshObject(request.listPath).catch(() => null);
+      if (existing !== null) {
+        setDialog({
+          kind: 'choice',
+          title: 'Список уже существует',
+          message: `${request.listPath} уже есть. Перезаписать его результатом этого расчёта?`,
+          actions: [
+            {
+              label: 'Перезаписать',
+              danger: true,
+              // Ряд кнопок закрывает окно после `onSubmit`, а `closeDialog` снял бы
+              // только что поставленный диалог расчёта: его заменяет сам `onSubmit`.
+              // Отказом служит служебная «Отмена» строки кнопок — она просто гасит вопрос.
+              closeOnAction: false,
+              onSubmit: () => void runChecksumBuild(request, algorithm, true),
+            },
+          ],
+        });
+        return;
+      }
+      void runChecksumBuild(request, algorithm, false);
+    },
+    [activePanel, addLog, cursorEntries, resolveSelection, runChecksumBuild, selections],
+  );
+
   /// Закрытие диалога. Для подсчёта занятого места это больше, чем снятие окна:
   /// обход читает диск в фоновом потоке, и без снятия он дочитывал бы выделение,
   /// которое пользователь уже перестал смотреть.
@@ -2241,6 +2392,14 @@ export default function App() {
     // список на тысячи объектов читающимся, пока пользователь уже смотрит в другое.
     if (dialog && dialog.kind === 'verify' && !dialog.state.finished) {
       void cancelVerifyChecksums(dialog.state.requestId).catch(() => {});
+    }
+    // Расчёт под списком читает диск тем же контуром: закрытие окна без снятия
+    // оставляло бы сотни файлов посчитанными в никуда.
+    if (dialog && dialog.kind === 'checksum_build' && !dialog.state.finished) {
+      // Закрытое окно — отказ: пришедший позже ответ не имеет права писать файл,
+      // пользователь его уже не ждёт.
+      closedBuilds.current.add(dialog.state.requestId);
+      void cancelBuildChecksumLists(dialog.state.requestId).catch(() => {});
     }
     setDialog(null);
   }, [dialog]);
@@ -2630,6 +2789,13 @@ export default function App() {
         void askHash(hashAlgorithm);
         return;
       }
+      // Подменю «Создать список сумм» (TC 1.12): метод приходит из действия
+      // `file.checksumList:<id>`, форма списка следует за ним.
+      const listAlgorithm = algorithmFromListAction(action);
+      if (listAlgorithm !== null) {
+        void askChecksumList(listAlgorithm);
+        return;
+      }
       if (action.startsWith('bookmark.open:')) {
         const id = action.slice('bookmark.open:'.length);
         const bookmark = bookmarks.find((item) => item.id === id);
@@ -2857,7 +3023,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, askSpace, askVerifyChecksums, bookmarks, clearCompare, closeActivePanel, compareState, forgetWindowGeometries, goToHome, goToOtherPanelPath, goToRoot, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, resetDockWidth, runPanelCommand, saveDockWidth, saveWindowGeometry, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, toggleSyncBrowse, transfer],
+    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askChecksumList, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, askSpace, askVerifyChecksums, bookmarks, clearCompare, closeActivePanel, compareState, forgetWindowGeometries, goToHome, goToOtherPanelPath, goToRoot, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, resetDockWidth, runPanelCommand, saveDockWidth, saveWindowGeometry, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, toggleSyncBrowse, transfer],
   );
 
   const handleToolbarAction = useCallback(

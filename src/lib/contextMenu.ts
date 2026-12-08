@@ -37,6 +37,7 @@ import type { MenuNode } from '../components/MenuSurface';
 import { formatBytes, formatDateTime } from './format';
 import { filterSubmenu } from './filterPresets';
 import { hashSubmenu } from './hash';
+import { checksumListSubmenu } from './checksums';
 import { SESSION_PALETTE } from './sessionColor';
 import type { ShellPlatform } from './files';
 import type { FileEntry } from '../types';
@@ -254,7 +255,9 @@ function localMenu(input: ContextMenuInput, flags: Flags, multi: boolean): MenuN
     // Подменю вместо одного SHA-256: пользователь выбирает алгоритм (TC 1.12).
     { ...hashSubmenu(), icon: Hash },
     // TC 1.12: тот же вход, что в меню «Файлы». В меню удалённой панели пункта нет:
-    // список сумм читается локально, а всегда отказывающий пункт плодил бы ложный вход.
+    // список сумм читается и пишется локально, а всегда отказывающий пункт плодил бы
+    // ложный вход.
+    { ...checksumListSubmenu(), icon: ShieldCheck },
     { label: 'Проверить контрольные суммы…', action: 'file.verifyChecksums', icon: ShieldCheck },
     systemGroup(flags),
   );
