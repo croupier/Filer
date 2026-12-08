@@ -30,6 +30,7 @@ mod tests {
                 crate::capacity::directory_footprint,
                 crate::capacity::cancel_directory_footprint,
                 crate::capacity::cancel_selection_footprint,
+                crate::checksums::cancel_verify_checksums,
                 crate::remote::remote_parent_directory,
                 crate::sync::sync_plan,
                 crate::tree::tree_children,
@@ -527,6 +528,23 @@ mod tests {
     }
 
     #[test]
+    fn cancel_verify_checksums_answers_false_for_an_unknown_request() {
+        // Та же причина, что у `cancel_selection_footprint`: сама сверка (`verify_checksums`)
+        // в этом списке быть не может — `AppHandle` привязан к реальному рантайму. Её
+        // порядок строк, вердикты и снятие проверяются прямо на `verify_entries` в
+        // `checksums.rs`, а имена ключей провода — там же через `serde_json::to_value`.
+        assert_eq!(
+            invoke(
+                "cancel_verify_checksums",
+                json!({ "requestId": "нет-такого-запроса-203" })
+            )
+            .expect("снятие должно ответить"),
+            false,
+            "несуществующая сверка отменена"
+        );
+    }
+
+    #[test]
     fn open_editor_launches_the_program_it_received() {
         let root = crate::test_sandbox("ipc-editor");
         fs::create_dir_all(&root).expect("песочница проверки не создана");
@@ -1000,6 +1018,42 @@ mod tests {
             streams.iter().any(|stream| stream == crate::capacity::SPACE_EVENT),
             "имя потока подсчёта не совпадает с константой бэкенда {}: {streams:?}",
             crate::capacity::SPACE_EVENT
+        );
+    }
+
+    /// TC 1.12: имя потока сверки сумм живёт в двух слоях — константа в `checksums.rs`
+    /// и литерал подписки в `src/lib/files.ts`. Расхождение не замечает ни сборка, ни
+    /// тесты фронта: список читается с диска и отвечает итогом, а строки в диалоге
+    /// остаются на «считается…» до самого конца. Разбор тот же, что у `space://progress`.
+    #[test]
+    fn frontend_verify_stream_matches_backend_event() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri лежит в корне проекта")
+            .to_path_buf();
+        let files = fs::read_to_string(root.join("src/lib/files.ts"))
+            .expect("мост фронта читается: src/lib/files.ts");
+
+        let mut streams: Vec<String> = Vec::new();
+        for line in files.lines() {
+            if let Some((_head, rest)) = line.split_once("await listen<") {
+                if let Some(name) = rest.split('\'').nth(1) {
+                    streams.push(name.to_owned());
+                }
+            }
+        }
+
+        for anchor in ["remote://listing-progress", "search://results"] {
+            assert!(
+                streams.iter().any(|stream| stream == anchor),
+                "подписки фронта не разобрались: {streams:?}"
+            );
+        }
+
+        assert!(
+            streams.iter().any(|stream| stream == crate::checksums::VERIFY_EVENT),
+            "имя потока сверки не совпадает с константой бэкенда {}: {streams:?}",
+            crate::checksums::VERIFY_EVENT
         );
     }
 

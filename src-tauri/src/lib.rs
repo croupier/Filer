@@ -1,4 +1,5 @@
 mod capacity;
+mod checksums;
 mod cmdline;
 mod compare;
 mod content;
@@ -93,6 +94,8 @@ pub fn run() {
             capacity::cancel_directory_footprint,
             capacity::selection_footprint,
             capacity::cancel_selection_footprint,
+            checksums::verify_checksums,
+            checksums::cancel_verify_checksums,
             files::resolve_local_selection,
             files::parent_directory,
             files::prepare_transfer,

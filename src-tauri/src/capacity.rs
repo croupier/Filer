@@ -297,13 +297,13 @@ fn footprints_lock() -> MutexGuard<'static, HashMap<String, Arc<AtomicBool>>> {
 /// снятие находит флаг, даже если диск ещё не начали читать. Повторный id
 /// перезаписывает запись, а прежний поток при своём выходе не выписывает чужую
 /// регистрацию — см. `Drop`.
-struct FootprintGuard {
+pub(crate) struct FootprintGuard {
     key: String,
-    cancelled: Arc<AtomicBool>,
+    pub(crate) cancelled: Arc<AtomicBool>,
 }
 
 impl FootprintGuard {
-    fn start(key: &str) -> Self {
+    pub(crate) fn start(key: &str) -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
         footprints_lock().insert(key.to_string(), Arc::clone(&cancelled));
         Self {
@@ -410,7 +410,7 @@ pub fn measure_footprint(
 /// Запись не выписывается отсюда: её снимает выход потока, иначе снятие
 /// освободило бы id для нового обхода, а прежний поток затёр бы его флаг на
 /// выходе.
-fn cancel_footprint(key: &str) -> bool {
+pub(crate) fn cancel_footprint(key: &str) -> bool {
     let Some(flag) = footprints_lock().get(key).cloned() else {
         return false;
     };
