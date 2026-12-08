@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SearchRequest } from '../lib/files';
-import { emptyDraft } from '../lib/searchFilter';
+import { emptyDraft, type SearchDraft } from '../lib/searchFilter';
 import { SearchPanel } from './SearchDialog';
 
 /// Диалог «Расширенный поиск» в режиме содержимого (TC 2.6): здесь проверяется
@@ -137,5 +137,143 @@ describe('диалог поиска по содержимому (TC 2.6)', () =>
     fireEvent.click(runButton());
     const request = onSubmit.mock.calls[0][0] as SearchRequest;
     expect(request.content).toBeUndefined();
+  });
+});
+
+describe('сохранённые профили запроса (TC 2.5, Load/Save)', () => {
+  const nameField = () => document.querySelector('[data-search-preset-name]') as HTMLInputElement;
+  const saveButton = () => document.querySelector('[data-search-preset-save]') as HTMLButtonElement;
+  const chip = (id: string) => document.querySelector(`[data-search-preset="${id}"]`) as HTMLButtonElement;
+  const removeButton = (id: string) =>
+    document.querySelector(`[data-search-preset-remove="${id}"]`) as HTMLButtonElement;
+  const maskField = () => screen.getByRole('textbox', { name: 'Маски имени' }) as HTMLInputElement;
+
+  /// Черновик профиля намеренно отличается от стартового: поля диалога обязаны
+  /// показать именно сохранённые условия, а не то, с чем диалог открыли.
+  const profile = (id: string, name: string, over: Record<string, unknown> = {}) => ({
+    id,
+    name,
+    draft: {
+      roots: ['/tmp/профиль'],
+      query: '*.log',
+      kind: 'dirs',
+      minSize: '3',
+      maxSize: '',
+      sizeUnit: 'kib',
+      modifiedAfter: '2026-01-02',
+      modifiedBefore: '',
+      emptyDirsOnly: false,
+      excludeDirs: 'cache',
+      hidden: 'yes',
+      system: 'any',
+      readOnly: 'any',
+      showHidden: true,
+      inContent: true,
+      contentPattern: 'закат',
+      contentFixed: true,
+      contentCase: false,
+      contentWord: false,
+      ...over,
+    },
+  });
+
+  it('пустой список профилей подписан, чипов при этом нет', () => {
+    dialog();
+    expect(document.querySelector('[data-search-preset-empty]')).toBeTruthy();
+    expect(document.querySelectorAll('[data-search-preset]')).toHaveLength(0);
+  });
+
+  it('чип загружает условия профиля в поля и в запрос', () => {
+    const { onSubmit } = dialog({ presets: [profile('p1', 'Логи')] });
+    expect(document.querySelector('[data-search-preset-empty]')).toBeNull();
+    fireEvent.click(chip('p1'));
+    expect(maskField().value).toBe('*.log');
+    expect((screen.getByRole('textbox', { name: 'Каталог поиска 1' }) as HTMLInputElement).value).toBe('/tmp/профиль');
+    expect(screen.getByRole('button', { name: 'каталоги' }).getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(runButton());
+    const request = onSubmit.mock.calls[0][0] as SearchRequest;
+    expect(request.roots).toEqual(['/tmp/профиль']);
+    expect(request.query).toBe('*.log');
+    expect(request.filter.kind).toBe('dirs');
+    expect(request.filter.minSize).toBe(3 * 1024);
+    expect(request.showHidden).toBe(true);
+    expect(request.content).toEqual({
+      pattern: 'закат',
+      fixed: true,
+      caseSensitive: false,
+      wholeWord: false,
+      includeMasks: ['*.log'],
+      excludeMasks: [],
+      excludeDirs: ['cache'],
+    });
+  });
+
+  it('загрузка второго профиля заменяет черновик целиком', () => {
+    const { onSubmit } = dialog({
+      presets: [profile('p1', 'Логи'), profile('p2', 'Исходники', { roots: ['/tmp/src'], query: '*.ts', kind: 'files', minSize: '', inContent: false })],
+    });
+    fireEvent.click(chip('p1'));
+    fireEvent.click(chip('p2'));
+    expect(maskField().value).toBe('*.ts');
+    expect((screen.getByRole('textbox', { name: 'Каталог поиска 1' }) as HTMLInputElement).value).toBe('/tmp/src');
+    expect(screen.getByRole('button', { name: 'каталоги' }).getAttribute('aria-pressed')).toBe('false');
+    expect(screen.queryByRole('textbox', { name: 'Образец содержимого' })).toBeNull();
+    fireEvent.click(runButton());
+    const request = onSubmit.mock.calls[0][0] as SearchRequest;
+    expect(request.filter.minSize).toBeNull();
+    expect(request.content).toBeUndefined();
+  });
+
+  it('повторная загрузка возвращает сохранённые поля после правки', () => {
+    dialog({ presets: [profile('p1', 'Логи')] });
+    fireEvent.click(chip('p1'));
+    fireEvent.change(maskField(), { target: { value: '*.tmp' } });
+    expect(maskField().value).toBe('*.tmp');
+    fireEvent.click(chip('p1'));
+    expect(maskField().value).toBe('*.log');
+  });
+
+  it('кнопка чипа удаляет профиль своим ключом и своим именем', () => {
+    const onDeletePreset = vi.fn();
+    dialog({ presets: [profile('p1', 'Логи'), profile('p2', 'Исходники')], onDeletePreset });
+    fireEvent.click(removeButton('p2'));
+    expect(onDeletePreset).toHaveBeenCalledTimes(1);
+    // Имя уходит вместе с ключом: приложение называет удалённый профиль журналом,
+    // а поиск по списку дал бы ветку «не найдено», которой интерфейс не производит.
+    expect(onDeletePreset).toHaveBeenCalledWith('p2', 'Исходники');
+    expect(screen.getByRole('button', { name: 'Удалить профиль Логи' })).toBeTruthy();
+  });
+
+  it('сохранение без имени невозможно, с именем уходит черновик целиком', () => {
+    const onSavePreset = vi.fn();
+    dialog({ onSavePreset });
+    expect(saveButton().disabled).toBe(true);
+    fireEvent.click(saveButton());
+    expect(onSavePreset).not.toHaveBeenCalled();
+    fireEvent.change(nameField(), { target: { value: '  Логи  ' } });
+    expect(saveButton().disabled).toBe(false);
+    fireEvent.click(saveButton());
+    expect(onSavePreset).toHaveBeenCalledTimes(1);
+    const [name, draft] = onSavePreset.mock.calls[0] as [string, SearchDraft];
+    expect(name).toBe('Логи');
+    expect(draft.roots).toEqual(['/tmp/дерево']);
+    expect(nameField().value).toBe('');
+  });
+
+  it('занятое имя подсказано, но кнопка остаётся нажимаемой — отказ называет журнал', () => {
+    const onSavePreset = vi.fn();
+    dialog({ presets: [profile('p1', 'Логи')], onSavePreset });
+    fireEvent.change(nameField(), { target: { value: 'логи' } });
+    expect(document.querySelector('[data-search-preset-taken]')).toBeTruthy();
+    expect(saveButton().disabled).toBe(false);
+    fireEvent.click(saveButton());
+    expect(onSavePreset).toHaveBeenCalledWith('логи', expect.anything());
+  });
+
+  it('поле имени профиля не отправляет поиск по Enter', () => {
+    const { onSubmit } = dialog({ presets: [profile('p1', 'Логи')], onSavePreset: vi.fn() });
+    fireEvent.change(nameField(), { target: { value: 'Новый' } });
+    fireEvent.keyDown(nameField(), { key: 'Enter' });
+    expect(onSubmit).not.toHaveBeenCalled();
   });
 });

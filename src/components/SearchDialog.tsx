@@ -11,6 +11,7 @@ import {
   type SizeUnitId,
   type TriState,
 } from '../lib/searchFilter';
+import { presetDraft, type SearchPreset } from '../lib/searchPresets';
 
 /// Диалог «Расширенный поиск» (строка 2.5 плана TC, `Alt+F7`). Условия считаются
 /// в `lib/searchFilter.ts`, здесь только поля: панель обязана показывать те же
@@ -32,6 +33,9 @@ const smallInputClass =
 export function SearchPanel({
   draft: initialDraft,
   candidates,
+  presets = [],
+  onSavePreset,
+  onDeletePreset,
   onSubmit,
   onClose,
 }: {
@@ -39,16 +43,33 @@ export function SearchPanel({
   /// Каталог, которые панель предлагает добавить одним нажатием: текущая папка
   /// второй панели и закладки. Полный путь пользователь всегда впишет сам.
   candidates: { label: string; path: string }[];
+  /// Сохранённые профили запроса (TC 2.5, страница «Search: Load/Save»). Список
+  /// приходит из приложения и перечитывается на каждый рендер: профиль, сохранённый
+  /// минуту назад, обязан появиться в списке без повторного открытия диалога.
+  presets?: SearchPreset[];
+  onSavePreset?: (name: string, draft: SearchDraft) => void;
+  onDeletePreset?: (id: string, name: string) => void;
   onSubmit: (request: SearchRequest) => void;
   onClose: () => void;
 }) {
   const [draft, setDraft] = useState<SearchDraft>(initialDraft);
+  const [presetName, setPresetName] = useState('');
   const request = useMemo(() => draftToRequest(draft), [draft]);
   const summary = describeFilter(request.filter);
   /// Образец содержимого обязателен, когда включён поиск по нему: без него обходчик
   /// выложил бы всё дерево, а кнопка «Найти» выглядела бы всемогущей.
   const runIsBlocked = request.roots.length === 0 || (draft.inContent && !contentIsUsable(draft));
   const patch = (changes: Partial<SearchDraft>) => setDraft((current) => ({ ...current, ...changes }));
+  /// Загрузка профиля заменяет черновик целиком, копией из `presetDraft`: чип
+  /// нажимают несколько раз, и правка поля не должна менять сохранённый профиль.
+  const applyPreset = (preset: SearchPreset) => setDraft(presetDraft(preset));
+  const trimmedPresetName = presetName.trim();
+  const presetNameTaken = presets.some(
+    (preset) => preset.name.toLowerCase() === trimmedPresetName.toLowerCase(),
+  );
+  /// Занятое имя кнопку не глушит: кнопка под отказом выглядела бы сломанной, а
+  /// отказ обязан прозвучать строкой журнала, которую пользователь увидит.
+  const canSavePreset = Boolean(trimmedPresetName);
   const setRoot = (index: number, value: string) =>
     setDraft((current) => ({
       ...current,
@@ -71,6 +92,71 @@ export function SearchPanel({
 
   return (
     <div className="space-y-3 text-[12px] text-slate-200">
+      <div className="flex flex-wrap items-center gap-1 rounded-md border border-white/8 bg-[#0e1219] px-2 py-1.5">
+        <span className="text-[11px] text-slate-500">профили запроса:</span>
+        {presets.length === 0 && (
+          <span data-search-preset-empty className="text-[11px] text-slate-500">
+            пока нет — соберите условия и сохраните их под именем
+          </span>
+        )}
+        {presets.map((preset) => (
+          <span
+            key={preset.id}
+            data-search-preset-chip={preset.id}
+            className="flex items-center gap-0.5 rounded-md border border-white/10 text-[11px] text-slate-300"
+          >
+            <button
+              type="button"
+              data-search-preset={preset.id}
+              title={`Загрузить условия профиля «${preset.name}»`}
+              onClick={() => applyPreset(preset)}
+              className="px-1.5 py-0.5 transition-colors hover:bg-white/5"
+            >
+              {preset.name}
+            </button>
+            <button
+              type="button"
+              data-search-preset-remove={preset.id}
+              aria-label={`Удалить профиль ${preset.name}`}
+              onClick={() => onDeletePreset?.(preset.id, preset.name)}
+              className="px-1 py-0.5 text-slate-500 transition-colors hover:text-red-300"
+            >
+              <Trash2 size={11} />
+            </button>
+          </span>
+        ))}
+        <input
+          data-search-preset-name
+          value={presetName}
+          placeholder="имя нового профиля"
+          aria-label="Имя профиля запроса"
+          onChange={(event) => setPresetName(event.target.value)}
+          className="min-w-32 flex-1 rounded-md border border-white/10 bg-[#0e1219] px-2 py-0.5 text-[11px] text-slate-100 outline-none focus:border-blue-400/50"
+        />
+        <button
+          type="button"
+          data-search-preset-save
+          disabled={!canSavePreset}
+          title={presetNameTaken ? 'Имя занято: профиль под ним не перезаписывается.' : 'Сохранить текущие условия под этим именем'}
+          onClick={() => {
+            onSavePreset?.(trimmedPresetName, draft);
+            setPresetName('');
+          }}
+          className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+            canSavePreset
+              ? 'border-white/10 text-slate-200 hover:bg-white/5'
+              : 'cursor-not-allowed border-white/5 text-slate-600'
+          }`}
+        >
+          Сохранить запрос
+        </button>
+        {presetNameTaken && (
+          <span data-search-preset-taken className="w-full text-[11px] text-amber-300">
+            имя занято — сохранение откажет, профиль под ним не перезаписывается
+          </span>
+        )}
+      </div>
+
       <Field
         label="Искать в"
         hint="Каталогов может быть несколько: обход идёт всеми ними за один запрос, а результаты группируются по своей точке старта."

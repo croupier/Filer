@@ -16,6 +16,7 @@ import type { TransferLimits } from '../lib/jobLimits';
 import type { AppSettings } from '../lib/settings';
 import type { SearchRequest } from '../lib/files';
 import type { SearchDraft } from '../lib/searchFilter';
+import type { SearchPreset } from '../lib/searchPresets';
 import { formatBytes } from '../lib/format';
 
 export type DialogRequest =
@@ -82,11 +83,16 @@ export type DialogRequest =
       onApply: (decisions: ConflictDecision[]) => void;
     }
   | {
-      /** Расширенный поиск (TC 2.5): условия собирает диалог, обход запускает панель. */
+      /** Расширенный поиск (TC 2.5): условия собирает диалог, обход запускает панель.
+       * `presets` — getter, а не список: панель открыта, приложение сохраняет
+       * профиль, и чип обязан появиться без повторного открытия диалога. */
       kind: 'search';
       title: string;
       draft: SearchDraft;
       candidates: { label: string; path: string }[];
+      presets: () => SearchPreset[];
+      onSavePreset: (name: string, draft: SearchDraft) => void;
+      onDeletePreset: (id: string, name: string) => void;
       onSubmit: (request: SearchRequest) => void;
     }
   | {
@@ -257,6 +263,9 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
           <SearchPanel
             draft={request.draft}
             candidates={request.candidates}
+            presets={request.presets()}
+            onSavePreset={request.onSavePreset}
+            onDeletePreset={request.onDeletePreset}
             onSubmit={(payload) => {
               request.onSubmit(payload);
               onClose();

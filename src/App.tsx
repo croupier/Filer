@@ -26,7 +26,15 @@ import type { SettingsPage } from './components/SettingsDialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
 import { applyWindowFrame, buildChecksumLists, cancelBuildChecksumLists, cancelDirectoryFootprint, cancelSelectionFootprint, cancelVerifyChecksums, captureWindowFrame, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, openSshClient, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, refreshObject, remoteHostOf, rootDirectory, saveChecksumList, selectionFootprint, subscribeToBuildProgress, subscribeToSpaceProgress, subscribeToVerifyProgress, verifyChecksums, type SearchRequest } from './lib/files';
-import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
+import { emptySearchFilter, requestToDraft, type SearchDraft } from './lib/searchFilter';
+import {
+  addPreset,
+  loadSearchPresets,
+  PRESET_LIMIT,
+  removePreset,
+  saveSearchPresets,
+  type SearchPreset,
+} from './lib/searchPresets';
 import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
 import { quitGuard, runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
@@ -124,6 +132,15 @@ const TEMPLATE_REFUSAL: Record<'duplicate' | 'empty' | 'full', string> = {
   empty: 'нужно имя',
   duplicate: 'такое имя уже занято',
   full: 'список заполнен',
+};
+
+/// Причины отказа сохранить профиль запроса (TC 2.5, страница «Search: Load/Save»).
+/// Отказ называется строкой журнала: без неё молча незакрытая кнопка читается как
+/// «сохранилось, но список не обновился».
+const PRESET_REFUSAL: Record<'duplicate' | 'empty' | 'full', string> = {
+  empty: 'нужно имя профиля',
+  duplicate: 'такое имя уже занято',
+  full: `список профилей заполнен (${PRESET_LIMIT})`,
 };
 
 const emptySelection: PanelSelection = { path: '', entries: [] };
@@ -375,6 +392,12 @@ export default function App() {
   const [orientation, setOrientation] = useState<PanelOrientation>(layoutInit.orientation);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(loadBookmarks);
   const [renameTemplates, setRenameTemplates] = useState<RenameTemplate[]>(loadRenameTemplates);
+  /// Сохранённые профили запроса (TC 2.5, страница «Search: Load/Save»). Список в
+  /// диалоге читается через ref: объект диалога создаётся при открытии, и замыкание
+  /// на состояние показывало бы список из того момента, пока диалог не закрыли.
+  const [searchPresets, setSearchPresets] = useState<SearchPreset[]>(loadSearchPresets);
+  const searchPresetsRef = useRef(searchPresets);
+  searchPresetsRef.current = searchPresets;
   const [workspace, setWorkspace] = useState<WorkspaceState>(loadWorkspaceState);
   const [fileClipboard, setFileClipboard] = useState<{ selection: PanelSelection; move: boolean } | null>(null);
   const [externalDropSide, setExternalDropSide] = useState<PanelSide | null>(null);
@@ -400,6 +423,10 @@ export default function App() {
   useEffect(() => {
     saveRenameTemplates(renameTemplates);
   }, [renameTemplates]);
+
+  useEffect(() => {
+    saveSearchPresets(searchPresets);
+  }, [searchPresets]);
 
   const addLog = useCallback((message: string, level: LogLevel = 'info') => {
     const entry: LogEntry = { id: logId.current++, time: currentTime(), level, message };
@@ -1039,6 +1066,29 @@ export default function App() {
     };
   }, [addLog]);
 
+  /// Сохранение профиля запроса (TC 2.5, страница «Search: Load/Save»). Список
+  /// читается из ref, а не из замыкания: диалог открыт, профиль сохранён, и второе
+  /// сохранение того же сеанса обязано видеть первый, иначе оно вернуло бы в
+  /// хранилище список без него.
+  const saveSearchPreset = useCallback((name: string, draft: SearchDraft) => {
+    const outcome = addPreset(searchPresetsRef.current, name, draft);
+    if (outcome.kind !== 'ok') {
+      addLog(`Поиск: профиль не сохранён — ${PRESET_REFUSAL[outcome.kind]}`, 'warning');
+      return;
+    }
+    setSearchPresets(outcome.list);
+    addLog(`Поиск: профиль «${outcome.preset.name}» сохранён`, 'success');
+  }, [addLog]);
+
+  /// Удаление профиля: имя приходит вместе с ключом от чипа, а не ищется по списку —
+  /// поиск без попадания дал бы ветку, которую интерфейс не производит (правило
+  /// наблюдаемого следствия). `removePreset` идемпотентен, поэтому повторный клик
+  /// ничего не ломает.
+  const deleteSearchPreset = useCallback((id: string, name: string) => {
+    setSearchPresets(removePreset(searchPresetsRef.current, id));
+    addLog(`Поиск: профиль «${name}» удалён`, 'info');
+  }, [addLog]);
+
   /// Диалог «Расширенный поиск» (строка 2.5 плана TC, `Alt+F7`). Условия собирает
   /// модалка, а обход запускает панель: только ей известны id запроса, пакеты и
   /// отмена. `prefill` приходит из заголовка результата — «Изменить условия».
@@ -1064,6 +1114,9 @@ export default function App() {
       title: 'Расширенный поиск',
       draft: requestToDraft(request, defaultRoots),
       candidates,
+      presets: () => searchPresetsRef.current,
+      onSavePreset: saveSearchPreset,
+      onDeletePreset: deleteSearchPreset,
       onSubmit: (payload) => {
         if (payload.roots.length === 0) {
           addLog('Поиск: не задано ни одного каталога', 'warning');
@@ -1073,7 +1126,7 @@ export default function App() {
         addLog(`Поиск: ${payload.roots.join(' + ')}${payload.query ? ` · ${payload.query}` : ''}`);
       },
     });
-  }, [activePanel, addLog, bookmarks, selections, setDialog, showHidden]);
+  }, [activePanel, addLog, bookmarks, deleteSearchPreset, saveSearchPreset, selections, setDialog, showHidden]);
 
   const startTask = useCallback(
     async (task: Task, description: string) => {

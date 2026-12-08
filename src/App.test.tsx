@@ -8,6 +8,7 @@ import { LIMITS_KEY } from './lib/jobLimits';
 import { DEFAULT_SETTINGS, SETTINGS_KEY } from './lib/settings';
 import type { ColumnKey, ColumnWidths } from './lib/columns';
 import type { HexWidth } from './lib/hexdump';
+import { PRESET_KEY } from './lib/searchPresets';
 
 const mocks = vi.hoisted(() => ({
   expandSelection: vi.fn(),
@@ -6815,5 +6816,144 @@ describe('снимок отметки перед файловой операци
 
     press('selection.restore');
     await waitFor(() => expect(command('right')).toBe('right:restore-selection:1'));
+  });
+});
+
+// TC 2.5, страница «Search: Load/Save»: профили запроса живут в том же хранилище, что
+// закладки и вкладки, поэтому проверка идёт через приложение: список обязан прийти из
+// `localStorage` до открытия диалога, названный отказ — попасть в журнал уровнем, а не
+// только текстом, и сохранение внутри уже открытого диалога — увидеть предыдущий профиль.
+// Без последнего пункта состояние, снятое на момент открытия окна, осталось бы
+// невидимым: диалог не пересоздаётся, и второй профиль перезаписал бы первый.
+describe('профили запроса через приложение (TC 2.5, Load/Save)', () => {
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const logLines = () => Array.from(document.querySelectorAll('[data-log]')).map((node) => ({
+    level: node.getAttribute('data-log'),
+    text: node.textContent ?? '',
+  }));
+  const told = (fragment: string, level: string) =>
+    logLines().some((line) => line.level === level && line.text.includes(fragment));
+  const stored = () => JSON.parse(localStorage.getItem(PRESET_KEY) ?? '[]') as {
+    id: string;
+    name: string;
+    draft: { roots: string[]; query: string };
+  }[];
+  /// Чип ищется по якорю и тексту имени: доступное имя кнопки загрузки — само имя
+  /// профиля (`title` в расчёт не идёт), поэтому по роли нашёлся бы любой другой
+  /// «Логи» в DOM, а по `data-search-preset` — ровно чип этого профиля.
+  const chip = (name: string) =>
+    Array.from(document.querySelectorAll('[data-search-preset]')).find((node) => (node.textContent ?? '') === name) ?? null;
+  const maskField = () => screen.getByRole('textbox', { name: 'Маски имени' }) as HTMLInputElement;
+  const nameField = () => document.querySelector('[data-search-preset-name]') as HTMLInputElement;
+  const saveButton = () => document.querySelector('[data-search-preset-save]') as HTMLButtonElement;
+
+  function seedPresets(list: { id: string; name: string; query?: string }[]) {
+    localStorage.setItem(
+      PRESET_KEY,
+      JSON.stringify(list.map((preset) => ({
+        id: preset.id,
+        name: preset.name,
+        draft: { roots: ['/tmp/src'], query: preset.query ?? '*.log' },
+      }))),
+    );
+  }
+
+  async function openSearch() {
+    click('Выделить всё слева');
+    fireEvent.keyDown(window, { key: 'F7', altKey: true });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Расширенный поиск' })).not.toBeNull());
+  }
+
+  it('профили из хранилища открываются чипами до первого сохранения', async () => {
+    seedPresets([{ id: 'p1', name: 'Логи' }, { id: 'p2', name: 'Исходники', query: '*.ts' }]);
+    render(<App />);
+    await openSearch();
+    expect(chip('Логи')).toBeTruthy();
+    expect(chip('Исходники')).toBeTruthy();
+    expect(document.querySelector('[data-search-preset-empty]')).toBeNull();
+  });
+
+  it('чип профиля загружает сохранённые условия в поля диалога', async () => {
+    seedPresets([{ id: 'p1', name: 'Логи', query: '*.log.gz' }]);
+    render(<App />);
+    await openSearch();
+    fireEvent.click(chip('Логи')!);
+    expect(maskField().value).toBe('*.log.gz');
+  });
+
+  it('сохранение профиля из диалога пишет хранилище и строку журнала', async () => {
+    render(<App />);
+    await openSearch();
+    fireEvent.change(nameField(), { target: { value: ' Логи ' } });
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(stored()).toHaveLength(1));
+    expect(stored()[0].name).toBe('Логи');
+    expect(stored()[0].draft.roots).toEqual(['/tmp/src']);
+    expect(told('Поиск: профиль «Логи» сохранён', 'success')).toBe(true);
+  });
+
+  it('повторное сохранение в открытом диалоге добавляет второй профиль, а не первый', async () => {
+    render(<App />);
+    await openSearch();
+    fireEvent.change(nameField(), { target: { value: 'Логи' } });
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(chip('Логи')).toBeTruthy());
+    fireEvent.change(nameField(), { target: { value: 'Исходники' } });
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(stored()).toHaveLength(2));
+    expect(chip('Исходники')).toBeTruthy();
+    expect(stored().map((preset) => preset.name)).toEqual(['Логи', 'Исходники']);
+    // Ключи обязаны различаться: постоянный идентификатор дал бы в хранилище две
+    // строки, которые разбор списка схлопнул бы в один чип — проверка выше этого не
+    // видит, она читает сырое содержимое.
+    expect(new Set(stored().map((preset) => preset.id)).size).toBe(2);
+  });
+
+  it('занятое имя профиля отвергнуто журналом, прежнее начертание сохранено', async () => {
+    seedPresets([{ id: 'p1', name: 'Логи' }]);
+    render(<App />);
+    await openSearch();
+    fireEvent.change(nameField(), { target: { value: 'логи' } });
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(told('такое имя уже занято', 'warning')).toBe(true));
+    expect(stored()).toHaveLength(1);
+    expect(stored()[0].name).toBe('Логи');
+  });
+
+  it('профиль ровно под потолком принимается, переполнение отказывает', async () => {
+    // Обе границы на месте: без приёма 24-го профиля перевёрнутый знак сравнения
+    // (`>` вместо `>=`) прошёл бы зелёным — отказ при переполнении уже проверен.
+    seedPresets(Array.from({ length: 23 }, (_, index) => ({ id: `p${index}`, name: `профиль-${index}` })));
+    render(<App />);
+    await openSearch();
+    fireEvent.change(nameField(), { target: { value: 'двадцать четвёртый' } });
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(stored()).toHaveLength(24));
+    fireEvent.change(nameField(), { target: { value: 'сверх потолка' } });
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(told('список профилей заполнен (24)', 'warning')).toBe(true));
+    expect(stored()).toHaveLength(24);
+    expect(stored()[0].name).toBe('профиль-0');
+  });
+
+  it('удаление чипа убирает профиль из диалога и из хранилища', async () => {
+    seedPresets([{ id: 'p1', name: 'Логи' }, { id: 'p2', name: 'Исходники' }]);
+    render(<App />);
+    await openSearch();
+    fireEvent.click(screen.getByRole('button', { name: 'Удалить профиль Исходники' }));
+    await waitFor(() => expect(chip('Исходники')).toBeNull());
+    expect(chip('Логи')).toBeTruthy();
+    expect(stored().map((preset) => preset.id)).toEqual(['p1']);
+    expect(told('Поиск: профиль «Исходники» удалён', 'info')).toBe(true);
+  });
+
+  it('профиль запоминает отредактированные условия, а не открытые', async () => {
+    render(<App />);
+    await openSearch();
+    fireEvent.change(maskField(), { target: { value: '*.tmp' } });
+    fireEvent.change(nameField(), { target: { value: 'Временные' } });
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(stored()).toHaveLength(1));
+    expect(stored()[0].draft.query).toBe('*.tmp');
   });
 });
