@@ -893,6 +893,75 @@ export async function subscribeToVerifyProgress(
   return () => unlisten();
 }
 
+/// Один объект расчёта: имя для строки списка, путь для чтения и метод. Ожидания здесь
+/// нет — в отличие от сверки, список сумм только что считается. Зеркало `BuildEntry`
+/// из `src-tauri/src/checksums.rs`.
+export interface BuildEntry {
+  name: string;
+  path: string;
+  algorithm: string;
+}
+
+/// Строка расчёта: отпечаток либо причина, по которой его нет. `digest === null` —
+/// объекта нет на диске, чтение снято, либо утилита площадки отказала.
+export interface BuildRow {
+  path: string;
+  name: string;
+  digest: string | null;
+  error: string | null;
+}
+
+export interface BuildProgress {
+  requestId: string;
+  row: BuildRow;
+  index: number;
+  remaining: number;
+}
+
+export interface BuildOutcome {
+  requestId: string;
+  rows: BuildRow[];
+  counted: number;
+  errored: number;
+  /// Снятие найдено в реестре: часть списка не посчитана, и текст списка по такому
+  /// ответу пишется с пропусками, которые обязан увидеть пользователь.
+  cancelled: boolean;
+}
+
+/// «Создать списки сумм» (TC 1.12): отпечатки объектов для будущего файла списка.
+/// Сам текст собирает фронтенд (`checksumListText`), потому что форма списка —
+/// зеркало разборщика, а здесь считается только содержимое.
+export async function buildChecksumLists(entries: BuildEntry[], requestId: string): Promise<BuildOutcome> {
+  if (!isTauri()) throw new Error('В демо-режиме расчёт контрольных сумм недоступен');
+  return invoke<BuildOutcome>('build_checksum_lists', { entries, requestId });
+}
+
+/// Снятие расчёта по id запроса. `false` — расчёт уже завершился сам.
+export async function cancelBuildChecksumLists(requestId: string): Promise<boolean> {
+  if (!isTauri() || !requestId) return false;
+  return invoke<boolean>('cancel_build_checksum_lists', { requestId });
+}
+
+/// Подписка на строки расчёта: тот же контур, что у сверки и подсчёта места.
+export async function subscribeToBuildProgress(
+  handler: (event: BuildProgress) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const unlisten = await listen<BuildProgress>('build://progress', ({ payload }) => handler(payload));
+  return () => unlisten();
+}
+
+/// Запись готового текста списка на диск. `overwrite` — согласие пользователя поверх
+/// существующего файла: без него занятая цель отказывает, а не затирается молча.
+export async function saveChecksumList(
+  path: string,
+  text: string,
+  overwrite: boolean,
+): Promise<number> {
+  if (!isTauri()) throw new Error('В демо-режиме запись списка недоступна');
+  return invoke<number>('save_checksum_list', { path, text, overwrite });
+}
+
 /// Ответ строки панели: что напечатано, с каким кодом завершилось и куда уйти.
 /// Формы совпадают с `CommandOutcome` из `src-tauri/src/cmdline.rs`: `exit` —
 /// `null`, когда кода нет (команда снята стеной или выполнена внутри), `directory`

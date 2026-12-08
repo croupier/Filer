@@ -1,17 +1,25 @@
-//! Сверка контрольных сумм по списку (TC 1.12, «Проверить CRC-суммы (from SFV files)»).
+//! Сверка и создание списков контрольных сумм (TC 1.12, «Проверить CRC-суммы» и
+//! «Create Checksum File(s)»).
 //!
-//! Слой чистый: разбор текста списка, разрешение имён в пути, состояние диалога и
-//! тексты. Сами суммы считает Rust (`verify_checksums`), потому что чтение объекта и
-//! запуск хеш-утилиты — площадка, а здесь то, что проверяется без приложения.
+//! Слой чистый: разбор текста списка, сборка текста списка, разрешение имён в пути,
+//! состояние диалога и тексты. Сами суммы считает Rust (`verify_checksums`,
+//! `build_checksum_lists`), потому что чтение объекта и запуск хеш-утилиты — площадка,
+//! а здесь то, что проверяется без приложения.
 //!
-//! Донор умеет три входа (`.sandbox/tc-help/dlg_verifysfv.htm`): список в файле,
+//! Донор умеет три входа сверки (`.sandbox/tc-help/dlg_verifysfv.htm`): список в файле,
 //! отпечаток из буфера обмена и отпечаток в квадратных скобках в имени файла. Этот
 //! слой держит разбор списка — первый вход; остальные не входят в оценку строки
 //! плана и остаются в бэклоге.
+//!
+//! Создание списка читается из донорского диалога (`.sandbox/tc-help/dlg_createsfv.htm`)
+//! в усечённом виде: один файл рядом с каталогом источника, имена объектов — только
+//! строкой списка. Рекурсия, отдельный список на файл и на подкаталог, поле целевого
+//! пути и галка Unix-формата — остаток #343.
 
 import { isRemotePath, joinPath } from './files';
 import { formatNumber, pluralize } from './format';
-import type { ChecksumRow, VerifyOutcome, VerifyProgress } from './files';
+import type { MenuNode } from '../components/MenuSurface';
+import type { BuildOutcome, BuildProgress, BuildRow, ChecksumRow, VerifyOutcome, VerifyProgress } from './files';
 
 export type ChecksumAlgorithmId = 'crc32' | 'md5' | 'sha1' | 'sha256' | 'sha512';
 
@@ -593,4 +601,395 @@ export function checksumListDirectory(listPath: string): string {
   if (head === '') return '/';
   if (/^[a-zA-Z]:$/.test(head)) return `${head}${listPath[index]}`;
   return head;
+}
+
+/// Форма записи списка. Она выбирается методом, а не пользователем: CRC32 донор
+/// пишет в SFV (`имя  ОТПЕЧАТОК`), а MD5 и SHA — в GNU-форму (`отпечаток  имя`),
+/// которую понимают `md5sum` и `sha256sum` на площадке. BSD-форма остаётся только
+/// читаемой: генератор с скобками донор не предлагает (#343).
+export type ChecksumListFormat = 'sfv' | 'gnu';
+
+export function checksumListFormat(algorithm: ChecksumAlgorithmId): ChecksumListFormat {
+  return algorithm === 'crc32' ? 'sfv' : 'gnu';
+}
+
+/// Расширение файла списка. `.sfv` только у CRC32: подсказка методу по имени списка
+/// (`algorithmFromListName`) обязана совпасть с длиной отпечатков внутри файла, иначе
+/// собственный список читался бы с отказом по каждой строке.
+export function checksumListExtension(algorithm: ChecksumAlgorithmId): string {
+  return algorithm === 'crc32' ? 'sfv' : algorithm;
+}
+
+/// Путь списка рядом с каталогом источников: `<имя каталога>.<метод>`. У корневого
+/// каталога имени нет, поэтому там файл называется `CHECKSUMS.<метод>` — пустая база
+/// дала бы скрытый `.md5` без названия либо `C:.md5` в корне диска.
+export function checksumListFilePath(dir: string, algorithm: ChecksumAlgorithmId): string {
+  const head = dir.replace(/[\\/]+$/, '');
+  const driveRoot = /^[a-zA-Z]:$/.test(head);
+  const rootLike = head === '' || driveRoot;
+  // Разделитель берётся из пути каталога, а не из обрезанной головы: список ложится
+  // рядом с ним, и `C:\` обязан дать `C:\CHECKSUMS.md5`, а не смешанный путь.
+  // POSIX-путь с обратной косой чертой внутри имени остаётся именем, а не путём.
+  const separator = dir.includes('\\') && !dir.includes('/') ? '\\' : '/';
+  const name = rootLike ? 'CHECKSUMS' : head;
+  const prefix = head === '' ? '/' : rootLike ? `${head}${separator}` : '';
+  return `${prefix}${name}.${checksumListExtension(algorithm)}`;
+}
+
+/// Объект, для которого есть (или нет) посчитанный отпечаток. `digest === null` —
+/// объект прочитан без результата: его сняли с диска, отменили чтение, либо утилита
+/// площадки отказала. Такая строка не имеет права молча исчезнуть из списка.
+export interface ChecksumDigestEntry {
+  name: string;
+  digest: string | null;
+  error: string | null;
+}
+
+export interface ChecksumListWrite {
+  /// Готовый текст файла; пустой — писать нечего.
+  text: string;
+  written: number;
+  refused: { name: string; reason: string }[];
+}
+
+/// Чем имя объекта ломает строку списка. Разборщик обрамляет строку и различает
+/// колонки по позиции отпечатка, поэтому каждый случай вернул бы из записанного файла
+/// другое имя или другой отпечаток, чем лежал на диске.
+function listNameProblem(name: string, format: ChecksumListFormat): string | null {
+  if (name === '') return 'имя объекта пустое';
+  if (name !== name.trim()) return 'имя объекта обрамлено пробельными знаками';
+  if (/[\r\n]/.test(name)) return 'в имени объекта есть перевод строки';
+  if (/[\\/]/.test(name)) return 'объект из подкаталога в список не входит';
+  if (name.startsWith(';') || name.startsWith('#')) {
+    return 'имя объекта похоже на комментарий списка';
+  }
+  if (format === 'gnu' && /^[*?]/.test(name)) {
+    return 'имя объекта похоже на маркер режима GNU';
+  }
+  // В SFV имя стоит на месте отпечатка, поэтому шестнадцатеричное имя читалось бы
+  // первой колонкой: разборщик берёт отпечаток оттуда, где он известен по длине.
+  if (format === 'sfv' && HEX_ONLY.test(name) && algorithmOfDigest(name) !== null) {
+    return 'имя объекта похоже на отпечаток: колонки списка поменяются местами';
+  }
+  return null;
+}
+
+/// Текст списка по посчитанным отпечаткам. Переводы строк — как у донора по
+/// умолчанию (CRLF) для SFV, а GNU пишется с LF, потому что список читают утилиты
+/// площадки, для которых `\r` внутри имени — часть имени. Строки без отпечатка и
+/// имена, ломающие формат, уходят в отказы, а не в файл: молча усечённый список
+/// выглядит как полный.
+export function checksumListText(
+  algorithm: ChecksumAlgorithmId,
+  entries: ChecksumDigestEntry[],
+): ChecksumListWrite {
+  const format = checksumListFormat(algorithm);
+  const eol = format === 'sfv' ? '\r\n' : '\n';
+  const length = CHECKSUM_HEX_LENGTH[algorithm];
+  const lines: string[] = [];
+  const refused: { name: string; reason: string }[] = [];
+  for (const entry of entries) {
+    const problem = listNameProblem(entry.name, format);
+    if (problem !== null) {
+      refused.push({ name: entry.name, reason: problem });
+      continue;
+    }
+    if (entry.digest === null) {
+      refused.push({
+        name: entry.name,
+        reason: entry.error ? `объект прочитан без отпечатка: ${entry.error}` : 'объект прочитан без отпечатка',
+      });
+      continue;
+    }
+    if (entry.digest.length !== length) {
+      refused.push({
+        name: entry.name,
+        reason: `длина отпечатка ${entry.digest.length} не соответствует методу ${checksumLabel(algorithm)}`,
+      });
+      continue;
+    }
+    // Длина подходит, а алфавит нет: печатать такое в список нельзя, разборщик
+    // отклонит строку, и пользователь увидит отказ только при сверке.
+    if (!HEX_ONLY.test(entry.digest)) {
+      refused.push({
+        name: entry.name,
+        reason: `в отпечатке метода ${checksumLabel(algorithm)} есть не шестнадцатеричный знак`,
+      });
+      continue;
+    }
+    // SFV печатает CRC32 заглавными (так пишет донор), GNU — строчными (так пишут
+    // `md5sum` и `sha256sum`). Разборщик регистр снимает, поэтому круг замыкается.
+    const digest = format === 'sfv' ? entry.digest.toUpperCase() : entry.digest.toLowerCase();
+    lines.push(format === 'sfv' ? `${entry.name}  ${digest}` : `${digest}  ${entry.name}`);
+  }
+  return { text: lines.length === 0 ? '' : lines.join(eol) + eol, written: lines.length, refused };
+}
+
+/// Отбор объектов для записи списка: помеченные, а без пометки — строка под курсором.
+/// Каталог в список не входит: обход подкаталогов донора — остаток #343, и молча
+/// пропустить каталог значит выдать частичный список за полный.
+export function checksumBuildRequest(
+  marked: { path: string; name: string; isDir: boolean }[],
+  cursor: { path: string; name: string; isDir: boolean } | null,
+  dirPath: string,
+  algorithm: ChecksumAlgorithmId,
+): { files: { path: string; name: string }[]; listPath: string } | { refusal: string } {
+  const picked = marked.length > 0 ? marked : cursor === null ? [] : [cursor];
+  if (picked.length === 0) {
+    return { refusal: 'нечего записывать: ни один объект не помечен и курсор не стоит на строке' };
+  }
+  // Имя печатается как есть: срез пробелов превратил бы объект « spaced.txt » в
+  // «spaced.txt», и список сверялся бы с другим файлом. Такое имя отклоняется
+  // генератором, а не подменяется, поэтому здесь имена не обрамляются.
+  const named = (entry: { path: string; name: string }) =>
+    entry.name === '' ? entry.path : entry.name;
+  const remote = picked.find((entry) => isRemotePath(entry.path));
+  if (remote !== undefined) {
+    return { refusal: `список сумм на удалённом объекте не пишется: ${named(remote)}` };
+  }
+  const dir = picked.find((entry) => entry.isDir);
+  if (dir !== undefined) {
+    return { refusal: `объект должен быть файлом, а не каталогом: ${named(dir)}` };
+  }
+  const blank = picked.find((entry) => entry.path === '');
+  if (blank !== undefined) {
+    // Молча выбросить объект из запроса — значит выдать частичный список за полный.
+    return { refusal: `у объекта «${blank.name}» нет пути — список не пишется` };
+  }
+  if (picked.length > CHECKSUM_MAX_ENTRIES) {
+    return {
+      refusal: `объектов больше ${formatNumber(CHECKSUM_MAX_ENTRIES)} — список не пишется целиком`,
+    };
+  }
+  if (dirPath === '') return { refusal: 'каталог для списка неизвестен' };
+  return {
+    files: picked.map((entry) => ({ path: entry.path, name: named(entry) })),
+    listPath: checksumListFilePath(dirPath, algorithm),
+  };
+}
+
+/// Строка диалога создания списка: объект, его отпечаток и отказ. Состояние
+/// выводится на фронте, а не приходит с площадки: незакрытую строку диалог держит
+/// сам, пока поток до неё не дошёл.
+export interface ChecksumBuildRow {
+  path: string;
+  name: string;
+  digest: string | null;
+  error: string | null;
+  state: 'pending' | 'ok' | 'error';
+}
+
+export interface BuildState {
+  requestId: string;
+  listPath: string;
+  algorithm: ChecksumAlgorithmId;
+  rows: ChecksumBuildRow[];
+  finished: boolean;
+  cancelled: boolean;
+  error: string | null;
+  /// Позиция расчёта с бэкенда: сколько объектов посчитано и сколько осталось.
+  seen: number;
+  queue: number;
+  /// Записанный файл: путь и размер ответила площадка. «Посчитано» и «записано» —
+  /// разные итоги: без признака диалог показал бы список отпечатков как готовый файл.
+  /// Размера как отдельного поля нет: он существует только у записанного файла, а
+  /// «не записан, но 0 байт» читалось бы как пустой файл, которого запись не делает.
+  saved: { path: string; bytes: number } | null;
+  /// Строки, не попавшие в файл (нет отпечатка, имя ломает форму). Они обязаны
+  /// читаться под списком, иначе частичный список выглядит полным.
+  writeRefused: { name: string; reason: string }[];
+}
+
+function buildRow(row: BuildRow): ChecksumBuildRow {
+  return { ...row, state: row.digest === null ? 'error' : 'ok' };
+}
+
+export function buildStart(
+  requestId: string,
+  files: { path: string; name: string }[],
+  options: { listPath: string; algorithm: ChecksumAlgorithmId },
+): BuildState {
+  return {
+    requestId,
+    listPath: options.listPath,
+    algorithm: options.algorithm,
+    rows: files.map((file) => ({
+      path: file.path,
+      name: file.name,
+      digest: null,
+      error: null,
+      state: 'pending',
+    })),
+    finished: false,
+    cancelled: false,
+    error: null,
+    seen: 0,
+    queue: files.length,
+    saved: null,
+    writeRefused: [],
+  };
+}
+
+/// Снятие по кнопке: до ответа команды строки обязаны называть действие, иначе
+/// «снято» неотличимо от «считаю».
+export function buildCancelRequested(state: BuildState): BuildState {
+  return state.cancelled ? state : { ...state, cancelled: true };
+}
+
+/// Слияние события потока по пути, а не по индексу: бэкенд снимает пустые имена до
+/// обращения к диску, поэтому порядки могут разойтись. Чужой `requestId` отбрасывается
+/// целиком — расчёт можно перезапустить, не закрывая диалог.
+export function buildWithEvent(state: BuildState, event: BuildProgress): BuildState {
+  if (event.requestId !== state.requestId) return state;
+  const rows = state.rows.map((row) =>
+    row.path === event.row.path && row.state === 'pending' ? buildRow(event.row) : row,
+  );
+  return { ...state, rows, seen: event.index + 1, queue: event.remaining };
+}
+
+/// Итоговый ответ команды: дописывает строки, которых поток не коснулся, и закрывает
+/// запрос. Порядок строк не меняется — он задан выделением пользователя.
+export function buildWithOutcome(state: BuildState, outcome: BuildOutcome): BuildState {
+  if (outcome.requestId !== state.requestId) return state;
+  const byPath = new Map(outcome.rows.map((row) => [row.path, row]));
+  const rows = state.rows.map((row) =>
+    row.state === 'pending' ? (byPath.get(row.path) ? buildRow(byPath.get(row.path)!) : row) : row,
+  );
+  return {
+    ...state,
+    rows,
+    finished: true,
+    queue: 0,
+    seen: rows.reduce((count, row) => count + (row.state === 'pending' ? 0 : 1), 0),
+    cancelled: state.cancelled || outcome.cancelled,
+  };
+}
+
+export function buildFailed(state: BuildState, message: string): BuildState {
+  return { ...state, finished: true, error: message };
+}
+
+/// Файл записан: `bytes` — ответ площадки, а не длина строки: список читается как
+/// есть, и расхождение длины означает, что писался другой текст.
+export function buildWritten(state: BuildState, write: ChecksumListWrite, bytes: number): BuildState {
+  return {
+    ...state,
+    finished: true,
+    saved: { path: state.listPath, bytes },
+    writeRefused: write.refused,
+  };
+}
+
+/// Файл не записан: причин у этого две — все строки отклонены формой либо расчёт снят,
+/// и обе обязаны называться в диалоге, а не молчать пустым списком.
+export function buildNotWritten(state: BuildState, write: ChecksumListWrite): BuildState {
+  return { ...state, finished: true, saved: null, writeRefused: write.refused };
+}
+
+/// Строка объекта: отпечаток или причина, по которой его нет.
+export function buildRowLabel(row: ChecksumBuildRow, state: BuildState): string {
+  if (row.state === 'pending') {
+    if (!state.finished) return 'считаю…';
+    return state.cancelled ? 'не посчитано: расчёт снят' : 'не посчитано';
+  }
+  if (row.digest !== null) return `посчитано ${row.digest}`;
+  return row.error ? `отказ: ${row.error}` : 'отказ: объект прочитан без отпечатка';
+}
+
+export function buildCounts(rows: ChecksumBuildRow[]): { ok: number; errored: number; pending: number } {
+  let ok = 0;
+  let errored = 0;
+  let pending = 0;
+  for (const row of rows) {
+    if (row.state === 'ok') ok += 1;
+    else if (row.state === 'error') errored += 1;
+    else pending += 1;
+  }
+  return { ok, errored, pending };
+}
+
+/// Строка над списком: позиция расчёта по числам бэкенда. Пока запрос в пути, это
+/// строки потока; после ответа — сколько строк реально получили отпечаток.
+export function buildProgressLabel(state: BuildState): string {
+  if (!state.finished) {
+    return `список сумм: считаю ${formatNumber(state.seen)} из ${formatNumber(state.seen + state.queue)}`;
+  }
+  const measured = buildCounts(state.rows).ok + buildCounts(state.rows).errored;
+  const tail = ` ${formatNumber(measured)} из ${formatNumber(state.rows.length)}`;
+  if (state.cancelled) return `список сумм: расчёт снят на${tail}`;
+  return `список сумм: посчитано${tail}`;
+}
+
+/// Сводка под списком: записанный файл называется путём и размером, неотписанные
+/// строки — числом с причиной, снятие — отдельной строкой. «Готово» без пути списка
+/// нечем проверить.
+export function buildSummaryLabel(state: BuildState): string {
+  if (state.error !== null) return `итог неизвестен: ${state.error}`;
+  // Пока запрос в пути, слова «не записан» не про результат: иначе нажатие «Отмена»
+  // выглядело бы готовым итогом, а строки без отпечатка — отказом метода.
+  if (!state.finished) {
+    return state.cancelled
+      ? 'снятие запрошено: список ещё не записан'
+      : 'расчёт идёт: список ещё не записан';
+  }
+  const objects = pluralize(state.rows.length, 'объект', 'объекта', 'объектов');
+  if (state.saved !== null) {
+    const parts = [
+      `${checksumLabel(state.algorithm)}-список записан в ${state.saved.path} (${objects}, ${formatNumber(state.saved.bytes)} байт)`,
+    ];
+    if (state.writeRefused.length > 0) {
+      parts.push(
+        `не вошло ${pluralize(state.writeRefused.length, 'объект', 'объекта', 'объектов')}`,
+      );
+    }
+    return parts.join(', ');
+  }
+  if (state.cancelled) return 'список не записан: расчёт снят';
+  if (state.writeRefused.length > 0) {
+    return `список не записан: ${pluralize(state.writeRefused.length, 'строка', 'строки', 'строк')} отклонено`;
+  }
+  return `список не записан: без отпечатка ${objects}`;
+}
+
+/// Строка журнала: результат называет файл, а не имя команды. Частичный список обязан
+/// читаться частичным — «записан N объектов» без отказов врал бы.
+export function buildLogLine(state: BuildState): string {
+  if (state.error !== null) return `список сумм: ${state.error}`;
+  if (state.saved === null) {
+    const refused = state.writeRefused.length;
+    const tail = refused > 0 ? ` — ${pluralize(refused, 'строка', 'строки', 'строк')} отклонено` : '';
+    return `список сумм: ${state.listPath} не записан${state.cancelled ? ' (расчёт снят)' : ''}${tail}`;
+  }
+  const refused = state.writeRefused.length;
+  const tail = refused > 0 ? `, ${pluralize(refused, 'строка', 'строки', 'строк')} отклонено` : '';
+  // Признака снятия здесь нет сознательно: приложение не пишет файл, когда расчёт снят,
+  // поэтому «записан и снят» — несуществующее состояние (замер мутконтроля 08.12, серия 204).
+  const written = pluralize(state.rows.length - refused, 'объект', 'объекта', 'объектов');
+  return `список сумм: ${checksumLabel(state.algorithm)} записан в ${state.saved.path} — ${written}${tail}`;
+}
+
+/// Действие листа подменю «Создать список сумм»: `file.checksumList:md5` — та же
+/// схема с двоеточием, что у подменю «Хеш», поэтому разбор в обработчике меню один.
+export function checksumListAction(algorithm: ChecksumAlgorithmId): string {
+  return `file.checksumList:${algorithm}`;
+}
+
+/// Обратный разбор действия: `null` значит, что это не пункт создания списка. Метод
+/// обязан быть в таблице, иначе действие уехало бы в расчёт с неизвестным методом.
+export function algorithmFromListAction(action: string): ChecksumAlgorithmId | null {
+  if (!action.startsWith('file.checksumList:')) return null;
+  const id = action.slice('file.checksumList:'.length);
+  return id in CHECKSUM_HEX_LENGTH ? (id as ChecksumAlgorithmId) : null;
+}
+
+/// Подменю создания списка. CRC32 подписывается форматом: только он пишется в SFV,
+/// и пользователю важно видеть расширение будущего файла.
+export function checksumListSubmenu(): MenuNode {
+  return {
+    label: 'Создать список сумм',
+    children: CHECKSUM_ALGORITHMS.map((entry) => ({
+      label: entry.id === 'crc32' ? 'CRC32 (SFV)' : entry.label,
+      action: checksumListAction(entry.id),
+    })),
+  };
 }

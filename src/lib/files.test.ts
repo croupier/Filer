@@ -30,6 +30,10 @@ import {
   cancelSelectionFootprint,
   cancelVerifyChecksums,
   verifyChecksums,
+  buildChecksumLists,
+  cancelBuildChecksumLists,
+  saveChecksumList,
+  subscribeToBuildProgress,
   subscribeToListingProgress,
   treeChildren,
   type SearchFilter,
@@ -935,6 +939,91 @@ describe('сверка контрольных сумм через IPC (TC 1.12)'
     await expect(cancelVerifyChecksums('verify-1')).resolves.toBe(false);
     const unsubscribe = await subscribeToVerifyProgress(() => {
       throw new Error('в демо-режиме событий сверки не бывает');
+    });
+    expect(unsubscribe()).toBeUndefined();
+    expect(listened).not.toHaveBeenCalled();
+    expect(invoked).not.toHaveBeenCalled();
+  });
+});
+
+/// TC 1.12 («Создать списки сумм…»): расчёт, его снятие, поток строк и запись файла —
+/// четыре отдельных вызова моста. Имена приписаны литералами целиком: сверка с тем же
+/// слоем, который их задаёт, мутант не ловит (класс Этапа 201, мутанты r14–r19).
+describe('расчёт и запись списка сумм через IPC (TC 1.12, #343)', () => {
+  const entries = [
+    { name: 'a.txt', path: '/tmp/pkg/a.txt', algorithm: 'md5' },
+  ];
+  const answer = {
+    requestId: 'build-1',
+    rows: [{ path: '/tmp/pkg/a.txt', name: 'a.txt', digest: 'd41d8cd98f00b204e9800998ecf8427e', error: null }],
+    counted: 1,
+    errored: 0,
+    cancelled: false,
+  };
+
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invoked.mockReset();
+    listened.mockReset().mockResolvedValue(streamUnlisten);
+    streamUnlisten.mockReset();
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('расчёт идёт своей командой и своими именами аргументов', async () => {
+    invoked.mockResolvedValue(answer);
+    await expect(buildChecksumLists(entries, 'build-1')).resolves.toEqual(answer);
+    expect(JSON.stringify(invoked.mock.calls[0])).toBe(
+      '["build_checksum_lists",{"entries":[{"name":"a.txt","path":"/tmp/pkg/a.txt",' +
+      '"algorithm":"md5"}],"requestId":"build-1"}]',
+    );
+  });
+
+  it('снятие расчёта передаёт id своей формой', async () => {
+    invoked.mockResolvedValue(true);
+    await expect(cancelBuildChecksumLists('build-1')).resolves.toBe(true);
+    expect(invoked).toHaveBeenCalledWith('cancel_build_checksum_lists', { requestId: 'build-1' });
+  });
+
+  it('пустой id снятия расчёта не уходит в бэкенд', async () => {
+    await expect(cancelBuildChecksumLists('')).resolves.toBe(false);
+    expect(invoked).not.toHaveBeenCalled();
+  });
+
+  it('подписка расчёта берёт имя потока целиком и отдаёт отписку слушателя', async () => {
+    const seen: unknown[] = [];
+    const unsubscribe = await subscribeToBuildProgress((event) => { seen.push(event); });
+    expect(listened).toHaveBeenCalledTimes(1);
+    expect(listened.mock.calls[0][0]).toBe('build://progress');
+    // Мост даёт конверт события: без распаковки `payload` строка расчёта не закрылась бы.
+    (listened.mock.calls[0][1] as (envelope: unknown) => void)({
+      payload: { requestId: 'build-1', row: answer.rows[0], index: 0, remaining: 2 },
+    });
+    expect(seen).toEqual([{ requestId: 'build-1', row: answer.rows[0], index: 0, remaining: 2 }]);
+    expect(streamUnlisten).not.toHaveBeenCalled();
+    unsubscribe();
+    expect(streamUnlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it('запись списка передаёт путь, текст и согласие целиком', async () => {
+    invoked.mockResolvedValue(48);
+    await expect(saveChecksumList('/tmp/pkg.md5', 'a\nb\n', true)).resolves.toBe(48);
+    expect(JSON.stringify(invoked.mock.calls[0])).toBe(
+      '["save_checksum_list",{"path":"/tmp/pkg.md5","text":"a\\nb\\n","overwrite":true}]',
+    );
+  });
+
+  it('в демо-режиме расчёт и запись списка отказывают, а подписка ничего не слушает', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(buildChecksumLists(entries, 'build-1'))
+      .rejects.toThrow('В демо-режиме расчёт контрольных сумм недоступен');
+    await expect(saveChecksumList('/tmp/pkg.md5', 'a\n', false))
+      .rejects.toThrow('В демо-режиме запись списка недоступна');
+    await expect(cancelBuildChecksumLists('build-1')).resolves.toBe(false);
+    const unsubscribe = await subscribeToBuildProgress(() => {
+      throw new Error('в демо-режиме событий расчёта не бывает');
     });
     expect(unsubscribe()).toBeUndefined();
     expect(listened).not.toHaveBeenCalled();
