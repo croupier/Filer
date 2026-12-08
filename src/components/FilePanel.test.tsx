@@ -14,6 +14,8 @@ import type {
   TreeLevel,
 } from '../lib/files';
 import { emptySearchFilter } from '../lib/searchFilter';
+import type { MarkGroupDraft } from '../lib/markGroup';
+import type { MarkPreset } from '../lib/markGroupPresets';
 import { emptyPatch, type SearchPatch } from '../lib/searchPatch';
 import { FILTER_PRESETS } from '../lib/filterPresets';
 import { formatNumber } from '../lib/format';
@@ -171,6 +173,11 @@ function renderPanel(options: {
   cmdHistory?: string[];
   onCommandHistory?: (line: string) => void;
   onCommandHistoryDrop?: (at: number) => void;
+  /// TC 1.5, #347 (в): наборы условий окна группы держит приложение, панель только
+  /// передаёт их окну и отдаёт обратно сохранение и снятие.
+  markPresets?: MarkPreset[];
+  onSaveMarkPreset?: (name: string, draft: MarkGroupDraft) => void;
+  onDeleteMarkPreset?: (id: string, name: string) => void;
   /// Строка под курсором для дока быстрого просмотра (TC 3.2, #331 шаг 1): панель отдаёт
   /// её наверх, приложение рисует док в своей сетке.
   onCursorChange?: (side: 'left' | 'right', entry: QuickViewEntry | null) => void;
@@ -188,6 +195,9 @@ function renderPanel(options: {
     cmdHistory: [] as string[],
     onCommandHistory: vi.fn(),
     onCommandHistoryDrop: vi.fn(),
+    markPresets: [] as MarkPreset[],
+    onSaveMarkPreset: vi.fn(),
+    onDeleteMarkPreset: vi.fn(),
     onColumnWidth: vi.fn(),
     onSessionColor: vi.fn(),
     ...options,
@@ -9364,6 +9374,151 @@ describe('окно «Отметить группу» (TC 1.5, донорские
       'Левая панель: дождитесь завершения загрузки каталога',
       'warning',
     );
+  });
+});
+
+describe('наборы условий окна группы (TC 1.5, #347 (в))', () => {
+  const MIB = 1024 * 1024;
+
+  const rows = async (_path: string, query: { offset?: number }) => ({
+    entries: [
+      { ...entry('big.bin'), extension: 'bin', size: 5 * MIB },
+      { ...entry('small.txt'), extension: 'txt', size: 1024 },
+      { ...entry('sub'), isDir: true, extension: null, size: null, modified: null },
+    ],
+    total: 3,
+    offset: query.offset ?? 0,
+    limit: 200,
+  });
+
+  const shell = () => document.querySelector<HTMLElement>('[data-mark-group]');
+  const minField = () => screen.getByRole('textbox', { name: 'Минимальный размер группы' });
+  const hiddenField = () => screen.getByLabelText('Атрибут: Скрытый');
+  const nameField = () => document.querySelector('[data-mark-preset-name]') as HTMLInputElement;
+  const saveButton = () => document.querySelector('[data-mark-preset-save]') as HTMLButtonElement;
+  /// Чип ищется по якорю и тексту имени: доступное имя кнопки загрузки — само имя
+  /// набора (`title` в расчёт не идёт), поэтому по роли нашёлся бы любой другой
+  /// «Логи» в DOM, а по `data-mark-preset` — ровно чип этого набора.
+  const chip = (name: string) =>
+    Array.from(document.querySelectorAll('[data-mark-preset]')).find((node) => (node.textContent ?? '') === name) ?? null;
+
+  const preset = (over: Partial<MarkGroupDraft> = {}, name = 'Логи'): MarkPreset => ({
+    id: 'p1',
+    name,
+    draft: {
+      kind: 'files',
+      minSize: '2',
+      maxSize: '',
+      sizeUnit: 'mib',
+      modifiedAfter: '',
+      modifiedBefore: '',
+      hidden: 'yes',
+      readOnly: 'any',
+      ...over,
+    },
+  });
+
+  /// Окно открывается `Num+` после загрузки страницы: до первого листинга панель
+  /// держит отказ «каталог пуст», и проверки видели бы его вместо полосы наборов.
+  async function openWindow(options: Parameters<typeof renderPanel>[0] = {}) {
+    mocks.listDirectory.mockImplementation(rows);
+    const rendered = renderPanel(options);
+    await screen.findByText('small.txt');
+    fireEvent.keyDown(screen.getByRole('listbox'), { code: 'NumpadAdd', key: '+' });
+    return rendered;
+  }
+
+  it('пока наборов нет, полоса называет себя пустой', async () => {
+    await openWindow();
+
+    expect(shell()).not.toBeNull();
+    expect(document.querySelector('[data-mark-preset-empty]')).not.toBeNull();
+    expect(document.querySelectorAll('[data-mark-preset]').length).toBe(0);
+    // Поле и кнопка живут и при пустом списке: иначе отказ «сохранить нечего» был бы
+    // отсутствием входа, а не строкой журнала.
+    expect(nameField()).not.toBeNull();
+    expect(saveButton()).not.toBeNull();
+  });
+
+  it('набор из приложения показан чипом с кнопкой снятия', async () => {
+    await openWindow({ markPresets: [preset(), { ...preset({ minSize: '9' }, 'Исходники'), id: 'p2' }] });
+
+    expect(chip('Логи')).not.toBeNull();
+    // Полоса рисует весь список, а не первый пункт: иначе второй набор пропал бы
+    // молча, и проверка ниже утверждала бы отсутствие признака.
+    expect(chip('Исходники')).not.toBeNull();
+    expect(document.querySelector('[data-mark-preset-empty]')).toBeNull();
+    // Снятие стоит отдельной кнопкой внутри чипа: без якоря проверки читали бы
+    // загрузку вместо удаления.
+    expect(document.querySelector('[data-mark-preset-remove="p1"]')).not.toBeNull();
+    expect(document.querySelector('[data-mark-preset-remove="p2"]')).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Удалить набор Логи' })).toBeInTheDocument();
+    expect(chip('Логи')?.getAttribute('title')).toContain('Логи');
+  });
+
+  it('клик по чипу загружает в окно весь набор, а не одно поле', async () => {
+    await openWindow({ markPresets: [preset()] });
+    fireEvent.change(minField(), { target: { value: '7' } });
+
+    fireEvent.click(chip('Логи')!);
+
+    expect((minField() as HTMLInputElement).value).toBe('2');
+    expect(shell()?.getAttribute('data-mark-group-kind')).toBe('files');
+    expect((hiddenField() as HTMLSelectElement).value).toBe('yes');
+  });
+
+  it('сохранение отдаёт имя без пробелов и весь черновик окна, поле очищается', async () => {
+    const { props } = await openWindow();
+    fireEvent.change(minField(), { target: { value: '3' } });
+    fireEvent.change(nameField(), { target: { value: ' Логи ' } });
+
+    fireEvent.click(saveButton());
+
+    expect(props.onSaveMarkPreset).toHaveBeenCalledWith('Логи', expect.objectContaining({ minSize: '3', kind: 'any' }));
+    expect(nameField().value).toBe('');
+  });
+
+  it('пустое имя глушит кнопку, занятое оставляет её нажимаемой с подсказкой', async () => {
+    const { props } = await openWindow({ markPresets: [preset()] });
+
+    expect(saveButton().disabled).toBe(true);
+
+    // Пробельное имя — тоже пустое: кнопка глушится по обрезанному значению, иначе
+    // «сохранение» ушло бы в отказ «нужно имя набора» из набранного пробела.
+    fireEvent.change(nameField(), { target: { value: '   ' } });
+    expect(saveButton().disabled).toBe(true);
+
+    // Занятое имя кнопку не глушит: отказ обязан дойти до журнала, а не спрятаться
+    // под неактивной кнопкой (правило Этапа 211 про ветку отказа).
+    fireEvent.change(nameField(), { target: { value: 'логи' } });
+    expect(saveButton().disabled).toBe(false);
+    expect(document.querySelector('[data-mark-preset-taken]')).not.toBeNull();
+
+    fireEvent.click(saveButton());
+    expect(props.onSaveMarkPreset).toHaveBeenCalledWith('логи', expect.objectContaining({ minSize: '' }));
+  });
+
+  it('список наборов перечитывается без повторного открытия окна', async () => {
+    const { props, rerender } = await openWindow();
+    expect(chip('Логи')).toBeNull();
+
+    // Набор появляется, пока окно открыто: панель обязана читать проп на каждый
+    // рендер, иначе сохранение минут назад всплыло бы только после `Esc` и `Num+`.
+    rerender(<FilePanel {...props} markPresets={[preset({}, 'Логи')]} />);
+
+    expect(shell()).not.toBeNull();
+    expect(chip('Логи')).not.toBeNull();
+    expect(document.querySelector('[data-mark-preset-empty]')).toBeNull();
+  });
+
+  it('снятие отдаёт ключ и имя набора, загрузка их не трогает', async () => {
+    const { props } = await openWindow({ markPresets: [preset()] });
+
+    fireEvent.click(chip('Логи')!);
+    expect(props.onDeleteMarkPreset).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Удалить набор Логи' }));
+    expect(props.onDeleteMarkPreset).toHaveBeenCalledWith('p1', 'Логи');
   });
 });
 

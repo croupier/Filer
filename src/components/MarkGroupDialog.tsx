@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, type KeyboardEvent, type ReactNode } from 'react';
-import { ListChecks, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { ListChecks, Trash2, X } from 'lucide-react';
 import { applyMarkGroup, markGroupButtonHint, markGroupDraftToFilter, markGroupHasNoCondition, markGroupProblems, type MarkGroupDraft, type MarkGroupMode } from '../lib/markGroup';
+import { markPresetDraft, type MarkPreset } from '../lib/markGroupPresets';
 import type { SearchFilter, SearchKind } from '../lib/files';
 import type { FileEntry } from '../types';
 import { SIZE_UNITS, type SizeUnitId, type TriState } from '../lib/searchFilter';
@@ -39,6 +40,12 @@ export interface MarkGroupDialogProps {
   entries: FileEntry[];
   selected: Set<string>;
   directory: string;
+  /// Именованные наборы условий (TC 1.5, #347 (в)): список приходит из приложения и
+  /// перечитывается на каждый рендер, чтобы набор, сохранённый минуту назад, появился
+  /// без повторного открытия окна.
+  presets?: MarkPreset[];
+  onSavePreset?: (name: string, draft: MarkGroupDraft) => void;
+  onDeletePreset?: (id: string, name: string) => void;
   onApply: (mode: MarkGroupMode, filter: SearchFilter) => void;
   onClose: () => void;
 }
@@ -55,10 +62,14 @@ export function MarkGroupDialog({
   entries,
   selected,
   directory,
+  presets = [],
+  onSavePreset,
+  onDeletePreset,
   onApply,
   onClose,
 }: MarkGroupDialogProps) {
   const shellRef = useRef<HTMLDivElement | null>(null);
+  const [presetName, setPresetName] = useState('');
   const filter = useMemo(() => markGroupDraftToFilter(draft), [draft]);
   const problems = useMemo(() => markGroupProblems(draft), [draft]);
   const hasCondition = !markGroupHasNoCondition(draft);
@@ -70,6 +81,18 @@ export function MarkGroupDialog({
   }, []);
 
   const patch = (changes: Partial<MarkGroupDraft>) => onDraftChange({ ...draft, ...changes });
+
+  /// Набор загружается целиком, копией из `markPresetDraft`: чип нажимают несколько раз,
+  /// и правка поля после загрузки не должна менять сохранённый набор.
+  const applyPreset = (preset: MarkPreset) => onDraftChange(markPresetDraft(preset));
+  const trimmedPresetName = presetName.trim();
+  const presetNameTaken = presets.some(
+    (preset) => preset.name.toLowerCase() === trimmedPresetName.toLowerCase(),
+  );
+  /// Кнопку глушит только пустое имя: отказ по занятому имени и по пустым условиям
+  /// обязан доходить до строки журнала, а не прятаться под неактивной кнопкой
+  /// (правило Этапа 211).
+  const canSavePreset = Boolean(trimmedPresetName);
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     // Клавиши принадлежат окну: панель под ним иначе отреагирует на Esc,
@@ -132,6 +155,75 @@ export function MarkGroupDialog({
             сообщение о всём каталоге, его объекты в окне не участвуют: пути остальных страниц не развёрнуты, и
             отметка по условию приложила бы к списку только показанное.
           </p>
+
+          <div className="flex flex-wrap items-center gap-1 rounded-md border border-white/8 bg-[#0e1219] px-2 py-1.5">
+            <span className="text-[11px] text-slate-500">наборы условий:</span>
+            {presets.length === 0 && (
+              <span data-mark-preset-empty className="text-[11px] text-slate-500">
+                пока нет — соберите условия и сохраните их под именем
+              </span>
+            )}
+            {presets.map((preset) => (
+              <span
+                key={preset.id}
+                data-mark-preset-chip={preset.id}
+                className="flex items-center gap-0.5 rounded-md border border-white/10 text-[11px] text-slate-300"
+              >
+                <button
+                  type="button"
+                  data-mark-preset={preset.id}
+                  title={`Загрузить условия набора «${preset.name}»`}
+                  onClick={() => applyPreset(preset)}
+                  className="px-1.5 py-0.5 transition-colors hover:bg-white/5"
+                >
+                  {preset.name}
+                </button>
+                <button
+                  type="button"
+                  data-mark-preset-remove={preset.id}
+                  aria-label={`Удалить набор ${preset.name}`}
+                  onClick={() => onDeletePreset?.(preset.id, preset.name)}
+                  className="px-1 py-0.5 text-slate-500 transition-colors hover:text-red-300"
+                >
+                  <Trash2 size={11} />
+                </button>
+              </span>
+            ))}
+            <input
+              data-mark-preset-name
+              value={presetName}
+              placeholder="имя нового набора"
+              aria-label="Имя набора условий"
+              onChange={(event) => setPresetName(event.target.value)}
+              className="min-w-32 flex-1 rounded-md border border-white/10 bg-[#0e1219] px-2 py-0.5 text-[11px] text-slate-100 outline-none focus:border-blue-400/50"
+            />
+            <button
+              type="button"
+              data-mark-preset-save
+              disabled={!canSavePreset}
+              title={
+                presetNameTaken
+                  ? 'Имя занято: набор под ним не перезаписывается.'
+                  : 'Сохранить текущие условия под этим именем'
+              }
+              onClick={() => {
+                onSavePreset?.(trimmedPresetName, draft);
+                setPresetName('');
+              }}
+              className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+                canSavePreset
+                  ? 'border-white/10 text-slate-200 hover:bg-white/5'
+                  : 'cursor-not-allowed border-white/5 text-slate-600'
+              }`}
+            >
+              Сохранить набор
+            </button>
+            {presetNameTaken && (
+              <span data-mark-preset-taken className="w-full text-[11px] text-amber-300">
+                имя занято — сохранение откажет, набор под ним не перезаписывается
+              </span>
+            )}
+          </div>
 
           <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-3">
             <Field

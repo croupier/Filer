@@ -9,6 +9,8 @@ import { DEFAULT_SETTINGS, SETTINGS_KEY } from './lib/settings';
 import type { ColumnKey, ColumnWidths } from './lib/columns';
 import type { HexWidth } from './lib/hexdump';
 import { PRESET_KEY } from './lib/searchPresets';
+import { MARK_PRESET_KEY, type MarkPreset } from './lib/markGroupPresets';
+import type { MarkGroupDraft } from './lib/markGroup';
 
 const mocks = vi.hoisted(() => ({
   expandSelection: vi.fn(),
@@ -124,7 +126,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, initialLocks, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth, onCursorChange, onTransferEntries, showTabLockMark, tabLockReturnOnSwitch, sessionColors, onSessionColor }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, initialLocks, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth, onCursorChange, onTransferEntries, showTabLockMark, tabLockReturnOnSwitch, sessionColors, onSessionColor, markPresets, onSaveMarkPreset, onDeleteMarkPreset }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -174,6 +176,11 @@ vi.mock('./components/FilePanel', () => ({
     onTransferEntries?: (
       entries: unknown[], destination: string, move: boolean, scope?: unknown,
     ) => void;
+    /// TC 1.5, #347 (в): наборы условий держит приложение — панель получает список и
+    /// отдаёт сохранение со снятием.
+    markPresets?: MarkPreset[];
+    onSaveMarkPreset?: (name: string, draft: MarkGroupDraft) => void;
+    onDeleteMarkPreset?: (id: string, name: string) => void;
   }) => (
     <div
       data-panel={side}
@@ -196,6 +203,8 @@ vi.mock('./components/FilePanel', () => ({
       data-show-tab-lock-mark={showTabLockMark === false ? 'off' : 'on'}
       data-tab-lock-return={tabLockReturnOnSwitch === false ? 'manual' : 'auto'}
       data-session-colors={JSON.stringify(sessionColors ?? null)}
+      // TC 1.5, #347 (в): список наборов держит приложение, панель только рисует полосу.
+      data-mark-presets={JSON.stringify(markPresets ?? null)}
     >
       {/* TC 3.2, #331 (б): приложение переносит фокус по селектору списка панели, поэтому
           мок обязан отдавать тот же якорь — без него перенос фокуса не проверяем. Поле
@@ -209,6 +218,50 @@ vi.mock('./components/FilePanel', () => ({
       </button>
       <button type="button" onClick={() => onCommandHistoryDrop?.(0)}>
         Убрать команду {side}
+      </button>
+      {/* TC 1.5, #347 (в): окно группы живёт в панели, а хранилище наборов — за
+          приложением, поэтому сохранение и снятие ставятся кнопками мока. */}
+      <button
+        type="button"
+        onClick={() => onSaveMarkPreset?.('Логи', {
+          kind: 'files', minSize: '2', maxSize: '', sizeUnit: 'mib',
+          modifiedAfter: '', modifiedBefore: '', hidden: 'any', readOnly: 'any',
+        })}
+      >
+        Сохранить набор {side}
+      </button>
+      <button
+        type="button"
+        onClick={() => onSaveMarkPreset?.('Логи второй', {
+          kind: 'any', minSize: '5', maxSize: '', sizeUnit: 'mib',
+          modifiedAfter: '', modifiedBefore: '', hidden: 'any', readOnly: 'any',
+        })}
+      >
+        Сохранить набор с другим именем {side}
+      </button>
+      <button
+        type="button"
+        onClick={() => onSaveMarkPreset?.('Логи без условий', {
+          kind: 'any', minSize: '', maxSize: '', sizeUnit: 'mib',
+          modifiedAfter: '', modifiedBefore: '', hidden: 'any', readOnly: 'any',
+        })}
+      >
+        Сохранить набор без условий {side}
+      </button>
+      <button
+        type="button"
+        onClick={() => onSaveMarkPreset?.('   ', {
+          kind: 'any', minSize: '7', maxSize: '', sizeUnit: 'mib',
+          modifiedAfter: '', modifiedBefore: '', hidden: 'any', readOnly: 'any',
+        })}
+      >
+        Сохранить набор без имени {side}
+      </button>
+      <button
+        type="button"
+        onClick={() => onDeleteMarkPreset?.(markPresets?.[0]?.id ?? 'p-нет', markPresets?.[0]?.name ?? 'чужой')}
+      >
+        Удалить первый набор {side}
       </button>
       {/* TC 3.6, #252 (б): жест мыши живёт в панели, здесь панель замокана,
           поэтому ширина приходит вызовом обработчика с той же стороной. */}
@@ -6955,5 +7008,171 @@ describe('профили запроса через приложение (TC 2.5,
     fireEvent.click(saveButton());
     await waitFor(() => expect(stored()).toHaveLength(1));
     expect(stored()[0].draft.query).toBe('*.tmp');
+  });
+});
+
+describe('наборы условий окна группы через приложение (TC 1.5, #347 (в))', () => {
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const logLines = () => Array.from(document.querySelectorAll('[data-log]')).map((node) => ({
+    level: node.getAttribute('data-log'),
+    text: node.textContent ?? '',
+  }));
+  const told = (fragment: string, level: string) =>
+    logLines().some((line) => line.level === level && line.text.includes(fragment));
+  const stored = () => JSON.parse(localStorage.getItem(MARK_PRESET_KEY) ?? '[]') as {
+    id: string;
+    name: string;
+    draft: Record<string, unknown>;
+  }[];
+  const panelEl = (side: 'left' | 'right') =>
+    document.querySelector(`[data-file-panel="${side}"]`) as HTMLElement;
+  /// Список читается атрибутом мока: панель в этом файле заменена им, поэтому
+  /// чипов окна группы в DOM нет, и поиск по `[data-mark-preset]` нашёл бы
+  /// отсутствие признака вместо передачи пропа (правило Этапа 199).
+  const namesOf = (side: 'left' | 'right') => (
+    JSON.parse(panelEl(side).getAttribute('data-mark-presets') ?? 'null') as { name: string }[] | null
+  )?.map((preset) => preset.name) ?? null;
+
+  function seedMarkPresets(list: { id: string; name: string; minSize?: string }[]) {
+    localStorage.setItem(
+      MARK_PRESET_KEY,
+      JSON.stringify(list.map((preset) => ({
+        id: preset.id,
+        name: preset.name,
+        draft: {
+          kind: 'files',
+          minSize: preset.minSize ?? '2',
+          maxSize: '',
+          sizeUnit: 'mib',
+          modifiedAfter: '',
+          modifiedBefore: '',
+          hidden: 'any',
+          readOnly: 'any',
+        },
+      }))),
+    );
+  }
+
+  it('наборы из хранилища доходят до обеих панелей одним списком', () => {
+    seedMarkPresets([{ id: 'p1', name: 'Логи' }, { id: 'p2', name: 'Исходники', minSize: '9' }]);
+    render(<App />);
+    expect(namesOf('left')).toEqual(['Логи', 'Исходники']);
+    expect(namesOf('right')).toEqual(['Логи', 'Исходники']);
+    expect(namesOf('left')?.length).toBe(namesOf('right')?.length);
+    expect(panelEl('left').getAttribute('data-mark-presets')).toBe(panelEl('right').getAttribute('data-mark-presets'));
+  });
+
+  it('набор, сохранённый правой панелью, виден левой', async () => {
+    render(<App />);
+    click('Сохранить набор right');
+    await waitFor(() => expect(stored()).toHaveLength(1));
+    expect(namesOf('left')).toEqual(['Логи']);
+    expect(told('Группа: набор «Логи» сохранён', 'success')).toBe(true);
+  });
+
+  it('битое содержимое ключа даёт пустой список наборов', () => {
+    localStorage.setItem(MARK_PRESET_KEY, '{');
+    render(<App />);
+    expect(namesOf('left')).toEqual([]);
+    expect(told('набор', 'error')).toBe(false);
+  });
+
+  it('сохранение набора пишет хранилище и строку журнала', async () => {
+    render(<App />);
+    click('Сохранить набор left');
+    await waitFor(() => expect(stored()).toHaveLength(1));
+    expect(stored()[0].name).toBe('Логи');
+    expect(stored()[0].draft.minSize).toBe('2');
+    expect(told('Группа: набор «Логи» сохранён', 'success')).toBe(true);
+    // Список общий: правая панель обязана увидеть набор, сохранённый левой.
+    expect(namesOf('right')).toEqual(['Логи']);
+  });
+
+  it('два сохранения в открытом приложении дают два набора с разными ключами', async () => {
+    render(<App />);
+    click('Сохранить набор left');
+    await waitFor(() => expect(stored()).toHaveLength(1));
+    click('Сохранить набор с другим именем left');
+    await waitFor(() => expect(stored()).toHaveLength(2));
+    expect(stored().map((preset) => preset.name)).toEqual(['Логи', 'Логи второй']);
+    // Обработчик обязан перечитывать список: замыкание от первого сохранения записало
+    // бы вторую строку поверх первой, и журнал назвал бы успех при одном наборе.
+    expect(new Set(stored().map((preset) => preset.id)).size).toBe(2);
+    expect(namesOf('left')).toEqual(['Логи', 'Логи второй']);
+  });
+
+  it('набор переживает перезапуск приложения', async () => {
+    const { unmount } = render(<App />);
+    click('Сохранить набор left');
+    await waitFor(() => expect(stored()).toHaveLength(1));
+    unmount();
+
+    render(<App />);
+    expect(namesOf('left')).toEqual(['Логи']);
+  });
+
+  it('пустое имя набора отвергнуто журналом', async () => {
+    render(<App />);
+    click('Сохранить набор без имени left');
+    await waitFor(() => expect(told('Группа: набор не сохранён — нужно имя набора', 'warning')).toBe(true));
+    expect(stored()).toHaveLength(0);
+  });
+
+  it('набор без единого условия отвергнут до записи', async () => {
+    render(<App />);
+    click('Сохранить набор без условий left');
+    await waitFor(() => expect(told('условия не заданы — набор не отметил бы ничего', 'warning')).toBe(true));
+    expect(stored()).toHaveLength(0);
+    // Тот же вход с условием принимается: иначе отказ был бы молчанием поверхности,
+    // а не веткой разбора.
+    click('Сохранить набор left');
+    await waitFor(() => expect(stored()).toHaveLength(1));
+  });
+
+  it('занятое имя набора отвергнуто, прежнее начертание сохранено', async () => {
+    seedMarkPresets([{ id: 'p1', name: 'Логи', minSize: '9' }]);
+    render(<App />);
+    click('Сохранить набор left');
+    await waitFor(() => expect(told('такое имя уже занято', 'warning')).toBe(true));
+    expect(stored()).toHaveLength(1);
+    expect(stored()[0].name).toBe('Логи');
+    expect(stored()[0].draft.minSize).toBe('9');
+  });
+
+  it('набор ровно под потолком принимается, переполнение отказывает', async () => {
+    // Обе границы на месте: без приёма 24-го набора перевёрнутый знак сравнения
+    // (`>` вместо `>=`) прошёл бы зелёным — отказ при переполнении уже проверен.
+    seedMarkPresets(Array.from({ length: 23 }, (_, index) => ({ id: `p${index}`, name: `набор-${index}` })));
+    render(<App />);
+    click('Сохранить набор left');
+    await waitFor(() => expect(stored()).toHaveLength(24));
+    click('Сохранить набор с другим именем left');
+    await waitFor(() => expect(told('список наборов заполнен (24)', 'warning')).toBe(true));
+    expect(stored()).toHaveLength(24);
+    expect(stored()[0].name).toBe('набор-0');
+    expect(stored()[23].name).toBe('Логи');
+  });
+
+  it('снятие набора убирает его из хранилища и из панелей', async () => {
+    seedMarkPresets([{ id: 'p1', name: 'Логи' }, { id: 'p2', name: 'Исходники' }]);
+    render(<App />);
+    click('Удалить первый набор left');
+    await waitFor(() => expect(stored().map((preset) => preset.id)).toEqual(['p2']));
+    expect(namesOf('left')).toEqual(['Исходники']);
+    expect(namesOf('right')).toEqual(['Исходники']);
+    expect(told('Группа: набор «Логи» удалён', 'info')).toBe(true);
+  });
+
+  it('снятие набора правой панелью видно левой', async () => {
+    // Второй вход в ту же команду (правило двух входов серии 197): пропа удаления
+    // висит на обеих панелях, и без этой проверки снятие обработчика у правой стороны
+    // прошло бы зелёным — левая жива, и именно она наблюдала удаление.
+    seedMarkPresets([{ id: 'p1', name: 'Логи' }, { id: 'p2', name: 'Исходники' }]);
+    render(<App />);
+    click('Удалить первый набор right');
+    await waitFor(() => expect(stored().map((preset) => preset.id)).toEqual(['p2']));
+    expect(namesOf('right')).toEqual(['Исходники']);
+    expect(namesOf('left')).toEqual(['Исходники']);
+    expect(told('Группа: набор «Логи» удалён', 'info')).toBe(true);
   });
 });

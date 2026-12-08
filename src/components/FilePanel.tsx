@@ -133,6 +133,7 @@ import {
   type MarkGroupDraft,
   type MarkGroupMode,
 } from '../lib/markGroup';
+import type { MarkPreset } from '../lib/markGroupPresets';
 import {
   captureSnapshot,
   planRestore,
@@ -358,6 +359,16 @@ interface FilePanelProps {
    *  Панель список не правит — он общий, и устаревший индекс окна не должен
    *  удалить соседнюю строку (слой на это проверяет границу). */
   onCommandHistoryDrop: (at: number) => void;
+  /** Именованные наборы условий окна группы (TC 1.5, #347 (в)). Список живёт в `App` и
+   *  он один на обе панели, как история команд: набор описывает выборку, а не каталог,
+   *  где её сделали. Панель хранилище не читает — иначе вторая панель перезаписала бы
+   *  общий ключ своим снимком. */
+  markPresets?: MarkPreset[];
+  /** Кнопка «Сохранить набор»: панель отдаёт имя и свой черновик, список правит `App`. */
+  onSaveMarkPreset?: (name: string, draft: MarkGroupDraft) => void;
+  /** Крестик чипа: снять набор по id. Имя уходит вместе с ним — строка журнала называет
+   *  удалённый набор, а не его ключ. */
+  onDeleteMarkPreset?: (id: string, name: string) => void;
   /** Цвета вкладок по подписям подключения (WINSCP 1.6, «Session color»). Карта живёт в
    *  настройках `App`, как ширины колонок: цвет принадлежит подключению, а его видят обе панели,
    *  поэтому править хранилище из панели нельзя. Пустая карта — ни одно подключение не окрашено. */
@@ -638,6 +649,9 @@ export function FilePanel({
   cmdHistory,
   onCommandHistory,
   onCommandHistoryDrop,
+  markPresets = [],
+  onSaveMarkPreset,
+  onDeleteMarkPreset,
 }: FilePanelProps) {
   const [tabs, setTabs] = useState<PanelTab[]>([]);
   // Переименование живёт на одном ярлыке: id вкладки и её черновик. Esc обязан
@@ -5025,6 +5039,9 @@ export function FilePanel({
           entries={entries}
           selected={selectedPaths}
           directory={currentPath}
+          presets={markPresets}
+          onSavePreset={onSaveMarkPreset}
+          onDeletePreset={onDeleteMarkPreset}
           onApply={applyMarkGroupDraft}
           onClose={closeMarkGroup}
         />

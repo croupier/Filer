@@ -35,6 +35,15 @@ import {
   saveSearchPresets,
   type SearchPreset,
 } from './lib/searchPresets';
+import {
+  addMarkPreset,
+  loadMarkPresets,
+  MARK_PRESET_LIMIT,
+  removeMarkPreset,
+  saveMarkPresets,
+  type MarkPreset,
+} from './lib/markGroupPresets';
+import type { MarkGroupDraft } from './lib/markGroup';
 import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
 import { quitGuard, runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
 import { useJobs } from './lib/useJobs';
@@ -141,6 +150,16 @@ const PRESET_REFUSAL: Record<'duplicate' | 'empty' | 'full', string> = {
   empty: 'нужно имя профиля',
   duplicate: 'такое имя уже занято',
   full: `список профилей заполнен (${PRESET_LIMIT})`,
+};
+
+/// Причины отказа сохранить набор условий окна группы (TC 1.5, #347 (в)). Пустые условия
+/// отказывают отдельно от пустого имени: кнопка глушится только именем, поэтому ветка
+/// «условий нет» достижима из интерфейса и обязана называть причину (правило Этапа 211).
+const MARK_PRESET_REFUSAL: Record<'blank' | 'duplicate' | 'empty' | 'full', string> = {
+  empty: 'нужно имя набора',
+  blank: 'условия не заданы — набор не отметил бы ничего',
+  duplicate: 'такое имя уже занято',
+  full: `список наборов заполнен (${MARK_PRESET_LIMIT})`,
 };
 
 const emptySelection: PanelSelection = { path: '', entries: [] };
@@ -398,6 +417,10 @@ export default function App() {
   const [searchPresets, setSearchPresets] = useState<SearchPreset[]>(loadSearchPresets);
   const searchPresetsRef = useRef(searchPresets);
   searchPresetsRef.current = searchPresets;
+  /// Именованные наборы условий окна группы (TC 1.5, #347 (в)). Ref-зеркало не нужно:
+  /// окно рисует панель и перечитывает пропсы на каждый рендер, а список уходит ей
+  /// значением — в отличие от диалога поиска, где объект запроса собирается один раз.
+  const [markPresets, setMarkPresets] = useState<MarkPreset[]>(loadMarkPresets);
   const [workspace, setWorkspace] = useState<WorkspaceState>(loadWorkspaceState);
   const [fileClipboard, setFileClipboard] = useState<{ selection: PanelSelection; move: boolean } | null>(null);
   const [externalDropSide, setExternalDropSide] = useState<PanelSide | null>(null);
@@ -427,6 +450,10 @@ export default function App() {
   useEffect(() => {
     saveSearchPresets(searchPresets);
   }, [searchPresets]);
+
+  useEffect(() => {
+    saveMarkPresets(markPresets);
+  }, [markPresets]);
 
   const addLog = useCallback((message: string, level: LogLevel = 'info') => {
     const entry: LogEntry = { id: logId.current++, time: currentTime(), level, message };
@@ -1088,6 +1115,26 @@ export default function App() {
     setSearchPresets(removePreset(searchPresetsRef.current, id));
     addLog(`Поиск: профиль «${name}» удалён`, 'info');
   }, [addLog]);
+
+  /// Сохранение набора условий окна группы (TC 1.5, #347 (в)). Список читается из
+  /// состояния, а не из ref: панель получает его пропом и перерисовывается на каждое
+  /// изменение, поэтому второй вызов видит первый без зеркала.
+  const saveMarkPreset = useCallback((name: string, draft: MarkGroupDraft) => {
+    const outcome = addMarkPreset(markPresets, name, draft);
+    if (outcome.kind !== 'ok') {
+      addLog(`Группа: набор не сохранён — ${MARK_PRESET_REFUSAL[outcome.kind]}`, 'warning');
+      return;
+    }
+    setMarkPresets(outcome.list);
+    addLog(`Группа: набор «${outcome.preset.name}» сохранён`, 'success');
+  }, [addLog, markPresets]);
+
+  /// Удаление набора: имя приходит от чипа вместе с ключом — строка журнала называет
+  /// снятый набор, а не ищет его по списку (правило наблюдаемого следствия).
+  const deleteMarkPreset = useCallback((id: string, name: string) => {
+    setMarkPresets(removeMarkPreset(markPresets, id));
+    addLog(`Группа: набор «${name}» удалён`, 'info');
+  }, [addLog, markPresets]);
 
   /// Диалог «Расширенный поиск» (строка 2.5 плана TC, `Alt+F7`). Условия собирает
   /// модалка, а обход запускает панель: только ей известны id запроса, пакеты и
@@ -3409,6 +3456,9 @@ export default function App() {
           cmdHistory={cmdHistory}
           onCommandHistory={rememberCommand}
           onCommandHistoryDrop={forgetCommand}
+          markPresets={markPresets}
+          onSaveMarkPreset={saveMarkPreset}
+          onDeleteMarkPreset={deleteMarkPreset}
         />
 
         <div className={layout.rail} data-rail={orientation}>
@@ -3466,6 +3516,9 @@ export default function App() {
           cmdHistory={cmdHistory}
           onCommandHistory={rememberCommand}
           onCommandHistoryDrop={forgetCommand}
+          markPresets={markPresets}
+          onSaveMarkPreset={saveMarkPreset}
+          onDeleteMarkPreset={deleteMarkPreset}
         />
 
         {quickView !== null && (
