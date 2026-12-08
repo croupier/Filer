@@ -25,7 +25,7 @@ import { Dialog, type DialogRequest } from './components/Dialog';
 import type { SettingsPage } from './components/SettingsDialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { applyWindowFrame, cancelDirectoryFootprint, captureWindowFrame, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, remoteHostOf, rootDirectory, type SearchRequest } from './lib/files';
+import { applyWindowFrame, cancelDirectoryFootprint, captureWindowFrame, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, openSshClient, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, remoteHostOf, rootDirectory, type SearchRequest } from './lib/files';
 import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
 import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
 import { quitGuard, runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
@@ -60,6 +60,7 @@ import {
   type AppSettings,
 } from './lib/settings';
 import { findSessionColor, sessionKey, withSessionColor } from './lib/sessionColor';
+import { sshClientPlan } from './lib/sshClient';
 import {
   browseRefusal,
   browseStep,
@@ -829,6 +830,28 @@ export default function App() {
       addLog(`Терминал: ${error instanceof Error ? error.message : String(error)}`, 'error');
     }
   }, [activePanel, addLog, selections]);
+
+  /// Внешний SSH-клиент (WINSCP 1.7, «Open in PuTTY»). Активная панель обязана показывать
+  /// удалённый каталог: клиент подключается к адресу, а локальному диску адреса нет. Пустая
+  /// строка настройки — штатный клиент площадки, тот же запуск, что у «Открыть терминал».
+  /// Отказ называется журналом, иначе пункт меню и `Ctrl+P` выглядели бы неработающими.
+  const openPanelSshClient = useCallback(async () => {
+    const path = selections[activePanel].path;
+    const plan = sshClientPlan(settings.sshClient, path);
+    if (plan.refusal) {
+      addLog(`SSH-клиент: ${plan.refusal}`, 'warning');
+      return;
+    }
+    try {
+      await openSshClient(path, plan.program, plan.args);
+      addLog(
+        `SSH-клиент открыт: ${plan.program || 'штатный клиент площадки'} (${path})`,
+        'success',
+      );
+    } catch (error) {
+      addLog(`SSH-клиент: ${error instanceof Error ? error.message : String(error)}`, 'error');
+    }
+  }, [activePanel, addLog, selections, settings.sshClient]);
 
   /// Устаревший список находок чинится правкой, а не перезагрузкой панелей: обход
   /// под фильтром стоит секунды, и пользователь мог выделить в нём строки.
@@ -2102,6 +2125,7 @@ export default function App() {
             quitHelpRow(currentPlatform()),
             { label: 'Alt+S', value: 'Синхронизация' },
             { label: 'Ctrl+Alt+B', value: 'Зеркалирование навигации: вторая панель повторяет вход в подкаталог и подъём на уровень; переход без направления — закладка, вкладка, история, «В корень», «Путь из другой панели» — её не двигает' },
+            { label: 'Ctrl+P', value: 'Внешний SSH-клиент на адрес активной панели; локальная панель — отказ, пустая строка настройки — штатный клиент площадки' },
             { label: 'Esc', value: 'Отменить задачу' },
           ]
         : [
@@ -2203,6 +2227,13 @@ export default function App() {
           // как у `Ctrl+.` выше: на русской раскладке «б» занимает другую клавишу.
           event.preventDefault();
           toggleSyncBrowse();
+        } else if (event.code === 'KeyP') {
+          // WINSCP 1.7: донорская `Ctrl+P` — «Open in PuTTY (Ctrl+P)»
+          // (https://winscp.net/eng/docs/ui_commander_menu, правка 2026-02-03). Сверка по `code`,
+          // как у `Ctrl+.` выше: на русской раскладке на этой клавише лежит другой символ, и
+          // проверка по `key` оставила бы сочетание рабочим только для половины раскладок.
+          event.preventDefault();
+          void openPanelSshClient();
         } else if (event.key.toLowerCase() === 'v') {
           event.preventDefault();
           void pasteClipboard();
@@ -2517,6 +2548,11 @@ export default function App() {
           break;
         case 'panel.terminal':
           void openPanelTerminal();
+          break;
+        // WINSCP 1.7: у пункта меню и у `Ctrl+P` один обработчик, иначе два входа разошлись бы
+        // по отказу и по строке журнала.
+        case 'panel.sshClient':
+          void openPanelSshClient();
           break;
         case 'view.hidden':
           setShowHidden((current) => !current);

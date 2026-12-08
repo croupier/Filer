@@ -33,6 +33,7 @@ mod tests {
                 crate::sync::sync_plan,
                 crate::tree::tree_children,
                 crate::platform::open_editor,
+                crate::platform::open_ssh_client,
                 crate::platform::open_link,
                 crate::preview::preview_object,
                 crate::cmdline::run_command_line,
@@ -233,6 +234,33 @@ mod tests {
             .as_str()
             .unwrap_or_else(|| panic!("ошибка не строкой: {remote}"));
         assert!(text.contains("macmini"), "{text}");
+    }
+
+    /// Внешний SSH-клиент (WINSCP 1.7): имена аргументов проверяются настоящим IPC — `arg` вместо
+    /// `args` или `target` вместо `path` фронтенд получил бы как отсутствующее поле, то есть отказ
+    /// разбора вместо доменной ошибки. Оба ответа — отказы охраны: клиент не запускается, и тест не
+    /// поднимает окно на машине сборки.
+    #[test]
+    fn open_ssh_client_reads_its_arguments_by_name() {
+        let local = invoke(
+            "open_ssh_client",
+            json!({ "path": "/tmp/x", "program": "putty.exe", "args": [] }),
+        )
+        .expect_err("локальный путь принят клиентом");
+        let text = local
+            .as_str()
+            .unwrap_or_else(|| panic!("ошибка не строкой: {local}"));
+        assert!(text.contains("не читается как удалённый"), "{text}");
+
+        let orphan = invoke(
+            "open_ssh_client",
+            json!({ "path": "macmini:/tmp", "program": " ", "args": ["-load"] }),
+        )
+        .expect_err("аргументы без программы приняты");
+        let text = orphan
+            .as_str()
+            .unwrap_or_else(|| panic!("ошибка не строкой: {orphan}"));
+        assert!(text.contains("без программы"), "{text}");
     }
 
     /// Внешняя ссылка (#253 (д) шаг 2): имя аргумента проверяется настоящим IPC, потому что

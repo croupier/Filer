@@ -95,7 +95,7 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
   it('сохранение пишет наружу ровно то, что читает', () => {
     saveSettings({ ...DEFAULT_SETTINGS, editor: '  notepad2.exe  ', columnWidths: { left: { size: 140 }, right: {} } });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{}}',
+      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{},"sshClient":""}',
     );
     expect(loadSettings()).toEqual({
       editor: 'notepad2.exe',
@@ -110,13 +110,14 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
       windowGeometries: {},
       syncBrowse: false,
       sessionColors: {},
+      sshClient: '',
     });
   });
 
   it('сохранение не оставляет в хранилище ничего кроме схемы', () => {
-    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true, quickViewWidth: null, windowGeometries: {}, syncBrowse: false, sessionColors: {} });
+    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true, quickViewWidth: null, windowGeometries: {}, syncBrowse: false, sessionColors: {}, sshClient: '' });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{}}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{},"sshClient":""}',
     );
     expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
   });
@@ -231,9 +232,10 @@ describe('наборы колонок по панелям в настройка�
       windowGeometries: {},
       syncBrowse: false,
       sessionColors: {},
+      sshClient: '',
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{}}',
+      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{},"sshClient":""}',
     );
     expect(loadSettings()).toEqual({
       ...DEFAULT_SETTINGS,
@@ -352,7 +354,7 @@ describe('ширины колонок по панелям в настройка�
   it('ширины доживают до перезапуска кругом через хранилище', () => {
     saveSettings(setColumnWidth(setColumnWidth(DEFAULT_SETTINGS, 'right', 'extension', 80), 'left', 'size', 140));
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{}}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{},"sshClient":""}',
     );
     expect(loadSettings().columnWidths).toEqual({ left: { size: 140 }, right: { extension: 80 } });
   });
@@ -375,6 +377,7 @@ describe('ширины колонок по панелям в настройка�
       // Новое поле в старом хранилище отсутствует — читается штатным выключенным значением.
       syncBrowse: false,
       sessionColors: {},
+      sshClient: '',
     });
   });
 });
@@ -394,9 +397,10 @@ describe('порядок набора в хранилище (TC 3.6 шаг 5, #2
       windowGeometries: {},
       syncBrowse: false,
       sessionColors: {},
+      sshClient: '',
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{}}',
+      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{},"sshClient":""}',
     );
     expect(loadSettings().columns.left).toEqual(['name', 'extension', 'size']);
   });
@@ -765,5 +769,41 @@ describe('цвет вкладок на подключение как настр�
     expect(settingsSummary(DEFAULT_SETTINGS)).not.toContain('окрашено');
     const painted = setSessionColors(DEFAULT_SETTINGS, { 'macmini:': 'red', '/': 'red' });
     expect(settingsSummary(painted)).toContain(' · вкладки: окрашено 2 (цвета: Красный)');
+  });
+});
+
+// WINSCP 1.7: строка запуска внешнего клиента — настройка, а не вызов `putty.exe`: поле обязано
+// переживать перезапуск и попадать в сводку, иначе пользователь не видит, что он назначил.
+describe('внешний SSH-клиент как настройка (WINSCP 1.7)', () => {
+  it('поле штатно пусто и читается из отсутствующего ключа', () => {
+    expect(DEFAULT_SETTINGS.sshClient).toBe('');
+    expect(parseSettings({}).sshClient).toBe('');
+    expect(loadSettings().sshClient).toBe('');
+  });
+
+  it('испорченное поле снимается до штатного клиента площадки, а не до половины строки', () => {
+    for (const bad of [7, null, undefined, true, {}, ['putty.exe'], 'putty.exe\n-t !H', 'x'.repeat(513)]) {
+      expect(parseSettings({ sshClient: bad }).sshClient).toBe('');
+    }
+    expect(parseSettings({ sshClient: '  putty.exe -load !H  ' }).sshClient).toBe('putty.exe -load !H');
+  });
+
+  it('строка доживает до перезапуска кругом через хранилище', () => {
+    saveSettings({ ...DEFAULT_SETTINGS, sshClient: 'wt.exe ssh !H' });
+    expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}')).toMatchObject({ sshClient: 'wt.exe ssh !H' });
+    expect(loadSettings().sshClient).toBe('wt.exe ssh !H');
+  });
+
+  it('сводка называет клиента только когда поле заполнено', () => {
+    expect(settingsSummary(DEFAULT_SETTINGS)).not.toContain('внешний SSH-клиент');
+    expect(settingsSummary({ ...DEFAULT_SETTINGS, sshClient: 'putty.exe -load !H' }))
+      .toContain(' · внешний SSH-клиент: putty.exe');
+    // Строка идёт после карты цветов: сводка читается как перечень полей схемы, и перестановка
+    // хвоста меняла бы смысл последней части без изменения самих значений.
+    expect(settingsSummary({
+      ...DEFAULT_SETTINGS,
+      sshClient: 'putty.exe !H',
+      sessionColors: { 'macmini:': 'red' },
+    })).toMatch(/окрашено 1[^·]*· внешний SSH-клиент: putty\.exe$/);
   });
 });

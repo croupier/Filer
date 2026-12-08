@@ -12,6 +12,7 @@ import {
   type ColumnKey,
 } from '../lib/columns';
 import type { TransferLimits } from '../lib/jobLimits';
+import { SSH_PATTERNS } from '../lib/sshClient';
 
 export type SettingsPage = 'editor' | 'columns' | 'commands' | 'tabs' | 'transfer';
 
@@ -150,6 +151,47 @@ export function SettingsPanel({
                 {draft.saveCmdHistory
                   ? `Сохранённых строк: ${draft.cmdHistory.length}.`
                   : `Строк в этом сеансе: ${cmdHistory.length}. Пока галочка снята, на диск не уходит ничего.`}
+              </p>
+
+              {/* WINSCP 1.7: донор держит на странице Integration поле «PuTTY/Terminal client
+                  path», где кроме пути программы живут подстановки сеанса
+                  (https://winscp.net/eng/docs/ui_pref_integration_app). Список подстановок
+                  печатается прямо под полем, потому что знак нельзя угадать по одному названию
+                  поля, а неверный знак окно не раскрывает молча. */}
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium text-slate-300">
+                  Внешний SSH-клиент для удалённой панели
+                </span>
+                <input
+                  value={draft.sshClient}
+                  aria-label="Внешний SSH-клиент для удалённой панели"
+                  placeholder="штатный клиент площадки"
+                  spellCheck={false}
+                  onChange={(event) => setDraft({ ...draft, sshClient: event.target.value })}
+                  onKeyDown={(event) => {
+                    if (event.key !== 'Enter') return;
+                    // Enter в поле применяет настройку: с открытым диалогом клавиша
+                    // до обработчика приложения всё равно не доходит.
+                    event.preventDefault();
+                    apply();
+                  }}
+                  className="w-full rounded-md border border-white/10 bg-black/25 px-2 py-1 text-[12px] text-slate-100 outline-none focus:border-blue-400/60"
+                />
+              </label>
+
+              <p
+                className="text-[10px] leading-4 text-slate-500"
+                data-ssh-client-patterns={SSH_PATTERNS.map((item) => item.sign).join(' ')}
+              >
+                Строка запускается без оболочки: первое слово — программа, остальные уходят ей как
+                есть. Подстановки: {SSH_PATTERNS.map((item) => `${item.sign} — ${item.meaning}`).join('; ')}.
+                Пустое значение оставляет штатный клиент площадки.
+              </p>
+
+              <p className="text-[10px] leading-4 text-slate-500">
+                Пароль, порт, ключ и имя сеанса строка не получает — приложение не передаёт секрет
+                в аргументы процесса, а остального панель не знает. Шаблон без адреса подключения
+                отклоняется: сохранённого профиля клиента под именем сеанса у приложения нет.
               </p>
             </>
           ) : page === 'editor' ? (

@@ -10,6 +10,7 @@ import {
 } from './hexdump';
 import { cleanStoredHistory } from './cmdHistory';
 import { cleanSessionColors, sessionColorsNote } from './sessionColor';
+import { cleanSshClient, sshClientNote } from './sshClient';
 import { clampQuickViewPx } from './quickView';
 import { parseWindowGeometries, type WindowGeometryMap } from './windowState';
 import {
@@ -105,6 +106,15 @@ export interface AppSettings {
   /// панель выводит из пути сама (`хост:`, `C:\`, `/`, `\\сервер\шара`), а значение —
   /// идентификатор из палитры `sessionColor.ts`; пустая карта значит «пользователь не красил».
   sessionColors: Record<string, string>;
+  /// Строка внешнего SSH-клиента (строка 1.7 плана WINSCP, «Open in PuTTY»). Донор даёт поле
+  /// «PuTTY/Terminal client path», где кроме пути к программе живут подстановки сеанса: «Using
+  /// _PuTTY/Terminal client path_ box you can specify local path to PuTTY or other terminal client
+  /// application that is used with _Open in PuTTY_ function. You can also use Microsoft Store app
+  /// aliases here, for example the `wt.exe` for Windows Terminal»
+  /// (https://winscp.net/eng/docs/ui_pref_integration_app). Пусто — штатный клиент площадки, тот же
+  /// запуск, что у панели «Открыть терминал» на удалённой панели; раскрытием строки занимается
+  /// слой `sshClient.ts`.
+  sshClient: string;
 }
 
 /// Стороны панелей: те же слова, что `side` у `FilePanel`, и те же ключи, что у
@@ -139,6 +149,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   windowGeometries: {},
   syncBrowse: false,
   sessionColors: {},
+  sshClient: '',
 };
 
 /// Потолок значения: путь длиннее почти наверняка вставлен случайно, и показывать
@@ -192,6 +203,7 @@ export function parseSettings(value: unknown): AppSettings {
     tabLockReturnOnSwitch?: unknown; quickViewWidth?: unknown; windowGeometries?: unknown;
     syncBrowse?: unknown;
     sessionColors?: unknown;
+    sshClient?: unknown;
   };
   // Флаг читается строго как `true`: всё остальное — «не сохранять», иначе
   // «история: null» или «история: "включи"» в файле включила бы запись секретов
@@ -226,6 +238,9 @@ export function parseSettings(value: unknown): AppSettings {
   // Карта цветов разбирается своим слоем: битое значение и лишние записи не должны дожить до
   // рендера, иначе неизвестный идентификатор уехал бы в `borderTopColor` как пустая строка.
   const sessionColors = cleanSessionColors(raw.sessionColors);
+  // Строка клиента переживает только разбор слоя: значение с управляющим символом и слишком длинное
+  // садятся на пустое, то есть на штатный клиент площадки, а не на половину команды.
+  const sshClient = cleanSshClient(raw.sshClient);
   return {
     editor: cleanProgram(raw.editor),
     columns: parsePanelColumns(raw.columns),
@@ -239,6 +254,7 @@ export function parseSettings(value: unknown): AppSettings {
     windowGeometries,
     syncBrowse,
     sessionColors,
+    sshClient,
   };
 }
 
@@ -401,7 +417,7 @@ export function cmdHistoryNote(settings: AppSettings): string {
 
 export function settingsSummary(settings: AppSettings): string {
   const { left, right } = settings.columns;
-  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}${tabLockMarkNote(settings)}${tabLockReturnNote(settings)}${quickViewWidthNote(settings.quickViewWidth)}${windowGeometryNote(settings.windowGeometries)}${syncBrowseNote(settings)}${sessionColorsNote(settings.sessionColors)}`;
+  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}${tabLockMarkNote(settings)}${tabLockReturnNote(settings)}${quickViewWidthNote(settings.quickViewWidth)}${windowGeometryNote(settings.windowGeometries)}${syncBrowseNote(settings)}${sessionColorsNote(settings.sessionColors)}${sshClientNote(settings.sshClient)}`;
 }
 
 /// Часть сводки про ширину hex-строки. Штатное значение ничего не добавляет — по той

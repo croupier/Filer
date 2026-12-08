@@ -304,6 +304,74 @@ pub fn open_terminal(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Потолок числа аргументов внешнего клиента. Строку настройки правит человек, и случайно
+/// вставленный в неё файл целиком не должен уходить в запуск сотней аргументов.
+pub const SSH_CLIENT_ARG_CEILING: usize = 32;
+
+#[tauri::command]
+pub async fn open_ssh_client(
+    path: String,
+    program: String,
+    args: Vec<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_ssh_target(&path, &program, &args))
+        .await
+        .map_err(|error| format!("Запуск внешнего клиента прерван: {error}"))?
+}
+
+/// Запуск внешнего SSH-клиента на адрес панели (WINSCP 1.7, «Open in PuTTY»).
+///
+/// Адрес обязан читаться как SSH-подключение тем же разбором, что и терминал удалённой панели:
+/// без него команда превратилась бы в произвольный запуск программы, а фронтенд такой команды не
+/// просит. Пустая программа — «штатный клиент площадки»: путь тот же, что у `open_terminal`,
+/// потому что на удалённой панели площадка и так заходит по `ssh` (TC 3.13, Этап 163).
+///
+/// Интерактивная сессия обязана быть видимой: невидимый `ssh` с закрытыми трубами пользователь не
+/// увидел бы и не остановил бы, поэтому запуск идёт через `visible_command`, а не через
+/// `quiet_command` (замер 06.12.2026, #328 — тихими должны быть фоновые операции, а не терминал).
+pub fn open_ssh_target(path: &str, program: &str, args: &[String]) -> Result<(), String> {
+    let Some((host, _)) = remote_terminal_parts(path) else {
+        return Err(format!(
+            "SSH-клиент: «{path}» не читается как удалённый каталог — клиент подключается к адресу вида «хост:/каталог»"
+        ));
+    };
+    let name = program.trim();
+    if name.is_empty() {
+        if !args.is_empty() {
+            return Err(format!(
+                "SSH-клиент: аргументов {} без программы — программу должен называть план запуска",
+                args.len()
+            ));
+        }
+        return open_terminal(path);
+    }
+    if name.chars().any(char::is_control) {
+        return Err("SSH-клиент: имя программы содержит управляющий символ".to_string());
+    }
+    if args.len() > SSH_CLIENT_ARG_CEILING {
+        return Err(format!(
+            "SSH-клиент: аргументов больше {SSH_CLIENT_ARG_CEILING} ({} с {name}) — окно не запускает их все",
+            args.len()
+        ));
+    }
+    if let Some(index) = args.iter().position(|arg| arg.chars().any(char::is_control)) {
+        return Err(format!(
+            "SSH-клиент: аргумент №{} содержит управляющий символ — окно не передаёт его программе",
+            index + 1
+        ));
+    }
+    let mut child = visible_command(name);
+    child.args(args);
+    child
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    child
+        .spawn()
+        .map_err(|error| format!("не удалось открыть SSH-клиент {name} для {host}: {error}"))?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn open_editor(path: String, program: Option<String>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || edit_file(&path, program.as_deref()))
@@ -1288,6 +1356,10 @@ pub fn posix_touch(path: &str, update_existing: bool) -> ExternalCommand {
 mod tests {
     use super::*;
 
+    /// Имя программы, которой нет ни на одной площадке: запуск обязан сорваться на `spawn`, чтобы
+    /// проверки внешних клиентов отвечали текстом отказа, а не поднимали окно на машине сборки.
+    const MISSING_SSH_CLIENT: &str = "bmf-ssh-klient-otsutstvuet.exe";
+
     /// `CREATE_NO_WINDOW` из WinAPI — `0x0800_0000`. Ошибка в цифре превращает
     /// «тихий» запуск обратно в мелькающее окно (или в `DETACHED_PROCESS` без
     /// труб), и проверка обязана ловить это на любой площадке: сам флаг Windows
@@ -1306,6 +1378,93 @@ mod tests {
         let shown = format!("{builder:?}");
         assert!(shown.contains("Robocopy.exe"), "{shown}");
         assert!(shown.contains("/?"), "{shown}");
+    }
+
+    /// Внешний SSH-клиент (WINSCP 1.7) обязан отказывать пути без адреса: без этой охраны команда
+    /// стала бы произвольным запуском программы, а фронтенд такой команды не просит.
+    #[test]
+    fn open_ssh_target_refuses_paths_without_host() {
+        for path in ["/tmp/x", "C:\\Users\\a", "\\\\сервер\\шара", "", "   "] {
+            let error = open_ssh_target(path, "putty.exe", &["-t".to_string()])
+                .err()
+                .unwrap_or_else(|| panic!("локальный путь принят клиентом: {path}"));
+            assert!(error.contains("не читается как удалённый"), "{error}");
+            // Отказ обязан называть вызывающий путь: без него «клиент подключается к адресу вида»
+            // приходится читать вслепую, когда панелей две и путь в журнал пишет другая сторона.
+            assert!(error.contains(&format!("«{path}»")), "{error}");
+        }
+    }
+
+    /// Пустая программа — это «штатный клиент площадки», и у неё не может быть аргументов:
+    /// план обязан назвать программу, иначе аргументы ушли бы неизвестно куда.
+    #[test]
+    fn open_ssh_target_refuses_arguments_without_program() {
+        let error = open_ssh_target("macmini:/tmp", "", &["-load".to_string()])
+            .expect_err("аргументы без программы приняты");
+        assert!(error.contains("без программы"), "{error}");
+        // Число аргументов называется: отказ «программу должен называть план» без числа не
+        // отличает один потерянный аргумент от тридцати.
+        assert!(error.contains("1 без программы"), "{error}");
+    }
+
+    /// Управляющий символ внутри имени программы или аргумента разрезал бы команду, а не входил
+    /// в неё: проверка называется номер аргумента, чтобы отказ был полезнее общего «SSH-клиент
+    /// ошибся».
+    #[test]
+    fn open_ssh_target_refuses_control_characters() {
+        let program = open_ssh_target("macmini:/tmp", "putty\u{7}.exe", &[])
+            .expect_err("имя программы с управляющим символом принято");
+        assert!(program.contains("имя программы"), "{program}");
+
+        let argument = open_ssh_target(
+            "macmini:/tmp",
+            "putty.exe",
+            &["-t".to_string(), "cd\u{a} /tmp".to_string()],
+        )
+        .expect_err("аргумент с управляющим символом принят");
+        assert!(argument.contains("аргумент №2"), "{argument}");
+    }
+
+    /// Потолок числа аргументов называется в отказе: случайно вставленный в поле файл целиком не
+    /// должен уходить в запуск сотней аргументов. Успешный запуск здесь не проверяется — тест не
+    /// имеет права поднимать окно на машине сборки.
+    #[test]
+    fn open_ssh_target_caps_the_argument_count() {
+        let args = vec!["-x".to_string(); SSH_CLIENT_ARG_CEILING + 1];
+        let error = open_ssh_target("macmini:/tmp", "putty.exe", &args)
+            .expect_err("потолок аргументов пройден");
+        assert!(error.contains(&format!("больше {SSH_CLIENT_ARG_CEILING}")), "{error}");
+    }
+
+    /// Потолок назван числом, поэтому граница проверяется с обеих сторон: ровно столько аргументов —
+    /// ещё запуск, на один больше — отказ. Иначе «больше потолка» съедало бы последний аргумент
+    /// молча. Успешного запуска здесь нет: программа названа несуществующая, и отказ обязан быть про
+    /// открытие окна, а не про число — тест по-прежнему не поднимает окно на машине сборки.
+    #[test]
+    fn open_ssh_target_launches_at_the_argument_ceiling() {
+        let args = vec!["-x".to_string(); SSH_CLIENT_ARG_CEILING];
+        let error = open_ssh_target("macmini:/tmp", MISSING_SSH_CLIENT, &args)
+            .expect_err("запуск ровно на потолке аргументов отклонён");
+        assert!(error.contains("не удалось открыть"), "{error}");
+        assert!(!error.contains("больше "), "{error}");
+    }
+
+    /// Поле настройки человек мог заполнить с пробелами: имя обязано быть обрезано и в запуске, и в
+    /// отказе — иначе площадка ищет файл с пробелами в имени, а сообщение называет не ту программу,
+    /// что назначена. Хост в сообщении держится ради той же причины: отказ обязан говорить, к чему
+    /// клиент не подошёл.
+    #[test]
+    fn open_ssh_target_names_the_trimmed_program_and_host() {
+        let error = open_ssh_target(
+            "macmini:/tmp",
+            &format!("  {MISSING_SSH_CLIENT}  "),
+            &["-t".to_string()],
+        )
+        .expect_err("программа с пробелами не обработана");
+        assert!(
+            error.contains(&format!("клиент {MISSING_SSH_CLIENT} для macmini")),
+            "{error}"
+        );
     }
 
     /// Флаг ставится в одной точке, поэтому и проверка одна: рабочий код не
@@ -1368,8 +1527,13 @@ mod tests {
         visible_calls.sort();
         assert_eq!(
             visible_calls,
-            vec!["edit_file".to_string(), "open_terminal".to_string()],
-            "окно консоли разрешено ровно двум запускам — терминалу и редактору: \
+            vec![
+                "edit_file".to_string(),
+                "open_ssh_target".to_string(),
+                "open_terminal".to_string(),
+            ],
+            "окно консоли разрешено ровно трём запускам — терминалу, редактору и внешнему \
+             SSH-клиенту (интерактивная сессия без окна невидима и неотменяема): \
              {visible_calls:?}"
         );
     }

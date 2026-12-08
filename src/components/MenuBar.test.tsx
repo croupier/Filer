@@ -419,3 +419,34 @@ describe('пункт «Синхронизировать навигацию па�
     expect(checkedMark(screen.getByRole('menuitem', { name: /^Синхронизировать$/ }))).toBe(false);
   });
 });
+
+// WINSCP 1.7: у донора «Open in PuTTY (Ctrl+P)» стоит сразу за «Open Terminal (Shift+Ctrl+T)»,
+// поэтому внешний клиент — сосед штатного терминала в том же меню, а не пункт панели.
+describe('пункт «Открыть в SSH-клиенте» (WINSCP 1.7)', () => {
+  const openItem = () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
+    return screen.getByRole('menuitem', { name: /^Открыть в SSH-клиенте/ });
+  };
+
+  it('печатает Ctrl+P и шлёт действие внешнего клиента', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    const item = openItem();
+    expect(item.textContent).toContain('Ctrl+P');
+    expect(checkedMark(item)).toBe(false);
+
+    fireEvent.click(item);
+    expect(onAction).toHaveBeenCalledWith('panel.sshClient', ['Команды', 'Открыть в SSH-клиенте']);
+  });
+
+  it('держит пункт соседом штатного терминала', () => {
+    render(<MenuBar onAction={vi.fn()} showHidden bookmarks={[]} />);
+
+    const item = openItem();
+    const items = screen.getAllByRole('menuitem');
+    const terminal = screen.getByRole('menuitem', { name: /^Открыть терминал/ });
+    // Соседство по DOM, а не по названию: перестановка пунктов местами — тот же донорский промах.
+    expect(items.indexOf(item)).toBe(items.indexOf(terminal) + 1);
+  });
+});

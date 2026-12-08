@@ -36,6 +36,7 @@ import {
   ScanEye,
   Settings2,
   SquareTerminal,
+  Terminal,
   Trash2,
   Upload,
   X,
@@ -141,6 +142,11 @@ const menus: MenuDefinition[] = [
       { label: 'Скрыть одинаковые', icon: EyeOff, action: 'panel.compareHideSame' },
       { label: 'Снять сравнение', icon: X, action: 'panel.compareClear' },
       { label: 'Открыть терминал', icon: SquareTerminal, action: 'panel.terminal' },
+      // WINSCP 1.7: донор ставит «Open in PuTTY (Ctrl+P)» сразу за «Open Terminal (Shift+Ctrl+T)»
+      // (https://winscp.net/eng/docs/ui_commander_menu, правка 2026-02-03), поэтому внешний клиент
+      // живёт рядом со штатным терминалом, а не в меню панели. Пункт не дублирует терминал: у
+      // терминала программа площадки, у этого пункта — строка из настроек, если она заполнена.
+      { label: 'Открыть в SSH-клиенте', icon: Terminal, shortcut: 'Ctrl+P', action: 'panel.sshClient' },
       {
         label: 'Очередь передач',
         icon: LayoutPanelTop,

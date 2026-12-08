@@ -16,6 +16,7 @@ import {
   onAppCloseRequested,
   openInEditor,
   openLink,
+  openSshClient,
   readPreviewBytes,
   remoteHostOf,
   rootDirectory,
@@ -391,6 +392,46 @@ describe('запуск редактора с своей программой, TC
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     await expect(openInEditor('/tmp/home/а.txt', 'micro')).rejects.toThrow(
       'В демо-режиме редактор недоступен',
+    );
+    expect(invoked).not.toHaveBeenCalled();
+  });
+});
+
+// WINSCP 1.7: обёртка внешнего клиента — только вызов, но именно здесь имя команды и ключи
+// аргументов сходятся со стороной площадки. Разошедшись, они дали бы отказ разбора вместо
+// доменной ошибки, и увидел бы это только живой GUI.
+describe('запуск внешнего SSH-клиента по плану настройки', () => {
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invoked.mockReset().mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('путь, программа и аргументы уходят одним вызовом', async () => {
+    await openSshClient('macmini:/tmp/x', 'putty.exe', ['-load', 'macmini']);
+    expect(invoked).toHaveBeenCalledWith('open_ssh_client', {
+      path: 'macmini:/tmp/x',
+      program: 'putty.exe',
+      args: ['-load', 'macmini'],
+    });
+  });
+
+  it('пустая программа передаётся как есть — её читает сторона площадки', async () => {
+    await openSshClient('macmini:', '', []);
+    expect(invoked).toHaveBeenCalledWith('open_ssh_client', {
+      path: 'macmini:',
+      program: '',
+      args: [],
+    });
+  });
+
+  it('без Tauri внешний клиент отказывает, не дёргая IPC', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(openSshClient('macmini:/tmp/x', 'putty.exe', ['-load', 'macmini'])).rejects.toThrow(
+      'В демо-режиме внешний клиент недоступен',
     );
     expect(invoked).not.toHaveBeenCalled();
   });

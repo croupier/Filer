@@ -83,7 +83,7 @@ describe('SettingsPanel', () => {
     fireEvent.change(field(), { target: { value: '  code  ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
 
-    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true, quickViewWidth: null, windowGeometries: {}, syncBrowse: false, sessionColors: {} });
+    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true, quickViewWidth: null, windowGeometries: {}, syncBrowse: false, sessionColors: {}, sshClient: '' });
     expect(onClose).toHaveBeenCalledOnce();
   });
 
@@ -106,6 +106,7 @@ describe('SettingsPanel', () => {
       windowGeometries: {},
       syncBrowse: false,
       sessionColors: {},
+      sshClient: '',
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -209,6 +210,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       windowGeometries: {},
       syncBrowse: false,
       sessionColors: {},
+      sshClient: '',
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -248,6 +250,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       windowGeometries: {},
       syncBrowse: false,
       sessionColors: {},
+      sshClient: '',
     });
   });
 
@@ -271,6 +274,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       windowGeometries: {},
       syncBrowse: false,
       sessionColors: {},
+      sshClient: '',
     });
   });
 
@@ -439,6 +443,7 @@ describe('порядок колонок в окне настроек (TC 3.6 ш�
       windowGeometries: {},
       syncBrowse: false,
       sessionColors: {},
+      sshClient: '',
     });
   });
 
@@ -612,5 +617,74 @@ describe('страница «Вкладки»: возврат при смене 
     fireEvent.click(screen.getByRole('button', { name: 'Отмена' }));
     expect(onApplySettings).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalledOnce();
+  });
+});
+
+// WINSCP 1.7: донор держит строку запуска внешнего клиента полем на странице Integration, а не
+// кнопкой, поэтому справка подстановок печатается рядом — знак нельзя угадать по названию поля.
+describe('поле внешнего SSH-клиента на странице команд (WINSCP 1.7)', () => {
+  const sshField = () => screen.getByRole('textbox', { name: 'Внешний SSH-клиент для удалённой панели' });
+  const patternNote = () => document.querySelector('[data-ssh-client-patterns]');
+
+  it('открывается со значением настройки и справкой подстановок', () => {
+    renderPanel('', NO_COLUMNS, 'commands', { settings: { sshClient: 'putty.exe -load !H' } });
+
+    expect(page()).toBe('commands');
+    expect(sshField()).toHaveValue('putty.exe -load !H');
+    expect(sshField()).toHaveAttribute('placeholder', 'штатный клиент площадки');
+    expect(patternNote()?.getAttribute('data-ssh-client-patterns')).toBe('!! !H !@ !U !/');
+    expect(patternNote()?.textContent).toContain('!U — пользователь адреса');
+    // Секрет в аргументы процесса не уходит: страница обязана это писать, а не молчать.
+    expect(screen.getByText(/Пароль, порт, ключ и имя сеанса строка не получает/)).toBeTruthy();
+  });
+
+  it('поле клиента не подменяет программу правки на соседней странице', () => {
+    renderPanel('micro', NO_COLUMNS, 'commands', { settings: { sshClient: 'putty.exe -load !H' } });
+
+    // Поля страниц читают один черновик, и перепутать их можно одной строкой `value=`:
+    // страница правки обязана показывать свою настройку, а не строку запуска клиента.
+    fireEvent.click(screen.getByRole('button', { name: 'Правка' }));
+    expect(page()).toBe('editor');
+    expect(field()).toHaveValue('micro');
+  });
+
+  it('пустое поле остаётся штатным клиентом площадки', () => {
+    renderPanel('', NO_COLUMNS, 'commands');
+
+    expect(sshField()).toHaveValue('');
+    expect(summary()).not.toContain('внешний SSH-клиент');
+  });
+
+  it('введённая строка применяется целиком по Enter в поле', () => {
+    const { onApplySettings, onClose } = renderPanel('', NO_COLUMNS, 'commands');
+
+    fireEvent.change(sshField(), { target: { value: '  wt.exe ssh !H  ' } });
+    expect(summary()).toContain('внешний SSH-клиент: wt.exe');
+    fireEvent.keyDown(sshField(), { key: 'Enter' });
+
+    expect(onApplySettings).toHaveBeenCalledWith(expect.objectContaining({ sshClient: 'wt.exe ssh !H' }));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it('строка с управляющим знаком применяется штатным клиентом, а не половиной команды', () => {
+    const { onApplySettings } = renderPanel('', NO_COLUMNS, 'commands');
+
+    // До слоя доходит только табуляция: перевод строки текстовое поле срезает само. Без чистки
+    // строка ушла бы в запуск двумя аргументами вместо отказного пустого значения.
+    fireEvent.change(sshField(), { target: { value: 'putty.exe\t-t !H' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
+
+    expect(onApplySettings).toHaveBeenCalledWith(expect.objectContaining({ sshClient: '' }));
+  });
+
+  it('введённый клиент не трогает соседние поля страницы', () => {
+    const { onApplySettings } = renderPanel('', NO_COLUMNS, 'commands', { cmdHistory: ['git status'] });
+
+    fireEvent.change(sshField(), { target: { value: ' Kitty.exe !H ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
+
+    expect(onApplySettings).toHaveBeenCalledWith(
+      expect.objectContaining({ sshClient: 'Kitty.exe !H', saveCmdHistory: false, cmdHistory: [] }),
+    );
   });
 });

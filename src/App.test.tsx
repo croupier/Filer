@@ -17,6 +17,9 @@ const mocks = vi.hoisted(() => ({
   // WINSCP 1.5: домашняя папка площадки — системный вызов; подстановка нужна, чтобы
   // отказ и успех различались без демо-таймеров.
   knownDirectory: vi.fn(),
+  // WINSCP 1.7: запуск внешнего клиента — системный вызов. Без подстановки проверка видела бы
+  // только демо-отказ слоя `files.ts`, а не аргументы, которые приложение собрало из настройки.
+  openSshClient: vi.fn(),
   prepareTransfer: vi.fn(),
   prepareRename: vi.fn(),
   prepareCreate: vi.fn(),
@@ -58,6 +61,7 @@ vi.mock('./lib/files', async (importOriginal) => {
     checkTransferCapacity: mocks.checkTransferCapacity,
     compareDirectories: mocks.compareDirectories,
     knownDirectory: mocks.knownDirectory,
+    openSshClient: mocks.openSshClient,
     prepareTransfer: mocks.prepareTransfer,
     prepareRename: mocks.prepareRename,
     prepareCreate: mocks.prepareCreate,
@@ -523,6 +527,8 @@ vi.mock('./components/MenuBar', () => ({
         // WINSCP 1.9: у режима два входа — пункт меню и клавиша Ctrl+Alt+B; флажок наблюдаем
         // через data-menu-sync-browse выше.
         'panel.syncBrowse',
+        // WINSCP 1.7: у внешнего клиента тоже два входа, и запуск проверяется обоими.
+        'panel.sshClient',
         'bookmark.home',
         // TC 3.6, шаг 2: оба входа в свой набор живут в меню «Вид».
         'panel.columns-custom',
@@ -575,6 +581,9 @@ beforeEach(() => {
   // Домашняя папка по умолчанию не найдена: подставить каталог обязана сама проверка,
   // иначе она утверждала бы отказ там, где ожидает переход (замер 08.12, Этап 195).
   mocks.knownDirectory.mockReset().mockResolvedValue(null);
+  // WINSCP 1.7: запуск внешнего клиента штатно удачный — отказ подставляет сама проверка,
+  // иначе она утверждала бы ошибку там, где ожидает журнал успеха (замер 08.12, Этап 195).
+  mocks.openSshClient.mockReset().mockResolvedValue(undefined);
   mocks.expandSelection.mockReset().mockResolvedValue([
     {
       name: 'a.txt', path: '/tmp/src/a.txt', isDir: false, size: 1, modified: 1,
@@ -2024,6 +2033,7 @@ describe('App editor settings', () => {
       windowGeometries: {},
       syncBrowse: false,
       sessionColors: {},
+      sshClient: '',
     });
     expect(gear().getAttribute('title')).toBe('Настройки — правка: notepad2.exe');
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -4928,5 +4938,116 @@ describe('цвет вкладки на подключение в приложе�
     expect(row).toContain('Цвет вкладки');
     expect(row).toContain('восьми имён');
     expect(row).toContain('WebView2');
+  });
+});
+
+// WINSCP 1.7: у внешнего SSH-клиента два входа — пункт меню и донорская `Ctrl+P`. Запуск строится
+// слоем `sshClient.ts` из настройки, поэтому проверка видит и аргументы вызова, и названный отказ:
+// молчаливый пункт неотличим от неработающего (правило наблюдаемого следствия, Этап 195).
+describe('внешний SSH-клиент активной панели (WINSCP 1.7)', () => {
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const call = () => mocks.openSshClient.mock.calls[0] ?? null;
+  const logLines = () => Array.from(document.querySelectorAll('[data-log]')).map((node) => ({
+    level: node.getAttribute('data-log'),
+    text: node.textContent ?? '',
+  }));
+  const told = (fragment: string, level: string) =>
+    logLines().some((line) => line.level === level && line.text.includes(fragment));
+
+  function withSettings(settings: Record<string, unknown>) {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...DEFAULT_SETTINGS, ...settings }));
+  }
+
+  it('пункт меню ведёт адрес активной панели и аргументы из строки настройки', async () => {
+    withSettings({ sshClient: ' putty.exe -load !H ' });
+    render(<App />);
+    click('Открыть удалённый каталог left');
+    click('panel.sshClient');
+
+    await waitFor(() => expect(call()).not.toBeNull());
+    expect(call()).toEqual(['macmini:/tmp/x', 'putty.exe', ['-load', 'macmini']]);
+    expect(told('SSH-клиент открыт: putty.exe (macmini:/tmp/x)', 'success')).toBe(true);
+  });
+
+  it('донорская Ctrl+P ведёт тот же запуск, что пункт меню', async () => {
+    withSettings({ sshClient: 'wt.exe ssh -w new-tab !H' });
+    render(<App />);
+    click('Открыть удалённый каталог left');
+    fireEvent.keyDown(window, { key: 'p', code: 'KeyP', ctrlKey: true });
+
+    // Сверка по `code`: на русской раскладке на этой клавише другой символ, и проверка по `key`
+    // оставила бы сочетание работающим только для половины раскладок.
+    await waitFor(() => expect(call()).not.toBeNull());
+    expect(call()).toEqual(['macmini:/tmp/x', 'wt.exe', ['ssh', '-w', 'new-tab', 'macmini']]);
+  });
+
+  it('пустая строка настройки оставляет штатный клиент площадки', async () => {
+    render(<App />);
+    click('Открыть удалённый каталог left');
+    click('panel.sshClient');
+
+    await waitFor(() => expect(call()).not.toBeNull());
+    expect(call()).toEqual(['macmini:/tmp/x', '', []]);
+    expect(told('SSH-клиент открыт: штатный клиент площадки (macmini:/tmp/x)', 'success')).toBe(true);
+  });
+
+  it('строка из диалога настроек действует без перезапуска', async () => {
+    render(<App />);
+    click('Открыть удалённый каталог left');
+    click('Настройки');
+    const dialog = screen.getByRole('dialog', { name: 'Настройки' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Команды' }));
+    fireEvent.change(within(dialog).getByRole('textbox', { name: 'Внешний SSH-клиент для удалённой панели' }), {
+      target: { value: 'kitty.exe !H' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
+    click('panel.sshClient');
+
+    // Зависимость обработчика обязана включать настройку: без неё замыкание держит значение на
+    // момент последнего пересоздания, и назначенный клиент работал бы только после перехода.
+    // Поэтому панель двигается до применения: иначе шаг сам обновил бы обработчик.
+    await waitFor(() => expect(call()).not.toBeNull());
+    expect(call()).toEqual(['macmini:/tmp/x', 'kitty.exe', ['macmini']]);
+  });
+  it('локальная панель отказывает уровнем warning и не зовёт клиент', () => {
+    withSettings({ sshClient: 'putty.exe !H' });
+    render(<App />);
+    click('Выделить всё слева');
+    click('panel.sshClient');
+
+    expect(told('SSH-клиент: активная панель не показывает удалённый каталог', 'warning')).toBe(true);
+    expect(call()).toBeNull();
+  });
+
+  it('шаблон без адреса подключения отклоняется, и клиент не запускается', () => {
+    // Донор дописывает `-load <site>` сам; профиля клиента под именем сеанса у приложения нет.
+    withSettings({ sshClient: 'putty.exe -t' });
+    render(<App />);
+    click('Открыть удалённый каталог left');
+    click('panel.sshClient');
+
+    expect(told('SSH-клиент: в шаблоне нет адреса подключения', 'warning')).toBe(true);
+    expect(call()).toBeNull();
+  });
+
+  it('отказ площадки назван журналом уровня error', async () => {
+    withSettings({ sshClient: 'putty.exe !H' });
+    mocks.openSshClient.mockRejectedValueOnce(new Error('putty.exe не найден'));
+    render(<App />);
+    click('Открыть удалённый каталог left');
+    click('panel.sshClient');
+
+    await waitFor(() => expect(told('SSH-клиент: putty.exe не найден', 'error')).toBe(true));
+    expect(told('SSH-клиент открыт', 'success')).toBe(false);
+  });
+
+  it('строка справки называет клавишу и смысл пустого поля', async () => {
+    render(<App />);
+    click('help.keys.navigation');
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+    const row = within(dialog).getByText(/Внешний SSH-клиент на адрес активной панели/).parentElement?.textContent ?? '';
+    expect(row).toContain('Ctrl+P');
+    expect(row).toContain('локальная панель — отказ');
+    expect(row).toContain('штатный клиент площадки');
   });
 });
