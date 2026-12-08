@@ -3,6 +3,8 @@ import type { Bookmark as BookmarkEntry } from '../types';
 import type { MenuNode } from './MenuSurface';
 import { MenuList } from './MenuSurface';
 import { orientationMenuItem, type PanelOrientation } from '../lib/layout';
+import { currentPlatform } from '../lib/files';
+import { quitShortcutKey } from '../lib/hotkeys';
 import {
   ArrowLeftRight,
   Bookmark,
@@ -77,10 +79,10 @@ const menus: MenuDefinition[] = [
       { label: 'Хеш SHA-256', icon: Hash, action: 'file.hash' },
       { separator: true },
       // Донорский «Quit» — последний пункт меню Files («Menu Files … Quit»,
-      // `.sandbox/tc-help/menu_files.htm`), а «ALT+F4 Exit» — донорное сочетание
-      // («File operations … ALT+F4 Exit», `.sandbox/tc-help/menu_fileoperations.htm`).
-      // Пункт называет клавишу, саму её приложение не перехватывает.
-      { label: 'Закрыть', icon: X, shortcut: 'Alt+F4', action: 'file.quit' },
+      // `.sandbox/tc-help/menu_files.htm`). Клавишу выхода донор называет только для
+      // Windows («File operations … ALT+F4 Exit», `.sandbox/tc-help/menu_fileoperations.htm`),
+      // поэтому её печатает слой `quitShortcutKey` по платформе, а не разметка меню.
+      { label: 'Закрыть', icon: X, action: 'file.quit' },
     ],
   },
   {
@@ -254,6 +256,7 @@ export function MenuBar({
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const hoverOpenedRef = useRef<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const platform = currentPlatform();
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
@@ -281,6 +284,9 @@ export function MenuBar({
         const Icon = menu.icon;
         const isOpen = openMenu === menu.label;
         const items = menu.items.map((item) => {
+          // TC 3.12, #333 (г): клавиша выхода печатается по платформе — донор называет
+          // её только для Windows, на macOS и Linux пункт остаётся без клавиши.
+          if (item.action === 'file.quit') return { ...item, shortcut: quitShortcutKey(platform) };
           if (item.action === 'view.hidden') return { ...item, checked: showHidden };
           if (item.action === 'view.selectedOnly') return { ...item, checked: selectedOnly };
           if (item.action === 'view.quickView') return { ...item, checked: quickView };

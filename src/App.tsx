@@ -32,7 +32,7 @@ import { quitGuard, runTask, syncPlan, type JobEvent, type JobIdleEvent } from '
 import { useJobs } from './lib/useJobs';
 import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from './lib/format';
 import { APP_VERSION } from './lib/version';
-import { isUnmodifiedFileHotkey } from './lib/hotkeys';
+import { isUnmodifiedFileHotkey, quitHelpRow } from './lib/hotkeys';
 import { algorithmFromAction, DEFAULT_HASH_ALGORITHM, hashLabel } from './lib/hash';
 import { multicopyTargets, structureBase } from './lib/transfer';
 import { entriesFromDroppedPaths, panelSideAtPoint } from './lib/dragDrop';
@@ -895,7 +895,7 @@ export default function App() {
     return true;
   }, [jobs, setDialog, stopLiveJobsAndQuit]);
 
-  /// «Закрыть» с напечатанной `Alt+F4` — донорский выход: «ALT+F4 Exit | Minimize
+  /// «Закрыть» — донорский выход: «ALT+F4 Exit | Minimize
   /// (with option MinimizeOnClose in wincmd.ini)» (`.sandbox/tc-help/keyboard.htm`) и
   /// «Closes Total Commander and saves the current directories to the file wincmd.ini»
   /// (`.sandbox/tc-help/proc_quit.htm`). Отдельного шага сохранения перед закрытием нет:
@@ -1958,7 +1958,7 @@ export default function App() {
             { label: 'Ctrl+Shift+L', value: 'Закрепить вкладку: вход в другой каталог уйдёт в новую' },
             { label: 'Ctrl+\\', value: 'Вернуть активную вкладку на закреплённый каталог (режим «Закрепить с возвратом каталога»)' },
             { label: 'Ctrl+F8', value: 'Дерево каталогов вместо списка активной панели' },
-            { label: 'Alt+F4', value: 'Закрыть окно (Файл → «Закрыть»): клавишу держит оболочка окна, приложение её не перехватывает' },
+            quitHelpRow(currentPlatform()),
             { label: 'Alt+S', value: 'Синхронизация' },
             { label: 'Esc', value: 'Отменить задачу' },
           ]
@@ -2372,7 +2372,9 @@ export default function App() {
           closeActivePanel();
           break;
         // Донорский «Quit» внизу меню Files («Menu Files … Quit», `.sandbox/tc-help/menu_files.htm`).
-        // `Alt+F4` в пункте только напечатана: клавишу держит оболочка окна, перехват
+        // Строка 3.12 (#333 (г)): печать клавиши теперь идёт из слоя — на Windows пункт
+        // держит напечатанную `Alt+F4`, вне Windows остаётся без клавиши, потому что донор
+        // называет её только для Windows. В обоих случаях клавишу держит оболочка: перехват
         // оставил бы приложение с двумя значениями одной клавиши.
         case 'file.quit':
           void quitApp();

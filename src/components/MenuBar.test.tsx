@@ -227,17 +227,46 @@ describe('MenuBar', () => {
   });
 
   // Донорский «Quit» — последний пункт меню Files («Menu Files … Quit»,
-  // `.sandbox/tc-help/menu_files.htm`), а `Alt+F4` донор называет клавишей выхода
-  // («File operations … ALT+F4 Exit», `.sandbox/tc-help/menu_fileoperations.htm`).
-  it('пункт «Закрыть» печатает донорскую Alt+F4 и шлёт выход', () => {
+  // `.sandbox/tc-help/menu_files.htm`), а `Alt+F4` донор называет клавишей выхода только
+  // для Windows («File operations … ALT+F4 Exit», `.sandbox/tc-help/menu_fileoperations.htm`).
+  // `currentPlatform()` читает `navigator.userAgent`, а jsdom отдаёт свою строку без имён
+  // платформ, поэтому тест обязан ставить её сам — иначе он утверждает ветку `unknown`.
+  it('пункт «Закрыть» печатает Alt+F4 на Windows и шлёт выход', () => {
     const onAction = vi.fn();
-    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Файл' }));
-    const item = screen.getByRole('menuitem', { name: /^Закрыть/ });
-    expect(item.textContent).toContain('Alt+F4');
+    Object.defineProperty(navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      configurable: true,
+    });
+    try {
+      render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Файл' }));
+      const item = screen.getByRole('menuitem', { name: /^Закрыть/ });
+      expect(item.textContent).toContain('Alt+F4');
 
-    fireEvent.click(item);
-    expect(onAction).toHaveBeenCalledWith('file.quit', ['Файл', 'Закрыть']);
+      fireEvent.click(item);
+      expect(onAction).toHaveBeenCalledWith('file.quit', ['Файл', 'Закрыть']);
+    } finally {
+      Reflect.deleteProperty(navigator, 'userAgent');
+    }
+  });
+
+  it('вне Windows пункт «Закрыть» остаётся живым, но без донорской клавиши', () => {
+    const onAction = vi.fn();
+    Object.defineProperty(navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15',
+      configurable: true,
+    });
+    try {
+      render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Файл' }));
+      const item = screen.getByRole('menuitem', { name: /^Закрыть/ });
+      expect(item.textContent).not.toContain('Alt+F4');
+
+      fireEvent.click(item);
+      expect(onAction).toHaveBeenCalledWith('file.quit', ['Файл', 'Закрыть']);
+    } finally {
+      Reflect.deleteProperty(navigator, 'userAgent');
+    }
   });
 });
 

@@ -1723,9 +1723,47 @@ describe('история каталогов (TC 3.10)', () => {
     expect(within(dialog).getByText('Alt+Shift+Down').parentElement?.textContent).toContain('История каталогов с поиском');
     expect(within(dialog).getByText('Alt+Shift+Up').parentElement?.textContent).toContain('Часто используемые каталоги');
     expect(within(dialog).getByText('Alt+Left').parentElement?.textContent).toContain('или Alt+Down');
-    // Строка 3.7: `Alt+F4` напечатана в пункте «Закрыть», поэтому справка обязана называть
-    // ту же границу — иначе пользователь искал бы перехват клавиши приложением.
-    expect(within(dialog).getByText('Alt+F4').parentElement?.textContent).toContain('не перехватывает');
+  });
+});
+
+// Строка 3.12 (#333 (г)): донорская `Alt+F4` — сочетание Windows, поэтому справка обязана
+// называть выход пунктом меню на других платформах. `currentPlatform()` читает
+// `navigator.userAgent`, а jsdom отдаёт строку без имён платформ, так что обе ветки
+// ставит сама проверка — иначе она утверждает ветку `unknown`.
+describe('клавиша выхода в справке по платформе (TC 3.12)', () => {
+  const openKeys = async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.navigation' }));
+    return waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+  };
+  const useUserAgent = (ua: string) => {
+    Object.defineProperty(navigator, 'userAgent', { value: ua, configurable: true });
+  };
+
+  it('на Windows справка печатает Alt+F4 и границу перехвата', async () => {
+    useUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36');
+    try {
+      render(<App />);
+      const dialog = await openKeys();
+      const row = within(dialog).getByText('Alt+F4').parentElement;
+      expect(row?.textContent).toContain('не перехватывает');
+      expect(row?.textContent).toContain('один страж');
+    } finally {
+      Reflect.deleteProperty(navigator, 'userAgent');
+    }
+  });
+
+  it('на macOS выход ведётся пунктом меню без донорской клавиши', async () => {
+    useUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15');
+    try {
+      render(<App />);
+      const dialog = await openKeys();
+      const row = within(dialog).getByText('Файл → «Закрыть»').parentElement;
+      expect(row?.textContent).toContain('оболочка macOS');
+      expect(row?.textContent).toContain('не обещается');
+      expect(within(dialog).queryByText('Alt+F4')).toBeNull();
+    } finally {
+      Reflect.deleteProperty(navigator, 'userAgent');
+    }
   });
 });
 
