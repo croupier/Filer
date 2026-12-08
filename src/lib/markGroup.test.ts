@@ -9,7 +9,10 @@ import {
   markGroupHasNoCondition,
   markGroupLog,
   markGroupProblems,
+  markTallyLog,
   type MarkGroupDraft,
+  type MarkGroupMode,
+  type MarkTallyBody,
 } from './markGroup';
 
 function file(
@@ -278,7 +281,7 @@ describe('markGroupLog', () => {
   it('пустую выборку называет предупреждением с числом строк страницы', () => {
     const empty = markGroupDraftToFilter(draft({ kind: 'dirs', hidden: 'yes' }));
     const outcome = applyMarkGroup(entries, empty, 'add', new Set());
-    const log = markGroupLog('add', empty, outcome, entries.length);
+    const log = markGroupLog('add', empty, outcome, entries.length, 0, false);
     expect(log.level).toBe('warning');
     expect(log.text).toBe('Группа: ни одна строка не подходит · только каталоги · скрытый: да · строк 3');
   });
@@ -286,25 +289,25 @@ describe('markGroupLog', () => {
   it('печатает отмеченные, подходящие и объём страницы рядом с условиями', () => {
     const outcome = applyMarkGroup(entries, filter, 'add', new Set());
     expect(outcome.changed).toBe(2);
-    expect(markGroupLog('add', filter, outcome, entries.length).text).toBe(
-      `Группа: отмечено 2 из 3 строк, подошло 2 (${CONDITIONS})`,
+    expect(markGroupLog('add', filter, outcome, entries.length, 0, false).text).toBe(
+      `Группа: отмечено 2 из 3 строк, подошло 2 · ${CONDITIONS}`,
     );
   });
 
   it('отличает снятие от отметки в той же строке', () => {
     const marked = new Set(entries.map((item) => item.path));
     const outcome = applyMarkGroup(entries, filter, 'remove', marked);
-    expect(markGroupLog('remove', filter, outcome, entries.length).text).toBe(
-      `Группа: снято 2 из 3 строк, подошло 2 (${CONDITIONS})`,
+    expect(markGroupLog('remove', filter, outcome, entries.length, 0, false).text).toBe(
+      `Группа: снято 2 из 3 строк, подошло 2 · ${CONDITIONS}`,
     );
   });
 
   it('говорит «отмечать нечего», когда группа уже отмечена целиком', () => {
     const marked = new Set([entries[0]!.path, entries[1]!.path]);
     const outcome = applyMarkGroup(entries, filter, 'add', marked);
-    const log = markGroupLog('add', filter, outcome, entries.length);
-    expect(log.level).toBe('info');
-    expect(log.text).toBe(`Группа: подошло 2 из 3 строк, отмечать нечего (${CONDITIONS})`);
+    const log = markGroupLog('add', filter, outcome, entries.length, 0, false);
+    expect(log.level).toBe('warning');
+    expect(log.text).toBe(`Группа: подошло 2 из 3 строк, отмечать нечего · ${CONDITIONS}`);
     expect(outcome.changed).toBe(0);
   });
 
@@ -313,16 +316,137 @@ describe('markGroupLog', () => {
     // строки под условия на странице есть.
     const marked = new Set([entries[2]!.path]);
     const outcome = applyMarkGroup(entries, filter, 'remove', marked);
-    const log = markGroupLog('remove', filter, outcome, entries.length);
-    expect(log.text).toBe(`Группа: подошло 2 из 3 строк, снимать нечего (${CONDITIONS})`);
+    const log = markGroupLog('remove', filter, outcome, entries.length, 0, false);
+    expect(log.text).toBe(`Группа: подошло 2 из 3 строк, снимать нечего · ${CONDITIONS}`);
     expect(outcome.changed).toBe(0);
     expect(outcome.paths).toEqual(marked);
   });
 
   it('строка журнала называет условия, а не только числа', () => {
     const outcome = applyMarkGroup(entries, filter, 'add', new Set());
-    const log = markGroupLog('add', filter, outcome, entries.length);
+    const log = markGroupLog('add', filter, outcome, entries.length, 0, false);
     expect(log.text.includes(CONDITIONS)).toBe(true);
+  });
+
+  it('окно группы передаёт охват в общую форму итога', () => {
+    const outcome = applyMarkGroup(entries, filter, 'add', new Set());
+    expect(markGroupLog('add', filter, outcome, entries.length, 7, false).text).toBe(
+      `Группа: отмечено 2 из 3 строк, подошло 2 · ${CONDITIONS} · вне страницы ещё 7 объектов`,
+    );
+    expect(markGroupLog('add', filter, outcome, entries.length, 7, true).text).toBe(
+      `Группа: отмечено 2 из 3 строк, подошло 2 · ${CONDITIONS} · область «весь каталог» снята`,
+    );
+  });
+});
+
+type AddTally = MarkTallyBody & { mode: MarkGroupMode; changed: number };
+type FlipTally = MarkTallyBody & { mode: 'invert'; added: number; removed: number };
+
+/// Черновик итога для одного режима отметки: сторона ровно одна, поэтому и
+/// счётчик один — вторая величина у этого члена объединения не существует.
+function tally(overrides: Partial<AddTally> = {}): AddTally {
+  return {
+    subject: 'Группа',
+    conditions: 'только файлы',
+    mode: 'add',
+    changed: 2,
+    matched: 2,
+    total: 4,
+    outside: 0,
+    scopeDropped: false,
+    ...overrides,
+  };
+}
+
+/// Черновик итога инверсии: одна команда меняет строки в обе стороны, поэтому
+/// здесь оба числа.
+function invertTally(overrides: Partial<FlipTally> = {}): FlipTally {
+  return {
+    subject: 'Инверсия',
+    conditions: 'только файлы',
+    mode: 'invert',
+    added: 2,
+    removed: 1,
+    matched: 3,
+    total: 4,
+    outside: 0,
+    scopeDropped: false,
+    ...overrides,
+  };
+}
+
+describe('markTallyLog', () => {
+  it('общая форма итога ставит название команды в начало строки', () => {
+    expect(markTallyLog(invertTally({ added: 1, removed: 3, matched: 4 })).text).toBe(
+      'Инверсия: отмечено 1, снято 3 из 4 строк, подошло 4 · только файлы',
+    );
+    expect(markTallyLog(tally({ subject: 'Расширение', conditions: '.txt' })).text).toBe(
+      'Расширение: отмечено 2 из 4 строк, подошло 2 · .txt',
+    );
+  });
+
+  it('охват называет одним из двух: число строк вне страницы либо снятую область', () => {
+    expect(markTallyLog(tally({ outside: 5 })).text).toBe(
+      'Группа: отмечено 2 из 4 строк, подошло 2 · только файлы · вне страницы ещё 5 объектов',
+    );
+    expect(markTallyLog(tally({ outside: 5, scopeDropped: true })).text).toBe(
+      'Группа: отмечено 2 из 4 строк, подошло 2 · только файлы · область «весь каталог» снята',
+    );
+    // Граница «одна строка вне страницы»: перевёрнутый знак в сравнении молчал бы
+    // ровно на ней, а не на круглом числе.
+    expect(markTallyLog(tally({ outside: 1 })).text).toBe(
+      'Группа: отмечено 2 из 4 строк, подошло 2 · только файлы · вне страницы ещё 1 объект',
+    );
+  });
+
+  it('хвоста про охват нет, когда страница целая и область не снималась', () => {
+    const text = markTallyLog(tally()).text;
+    expect(text).toBe('Группа: отмечено 2 из 4 строк, подошло 2 · только файлы');
+    expect(text.includes('вне страницы')).toBe(false);
+    expect(text.includes('снята')).toBe(false);
+  });
+
+  it('инверсия печатает нулевую сторону вместо пустого съёма', () => {
+    // Инверсия переворачивает каждую подошедшую строку, поэтому ветки «менять
+    // нечего» у неё нет: нулевое снятие — это факт, а не отказ.
+    const log = markTallyLog(invertTally({ added: 3, removed: 0, matched: 3 }));
+    expect(log.level).toBe('info');
+    expect(log.text).toBe('Инверсия: отмечено 3, снято 0 из 4 строк, подошло 3 · только файлы');
+    expect(log.text.includes('нечего')).toBe(false);
+  });
+
+  it('пустой съём на недогруженной странице называет и остаток строк', () => {
+    expect(markTallyLog(tally({ changed: 0, matched: 2, outside: 7 })).text).toBe(
+      'Группа: подошло 2 из 4 строк, отмечать нечего · только файлы · вне страницы ещё 7 объектов',
+    );
+    expect(markTallyLog(tally({ changed: 0, matched: 2, outside: 7, scopeDropped: true })).text).toBe(
+      'Группа: подошло 2 из 4 строк, отмечать нечего · только файлы · область «весь каталог» снята',
+    );
+  });
+
+  it('пустой выборке тоже нужен охват: область снимается и без подходящих строк', () => {
+    const page = markTallyLog(tally({ matched: 0, changed: 0, outside: 9 }));
+    expect(page.level).toBe('warning');
+    expect(page.text).toBe('Группа: ни одна строка не подходит · только файлы · строк 4 · вне страницы ещё 9 объектов');
+    const dropped = markTallyLog(tally({ matched: 0, changed: 0, outside: 9, scopeDropped: true }));
+    expect(dropped.text).toBe('Группа: ни одна строка не подходит · только файлы · строк 4 · область «весь каталог» снята');
+    // Целая страница без снятой области остаётся голой: «вне страницы ещё 0 объектов»
+    // читалось бы как сомнение в собственном счётчике.
+    expect(markTallyLog(tally({ matched: 0, changed: 0 })).text).toBe(
+      'Группа: ни одна строка не подходит · только файлы · строк 4',
+    );
+    expect(markTallyLog(invertTally({ matched: 0, added: 0, removed: 0 })).text).toBe(
+      'Инверсия: ни одна строка не подходит · только файлы · строк 4',
+    );
+  });
+
+  it('изменение отметки решает уровень: предупреждение без изменённых строк', () => {
+    expect(markTallyLog(tally({ changed: 0 })).level).toBe('warning');
+    expect(markTallyLog(tally({ mode: 'remove', changed: 0 })).level).toBe('warning');
+    expect(markTallyLog(tally({ mode: 'remove', changed: 2 })).text).toBe(
+      'Группа: снято 2 из 4 строк, подошло 2 · только файлы',
+    );
+    expect(markTallyLog(invertTally({ added: 1, removed: 1 })).level).toBe('info');
   });
 });
 

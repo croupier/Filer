@@ -127,6 +127,7 @@ import {
   applyMarkGroup,
   emptyMarkGroupDraft,
   markGroupLog,
+  markTallyLog,
   type MarkGroupDraft,
   type MarkGroupMode,
 } from '../lib/markGroup';
@@ -1930,21 +1931,43 @@ export function FilePanel({
         onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
         return;
       }
-      setSelectedPaths((current) => {
-        const next = new Set<string>();
-        entries.forEach((item) => {
-          const marked = current.has(item.path);
-          if (target === 'files' && item.isDir) {
-            if (marked) next.add(item.path);
-            return;
-          }
-          if (!marked) next.add(item.path);
-        });
-        return next;
+      const next = new Set<string>();
+      let added = 0;
+      let removed = 0;
+      let matched = 0;
+      entries.forEach((item) => {
+        const marked = selectedPaths.has(item.path);
+        if (target === 'files' && item.isDir) {
+          // Каталог под «только файлы» остаётся таким, каким его оставила
+          // предыдущая команда, и в счётчик подходящих не входит.
+          if (marked) next.add(item.path);
+          return;
+        }
+        matched += 1;
+        if (!marked) {
+          next.add(item.path);
+          added += 1;
+        } else {
+          removed += 1;
+        }
       });
+      const scopeDropped = selectionScope !== null;
+      setSelectedPaths(next);
       setSelectionScope(null);
+      const line = markTallyLog({
+        subject: 'Инверсия',
+        conditions: target === 'files' ? 'только файлы' : 'файлы и каталоги',
+        mode: 'invert',
+        added,
+        removed,
+        matched,
+        total: entries.length,
+        outside: Math.max(0, totalEntries - entries.length),
+        scopeDropped,
+      });
+      onLog(`${panelName}: ${line.text}`, line.level);
     },
-    [entries, loading, onLog, panelName],
+    [entries, loading, onLog, panelName, selectionScope, selectedPaths, totalEntries],
   );
 
   /// TC `F4`: правится файл под курсором, а не выделение — донор отметки для
@@ -2249,18 +2272,37 @@ export function FilePanel({
         return;
       }
       const extension = source.extension;
-      setSelectedPaths((current) => {
-        const next = new Set(current);
-        entries.forEach((item) => {
-          if (item.isDir || item.extension !== extension) return;
+      const next = new Set(selectedPaths);
+      let changed = 0;
+      let matched = 0;
+      entries.forEach((item) => {
+        // Каталог под расширение не подходит: поля `extension` у строки каталога нет.
+        if (item.isDir || item.extension !== extension) return;
+        matched += 1;
+        // Сторона у этой команды одна: режим выбран до обхода, поэтому второй счётчик
+        // здесь был бы полем, которое ни одна строка журнала не печатает.
+        if (mode === 'add' ? !next.has(item.path) : next.has(item.path)) {
           if (mode === 'add') next.add(item.path);
           else next.delete(item.path);
-        });
-        return next;
+          changed += 1;
+        }
       });
+      const scopeDropped = selectionScope !== null;
+      setSelectedPaths(next);
       setSelectionScope(null);
+      const line = markTallyLog({
+        subject: 'Расширение',
+        conditions: extension ? `.${extension}` : 'файлы без точки',
+        mode,
+        changed,
+        matched,
+        total: entries.length,
+        outside: Math.max(0, totalEntries - entries.length),
+        scopeDropped,
+      });
+      onLog(`${panelName}: ${line.text}`, line.level);
     },
-    [cursor, entries, loading, onLog, panelName, visibleEntries],
+    [cursor, entries, loading, onLog, panelName, selectionScope, selectedPaths, totalEntries, visibleEntries],
   );
 
   /// Окно группы (TC 1.5, донорские `Num +` и `Num -`). На пустой странице окно не
@@ -2298,13 +2340,21 @@ export function FilePanel({
   const applyMarkGroupDraft = useCallback(
     (mode: MarkGroupMode, filter: SearchFilter) => {
       const outcome = applyMarkGroup(entries, filter, mode, selectedPaths);
+      const scopeDropped = selectionScope !== null;
       setSelectedPaths(outcome.paths);
       setSelectionScope(null);
-      const line = markGroupLog(mode, filter, outcome, entries.length);
+      const line = markGroupLog(
+        mode,
+        filter,
+        outcome,
+        entries.length,
+        Math.max(0, totalEntries - entries.length),
+        scopeDropped,
+      );
       onLog(`${panelName}: ${line.text}`, line.level);
       closeMarkGroup();
     },
-    [closeMarkGroup, entries, onLog, panelName, selectedPaths],
+    [closeMarkGroup, entries, onLog, panelName, selectionScope, selectedPaths, totalEntries],
   );
 
   /// Снимок отметки (TC 1.5, #348): живёт в панели, потому что какие пути отмечены

@@ -1,5 +1,6 @@
 import type { FileEntry } from '../types';
 import type { SearchFilter, SearchKind } from './files';
+import { formatCount } from './format';
 import {
   describeFilter,
   hitPassesFilter,
@@ -158,6 +159,70 @@ export function applyMarkGroup(
   return { paths: next, matched, changed };
 }
 
+/// Одна форма итога отметки (#351): окно группы, отметка по цифре, инверсия и
+/// группа по расширению называют одни и те же величины — что изменилось, сколько
+/// подошло, по каким условиям и какой охват. Нулевой результат уходит уровнем
+/// `warning`: молчание пользователь прочёл бы как «группа отмечена».
+///
+/// Число изменений разделено типом, а не проверкой: у отметки по условию сторона
+/// ровно одна — набор либо пополняется, либо очищается, — и вторая в строке не
+/// печатается ни при каком входе. Держать для неё ноль означало бы иметь поле,
+/// которое ни одна правка не делает наблюдаемым. У инверсии сторон две: одна
+/// команда переводит строки в обе стороны сразу, и обе печатаются.
+export interface MarkTallyBody {
+  /// Название команды в начале строки: «Группа», «Отметка», «Инверсия», «Расширение».
+  subject: string;
+  /// Что применялось: условия окна, состав отметки или расширение под курсором.
+  conditions: string;
+  matched: number;
+  total: number;
+  /// Строки каталога вне загруженной страницы: отметка до них не доходит.
+  outside: number;
+  /// Панель снимала объявленную область «весь каталог».
+  scopeDropped: boolean;
+}
+
+export type MarkTally =
+  | (MarkTallyBody & { mode: 'invert'; added: number; removed: number })
+  | (MarkTallyBody & { mode: MarkGroupMode; changed: number });
+
+export function markTallyLog(tally: MarkTally): { text: string; level: 'info' | 'warning' } {
+  const { subject, conditions, matched, total, outside, scopeDropped } = tally;
+  // Фразы охвата касаются одного множества, поэтому выбирается одна: либо область
+  // снята и объекты остальных страниц перестали быть отмечены, либо страницы
+  // хватало и недогруженные строки просто не участвовали.
+  const scope = scopeDropped
+    ? ' · область «весь каталог» снята'
+    : outside > 0
+      ? ` · вне страницы ещё ${formatCount(outside)}`
+      : '';
+  if (matched === 0) {
+    // Охват называется и здесь: снятая область убирает отметку с объектов других
+    // страниц даже когда на странице не подошло ничего, и без фразы журнал
+    // описывал бы чистый отказ там, где выделение всё же изменилось.
+    return {
+      text: `${subject}: ни одна строка не подходит · ${conditions} · строк ${total}${scope}`,
+      level: 'warning',
+    };
+  }
+  // Инверсия в ветку «менять нечего» не входит: она переворачивает каждую
+  // подошедшую строку, поэтому изменений у неё столько же, сколько подошедших.
+  if (tally.mode !== 'invert' && tally.changed === 0) {
+    const idle = tally.mode === 'add' ? 'отмечать нечего' : 'снимать нечего';
+    return {
+      text: `${subject}: подошло ${matched} из ${total} строк, ${idle} · ${conditions}${scope}`,
+      level: 'warning',
+    };
+  }
+  const verb =
+    tally.mode === 'invert'
+      ? `отмечено ${tally.added}, снято ${tally.removed}`
+      : tally.mode === 'add'
+        ? `отмечено ${tally.changed}`
+        : `снято ${tally.changed}`;
+  return { text: `${subject}: ${verb} из ${total} строк, подошло ${matched} · ${conditions}${scope}`, level: 'info' };
+}
+
 /// Строка журнала: чем закончилась группа, по каким условиям и сколько строк
 /// страницы в этом участвовало. Нулевая отметка называется отдельно — молчание
 /// пользователь прочёл бы как «сработало».
@@ -166,23 +231,19 @@ export function markGroupLog(
   filter: SearchFilter,
   outcome: MarkGroupOutcome,
   total: number,
+  outside: number,
+  scopeDropped: boolean,
 ): { text: string; level: 'info' | 'warning' } {
-  const conditions = describeFilter(filter);
-  if (outcome.matched === 0) {
-    return { text: `Группа: ни одна строка не подходит · ${conditions} · строк ${total}`, level: 'warning' };
-  }
-  const verb = mode === 'add' ? 'отмечено' : 'снято';
-  if (outcome.changed === 0) {
-    const idle = mode === 'add' ? 'отмечать нечего' : 'снимать нечего';
-    return {
-      text: `Группа: подошло ${outcome.matched} из ${total} строк, ${idle} (${conditions})`,
-      level: 'info',
-    };
-  }
-  return {
-    text: `Группа: ${verb} ${outcome.changed} из ${total} строк, подошло ${outcome.matched} (${conditions})`,
-    level: 'info',
-  };
+  return markTallyLog({
+    subject: 'Группа',
+    conditions: describeFilter(filter),
+    mode,
+    changed: outcome.changed,
+    matched: outcome.matched,
+    total,
+    outside,
+    scopeDropped,
+  });
 }
 
 /// Подсказка кнопки окна: что именно произойдёт по этому нажатию.

@@ -1,8 +1,7 @@
 import type { FileEntry } from '../types';
 import type { MarkGroupOutcome, MarkGroupMode } from './markGroup';
-import { applyMarkGroup } from './markGroup';
+import { applyMarkGroup, markTallyLog } from './markGroup';
 import type { SearchFilter } from './files';
-import { formatCount } from './format';
 
 /// Строка 1.5 плана TC, #350: клавиши цифровой группы с модификаторами. Донор —
 /// `.sandbox/tc-help/proc_select.htm`, разделы «Select / unselect files of
@@ -112,12 +111,13 @@ export function wholeMarkOutcome(
   return applyMarkGroup(entries, wholeMarkFilter(target), mode, current);
 }
 
-/// Строка журнала отметки «всё» по цифровой группе. `outside` — сколько строк
-/// каталога не вошло в загруженную страницу: вне её отметка невозможна, и молчать
-/// об этом нельзя, иначе «отмечено 50» читается как «отмечен весь каталог».
-/// `scopeDropped` — панель снимала объявленную область «весь каталог»: объекты
-/// остальных страниц были отмечены именно ею, и без этой фразы их исчезновение
-/// выглядело бы отменой отметки только показанных строк.
+/// Строка журнала отметки «всё» по цифровой группе — та же форма, что у окна
+/// группы, инверсии и расширения (`markTallyLog`, #351). `outside` — сколько
+/// строк каталога не вошло в загруженную страницу: вне её отметка невозможна, и
+/// молчать об этом нельзя, иначе «отмечено 50» читается как «отмечен весь
+/// каталог». `scopeDropped` — панель снимала объявленную область «весь
+/// каталог»: объекты остальных страниц были отмечены именно ею, и без этой
+/// фразы их исчезновение выглядело бы отменой отметки только показанных строк.
 export function wholeMarkLog(
   mode: 'add' | 'remove',
   target: MarkTarget,
@@ -126,24 +126,14 @@ export function wholeMarkLog(
   outside: number,
   scopeDropped: boolean,
 ): { text: string; level: 'info' | 'warning' } {
-  if (outcome.matched === 0) {
-    return {
-      text: `Отметка: подходящих строк нет (${target === 'files' ? 'только файлы' : 'файлы и каталоги'}) · строк ${total}`,
-      level: 'warning',
-    };
-  }
-  // Числа страницы называются так же, как в окне группы («2 из 3 строк»): счётчик
-  // объектов здесь считает строки списка, а не цели операции.
-  const verb = mode === 'add' ? 'отмечено' : 'снято';
-  const parts = [
-    `${verb} ${outcome.changed} из ${total} строк`,
-    target === 'files' ? 'только файлы' : 'файлы и каталоги',
-  ];
-  if (outcome.changed === 0) parts.push(mode === 'add' ? 'отмечать нечего' : 'снимать нечего');
-  // Фразы касаются одного и того же множества, поэтому выбирается одна: либо область
-  // снята и объекты вне страницы перестали быть отмечены, либо страницы хватало и
-  // недогруженные строки просто не участвовали.
-  if (scopeDropped) parts.push('область «весь каталог» снята');
-  else if (outside > 0) parts.push(`вне страницы ещё ${formatCount(outside)}`);
-  return { text: `Отметка: ${parts.join(' · ')}`, level: 'info' };
+  return markTallyLog({
+    subject: 'Отметка',
+    conditions: target === 'files' ? 'только файлы' : 'файлы и каталоги',
+    mode,
+    changed: outcome.changed,
+    matched: outcome.matched,
+    total,
+    outside,
+    scopeDropped,
+  });
 }

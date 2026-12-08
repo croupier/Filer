@@ -8272,7 +8272,7 @@ describe('строка под курсором для дока (TC 3.2, #331 ш�
     expect(props.onCursorChange).toHaveBeenLastCalledWith('left', expect.objectContaining({ name: 'b.txt' }));
   });
 
-  it('правая панель называет свою сторону', async () => {
+  it('правая панель называет сторону в сообщении о курсоре', async () => {
     const { props } = renderPanel({ side: 'right' });
     await screen.findByText('a.txt');
     await flush();
@@ -8833,7 +8833,7 @@ describe('окно «Отметить группу» (TC 1.5, донорские
     // отсеивание такой строки молча сузило бы группу до файлов.
     await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['big.bin', 'sub']));
     expect(props.onLog).toHaveBeenCalledWith(
-      'Левая панель: Группа: отмечено 2 из 3 строк, подошло 2 (размер ≥ 2 МиБ)',
+      'Левая панель: Группа: отмечено 2 из 3 строк, подошло 2 · размер ≥ 2 МиБ',
       'info',
     );
     expect(shownNames()).toEqual(['big.bin', 'small.txt', 'sub']);
@@ -8864,6 +8864,28 @@ describe('окно «Отметить группу» (TC 1.5, донорские
     expect(shell()).toBeNull();
   });
 
+  it('отказ пустой группы при объявленной области называет и её снятие', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() => expect(payload(props.onSelectionChange).scope).toBeTruthy());
+    props.onLog.mockClear();
+
+    openBy('NumpadSubtract');
+    fireEvent.click(within(shell() as HTMLElement).getByRole('button', { name: 'файлы' }));
+    fireEvent.change(minField(), { target: { value: '900' } });
+    fireEvent.click(applyButton() as HTMLButtonElement);
+
+    // Отметка не изменилась, а область всё равно снята: без второй фразы журнал
+    // описывал бы чистый отказ там, где выделение каталога исчезло.
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Группа: ни одна строка не подходит · только файлы · размер ≥ 900 МиБ · строк 3 · область «весь каталог» снята',
+      'warning',
+    );
+    expect(payload(props.onSelectionChange).scope).toBeUndefined();
+  });
+
   it('снятие убирает только подходящие строки, остальное выделение живёт', async () => {
     mocks.listDirectory.mockImplementation(threeRows);
     const { props } = renderPanel();
@@ -8883,7 +8905,7 @@ describe('окно «Отметить группу» (TC 1.5, донорские
 
     await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['small.txt']));
     expect(props.onLog).toHaveBeenCalledWith(
-      'Левая панель: Группа: снято 1 из 3 строк, подошло 2 (размер ≥ 2 МиБ)',
+      'Левая панель: Группа: снято 1 из 3 строк, подошло 2 · размер ≥ 2 МиБ',
       'info',
     );
   });
@@ -8928,7 +8950,7 @@ describe('окно «Отметить группу» (TC 1.5, донорские
     fireEvent.click(applyButton() as HTMLButtonElement);
     await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['small.txt', 'sub']));
     expect(props.onLog).toHaveBeenCalledWith(
-      'Левая панель: Группа: отмечено 2 из 3 строк, подошло 2 (размер ≤ 1 МиБ)',
+      'Левая панель: Группа: отмечено 2 из 3 строк, подошло 2 · размер ≤ 1 МиБ',
       'info',
     );
 
@@ -8940,8 +8962,8 @@ describe('окно «Отметить группу» (TC 1.5, донорские
     expect(screen.getByText('Подходит 1 из 3 строк, отметка изменится у 0.')).toBeInTheDocument();
     fireEvent.click(applyButton() as HTMLButtonElement);
     expect(props.onLog).toHaveBeenCalledWith(
-      'Левая панель: Группа: подошло 1 из 3 строк, отмечать нечего (размер ≤ 1 Б)',
-      'info',
+      'Левая панель: Группа: подошло 1 из 3 строк, отмечать нечего · размер ≤ 1 Б',
+      'warning',
     );
   });
 
@@ -8958,7 +8980,7 @@ describe('окно «Отметить группу» (TC 1.5, донорские
     fireEvent.click(applyButton() as HTMLButtonElement);
     await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['sub']));
     expect(props.onLog).toHaveBeenCalledWith(
-      'Левая панель: Группа: отмечено 1 из 3 строк, подошло 1 (только каталоги · изменён с 2026-12-01)',
+      'Левая панель: Группа: отмечено 1 из 3 строк, подошло 1 · только каталоги · изменён с 2026-12-01',
       'info',
     );
   });
@@ -9029,6 +9051,7 @@ describe('окно «Отметить группу» (TC 1.5, донорские
     await screen.findByText('file-0');
     fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
     await waitFor(() => expect(payload(props.onSelectionChange).scope).toBeTruthy());
+    props.onLog.mockClear();
 
     openBy('NumpadAdd');
     fireEvent.change(minField(), { target: { value: '2' } });
@@ -9037,6 +9060,41 @@ describe('окно «Отметить группу» (TC 1.5, донорские
     // Каталог на 401 объект остаётся целиком неразвёрнутым: сообщение «выделен
     // весь каталог» после отметки по странице врало бы о размере операции.
     await waitFor(() => expect(payload(props.onSelectionChange).scope ?? null).toBeNull());
+    // Оба охвата здесь nonzero: страница недогружена (400 объектов вне неё) и область
+    // снята — называется только снятая область, и строка группа печатает сама, а не
+    // молчит вместе с исчезнувшей плашкой.
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Группа: ни одна строка не подходит · размер ≥ 2 МиБ · строк 1 · область «весь каталог» снята',
+      'warning',
+    );
+  });
+
+  it('недогруженная страница называется в строке группы без объявленной области', async () => {
+    mocks.listDirectory.mockImplementation(async (_path: string, query: { offset?: number }) => ({
+      entries: [
+        { ...entry('big.bin'), extension: 'bin', size: 5 * MIB },
+        { ...entry('small.txt'), extension: 'txt', size: 1024 },
+        { ...entry('sub'), isDir: true, extension: null, size: null, modified: null },
+      ],
+      total: 9,
+      offset: query.offset ?? 0,
+      limit: 200,
+    }));
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    props.onLog.mockClear();
+
+    openBy('NumpadAdd');
+    fireEvent.change(minField(), { target: { value: '2' } });
+    fireEvent.click(applyButton() as HTMLButtonElement);
+
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['big.bin', 'sub']));
+    // Область не объявлена, поэтому хвост про остаток страницы обязано печатать:
+    // «отмечено 2 из 3 строк» без него читается как отметка всего каталога.
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Группа: отмечено 2 из 3 строк, подошло 2 · размер ≥ 2 МиБ · вне страницы ещё 6 объектов',
+      'info',
+    );
   });
 
   it('все подходящие уже отмечены — журнал говорит «отмечать нечего»', async () => {
@@ -9053,8 +9111,8 @@ describe('окно «Отметить группу» (TC 1.5, донорские
     fireEvent.click(applyButton() as HTMLButtonElement);
 
     expect(props.onLog).toHaveBeenCalledWith(
-      'Левая панель: Группа: подошло 2 из 3 строк, отмечать нечего (размер ≥ 2 МиБ)',
-      'info',
+      'Левая панель: Группа: подошло 2 из 3 строк, отмечать нечего · размер ≥ 2 МиБ · область «весь каталог» снята',
+      'warning',
     );
   });
 
@@ -9070,8 +9128,8 @@ describe('окно «Отметить группу» (TC 1.5, донорские
 
     // Отдельная форма для съёма: «отмечать нечего» на снятии описывало бы не ту команду.
     expect(props.onLog).toHaveBeenCalledWith(
-      'Левая панель: Группа: подошло 2 из 3 строк, снимать нечего (размер ≥ 2 МиБ)',
-      'info',
+      'Левая панель: Группа: подошло 2 из 3 строк, снимать нечего · размер ≥ 2 МиБ',
+      'warning',
     );
     expect(names(props.onSelectionChange)).toEqual([]);
   });
@@ -9639,10 +9697,34 @@ describe('модификаторы цифровой группы (TC 1.5, #350)'
     await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.log', 'c.txt']));
     expect(payload(props.onSelectionChange).scope).toBeUndefined();
     expect(props.onLog).toHaveBeenCalledWith(
-      'Левая панель: Отметка: отмечено 3 из 4 строк · только файлы · вне страницы ещё 5 объектов',
+      'Левая панель: Отметка: отмечено 3 из 4 строк, подошло 3 · только файлы · вне страницы ещё 5 объектов',
       'info',
     );
     expect(shell()).toBeNull();
+  });
+
+  it('отметка по цифре берёт загруженную страницу, а не показанный список', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const panel = renderPanel();
+    await screen.findByText('b.log');
+    markRows('a.txt');
+    await waitFor(() => expect(names(panel.props.onSelectionChange)).toEqual(['a.txt']));
+    panel.rerender(<FilePanel {...panel.props} selectedOnly />);
+    await waitFor(() => expect(document.querySelectorAll('[data-entry-path]').length).toBe(1));
+    panel.props.onLog.mockClear();
+
+    press('NumpadAdd', { ctrlKey: true, shiftKey: true });
+
+    // Скрытые режимом «только выделенные» файлы остаются частью страницы: отметка по
+    // клавише относится к загруженной странице. Показанный список дал бы «отмечено 0»
+    // там, где команда всё же отметила два файла, и журнал назвал бы отказ.
+    await waitFor(() =>
+      expect(names(panel.props.onSelectionChange)).toEqual(['a.txt', 'b.log', 'c.txt']),
+    );
+    expect(panel.props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Отметка: отмечено 2 из 4 строк, подошло 3 · только файлы · вне страницы ещё 5 объектов',
+      'info',
+    );
   });
 
   it('Ctrl+Num− снимает и каталог, Ctrl+Shift+Num− оставляет его', async () => {
@@ -9661,7 +9743,7 @@ describe('модификаторы цифровой группы (TC 1.5, #350)'
     press('NumpadSubtract', { ctrlKey: true, shiftKey: true });
     await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['sub']));
     expect(props.onLog).toHaveBeenCalledWith(
-      'Левая панель: Отметка: снято 3 из 4 строк · только файлы · вне страницы ещё 5 объектов',
+      'Левая панель: Отметка: снято 3 из 4 строк, подошло 3 · только файлы · вне страницы ещё 5 объектов',
       'info',
     );
 
@@ -9674,7 +9756,7 @@ describe('модификаторы цифровой группы (TC 1.5, #350)'
     press('NumpadSubtract', { ctrlKey: true });
     await waitFor(() => expect(names(props.onSelectionChange)).toEqual([]));
     expect(props.onLog).toHaveBeenCalledWith(
-      'Левая панель: Отметка: снято 4 из 4 строк · файлы и каталоги · вне страницы ещё 5 объектов',
+      'Левая панель: Отметка: снято 4 из 4 строк, подошло 4 · файлы и каталоги · вне страницы ещё 5 объектов',
       'info',
     );
     expect(shell()).toBeNull();
@@ -9695,10 +9777,12 @@ describe('модификаторы цифровой группы (TC 1.5, #350)'
     // Область «весь каталог» отметила и недогруженные строки; команда по странице
     // её снимает, и без фразы журнал обещал бы отметку там, где её больше нет.
     expect(props.onLog).toHaveBeenCalledWith(
-      'Левая панель: Отметка: отмечено 0 из 4 строк · только файлы · отмечать нечего · область «весь каталог» снята',
-      'info',
+      'Левая панель: Отметка: подошло 3 из 4 строк, отмечать нечего · только файлы · область «весь каталог» снята',
+      'warning',
     );
-    expect(props.onLog).not.toHaveBeenCalledWith(expect.stringContaining('вне страницы ещё'), 'info');
+    // Обе фразы про охват исключают друг друга в одной строке: страница здесь
+    // недогружена (5 объектов вне неё), но называется только снятая область.
+    expect(props.onLog.mock.calls.some(([text]) => text.includes('вне страницы ещё'))).toBe(false);
     expect(payload(props.onSelectionChange).scope).toBeUndefined();
     expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.log', 'c.txt', 'sub']);
   });
@@ -9708,20 +9792,124 @@ describe('модификаторы цифровой группы (TC 1.5, #350)'
     const { props } = renderPanel();
     await screen.findByText('b.log');
 
-    markRows('a.txt', 'sub');
-    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'sub']));
+    // Каталог начинается неотмеченным: под «только файлы» инверсия сохраняет его
+    // состояние, а не переводит в отмеченное. С предпосылкой «каталог уже отмечен»
+    // обе формы дают одно и то же, и отметка каталога при `Shift` осталась бы
+    // непроверенной (замер серии 208, кейс c10).
+    markRows('a.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt']));
 
     press('NumpadMultiply', { shiftKey: true });
-    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['b.log', 'c.txt', 'sub']));
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['b.log', 'c.txt']));
+    expect(names(props.onSelectionChange)).not.toContain('sub');
 
+    // Каталог добавляется к отметке отдельным `Ctrl`-кликом: голого клика хватило бы,
+    // чтобы снять отметку с показанных файлов, и предпосылка второго прохода перестала
+    // бы соответствовать ожидаемым числам.
+    fireEvent.click(row('sub')!, { ctrlKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['b.log', 'c.txt', 'sub']));
+    props.onLog.mockClear();
+
+    // Второй проход меняет файлы обратно и оставляет каталог отмеченным: сохранение
+    // отметки — вторая половина того же правила.
+    press('NumpadMultiply', { shiftKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'sub']));
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Инверсия: отмечено 1, снято 2 из 4 строк, подошло 3 · только файлы · вне страницы ещё 5 объектов',
+      'info',
+    );
+    props.onLog.mockClear();
+
+    // Разница между двумя формами — отметка каталога: без неё `target` никто бы не читал.
+    press('NumpadMultiply');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['b.log', 'c.txt']));
+    expect(names(props.onSelectionChange)).not.toContain('sub');
+  });
+
+  it('инверсия называет оба числа и строки вне страницы', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
     markRows('a.txt', 'sub');
     await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'sub']));
     props.onLog.mockClear();
 
     press('NumpadMultiply');
     await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['b.log', 'c.txt']));
-    // Разница между двумя формами — отметка каталога: без неё `target` никто бы не читал.
-    expect(names(props.onSelectionChange)).not.toContain('sub');
+
+    // Оба числа обязательны: «отмечено 2» без «снято 2» описывало бы отметку там,
+    // где команда ещё и убрала отметку с двух строк.
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Инверсия: отмечено 2, снято 2 из 4 строк, подошло 4 · файлы и каталоги · вне страницы ещё 5 объектов',
+      'info',
+    );
+  });
+
+  it('инверсия только файлами не считает каталог среди подошедших строк', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
+    markRows('a.txt', 'sub');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'sub']));
+    props.onLog.mockClear();
+
+    press('NumpadMultiply', { shiftKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['b.log', 'c.txt', 'sub']));
+
+    // Тот же вход, что и в зелёной проверке выше: разница только в числе
+    // подошедших строк и в снятом числе. Подмена состава на «всё» дал бы здесь
+    // «подошло 4, снято 2» и «sub» вне отметки.
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Инверсия: отмечено 2, снято 1 из 4 строк, подошло 3 · только файлы · вне страницы ещё 5 объектов',
+      'info',
+    );
+  });
+
+  it('инверсия после объявленной области называет её снятие, а не остаток страницы', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(payload(props.onSelectionChange).scope).toEqual({ query: '', showHidden: true, total: 9 }),
+    );
+    props.onLog.mockClear();
+
+    press('NumpadMultiply');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual([]));
+
+    // Оба охвата здесь nonzero (5 объектов вне страницы и снятая область), поэтому
+    // строка обязана назвать только снятую область: без неё инверсия выглядела бы
+    // съёмом отметки ровно с показанных строк.
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Инверсия: отмечено 0, снято 4 из 4 строк, подошло 4 · файлы и каталоги · область «весь каталог» снята',
+      'info',
+    );
+    expect(props.onLog.mock.calls.some(([text]) => text.includes('вне страницы ещё'))).toBe(false);
+  });
+
+  it('пустая страница отказывает инверсии той же формой итога', async () => {
+    mocks.listDirectory.mockImplementation(async (_path: string, query: { offset?: number }) => ({
+      entries: [],
+      total: 0,
+      offset: query.offset ?? 0,
+      limit: 200,
+    }));
+    const { props } = renderPanel();
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalled());
+    props.onLog.mockClear();
+    props.onSelectionChange.mockClear();
+
+    press('NumpadMultiply');
+
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Инверсия: ни одна строка не подходит · файлы и каталоги · строк 0',
+      'warning',
+    );
+    // Отрицание на том же входе: отказа с пояснением быть не может, и наверх не
+    // уходит ни одна отмеченная строка.
+    expect(props.onLog.mock.calls.length).toBe(1);
+    expect(payload(props.onSelectionChange).entries).toEqual([]);
   });
 
   it('Alt+Num− снимает отметку по расширению файла под курсором без окна', async () => {
@@ -9774,6 +9962,84 @@ describe('модификаторы цифровой группы (TC 1.5, #350)'
     press('NumpadSubtract', { altKey: true });
     await waitFor(() => expect(names(props.onSelectionChange)).toEqual([]));
     expect(shell()).toBeNull();
+  });
+
+  it('снятие по расширению называет маску, а пустой съём переводит строку в warning', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
+    markRows('a.txt', 'b.log', 'c.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.log', 'c.txt']));
+    props.onLog.mockClear();
+
+    // Курсор на `c.txt` (последний клик), поэтому группа — `.txt`: два файла
+    // страницы, `b.log` и каталог вне неё.
+    press('NumpadSubtract', { altKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['b.log']));
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Расширение: снято 2 из 4 строк, подошло 2 · .txt · вне страницы ещё 5 объектов',
+      'info',
+    );
+
+    // Тот же вход второй раз: снимать нечего, и строка обязана отличаться уровнем,
+    // иначе повторный жест читался бы как снятие.
+    props.onLog.mockClear();
+    press('NumpadSubtract', { altKey: true });
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Расширение: подошло 2 из 4 строк, снимать нечего · .txt · вне страницы ещё 5 объектов',
+      'warning',
+    );
+  });
+
+  it('файл без точки называется условием итога, а не пустой маской', async () => {
+    mocks.listDirectory.mockImplementation(async (_path: string, query: { offset?: number }) => ({
+      entries: [
+        entry('notes'),
+        entry('todo'),
+        { ...entry('a.txt'), extension: 'txt' },
+        { ...entry('sub'), isDir: true, extension: null, size: null, modified: null },
+      ],
+      total: 4,
+      offset: query.offset ?? 0,
+      limit: 200,
+    }));
+    const { props } = renderPanel();
+    await screen.findByText('notes');
+    markRows('notes');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['notes']));
+    props.onLog.mockClear();
+
+    press('NumpadAdd', { altKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['notes', 'todo']));
+
+    // `extension === null` даёт «файлы без точки»: голая точка в журнале означала бы
+    // маску «всё подряд», а страница целая — хвоста про охват здесь нет.
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Расширение: отмечено 1 из 4 строк, подошло 2 · файлы без точки',
+      'info',
+    );
+  });
+
+  it('расширение после объявленной области называет её снятие, а не остаток страницы', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(payload(props.onSelectionChange).scope).toEqual({ query: '', showHidden: true, total: 9 }),
+    );
+    props.onLog.mockClear();
+
+    // Всё уже отмечено, поэтому ветка «отмечать нечего», а не итог: снятая область
+    // обязана попасть и в неё — объекты других страниц отметка потеряла именно здесь.
+    press('NumpadAdd', { altKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange).sort()).toEqual(['a.txt', 'b.log', 'c.txt', 'sub']));
+
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Расширение: подошло 2 из 4 строк, отмечать нечего · .txt · область «весь каталог» снята',
+      'warning',
+    );
+    expect(props.onLog.mock.calls.some(([text]) => text.includes('вне страницы ещё'))).toBe(false);
   });
 
   it('команда приложения «Выделить по расширению» отмечает группу, а не снимает', async () => {
@@ -9860,7 +10126,7 @@ describe('модификаторы цифровой группы (TC 1.5, #350)'
     fireEvent.click(applyButton() as HTMLButtonElement);
     await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['big.bin']));
     expect(props.onLog).toHaveBeenCalledWith(
-      'Левая панель: Группа: отмечено 1 из 3 строк, подошло 1 (только файлы · размер ≥ 2 МиБ)',
+      'Левая панель: Группа: отмечено 1 из 3 строк, подошло 1 · только файлы · размер ≥ 2 МиБ',
       'info',
     );
 
