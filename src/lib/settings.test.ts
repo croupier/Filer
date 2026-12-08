@@ -14,6 +14,7 @@ import {
   setHexWidth,
   setTabLockMark,
   setQuickViewWidth,
+  setSessionColors,
   setSyncBrowse,
   setTabLockReturn,
   setWindowGeometries,
@@ -94,7 +95,7 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
   it('сохранение пишет наружу ровно то, что читает', () => {
     saveSettings({ ...DEFAULT_SETTINGS, editor: '  notepad2.exe  ', columnWidths: { left: { size: 140 }, right: {} } });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false}',
+      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{}}',
     );
     expect(loadSettings()).toEqual({
       editor: 'notepad2.exe',
@@ -108,13 +109,14 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
       quickViewWidth: null,
       windowGeometries: {},
       syncBrowse: false,
+      sessionColors: {},
     });
   });
 
   it('сохранение не оставляет в хранилище ничего кроме схемы', () => {
-    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true, quickViewWidth: null, windowGeometries: {}, syncBrowse: false });
+    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true, quickViewWidth: null, windowGeometries: {}, syncBrowse: false, sessionColors: {} });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{}}',
     );
     expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
   });
@@ -228,9 +230,10 @@ describe('наборы колонок по панелям в настройка�
       quickViewWidth: null,
       windowGeometries: {},
       syncBrowse: false,
+      sessionColors: {},
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false}',
+      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{}}',
     );
     expect(loadSettings()).toEqual({
       ...DEFAULT_SETTINGS,
@@ -349,7 +352,7 @@ describe('ширины колонок по панелям в настройка�
   it('ширины доживают до перезапуска кругом через хранилище', () => {
     saveSettings(setColumnWidth(setColumnWidth(DEFAULT_SETTINGS, 'right', 'extension', 80), 'left', 'size', 140));
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{}}',
     );
     expect(loadSettings().columnWidths).toEqual({ left: { size: 140 }, right: { extension: 80 } });
   });
@@ -371,6 +374,7 @@ describe('ширины колонок по панелям в настройка�
       windowGeometries: {},
       // Новое поле в старом хранилище отсутствует — читается штатным выключенным значением.
       syncBrowse: false,
+      sessionColors: {},
     });
   });
 });
@@ -389,9 +393,10 @@ describe('порядок набора в хранилище (TC 3.6 шаг 5, #2
       quickViewWidth: null,
       windowGeometries: {},
       syncBrowse: false,
+      sessionColors: {},
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false}',
+      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{},"syncBrowse":false,"sessionColors":{}}',
     );
     expect(loadSettings().columns.left).toEqual(['name', 'extension', 'size']);
   });
@@ -555,7 +560,7 @@ describe('возврат при смене вкладки как настрой�
     expect(loadSettings().tabLockReturnOnSwitch).toBe(true);
   });
 
-  it('испорченное значение даёт штатное включённое, снятое переживает перезапуск', () => {
+  it('испорченное значение возврата даёт штатное включённое, снятое переживает перезапуск', () => {
     for (const bad of ['нет', 0, 1, null, 'false', [], {}]) {
       expect(parseSettings({ tabLockReturnOnSwitch: bad }).tabLockReturnOnSwitch).toBe(true);
     }
@@ -704,5 +709,61 @@ describe('зеркалирование навигации как настрой�
       .toBe(' · навигация: панели следят друг за другом');
     expect(settingsSummary(setSyncBrowse(DEFAULT_SETTINGS, true)))
       .toContain(' · навигация: панели следят друг за другом');
+  });
+});
+
+describe('цвет вкладок на подключение как настройка (WINSCP 1.6)', () => {
+  it('карта штатно пуста и читается из отсутствующего поля', () => {
+    expect(DEFAULT_SETTINGS.sessionColors).toEqual({});
+    expect(parseSettings({}).sessionColors).toEqual({});
+    expect(loadSettings().sessionColors).toEqual({});
+  });
+
+  it('испорченное поле даёт пустую карту, а не половину записей', () => {
+    for (const bad of ['red', 5, null, undefined, true, ['red']]) {
+      expect(parseSettings({ sessionColors: bad }).sessionColors).toEqual({});
+    }
+    // Неизвестный идентификатор и не-строка снимаются поштучно: вкладка не обязана получать
+    // цвет, которого в палитре нет, даже если соседняя запись цела.
+    expect(parseSettings({ sessionColors: { 'macmini:': 'magenta', '/': 'blue', 'C:\\': 7 } })
+      .sessionColors).toEqual({ '/': 'blue' });
+  });
+
+  it('записей сверх потолка не остаётся, и снимаются старые', () => {
+    const filled: Record<string, string> = {};
+    for (const id of ['red', 'blue', 'green', 'cyan', 'violet', 'orange', 'yellow', 'gray']) {
+      filled[`${id}:`] = id;
+    }
+    filled['host8:'] = 'red';
+    filled['host9:'] = 'blue';
+    filled['host10:'] = 'green';
+    filled['host11:'] = 'cyan';
+    // Тринадцать записей при потолке 12: снимается первая, внесённая раньше остальных.
+    filled['host12:'] = 'violet';
+    const parsed = parseSettings({ sessionColors: filled }).sessionColors;
+    expect(Object.keys(parsed).length).toBe(12);
+    expect(parsed['red:']).toBeUndefined();
+    expect(parsed['host12:']).toBe('violet');
+  });
+
+  it('карта цветов доживает до перезапуска кругом через хранилище', () => {
+    saveSettings(setSessionColors(DEFAULT_SETTINGS, { 'macmini:': 'red', '/': 'blue' }));
+    expect(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}'))
+      .toMatchObject({ sessionColors: { 'macmini:': 'red', '/': 'blue' } });
+    expect(loadSettings().sessionColors).toEqual({ 'macmini:': 'red', '/': 'blue' });
+  });
+
+  it('сеттер цветов отдаёт копию, а не тот же буфер', () => {
+    const next = setSessionColors(DEFAULT_SETTINGS, { '/': 'red' });
+    expect(next.sessionColors).toEqual({ '/': 'red' });
+    expect(next).not.toBe(DEFAULT_SETTINGS);
+    expect(DEFAULT_SETTINGS.sessionColors).toEqual({});
+    expect(setSessionColors(next, {}).sessionColors).toEqual({});
+  });
+
+  it('сводка называет число окрашенных подписей только когда они есть', () => {
+    expect(settingsSummary(DEFAULT_SETTINGS)).not.toContain('окрашено');
+    const painted = setSessionColors(DEFAULT_SETTINGS, { 'macmini:': 'red', '/': 'red' });
+    expect(settingsSummary(painted)).toContain(' · вкладки: окрашено 2 (цвета: Красный)');
   });
 });

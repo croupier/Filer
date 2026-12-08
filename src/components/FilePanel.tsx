@@ -136,6 +136,7 @@ import {
 import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from '../lib/format';
 import { appendPreviewBytes, previewMoreRequest, previewWindowReachedEnd, type PreviewMode, type PreviewView } from '../lib/preview';
 import { quickViewEntryOf, type QuickViewEntry } from '../lib/quickView';
+import { sessionColorOf, sessionTint } from '../lib/sessionColor';
 import {
   clearSearchSelection,
   filterSearchHits,
@@ -306,6 +307,13 @@ interface FilePanelProps {
    *  Панель список не правит — он общий, и устаревший индекс окна не должен
    *  удалить соседнюю строку (слой на это проверяет границу). */
   onCommandHistoryDrop: (at: number) => void;
+  /** Цвета вкладок по подписям подключения (WINSCP 1.6, «Session color»). Карта живёт в
+   *  настройках `App`, как ширины колонок: цвет принадлежит подключению, а его видят обе панели,
+   *  поэтому править хранилище из панели нельзя. Пустая карта — ни одно подключение не окрашено. */
+  sessionColors?: Record<string, string>;
+  /** Выбор цвета: пишет `App`, потому что там хранилище и строка журнала настроек. Путь — путь
+   *  вкладки: подпись подключения из неё выводит общий слой, а не сторона панели. */
+  onSessionColor?: (path: string, id: string | null) => void;
 }
 
 /// Открытое контекстное меню панели. `targets` — цели на момент раскрытия: их
@@ -565,6 +573,8 @@ export function FilePanel({
   onHexWidth,
   showTabLockMark = true,
   tabLockReturnOnSwitch = true,
+  sessionColors,
+  onSessionColor,
   searchCommand,
   searchPatch,
   compare,
@@ -822,6 +832,12 @@ export function FilePanel({
   const viewSettingsReadyRef = useRef(false);
   const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
   const remoteHost = isRemotePath(currentPath) ? currentPath.slice(0, currentPath.indexOf(':')) : null;
+  /// Цвет подписи подключения, в которой стоит панель (WINSCP 1.6): красит верхнюю грань вкладки
+  /// и подложку строки пути. Донор задаёт фон панели целиком («Background: Set a background color
+  /// for the file panel. ... allows you to see immediately when a file panel shows such a
+  /// location», `.sandbox/tc-help/dlg_configviewmode.htm`), но сплошной цвет под светлыми строками
+  /// списка съедает контраст имён файлов, поэтому подложка прозрачная, а грань — полная.
+  const panelColor = sessionColorOf(sessionColors ?? {}, currentPath);
   queryRef.current = query;
   searchRef.current = search;
   sortRef.current = sort;
@@ -2474,6 +2490,24 @@ export function FilePanel({
   /// Показываемое имя: своё слово пользователя важнее авто-метки, а авто-метка
   /// бывает именем каталога или полным путём — переключатель в окне `Ctrl+Shift+A`.
   const shownTabLabel = (tab: PanelTab) => tab.custom ?? (showTabPaths ? tab.path : tab.label);
+  /// Атрибуты цвета вкладки (WINSCP 1.6): пустой набор, когда цвета нет, — тогда класс
+  /// `border-x border-t` остаётся на штатной обводке. `data-tab-color` читают проверки, `style`
+  /// даёт оформление; две вкладки одного подключения окрашены одинаково, потому что цвет держится
+  /// на сеанс, а не на вкладку.
+  const tabColorAttrs = (path: string) => {
+    const color = sessionColorOf(sessionColors ?? {}, path);
+    if (!color) return {};
+    return { 'data-tab-color': color.id, style: { borderTopColor: color.hex } };
+  };
+  /// Подсказка вкладки: имя, путь и название цвета словом. Различие по одному тону недоступно ни
+  /// проверке, ни пользователю с дефицитом цвета, поэтому цвет назван. Без имени и цвета
+  /// подсказки нет — как и раньше.
+  const tabHint = (tab: PanelTab) => {
+    const color = sessionColorOf(sessionColors ?? {}, tab.path);
+    if (!tab.custom && !color) return undefined;
+    const base = tab.custom ? `${tab.custom} — ${tab.path}` : tab.path;
+    return color ? `${base} · цвет вкладки: ${color.label}` : base;
+  };
 
   /// Закрепление вкладки (TC 2.7, #229 (а) и #332 (в)): пункт меню вкладки и
   /// `Ctrl+Shift+L`. Закрепляем ту вкладку, по которой пришёл клик, а не активную:
@@ -3476,6 +3510,7 @@ export function FilePanel({
     let isActiveTab = false;
     let tabLocked = false;
     let tabLockMode: 'keep' | 'revert' | null = null;
+    let tabColorId: string | null = null;
     let localPanel = !remote;
 
     if (tabNode) {
@@ -3490,6 +3525,10 @@ export function FilePanel({
       // иначе пункт меню предложил бы «закрепить без смены каталога» там, где нужно
       // обычное «Закрепить вкладку». Мягкий замок отличается сохранённым корнем.
       tabLockMode = tab.locked !== true ? null : tab.lockRoot !== undefined ? 'revert' : 'keep';
+      // Цвет читается по подписи подключения, а не по вкладке: две вкладки на одном хосте
+      // окрашены одинаково — донор держит цвет на сеанс («If you like, you can associate color
+      // with each session», https://winscp.net/eng/docs/task_connections#session_color).
+      tabColorId = sessionColorOf(sessionColors ?? {}, tab.path)?.id ?? null;
       localPanel = !isRemotePath(tab.path);
     } else if (hitNode) {
       const path = hitNode.getAttribute('data-search-hit-path') ?? '';
@@ -3538,6 +3577,7 @@ export function FilePanel({
         duplicateTabs: doomedDuplicateTabs().length,
         tabLocked,
         tabLockMode,
+        tabColorId,
       }),
       x: event.clientX,
       y: event.clientY,
@@ -3554,6 +3594,15 @@ export function FilePanel({
     const current = menuRef.current;
     const targets = current?.targets ?? [];
     const tab = current?.tabId ? tabs.find((item) => item.id === current.tabId) : undefined;
+    // Цвет принадлежит подключению, а запись о нём живёт в настройках `App`, поэтому панель только
+    // отдаёт путь вкладки: подпись из него выводит общий слой. Действий палитры больше двух,
+    // поэтому разбор по префиксу, а не ветки `switch`. Отказ и строка журнала — на стороне `App`.
+    if (action.startsWith('tab.color.')) {
+      if (!tab) return;
+      const id = action.slice('tab.color.'.length);
+      onSessionColor?.(tab.path, id === 'none' ? null : id);
+      return;
+    }
     switch (action) {
       case 'entry.copy-path':
         void copyPathsToOs(targets);
@@ -3684,6 +3733,7 @@ export function FilePanel({
             <div
               key={tab.id}
               data-tab-id={tab.id}
+              {...tabColorAttrs(tab.path)}
               data-tab-locked={tab.locked ? 'true' : undefined}
               data-active={tab.id === activeTabId}
               className={`group flex h-8 w-40 shrink-0 items-center rounded-t-md border-x border-t px-2.5 text-[12px] transition-colors ${
@@ -3714,7 +3764,7 @@ export function FilePanel({
                   type="button"
                   onClick={() => activateTab(tab)}
                   onDoubleClick={() => startTabRename(tab.id)}
-                  title={tab.custom ? `${tab.custom} — ${tab.path}` : undefined}
+                  title={tabHint(tab)}
                   className="flex min-w-0 flex-1 items-center gap-2 text-left"
                 >
                   <Folder size={14} className={`shrink-0 ${tab.id === activeTabId ? 'text-amber-300' : 'text-slate-500'}`} />
@@ -3853,6 +3903,8 @@ export function FilePanel({
       {crumbs.length > 0 && (
         <div
           data-breadcrumb={side}
+          data-panel-color={panelColor?.id}
+          style={{ backgroundColor: sessionTint(panelColor) }}
           aria-label="Путь по сегментам"
           className="flex h-7 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-white/7 bg-[#0f131b] px-2 text-[11px]"
         >

@@ -85,7 +85,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth, onCursorChange, onTransferEntries, showTabLockMark, tabLockReturnOnSwitch }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth, onCursorChange, onTransferEntries, showTabLockMark, tabLockReturnOnSwitch, sessionColors, onSessionColor }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -112,6 +112,10 @@ vi.mock('./components/FilePanel', () => ({
     /// передать её обеим сторонам — значение видно атрибутом ряда.
     showTabLockMark?: boolean;
     tabLockReturnOnSwitch?: boolean;
+    /// WINSCP 1.6, «Session color»: приложение держит карту цветов, а панель решает,
+    /// красить ли её — сюда приходит вся карта, и вызов возврата относится к этой панели.
+    sessionColors?: Record<string, string>;
+    onSessionColor?: (path: string, id: string | null) => void;
     /// TC 3.2, #331 шаг 1: курсор живёт в списке панели, а док — в сетке приложения,
     /// поэтому проверка ставит курсор вызовом того же обработчика.
     onCursorChange?: (
@@ -143,6 +147,7 @@ vi.mock('./components/FilePanel', () => ({
       data-hex-width={String(hexWidth ?? null)}
       data-show-tab-lock-mark={showTabLockMark === false ? 'off' : 'on'}
       data-tab-lock-return={tabLockReturnOnSwitch === false ? 'manual' : 'auto'}
+      data-session-colors={JSON.stringify(sessionColors ?? null)}
     >
       {/* TC 3.2, #331 (б): приложение переносит фокус по селектору списка панели, поэтому
           мок обязан отдавать тот же якорь — без него перенос фокуса не проверяем. Поле
@@ -211,6 +216,26 @@ vi.mock('./components/FilePanel', () => ({
           : { path: '/tmp/dst', entries: [] })}
       >
         Открыть корень {side}
+      </button>
+      {/* WINSCP 1.6: карта приходит панели целиком, а решение о записи и отказ — за приложением,
+          поэтому цвет отдаётся вызовом того же обработчика, что и пункт подменю в живой панели. */}
+      <button
+        type="button"
+        onClick={() => onSessionColor?.(side === 'left' ? '/tmp/src' : 'macmini:/var/log', 'red')}
+      >
+        Покрасить {side}
+      </button>
+      <button
+        type="button"
+        onClick={() => onSessionColor?.(side === 'left' ? '/tmp/src' : 'macmini:/var/log', null)}
+      >
+        Снять цвет {side}
+      </button>
+      <button
+        type="button"
+        onClick={() => onSessionColor?.('tmp/относительный', 'red')}
+      >
+        Покрасить без подписи {side}
       </button>
       {/* WINSCP 1.9: зеркалирование считает шаг по паре «прежний путь → новый», а живой список
           замоканной панели его не даёт, поэтому спуск и прыжок приходят кнопками. */}
@@ -1998,6 +2023,7 @@ describe('App editor settings', () => {
       quickViewWidth: null,
       windowGeometries: {},
       syncBrowse: false,
+      sessionColors: {},
     });
     expect(gear().getAttribute('title')).toBe('Настройки — правка: notepad2.exe');
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -4798,5 +4824,109 @@ describe('зеркалирование навигации панелей (WINSCP
     fireEvent.keyDown(window, { key: 'b', code: 'KeyB', ctrlKey: true });
     expect(flag()).toBe('off');
     expect(said('Синхронизация навигации:')).toBe(false);
+  });
+});
+
+describe('цвет вкладки на подключение в приложении (WINSCP 1.6, «Session color»)', () => {
+  const panelEl = (side: 'left' | 'right') =>
+    document.querySelector(`[data-file-panel="${side}"]`) as HTMLElement;
+  const mapOf = (side: 'left' | 'right') =>
+    JSON.parse(panelEl(side).getAttribute('data-session-colors') ?? 'null');
+  const stored = () => JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}');
+  const logLines = () =>
+    Array.from(document.querySelectorAll('[data-log]')).map((node) => ({
+      level: node.getAttribute('data-log'),
+      text: node.textContent ?? '',
+    }));
+  const applied = () => logLines().filter((line) => line.text.startsWith('Настройки:')).length;
+  const press = (side: 'left' | 'right', label: string) =>
+    fireEvent.click(within(panelEl(side)).getByRole('button', { name: label }));
+
+  it('карта цветов приходит каждой панели целиком, а не по стороне', () => {
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ ...DEFAULT_SETTINGS, sessionColors: { 'macmini:': 'red' } }),
+    );
+    render(<App />);
+    // Решение «красить ли эту панель» принимает сама панель по подписи своего пути
+    // (разделение проверяется в `FilePanel.test.tsx`), поэтому приложение обязано отдать
+    // обеим сторонам одну и ту же карту, а не выдать каждой «свою» по индексу.
+    expect(mapOf('left')).toEqual({ 'macmini:': 'red' });
+    expect(mapOf('right')).toEqual({ 'macmini:': 'red' });
+  });
+
+  it('вызов цвета пишет карту в хранилище и называет подключение в журнале', async () => {
+    render(<App />);
+    press('left', 'Покрасить left');
+
+    await waitFor(() => expect(stored().sessionColors).toEqual({ '/': 'red' }));
+    // Журнал называет подпись подключения и имя цвета словом: пользователь сверяет строку с
+    // вкладкой, а не угадывает тон (живого прогона меню на Windows нет, #247).
+    expect(logLines().some((line) =>
+      line.level === 'info' && line.text.includes('Цвет вкладки: / — Красный'))).toBe(true);
+    expect(logLines().some((line) => line.text.includes('вкладки: окрашено 1'))).toBe(true);
+  });
+
+  it('цвет пишется по подписи пути, который назвала панель, а не по стороне', async () => {
+    render(<App />);
+    press('right', 'Покрасить right');
+
+    // Кнопка правой панели отдаёт `macmini:/var/log`: запись обязана выйти `macmini:`, иначе
+    // окраска означала бы «эта сторона активна», а не «это тот же сеанс».
+    await waitFor(() => expect(stored().sessionColors).toEqual({ 'macmini:': 'red' }));
+    expect(logLines().some((line) =>
+      line.level === 'info' && line.text.includes('Цвет вкладки: macmini: — Красный'))).toBe(true);
+  });
+
+  it('повтор того же цвета не трогает хранилище и отказывает уровнем warning', async () => {
+    render(<App />);
+    press('left', 'Покрасить left');
+    await waitFor(() => expect(stored().sessionColors).toEqual({ '/': 'red' }));
+
+    press('left', 'Покрасить left');
+    await waitFor(() => expect(logLines().some((line) =>
+      line.level === 'warning' && line.text.includes('Цвет вкладки: цвет уже такой — /'))).toBe(true));
+    // Отказ не обязан писать хранилище: строка «Настройки:» появилась бы дважды, и журнал
+    // выглядел бы как применённое изменение (замер 08.12.2026 — страж без следствия).
+    expect(applied()).toBe(1);
+    expect(stored().sessionColors).toEqual({ '/': 'red' });
+  });
+
+  it('снятие цвета пишет пустую карту и называет снятый цвет', async () => {
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ ...DEFAULT_SETTINGS, sessionColors: { '/': 'violet' } }),
+    );
+    render(<App />);
+    expect(mapOf('left')).toEqual({ '/': 'violet' });
+
+    press('left', 'Снять цвет left');
+    await waitFor(() => expect(stored().sessionColors).toEqual({}));
+    expect(logLines().some((line) =>
+      line.level === 'info' && line.text.includes('Цвет вкладки: / — без цвета'))).toBe(true);
+  });
+
+  it('путь без подписи подключения отказывает уровнем warning и оставляет карту', async () => {
+    render(<App />);
+    press('left', 'Покрасить left');
+    await waitFor(() => expect(stored().sessionColors).toEqual({ '/': 'red' }));
+
+    press('left', 'Покрасить без подписи left');
+    await waitFor(() => expect(logLines().some((line) => line.level === 'warning'
+      && line.text.includes('Цвет вкладки: путь не относится к подключению — tmp/относительный'))).toBe(true));
+    expect(applied()).toBe(1);
+    expect(stored().sessionColors).toEqual({ '/': 'red' });
+  });
+
+  it('строка справки называет мышиный вход и отличие от донорского диалога', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.navigation' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+    const row = within(dialog).getByText('Правый клик по вкладке → Цвет вкладки').parentElement?.textContent ?? '';
+    // У команды нет донорской горячей клавиши, поэтому в справке — путь через меню, и там же
+    // сказано про палитру: пользователь ищет диалог цвета и обязан найти причину, почему его нет.
+    expect(row).toContain('Цвет вкладки');
+    expect(row).toContain('восьми имён');
+    expect(row).toContain('WebView2');
   });
 });

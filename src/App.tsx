@@ -53,11 +53,13 @@ import {
   setHexWidth,
   setColumnWidth,
   setQuickViewWidth,
+  setSessionColors,
   setSyncBrowse,
   setWindowGeometries,
   settingsSummary,
   type AppSettings,
 } from './lib/settings';
+import { findSessionColor, sessionKey, withSessionColor } from './lib/sessionColor';
 import {
   browseRefusal,
   browseStep,
@@ -717,6 +719,26 @@ export default function App() {
     setDockWidth(null);
     addLog(quickViewSizeLog(null), 'info');
   }, [addLog, applySettings, settings]);
+
+  /// «Цвет вкладки» из контекстного меню вкладки (WINSCP 1.6, «Session color»): цвет кладётся на
+  /// подпись подключения, поэтому все вкладки этого сеанса окрашены одинаково и держат цвет при
+  /// переходах по каталогам. Правка идёт через `setSessionColors` и `applySettings` — состояние,
+  /// хранилище и журнал настроек не расходятся ни на одном шаге. Отказ назван уровнем `warning`:
+  /// пункт меню, молча не изменивший оформление, читается как сломанный (замер Этапа 197 —
+  /// уровень стоит в атрибуте `data-log`, и текст без него проверялся бы на слово).
+  const applySessionColor = useCallback(
+    (path: string, id: string | null) => {
+      const next = withSessionColor(settings.sessionColors, path, id);
+      const key = sessionKey(path) ?? path;
+      if (next.refusal) {
+        addLog(`Цвет вкладки: ${next.refusal} — ${key}`, 'warning');
+        return;
+      }
+      applySettings(setSessionColors(settings, next.map));
+      addLog(`Цвет вкладки: ${key} — ${findSessionColor(id)?.label ?? 'без цвета'}`, 'info');
+    },
+    [addLog, applySettings, settings],
+  );
 
   /// «Вид → Сохранить положение окна» (TC 3.2, #331 (г) шаг 2): донорская
   /// `Configuration/Save position`. Запись кладётся под подпись живого монитора, поэтому
@@ -2075,6 +2097,7 @@ export default function App() {
             { label: 'Ctrl+Shift+O', value: 'Панели: рядом ↔ одна над другой' },
             { label: 'Ctrl+Shift+L', value: 'Закрепить вкладку: вход в другой каталог уйдёт в новую' },
             { label: 'Ctrl+\\', value: 'Вернуть активную вкладку на закреплённый каталог (режим «Закрепить с возвратом каталога»)' },
+            { label: 'Правый клик по вкладке → Цвет вкладки', value: 'Цвет держится на подключение: вкладки одного хоста, диска или шары окрашены одинаково и не меняются при переходах по каталогам. Палитра из восьми имён и пункт «Без цвета»: системного диалога выбора цвета в WebView2 нет' },
             { label: 'Ctrl+F8', value: 'Дерево каталогов вместо списка активной панели' },
             quitHelpRow(currentPlatform()),
             { label: 'Alt+S', value: 'Синхронизация' },
@@ -2839,6 +2862,8 @@ export default function App() {
           editorProgram={settings.editor}
           showTabLockMark={settings.showTabLockMark}
           tabLockReturnOnSwitch={settings.tabLockReturnOnSwitch}
+          sessionColors={settings.sessionColors}
+          onSessionColor={applySessionColor}
           columnKeys={settings.columns.left}
           columnWidths={settings.columnWidths.left}
           onColumnWidth={applyColumnWidth}
@@ -2893,6 +2918,8 @@ export default function App() {
           editorProgram={settings.editor}
           showTabLockMark={settings.showTabLockMark}
           tabLockReturnOnSwitch={settings.tabLockReturnOnSwitch}
+          sessionColors={settings.sessionColors}
+          onSessionColor={applySessionColor}
           columnKeys={settings.columns.right}
           columnWidths={settings.columnWidths.right}
           onColumnWidth={applyColumnWidth}

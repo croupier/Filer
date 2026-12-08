@@ -17,6 +17,7 @@ import {
   ListChecks,
   MonitorCog,
   Pencil,
+  Palette,
   PanelTop,
   Pin,
   PinOff,
@@ -35,6 +36,7 @@ import type { MenuNode } from '../components/MenuSurface';
 import { formatBytes, formatDateTime } from './format';
 import { filterSubmenu } from './filterPresets';
 import { hashSubmenu } from './hash';
+import { SESSION_PALETTE } from './sessionColor';
 import type { ShellPlatform } from './files';
 import type { FileEntry } from '../types';
 
@@ -77,6 +79,11 @@ export interface ContextMenuInput {
   /// `revert` — «Locked, but directory changes allowed», `null` — замок снят.
   /// Второй режим меняет подпись пункта и галочку, но не запрет закрытия.
   tabLockMode?: 'keep' | 'revert' | null;
+  /// Цвет вкладки по подписи подключения (WINSCP 1.6, «Session color»): идентификатор из
+  /// палитры `sessionColor.ts` или `null`, когда цвета нет. Нужен для галочки у текущего пункта
+  /// и для того, чтобы «Без цвета» был отключён на неокрашенной вкладке: пункт иначе выглядел бы
+  /// работающим над пустотой, а отказ — молчаливым.
+  tabColorId?: string | null;
 }
 
 /// Один вызов на панель: `FilePanel` знает контекст клика, а `App` получает уже
@@ -372,6 +379,29 @@ function tabMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
       icon: input.tabLockMode === 'revert' ? PinOff : RotateCcw,
     },
     { label: 'Переименовать вкладку', action: 'tab.rename', icon: Pencil },
+    {
+      // Донор ведёт цвет из меню уже открытого сеанса: «To change color of already opened
+      // session go to Tabs > Color»
+      // (https://winscp.net/eng/docs/task_connections#session_color), и Total Commander печатает
+      // пункты цветов в контекстном меню текущей вкладки, когда печать цветов включена
+      // («>0 - Show view mode tab colors and icons in main menu and current tab context menu»,
+      // `.sandbox/tc-help/whats_new.htm`). Имена цветов — не украшение: живого прогона меню на
+      // Windows нет (#247), и без имени признак был бы ненаблюдаем.
+      label: 'Цвет вкладки',
+      icon: Palette,
+      children: [
+        ...SESSION_PALETTE.map((color) => ({
+          label: color.label,
+          action: `tab.color.${color.id}`,
+          checked: input.tabColorId === color.id,
+        })),
+        DIVIDER,
+        // Донорский `-1=disabled` («ActiveTabColor=-1 — Color of active tab, RGB value,
+        // -1=disabled», `.sandbox/tc-help/inisettings3.htm`): снятие цвета — отдельный пункт, а
+        // не повторный выбор того же.
+        { label: 'Без цвета', action: 'tab.color.none', disabled: !input.tabColorId },
+      ],
+    },
     { label: 'Список вкладок', action: 'tab.list', icon: ListChecks },
     DIVIDER,
     // Активную вкладку закрыть нельзя: пункт отключён, чтобы меню не меняло ширину.

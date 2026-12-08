@@ -10,6 +10,7 @@ import {
   type ContextMenuInput,
 } from './contextMenu';
 import type { MenuNode } from '../components/MenuSurface';
+import { SESSION_PALETTE } from './sessionColor';
 
 /// Состав меню проверяется без браузера: `buildContextMenu` не читает navigator и
 /// размеры окна, поэтому таблица пунктов из docs/CONTEXT_MENU.md закрепляется
@@ -407,5 +408,72 @@ describe('цели меню', () => {
       ]),
     ).toBe('a.txt\t2.00 КиБ\t—\ndocs\t\t—');
     expect(columnsToClipboard([])).toBe('');
+  });
+});
+
+describe('подменю цвета вкладки (WINSCP 1.6, «Session color»)', () => {
+  const tab = { context: 'tab' as const, entries: [{ path: 'macmini:/var/log', isDir: true }] };
+  const colors = (over: Partial<ContextMenuInput> = {}) => group(build({ ...tab, ...over }), 'Цвет вкладки');
+
+  it('печатает палитру по именам и отдельное снятие цвета', () => {
+    const items = colors();
+    expect(items.filter((item) => !item.separator).map((item) => item.label)).toEqual([
+      ...SESSION_PALETTE.map((color) => color.label),
+      'Без цвета',
+    ]);
+    // Родитель подменю сам ничего не вызывает — действие у листьев.
+    expect(items.some((item) => item.action === undefined && !item.separator)).toBe(false);
+  });
+
+  it('каждый пункт цвета назван действием tab.color с идентификатором', () => {
+    expect(colors().filter((item) => item.action).map((item) => item.action)).toEqual([
+      ...SESSION_PALETTE.map((color) => `tab.color.${color.id}`),
+      'tab.color.none',
+    ]);
+  });
+
+  it('галочка стоит ровно на текущем цвете', () => {
+    const painted = colors({ tabColorId: 'green' });
+    expect(painted.filter((item) => item.checked).map((item) => item.label)).toEqual(['Зелёный']);
+    expect(colors({ tabColorId: null }).filter((item) => item.checked)).toEqual([]);
+    // Испорченное значение карты не должно дать галочку «ни на чём» и не должно её рисовать.
+    expect(colors({ tabColorId: 'magenta' }).filter((item) => item.checked)).toEqual([]);
+  });
+
+  it('палитра отделена от снятия разделителем', () => {
+    // Восемь цветов и снятие одним списком читаются как девять равноправных пунктов: разделитель
+    // говорит, что «Без цвета» — не ещё один цвет (тот же приём, что у разделителей в «Система»).
+    const items = colors();
+    expect(items[SESSION_PALETTE.length]?.separator).toBe(true);
+    expect(items[SESSION_PALETTE.length + 1]?.action).toBe('tab.color.none');
+  });
+
+  it('снятие цвета гасится только когда цвета нет', () => {
+    const none = (id: string | null) => colors({ tabColorId: id }).find((item) => item.action === 'tab.color.none');
+    expect(none(null)?.disabled).toBe(true);
+    expect(none('red')?.disabled).toBe(false);
+    // Снятие — отдельный пункт, а не повтор выбора: донорский `-1=disabled`
+    // (`.sandbox/tc-help/inisettings3.htm`).
+    expect(none('red')?.label).toBe('Без цвета');
+  });
+
+  it('подменю живёт у SSH-вкладки, у активной вкладки и без локальной оболочки', () => {
+    // Донор красит именно сеанс, и удалённое подключение — главный случай: «it's useful to define
+    // a different background color for FTP connections» (`.sandbox/tc-help/dlg_configviewmode.htm`).
+    for (const over of [
+      { tabColorId: 'red' },
+      { activeTab: true },
+      { localPanel: false },
+      { localPanel: true },
+    ]) {
+      // Разделитель внутри подменю не пункт: счёт идёт по строкам, которые что-то называют.
+      expect(colors(over).filter((item) => !item.separator).length).toBe(SESSION_PALETTE.length + 1);
+    }
+  });
+
+  it('у пунктов цвета нет горячей клавиши: донорской подсказки не существует', () => {
+    // Выдуманное сочетание стало бы отличием, которое паритет не оправдывает — тот же приём, что
+    // с пунктом мягкого замка.
+    for (const item of colors()) expect(item.shortcut).toBeUndefined();
   });
 });

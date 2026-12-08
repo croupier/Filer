@@ -144,6 +144,10 @@ function renderPanel(options: {
   onHexWidth?: (width: HexWidth) => void;
   /// TC 2.7, #332 (а): показывать ли звёздочку у закреплённой вкладки.
   showTabLockMark?: boolean;
+  /// WINSCP 1.6 («Session color»): карта цветов по подписям подключения и запись выбора.
+  /// Оба значения живут в `App` — панель только рисует и отдаёт путь вкладки.
+  sessionColors?: Record<string, string>;
+  onSessionColor?: (path: string, id: string | null) => void;
   /// TC 2.7, #332 (в) шаг 3: возвращать ли мягкую вкладку на сохранённый каталог
   /// при смене вкладки. Снятое оставляет возврат ручным — клик по активной,
   /// кнопка `\` в полосе и команда `tab-revert`.
@@ -179,6 +183,7 @@ function renderPanel(options: {
     onCommandHistory: vi.fn(),
     onCommandHistoryDrop: vi.fn(),
     onColumnWidth: vi.fn(),
+    onSessionColor: vi.fn(),
     ...options,
   };
   return { ...render(<FilePanel {...props} />), props };
@@ -8551,5 +8556,148 @@ describe('шаг курсора командой из быстрого прос�
     expect(screen.getByRole('option', { name: /banana/ })).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('option', { name: /apple/ })).toHaveAttribute('aria-selected', 'false');
     expect(screen.getByRole('option', { name: /cherry/ })).toHaveAttribute('aria-selected', 'false');
+  });
+});
+
+describe('цвет вкладки на подключение (WINSCP 1.6, «Session color»)', () => {
+  const strip = () => Array.from(document.querySelectorAll('[data-tab-id]'));
+  /// Инлайн-стиль читается через объект `style`, а не через атрибут (замер Этапа 192). Форма
+  /// значения нормализуется к одному виду, чтобы сверка не зависела от того, как jsdom
+  /// сериализует цвет, но сама величина оставалась проверяемой.
+  const edgeColor = (node: Element | undefined) =>
+    ((node as HTMLElement | undefined)?.style.borderTopColor ?? '').replace(/\s+/g, ' ');
+  const openColorMenu = async (index = 0) => {
+    rightClick(strip()[index]);
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Цвет вкладки$/ }));
+  };
+  const checkedMark = (item: HTMLElement) => item.querySelector('svg.text-blue-400') !== null;
+
+  it('красит верхнюю грань всех вкладок одного подключения', async () => {
+    // Донор держит цвет на сеанс: «If you like, you can associate color with each session. The
+    // color will influence file panels, tab...», поэтому у двух вкладок локальной панели
+    // (подпись `/`) грань одна и та же.
+    renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'], sessionColors: { '/': 'red' } });
+    await screen.findByRole('button', { name: 'a' });
+    expect(strip()[0]?.getAttribute('data-tab-color')).toBe('red');
+    expect(edgeColor(strip()[0])).toMatch(/^(#ef4444|rgb\(239, 68, 68\))$/);
+    expect(strip()[1]?.getAttribute('data-tab-color')).toBe('red');
+    expect(edgeColor(strip()[1])).toMatch(/^(#ef4444|rgb\(239, 68, 68\))$/);
+  });
+
+  it('не ставит знак и грань, когда окрашено другое подключение', async () => {
+    renderPanel({ initialPaths: ['/tmp/a'], sessionColors: { 'macmini:': 'red' } });
+    await screen.findByRole('button', { name: 'a' });
+    // Пустой атрибут и пустое значение стиля — «своего цвета нет»: иначе вкладка получила бы
+    // грань чужого подключения.
+    expect(strip()[0]?.getAttribute('data-tab-color')).toBeNull();
+    expect(edgeColor(strip()[0])).toBe('');
+  });
+
+  it('грань берётся из пути вкладки, а не из пути панели', async () => {
+    // Панель стоит в локальном каталоге, вторая вкладка — на хосте: цвет подписи `/` обязана
+    // получить только первая. Подмена пути панели превратила бы окраску в «активна эта панель».
+    renderPanel({ initialPaths: ['/tmp/a', 'macmini:/tmp/b'], sessionColors: { '/': 'red' } });
+    await screen.findByRole('button', { name: 'a' });
+    expect(strip()[0]?.getAttribute('data-tab-color')).toBe('red');
+    expect(strip()[1]?.getAttribute('data-tab-color')).toBeNull();
+  });
+
+  it('подпись вкладки называет цвет словом', async () => {
+    renderPanel({ initialPaths: ['/tmp/a'], sessionColors: { '/': 'red' } });
+    const button = await screen.findByRole('button', { name: 'a' });
+    // Живого прогона меню на Windows нет (#247), и различение по одному тону недоступно
+    // проверке: имя цвета в подсказке делает признак наблюдаемым.
+    expect(button.getAttribute('title')).toBe('/tmp/a · цвет вкладки: Красный');
+  });
+
+  it('переименованная вкладка без цвета остаётся с прежней подсказкой', async () => {
+    // Страж подсказки смотрит на имя и на цвет вместе: без ветки по имени у переименованной
+    // вкладки подсказка пропала бы, хотя путь в ней нужен и без окраски.
+    renderPanel({ initialPaths: ['/tmp/a'] });
+    await screen.findByRole('button', { name: 'a' });
+    fireEvent.doubleClick(screen.getByRole('button', { name: 'a' }));
+    const field = screen.getByRole('textbox', { name: /Имя вкладки/ });
+    fireEvent.change(field, { target: { value: 'Черновик' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+
+    expect(screen.getByRole('button', { name: 'Черновик' }).getAttribute('title'))
+      .toBe('Черновик — /tmp/a');
+  });
+
+  it('окрашивает подложку строки пути той же панели', async () => {
+    renderPanel({ initialPaths: ['/tmp/a'], sessionColors: { '/': 'blue' } });
+    await screen.findByRole('button', { name: 'a' });
+    const bar = document.querySelector('[data-breadcrumb="left"]') as HTMLElement;
+    expect(bar.getAttribute('data-panel-color')).toBe('blue');
+    // Прозрачная подложка, а не сплошной цвет: донор красит фон панели целиком, но сплошной
+    // цвет под светлыми строками списка съедает контраст имён файлов.
+    expect(bar.style.backgroundColor.replace(/\s+/g, ' ')).toBe('rgba(59, 130, 246, 0.16)');
+  });
+
+  it('галочка читается по вкладке, а не по пути панели', async () => {
+    // Панель стоит в `/tmp/a`, меню открыто на удалённой вкладке: подпись `macmini:` обязана
+    // дать галочку на «Синий». Чтение пути панели оставило бы подменю без галочки — и пользователь
+    // выбрал бы цвет поверх уже стоящего.
+    renderPanel({
+      initialPaths: ['/tmp/a', 'macmini:/tmp/b'],
+      initialActiveIndex: 0,
+      sessionColors: { 'macmini:': 'blue' },
+    });
+    await screen.findByRole('button', { name: 'a' });
+    await openColorMenu(1);
+    const items = await screen.findAllByRole('menuitem', { name: /^(Синий|Красный)$/ });
+    expect(items.filter((item) => checkedMark(item)).map((item) => item.textContent)).toEqual(['Синий']);
+  });
+
+  it('подложка берётся из пути панели, а не из первой вкладки', async () => {
+    // Первая вкладка — на хосте, панель стоит во второй (локальной): подложка не обязана
+    // переезжать за первой вкладкой, иначе цвет чужого подключения виден на локальном каталоге.
+    renderPanel({
+      initialPaths: ['macmini:/tmp/a', '/tmp/b'],
+      initialActiveIndex: 1,
+      sessionColors: { 'macmini:': 'red' },
+    });
+    await screen.findByRole('button', { name: 'b' });
+    const bar = document.querySelector('[data-breadcrumb="left"]') as HTMLElement;
+    expect(bar.getAttribute('data-panel-color')).toBeNull();
+    expect(bar.style.backgroundColor).toBe('');
+  });
+
+  it('пункт «Без цвета» гасится на неокрашенной вкладке', async () => {
+    renderPanel({ initialPaths: ['/tmp/a'] });
+    await screen.findByRole('button', { name: 'a' });
+    await openColorMenu();
+    // Снятие там, где цвета нет, отключено: пункт иначе читался бы как работающий над пустотой.
+    expect(await screen.findByRole('menuitem', { name: /^Без цвета$/ })).toBeDisabled();
+  });
+
+  it('пункт «Без цвета» снимает цвет нулём', async () => {
+    const { props } = renderPanel({ initialPaths: ['/tmp/a'], sessionColors: { '/': 'green' } });
+    await screen.findByRole('button', { name: 'a' });
+    await openColorMenu();
+    const none = await screen.findByRole('menuitem', { name: /^Без цвета$/ });
+    expect(none).toBeEnabled();
+    fireEvent.click(none);
+    expect(props.onSessionColor).toHaveBeenCalledWith('/tmp/a', null);
+  });
+
+  it('подменю отдаёт наверх путь вкладки, а не путь панели', async () => {
+    const { props } = renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+    await screen.findByRole('button', { name: 'a' });
+    // Панель не правит настройки: цвет принадлежит подключению, а хранилище и журнал живут в App.
+    await openColorMenu(1);
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Красный$/ }));
+    expect(props.onSessionColor).toHaveBeenCalledWith('/tmp/b', 'red');
+  });
+
+  it('галочка подменю стоит ровно на текущем цвете', async () => {
+    renderPanel({ initialPaths: ['/tmp/a'], sessionColors: { '/': 'green' } });
+    await screen.findByRole('button', { name: 'a' });
+    await openColorMenu();
+    const items = await screen.findAllByRole('menuitem', {
+      name: /^(Красный|Оранжевый|Жёлтый|Зелёный|Голубой|Синий|Фиолетовый|Серый)$/,
+    });
+    expect(items.length).toBe(8);
+    expect(items.filter((item) => checkedMark(item)).map((item) => item.textContent)).toEqual(['Зелёный']);
   });
 });

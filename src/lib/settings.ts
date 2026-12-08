@@ -9,6 +9,7 @@ import {
   type HexWidth,
 } from './hexdump';
 import { cleanStoredHistory } from './cmdHistory';
+import { cleanSessionColors, sessionColorsNote } from './sessionColor';
 import { clampQuickViewPx } from './quickView';
 import { parseWindowGeometries, type WindowGeometryMap } from './windowState';
 import {
@@ -96,6 +97,14 @@ export interface AppSettings {
   /// переживает запуск. Штатно выключено: слежение двигает панель без запроса пользователя,
   /// и включённым по умолчанию оно быть не должно.
   syncBrowse: boolean;
+  /// Цвет вкладок на подключение (строка 1.6 плана WINSCP, «Session color»). Донор держит цвет
+  /// на сеанс: «If you like, you can associate color with each session. The color will influence
+  /// file panels, tab, site item in site list and well as initial color of associated internal
+  /// editors» (https://winscp.net/eng/docs/task_connections#session_color). Объекта «сайт» с
+  /// профилем поведения у Filer ещё нет, поэтому ключ записи — подпись подключения, которую
+  /// панель выводит из пути сама (`хост:`, `C:\`, `/`, `\\сервер\шара`), а значение —
+  /// идентификатор из палитры `sessionColor.ts`; пустая карта значит «пользователь не красил».
+  sessionColors: Record<string, string>;
 }
 
 /// Стороны панелей: те же слова, что `side` у `FilePanel`, и те же ключи, что у
@@ -129,6 +138,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   quickViewWidth: null,
   windowGeometries: {},
   syncBrowse: false,
+  sessionColors: {},
 };
 
 /// Потолок значения: путь длиннее почти наверняка вставлен случайно, и показывать
@@ -181,6 +191,7 @@ export function parseSettings(value: unknown): AppSettings {
     saveCmdHistory?: unknown; cmdHistory?: unknown; showTabLockMark?: unknown;
     tabLockReturnOnSwitch?: unknown; quickViewWidth?: unknown; windowGeometries?: unknown;
     syncBrowse?: unknown;
+    sessionColors?: unknown;
   };
   // Флаг читается строго как `true`: всё остальное — «не сохранять», иначе
   // «история: null» или «история: "включи"» в файле включила бы запись секретов
@@ -212,6 +223,9 @@ export function parseSettings(value: unknown): AppSettings {
   const syncBrowse = typeof raw.syncBrowse === 'boolean'
     ? raw.syncBrowse
     : DEFAULT_SETTINGS.syncBrowse;
+  // Карта цветов разбирается своим слоем: битое значение и лишние записи не должны дожить до
+  // рендера, иначе неизвестный идентификатор уехал бы в `borderTopColor` как пустая строка.
+  const sessionColors = cleanSessionColors(raw.sessionColors);
   return {
     editor: cleanProgram(raw.editor),
     columns: parsePanelColumns(raw.columns),
@@ -224,6 +238,7 @@ export function parseSettings(value: unknown): AppSettings {
     quickViewWidth,
     windowGeometries,
     syncBrowse,
+    sessionColors,
   };
 }
 
@@ -329,6 +344,16 @@ export function setSyncBrowse(settings: AppSettings, on: boolean): AppSettings {
   return { ...settings, syncBrowse: on };
 }
 
+/// Карта цветов вкладок целиком приходит из слоя `sessionColor.ts`: этот setter только кладёт
+/// готовую карту, чтобы вызывающий код не смешивал правку карты с записью схемы (тот же приём,
+/// что у `setWindowGeometries`).
+export function setSessionColors(
+  settings: AppSettings,
+  map: Record<string, string>,
+): AppSettings {
+  return { ...settings, sessionColors: map };
+}
+
 /// Часть сводки про слежение. Выключенное — штатное значение, и в журнале оно ничего не
 /// добавляет. Включённое названо словами: пользователь смотрит на вторую панель и видит, что
 /// она поехала сама, — сводка обязана сказать, почему.
@@ -376,7 +401,7 @@ export function cmdHistoryNote(settings: AppSettings): string {
 
 export function settingsSummary(settings: AppSettings): string {
   const { left, right } = settings.columns;
-  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}${tabLockMarkNote(settings)}${tabLockReturnNote(settings)}${quickViewWidthNote(settings.quickViewWidth)}${windowGeometryNote(settings.windowGeometries)}${syncBrowseNote(settings)}`;
+  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}${tabLockMarkNote(settings)}${tabLockReturnNote(settings)}${quickViewWidthNote(settings.quickViewWidth)}${windowGeometryNote(settings.windowGeometries)}${syncBrowseNote(settings)}${sessionColorsNote(settings.sessionColors)}`;
 }
 
 /// Часть сводки про ширину hex-строки. Штатное значение ничего не добавляет — по той
