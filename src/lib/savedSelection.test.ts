@@ -36,6 +36,13 @@ function readFilePanel(): string {
   return readFileSync(resolve(process.cwd(), 'src/components/FilePanel.tsx'), 'utf8');
 }
 
+/// Таблица клавиш цифровой группы (#350): код `Num /` назван в ней, а не в панели,
+/// поэтому межслойная сверка обязана читать оба файла — иначе панель, потерявшая
+/// вызов таблицы, осталась бы зелёной.
+function readNumpadLayer(): string {
+  return readFileSync(resolve(process.cwd(), 'src/lib/numpadSelection.ts'), 'utf8');
+}
+
 describe('isFileOperation', () => {
   it('донорские файловые операции требуют автоматического снимка', () => {
     const kinds: Task[] = [
@@ -301,7 +308,10 @@ describe('подпись панели', () => {
     expect(panel).toContain("command.kind === 'save-selection'");
     expect(panel).toContain("command.kind === 'auto-save-selection'");
     expect(panel).toContain("command.kind === 'restore-selection'");
-    expect(panel).toContain("event.code === 'NumpadDivide'");
+    // #350: панель больше не называет код клавиши сама — таблица сочетаний живёт в
+    // `numpadSelection.ts`, поэтому сверка идёт по обоим слоям.
+    expect(panel).toContain('numpadSelectionAction(event)');
+    expect(readNumpadLayer()).toContain("case 'NumpadDivide'");
     expect(panel).toContain("saveSelection('menu')");
     expect(panel).toContain("saveSelection('auto')");
   });

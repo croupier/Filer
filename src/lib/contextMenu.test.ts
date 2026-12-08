@@ -98,6 +98,11 @@ describe('контекстное меню локального файла', () =
     expect(items[at + 5]?.label).toBe('Фильтр');
     expect(items[at + 1]?.shortcut).toBe('Num+');
     expect(items[at + 2]?.shortcut).toBe('Num-');
+    // #350: обе клавиши семейства называются в пункте — у модификаторных сочетаний
+    // цифровой группы другого входа в интерфейс нет.
+    expect(items[at - 1]?.action).toBe('selection.invert');
+    expect(items[at - 1]?.shortcut).toBe('Num*');
+    expect(items[at]?.shortcut).toBe('Alt+Num+');
     expect(labels(items)).toContain('Отметить группу…');
     expect(labels(items)).toContain('Снять отметку с группы…');
     // #348: у возврата отметки клавиша названа в пункте — иначе второй вход
@@ -241,6 +246,10 @@ describe('контекстное меню SSH-панели', () => {
     // локальным, а два входа (`Num /` и пункт) остались бы с разными подписями.
     expect(items[at + 4]?.shortcut).toBe('Num/');
     expect(items[at + 5]?.label).toBe('Фильтр');
+    // #350: та же пара меток и в удалённом меню — клавиши работают на обеих панелях.
+    expect(items[at - 1]?.action).toBe('selection.invert');
+    expect(items[at - 1]?.shortcut).toBe('Num*');
+    expect(items[at]?.shortcut).toBe('Alt+Num+');
   });
 
   it('подсчёта занятого места в удалённом меню нет', () => {
@@ -310,6 +319,19 @@ describe('контекстное меню пустого списка', () => {
   it('создание, выделение и обновление доступны всегда', () => {
     const found = actions(build(empty));
     expect(found).toEqual(expect.arrayContaining(['new.folder', 'new.file', 'selection.all', 'selection.none', 'selection.invert', 'panel.refresh', 'panel.search']));
+  });
+
+  it('три команды выделения называют свои клавиши (TC 1.5, #350)', () => {
+    const of = (action: string) => build(empty).find((item) => item.action === action);
+    expect(of('selection.all')?.shortcut).toBe('Ctrl+A');
+    // У «снятия» донорской клавиши, кроме `Ctrl+Num -`, нет — пункт без метки был бы
+    // вторым входом, который нигде не записан.
+    expect(of('selection.none')?.shortcut).toBe('Ctrl+Num-');
+    expect(of('selection.invert')?.shortcut).toBe('Num*');
+    // Метки читаются и в меню файла: там те же команды, и снятая в одном списке
+    // разница между `Ctrl+Num -` и `Num -` исчезла бы молча.
+    expect(build().find((item) => item.action === 'selection.invert')?.shortcut).toBe('Num*');
+    expect(build().find((item) => item.action === 'selection.by-ext')?.shortcut).toBe('Alt+Num+');
   });
 
   it('оба списка истории вызываются мышью с теми же клавишами, что и в App (TC 3.10, #246 (б))', () => {

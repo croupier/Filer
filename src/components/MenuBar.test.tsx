@@ -56,6 +56,25 @@ describe('MenuBar', () => {
     expect(onAction).toHaveBeenCalledWith('selection.unmark-group', ['Команды', 'Снять отметку с группы…']);
   });
 
+  it('снятие выделения называет клавишу цифровой группы (TC 1.5, #350)', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    // Подсказка у `Ctrl+Num-` есть только здесь: у сочетаний цифровой группы нет
+    // ничего, кроме этого меню, поэтому снятая подпись делает клавишу невидимой.
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
+    expect(screen.getByText('Ctrl+A')).toBeTruthy();
+    expect(screen.getByText('Ctrl+Num-')).toBeTruthy();
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Снять выделение/ }));
+    expect(onAction).toHaveBeenCalledWith('selection.none', ['Команды', 'Снять выделение']);
+
+    // Обе модификаторные клавиши семейства печатаются и у соседних пунктов: у них
+    // нет другого входа, кроме этого меню и цифровой группы.
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
+    expect(screen.getByText('Num*')).toBeTruthy();
+    expect(screen.getByText('Alt+Num+')).toBeTruthy();
+  });
+
   it('подключает снимок отметки и её возврат (TC 1.5, #348)', () => {
     const onAction = vi.fn();
     render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);

@@ -102,6 +102,10 @@ export function MarkGroupDialog({
         data-mark-group-mode={mode}
         data-mark-group-matched={preview.matched}
         data-mark-group-changed={preview.changed}
+        // Состав предзаполнен клавишей `Shift` (#350), и читать его надо по признаку:
+        // `Field` оборачивает кнопки в `<label>`, поэтому доступное имя первой кнопки
+        // складывается из всей подписи поля и по имени кнопки не находится.
+        data-mark-group-kind={draft.kind}
         data-mark-group-blocked={blocked ? 'true' : undefined}
         onKeyDown={onKeyDown}
         className="flex w-[min(620px,94%)] max-h-[80vh] flex-col overflow-hidden rounded-lg border border-white/12 bg-[#121720] text-[12px] text-slate-200 shadow-2xl outline-none"

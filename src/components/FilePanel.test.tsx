@@ -9553,3 +9553,383 @@ describe('снимок отметки и её возврат (TC 1.5, #348)', ()
     expect(names(props.onSelectionChange)).toEqual(['c.txt']);
   });
 });
+
+describe('модификаторы цифровой группы (TC 1.5, #350)', () => {
+  const MIB = 1024 * 1024;
+
+  // Страница из трёх файлов и каталога: обе донорские пары различают состав отметки
+  // («files» или «files+folders»), поэтому каталог обязан быть среди строк. `total`
+  // больше страницы — отметка по клавише относится к загруженной странице, и остаток
+  // обязан называться, а не молчать.
+  const mixed = async (_path: string, query: { offset?: number }) => ({
+    entries: [
+      { ...entry('a.txt'), extension: 'txt' },
+      { ...entry('b.log'), extension: 'log' },
+      { ...entry('c.txt'), extension: 'txt' },
+      { ...entry('sub'), isDir: true, extension: null, size: null, modified: null },
+    ],
+    total: 9,
+    offset: query.offset ?? 0,
+    limit: 200,
+  });
+
+  const shell = () => document.querySelector<HTMLElement>('[data-mark-group]');
+  const applyButton = () => document.querySelector<HTMLButtonElement>('[data-mark-group-apply]');
+  const minField = () => screen.getByRole('textbox', { name: 'Минимальный размер группы' });
+  const row = (name: string) => document.querySelector(`[data-entry-path="/tmp/home/${name}"]`);
+  const payload = (onSelectionChange: ReturnType<typeof vi.fn>) =>
+    onSelectionChange.mock.calls.at(-1)?.[1] as { entries: FileEntry[]; scope?: unknown };
+  const names = (onSelectionChange: ReturnType<typeof vi.fn>) =>
+    payload(onSelectionChange).entries.map((item) => item.name);
+  const KEY_BY_CODE: Record<string, string> = {
+    NumpadAdd: '+',
+    NumpadSubtract: '-',
+    NumpadMultiply: '*',
+    NumpadDivide: '/',
+    Minus: '-',
+    Equal: '+',
+    Slash: '/',
+  };
+  // Разбор идёт по `code` (слой `numpadSelection.ts`), символ передаётся тот же,
+  // что отдаёт клавиатура при включённом NumLock.
+  const press = (code: string, modifiers: Record<string, boolean> = {}) =>
+    fireEvent.keyDown(screen.getByRole('listbox'), { code, key: KEY_BY_CODE[code] ?? '', ...modifiers });
+  const markRows = (...items: string[]) =>
+    items.forEach((name, index) =>
+      fireEvent.click(row(name)!, index === 0 ? undefined : { ctrlKey: true }),
+    );
+
+  it('Ctrl+Num+ равна Ctrl+A: весь каталог с объявленной областью', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
+
+    press('NumpadAdd', { ctrlKey: true });
+
+    await waitFor(() =>
+      expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.log', 'c.txt', 'sub']),
+    );
+    expect(payload(props.onSelectionChange).scope).toEqual({ query: '', showHidden: true, total: 9 });
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: выделен весь каталог — 9 объектов; пути будут развёрнуты при операции',
+      'info',
+    );
+    expect(shell()).toBeNull();
+
+    // Та же цель у `Ctrl+A`: две команды одного донорского действия обязаны совпадать
+    // и по составу, и по строке журнала, иначе клавиша молча делала бы меньше меню.
+    props.onLog.mockClear();
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(payload(props.onSelectionChange).scope).toEqual({ query: '', showHidden: true, total: 9 }),
+    );
+    expect(props.onLog).toHaveBeenLastCalledWith(
+      'Левая панель: выделен весь каталог — 9 объектов; пути будут развёрнуты при операции',
+      'info',
+    );
+  });
+
+  it('Ctrl+Shift+Num+ отмечает страницу только файлами без объявления области', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
+
+    press('NumpadAdd', { ctrlKey: true, shiftKey: true });
+
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.log', 'c.txt']));
+    expect(payload(props.onSelectionChange).scope).toBeUndefined();
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Отметка: отмечено 3 из 4 строк · только файлы · вне страницы ещё 5 объектов',
+      'info',
+    );
+    expect(shell()).toBeNull();
+  });
+
+  it('Ctrl+Num− снимает и каталог, Ctrl+Shift+Num− оставляет его', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
+
+    // Донор: «Ctrl+Num - ALWAYS unselects all files and folders», «Ctrl+Shift+Num -
+    // always unselects just the files» — разница только в составе.
+    markRows('a.txt', 'b.log', 'c.txt', 'sub');
+    await waitFor(() =>
+      expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.log', 'c.txt', 'sub']),
+    );
+    props.onLog.mockClear();
+
+    press('NumpadSubtract', { ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['sub']));
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Отметка: снято 3 из 4 строк · только файлы · вне страницы ещё 5 объектов',
+      'info',
+    );
+
+    markRows('a.txt', 'b.log', 'c.txt', 'sub');
+    await waitFor(() =>
+      expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.log', 'c.txt', 'sub']),
+    );
+    props.onLog.mockClear();
+
+    press('NumpadSubtract', { ctrlKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual([]));
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Отметка: снято 4 из 4 строк · файлы и каталоги · вне страницы ещё 5 объектов',
+      'info',
+    );
+    expect(shell()).toBeNull();
+  });
+
+  it('снятие объявленной области называется строкой, а не молчит', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(payload(props.onSelectionChange).scope).toEqual({ query: '', showHidden: true, total: 9 }),
+    );
+    props.onLog.mockClear();
+
+    press('NumpadAdd', { ctrlKey: true, shiftKey: true });
+
+    // Область «весь каталог» отметила и недогруженные строки; команда по странице
+    // её снимает, и без фразы журнал обещал бы отметку там, где её больше нет.
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Отметка: отмечено 0 из 4 строк · только файлы · отмечать нечего · область «весь каталог» снята',
+      'info',
+    );
+    expect(props.onLog).not.toHaveBeenCalledWith(expect.stringContaining('вне страницы ещё'), 'info');
+    expect(payload(props.onSelectionChange).scope).toBeUndefined();
+    expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.log', 'c.txt', 'sub']);
+  });
+
+  it('Shift+Num* обращает только файлы, голая Num* обращает и каталог', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
+
+    markRows('a.txt', 'sub');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'sub']));
+
+    press('NumpadMultiply', { shiftKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['b.log', 'c.txt', 'sub']));
+
+    markRows('a.txt', 'sub');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'sub']));
+    props.onLog.mockClear();
+
+    press('NumpadMultiply');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['b.log', 'c.txt']));
+    // Разница между двумя формами — отметка каталога: без неё `target` никто бы не читал.
+    expect(names(props.onSelectionChange)).not.toContain('sub');
+  });
+
+  it('Alt+Num− снимает отметку по расширению файла под курсором без окна', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
+    markRows('a.txt', 'b.log', 'c.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.log', 'c.txt']));
+    props.onLog.mockClear();
+
+    // Курсор на `c.txt` (последний клик), расширение `.txt`: снимаются оба файла
+    // этой маски, `b.log` и неотмеченный каталог остаются как были. До этого шага
+    // клавиша звала окно снятия группы — донор отдаёт её команде «unselect all with
+    // same extension» (`.sandbox/tc-help/proc_select.htm`).
+    press('NumpadSubtract', { altKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['b.log']));
+    expect(shell()).toBeNull();
+
+    press('NumpadAdd', { altKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['b.log', 'a.txt', 'c.txt']));
+    expect(shell()).toBeNull();
+  });
+
+  it('файл без расширения не тянет каталог в группу по расширению', async () => {
+    // У каталога `extension === null`, как у файла без точки, поэтому группа строится
+    // только по файловым строкам: без стража по `isDir` `Alt+Num+` молча отметил бы
+    // каталог, а снимается он другой клавишей (`Ctrl+Num−`).
+    mocks.listDirectory.mockImplementation(async (_path: string, query: { offset?: number }) => ({
+      entries: [
+        entry('notes'),
+        entry('todo'),
+        { ...entry('a.txt'), extension: 'txt' },
+        { ...entry('sub'), isDir: true, extension: null, size: null, modified: null },
+      ],
+      total: 4,
+      offset: query.offset ?? 0,
+      limit: 200,
+    }));
+    const { props } = renderPanel();
+    await screen.findByText('notes');
+
+    markRows('notes');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['notes']));
+
+    press('NumpadAdd', { altKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['notes', 'todo']));
+    expect(names(props.onSelectionChange)).not.toContain('sub');
+    expect(shell()).toBeNull();
+
+    press('NumpadSubtract', { altKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual([]));
+    expect(shell()).toBeNull();
+  });
+
+  it('команда приложения «Выделить по расширению» отмечает группу, а не снимает', async () => {
+    // У пункта «Файл → Команды» свой вход: команда приходит в панель объектом
+    // `panelCommand`, а не кликом по списку, и режим в этой ветке не читается ни из
+    // контекстного меню, ни с `Alt+Num+`.
+    mocks.listDirectory.mockImplementation(mixed);
+    const panel = renderPanel();
+    await screen.findByText('b.log');
+    panel.props.onSelectionChange.mockClear();
+
+    panel.rerender(
+      <FilePanel
+        {...panel.props}
+        panelCommand={{ side: 'left', kind: 'mark-by-extension', token: 1 }}
+      />,
+    );
+
+    // Курсор стоит на `a.txt`, поэтому группа та же, что у клавиши: `.txt` с той же
+    // страницы, каталог вне её.
+    await waitFor(() =>
+      expect(names(panel.props.onSelectionChange)).toEqual(['a.txt', 'c.txt']),
+    );
+    expect(shell()).toBeNull();
+  });
+
+  it('пустой показ «только выделенные» отказывает отметке по расширению', async () => {
+    // Сокрытие непустой страницы не оставляет строк под курсором, поэтому объекта у
+    // клавиши нет: отказ называется уровнем warning, а файлы без точки не отмечаются.
+    // Без стража `Alt+Num+` брала расширение у ничегонеопределённой строки и молча
+    // отметила бы `notes` с `todo` — та же недогруженная плашка, что у отказов окна.
+    mocks.listDirectory.mockImplementation(async (_path: string, query: { offset?: number }) => ({
+      entries: [entry('notes'), entry('todo'), { ...entry('a.txt'), extension: 'txt' }],
+      total: 3,
+      offset: query.offset ?? 0,
+      limit: 200,
+    }));
+    const { props } = renderPanel({ selectedOnly: true });
+    // Строки скрыты до отметок, поэтому ждать приходится плашку, а не имя файла.
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-selected-only]')?.textContent,
+      ).toContain('0 из 3 на странице'),
+    );
+    props.onSelectionChange.mockClear();
+
+    press('NumpadAdd', { altKey: true });
+
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: нет строки под курсором — расширение брать не откуда',
+      'warning',
+    );
+    expect(props.onSelectionChange).not.toHaveBeenCalled();
+  });
+
+  it('Shift+Num+ предзаполняет окно составом «только файлы»', async () => {
+    const three = async (_path: string, query: { offset?: number }) => ({
+      entries: [
+        { ...entry('big.bin'), extension: 'bin', size: 5 * MIB },
+        { ...entry('small.txt'), extension: 'txt', size: 1024 },
+        { ...entry('sub'), isDir: true, extension: null, size: null, modified: null },
+      ],
+      total: 3,
+      offset: query.offset ?? 0,
+      limit: 200,
+    });
+    mocks.listDirectory.mockImplementation(three);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+
+    press('NumpadAdd');
+    expect(shell()?.getAttribute('data-mark-group-kind')).toBe('any');
+    fireEvent.change(minField(), { target: { value: '2' } });
+    expect(screen.getByText('Подходит 2 из 3 строк, отметка изменится у 2.')).toBeInTheDocument();
+    fireEvent.keyDown(shell() as Element, { key: 'Escape' });
+
+    press('NumpadAdd', { shiftKey: true });
+    // Состав читается по признаку оболочки, а не по доступному имени кнопки: `Field`
+    // оборачивает кнопки в `<label>`, и имя первой складывается из всей подписи поля.
+    expect(shell()?.getAttribute('data-mark-group-kind')).toBe('files');
+    // То же условие даёт другой состав: каталог из группы выпадает, и предпросчёт
+    // обязан это показать до применения.
+    expect(screen.getByText('Подходит 1 из 3 строк, отметка изменится у 1.')).toBeInTheDocument();
+    fireEvent.click(applyButton() as HTMLButtonElement);
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['big.bin']));
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Группа: отмечено 1 из 3 строк, подошло 1 (только файлы · размер ≥ 2 МиБ)',
+      'info',
+    );
+
+    // Повторный вход без Shift возвращает нейтральный состав: предзаполка относится
+    // к нажатию, а не к окну, иначе `Num+` молча держала бы прошлый выбор. Окно после
+    // применения закрыто само, поэтому отдельного выхода клавишей здесь нет.
+    props.onLog.mockClear();
+    press('NumpadAdd');
+    expect(shell()?.getAttribute('data-mark-group-kind')).toBe('any');
+
+    // `Num−` держит тот же состав по умолчанию: клавиша отличается только режимом
+    // окна, иначе `Shift` менял бы сторону снятия молча.
+    fireEvent.keyDown(shell() as Element, { key: 'Escape' });
+    press('NumpadSubtract', { shiftKey: true });
+    expect(shell()?.getAttribute('data-mark-group-kind')).toBe('files');
+  });
+
+  it('несвязанные сочетания не гасятся и ничего не меняют', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
+    markRows('a.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt']));
+    props.onLog.mockClear();
+
+    const free: { code: string; modifiers?: Record<string, boolean> }[] = [
+      { code: 'NumpadMultiply', modifiers: { ctrlKey: true } },
+      { code: 'NumpadMultiply', modifiers: { altKey: true } },
+      { code: 'NumpadAdd', modifiers: { ctrlKey: true, altKey: true } },
+      { code: 'NumpadSubtract', modifiers: { ctrlKey: true, altKey: true } },
+      { code: 'NumpadAdd', modifiers: { altKey: true, shiftKey: true } },
+      { code: 'NumpadSubtract', modifiers: { altKey: true, shiftKey: true } },
+      { code: 'NumpadDivide', modifiers: { shiftKey: true } },
+      { code: 'Minus' },
+      { code: 'Equal' },
+      { code: 'Slash' },
+    ];
+    for (const item of free) {
+      const handled = fireEvent.keyDown(screen.getByRole('listbox'), {
+        code: item.code,
+        key: KEY_BY_CODE[item.code] ?? '',
+        ...item.modifiers,
+      });
+      // Признак «клавиша свободна» — непринятое событие: снятый страж в таблице
+      // отдал бы её отметке, и проверка увидела бы это по `handled`.
+      expect(handled, `${item.code} ${JSON.stringify(item.modifiers ?? {})}`).toBe(true);
+    }
+
+    expect(names(props.onSelectionChange)).toEqual(['a.txt']);
+    expect(shell()).toBeNull();
+    expect(props.onLog).not.toHaveBeenCalled();
+  });
+
+  it('загружаемый каталог отказывает отметке «всё» тем же журналом, что и окно группы', async () => {
+    mocks.listDirectory.mockImplementation(mixed);
+    const { props } = renderPanel();
+    await screen.findByText('b.log');
+    fireEvent.click(row('sub')!);
+    mocks.listDirectory.mockImplementationOnce(() => new Promise<DirectoryPage>(() => {}));
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'Enter' });
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledTimes(2));
+
+    press('NumpadSubtract', { ctrlKey: true });
+
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: дождитесь завершения загрузки каталога',
+      'warning',
+    );
+    expect(names(props.onSelectionChange)).toEqual(['sub']);
+    expect(shell()).toBeNull();
+  });
+});

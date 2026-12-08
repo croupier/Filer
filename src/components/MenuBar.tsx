@@ -129,7 +129,7 @@ const menus: MenuDefinition[] = [
     icon: SquareTerminal,
     items: [
       { label: 'Выделить всё', icon: Check, shortcut: 'Ctrl+A', action: 'selection.all' },
-      { label: 'Снять выделение', icon: Settings2, action: 'selection.none' },
+      { label: 'Снять выделение', icon: Settings2, shortcut: 'Ctrl+Num-', action: 'selection.none' },
       // TC 1.5: донорские клавиши — цифровая группа (`Num +`, `Num -`, `Num *`,
       // `Alt+Num +`, `.sandbox/tc-help/keyboard.htm`). Пункты зовут те же обработчики,
       // что и клавиши: у команды с окном два входа с разными отказами быть не должно.

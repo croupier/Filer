@@ -243,8 +243,10 @@ function localMenu(input: ContextMenuInput, flags: Flags, multi: boolean): MenuN
     { label: 'Скопировать имена', action: 'entry.copy-name', icon: ClipboardCopy },
     { label: 'Скопировать колонки', action: 'entry.copy-columns', icon: ClipboardCopy },
     DIVIDER,
-    { label: 'Инвертировать выделение', action: 'selection.invert', icon: ListChecks },
-    { label: 'Выделить по расширению', action: 'selection.by-ext', icon: Filter },
+    { label: 'Инвертировать выделение', shortcut: 'Num*', action: 'selection.invert', icon: ListChecks },
+    // #350: клавиши названы у всех пунктов семейства отметки — у модификаторных
+    // сочетаний цифровой группы другого входа в интерфейс нет.
+    { label: 'Выделить по расширению', shortcut: 'Alt+Num+', action: 'selection.by-ext', icon: Filter },
     // TC 1.5: донор зовёт эти пункты из меню Mark и с клавиш цифровой группы
     // (`.sandbox/tc-help/options_mark.htm`), многоточие называет открытие окна.
     { label: 'Отметить группу…', shortcut: 'Num+', action: 'selection.mark-group', icon: Check },
@@ -302,8 +304,8 @@ function remoteMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     { label: 'Скопировать имена', action: 'entry.copy-name', icon: ClipboardCopy },
     { label: 'Скопировать колонки', action: 'entry.copy-columns', icon: ClipboardCopy },
     DIVIDER,
-    { label: 'Инвертировать выделение', action: 'selection.invert', icon: ListChecks },
-    { label: 'Выделить по расширению', action: 'selection.by-ext', icon: Filter },
+    { label: 'Инвертировать выделение', shortcut: 'Num*', action: 'selection.invert', icon: ListChecks },
+    { label: 'Выделить по расширению', shortcut: 'Alt+Num+', action: 'selection.by-ext', icon: Filter },
     { label: 'Отметить группу…', shortcut: 'Num+', action: 'selection.mark-group', icon: Check },
     { label: 'Снять отметку с группы…', shortcut: 'Num-', action: 'selection.unmark-group', icon: X },
     { label: 'Сохранить выделение', action: 'selection.save', icon: Save },
@@ -329,8 +331,8 @@ function emptyAreaMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     },
     DIVIDER,
     { label: 'Выделить всё', shortcut: 'Ctrl+A', action: 'selection.all', icon: Check },
-    { label: 'Снять выделение', action: 'selection.none', icon: X },
-    { label: 'Инвертировать выделение', action: 'selection.invert', icon: ListChecks },
+    { label: 'Снять выделение', shortcut: 'Ctrl+Num-', action: 'selection.none', icon: X },
+    { label: 'Инвертировать выделение', shortcut: 'Num*', action: 'selection.invert', icon: ListChecks },
     DIVIDER,
     { label: 'Обновить', shortcut: 'Ctrl+R', action: 'panel.refresh', icon: RefreshCw },
     { label: 'Поиск', shortcut: 'Ctrl+F', action: 'panel.search', icon: Search },

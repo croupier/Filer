@@ -138,6 +138,13 @@ import {
   type SaveSource,
   type SelectionSnapshot,
 } from '../lib/savedSelection';
+import {
+  numpadSelectionAction,
+  wholeMarkLog,
+  wholeMarkOutcome,
+  type MarkTarget,
+  type NumpadSelectionAction,
+} from '../lib/numpadSelection';
 import { PreviewDialog } from './PreviewDialog';
 import type { MenuNode } from './MenuSurface';
 import { SearchResults, type SearchState } from './SearchResults';
@@ -1914,20 +1921,31 @@ export function FilePanel({
   /// показанному обнулила бы выделение — скрытые неотмеченные строки не стали бы
   /// отмеченными. Объекты вне загруженной страницы (backend-скоуп «весь каталог»)
   /// сбрасываются: инвертировать их нельзя, пока пути не развёрнуты.
-  const invertSelection = useCallback(() => {
-    if (loading) {
-      onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
-      return;
-    }
-    setSelectedPaths((current) => {
-      const next = new Set<string>();
-      entries.forEach((item) => {
-        if (!current.has(item.path)) next.add(item.path);
+  /// `target: 'files'` — донорский `Shift+Num *`: каталоги остаются такими, какими
+  /// их оставила предыдущая команда, иначе «противоположный состав» отнимал бы
+  /// отметку у каталогов молча.
+  const invertSelection = useCallback(
+    (target: MarkTarget) => {
+      if (loading) {
+        onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
+        return;
+      }
+      setSelectedPaths((current) => {
+        const next = new Set<string>();
+        entries.forEach((item) => {
+          const marked = current.has(item.path);
+          if (target === 'files' && item.isDir) {
+            if (marked) next.add(item.path);
+            return;
+          }
+          if (!marked) next.add(item.path);
+        });
+        return next;
       });
-      return next;
-    });
-    setSelectionScope(null);
-  }, [entries, loading, onLog, panelName]);
+      setSelectionScope(null);
+    },
+    [entries, loading, onLog, panelName],
+  );
 
   /// TC `F4`: правится файл под курсором, а не выделение — донор отметки для
   /// правки не учитывает. Каталог и удалённый путь получают подсказку, а не
@@ -2210,8 +2228,11 @@ export function FilePanel({
   /// без точки попадают в группу `extension === null`. Группа берётся из страницы
   /// каталога, а не из показанного списка (#254 (б)): под сокрытием иначе
   /// добавлялись только уже отмеченные строки, и команда молчала.
+  /// `Alt+Num +` и `Alt+Num -` (донор «Select all with same extension»): расширение
+  /// берётся у строки под курсором либо у переданной строки меню. `mode: 'remove'`
+  /// снимает отметку только с тех же файлов — каталоги под расширение не подходят.
   const selectByExtension = useCallback(
-    (targetPath?: string) => {
+    (targetPath: string | undefined, mode: 'add' | 'remove') => {
       if (loading) {
         onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
         return;
@@ -2219,11 +2240,21 @@ export function FilePanel({
       const source =
         visibleEntries.find((item) => item.path === targetPath) ??
         visibleEntries[Math.min(cursor, visibleEntries.length - 1)];
-      const extension = source?.extension ?? null;
+      // Строки под курсором нет — показ «только выделенные» при нулевой отметке
+      // оставляет список пустым, а страницу каталога полной: без отказа клавиша
+      // взяла бы расширение у ничегонеопределённого объекта и молча отметила бы все
+      // файлы без точки. Прежнее `source?.extension ?? null` эту ветку не различало.
+      if (!source) {
+        onLog(`${panelName}: нет строки под курсором — расширение брать не откуда`, 'warning');
+        return;
+      }
+      const extension = source.extension;
       setSelectedPaths((current) => {
         const next = new Set(current);
         entries.forEach((item) => {
-          if (!item.isDir && (item.extension ?? null) === extension) next.add(item.path);
+          if (item.isDir || item.extension !== extension) return;
+          if (mode === 'add') next.add(item.path);
+          else next.delete(item.path);
         });
         return next;
       });
@@ -2236,8 +2267,10 @@ export function FilePanel({
   /// открывается: отметка по условиям не имеет наблюдаемого результата, а молчание
   /// пользователь прочёл бы как «группа отмечена». Во время загрузки страница ещё
   /// описывает прошлый каталог — тот же страж, что у инверсии и `Alt+Num +`.
+  /// `target` — донорский `Shift`: он не меняет ни состав условий, ни порядок
+  /// применения, а предзаполняет поле «Тип объекта» противоположным значением.
   const openMarkGroup = useCallback(
-    (mode: MarkGroupMode) => {
+    (mode: MarkGroupMode, target: MarkTarget) => {
       if (loading) {
         onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
         return;
@@ -2246,6 +2279,7 @@ export function FilePanel({
         onLog(`${panelName}: группа — каталог пуст`, 'warning');
         return;
       }
+      setGroupDraft((current) => ({ ...current, kind: target === 'files' ? 'files' : 'any' }));
       setGroupDialog(mode);
     },
     [entries.length, loading, onLog, panelName],
@@ -2310,6 +2344,61 @@ export function FilePanel({
     setSelectedPaths(new Set(plan.paths));
     setSelectionScope(plan.scope);
   }, [entries, loading, onLog, panelName]);
+
+  /// Отметка «всё» по цифровой группе (`Ctrl+Shift+Num +`, `Ctrl+Num -`,
+  /// `Ctrl+Shift+Num -`): в отличие от `Ctrl+A` область «весь каталог» не
+  /// объявляется — команда относится к загруженной странице, и число строк вне
+  /// неё называется отдельной фразой, а не молчит. Прежняя объявленная область
+  /// снимается, и журнал говорит об этом: у отметки по условию нет состава «только
+  /// файлы» на весь каталог, поэтому объекты остальных страниц остаются неотмеченными.
+  const applyWholeMark = useCallback(
+    (mode: 'add' | 'remove', target: MarkTarget) => {
+      if (loading) {
+        onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
+        return;
+      }
+      const outcome = wholeMarkOutcome(entries, target, mode, selectedPaths);
+      const scopeDropped = selectionScope !== null;
+      setSelectedPaths(outcome.paths);
+      setSelectionScope(null);
+      const line = wholeMarkLog(
+        mode,
+        target,
+        outcome,
+        entries.length,
+        Math.max(0, totalEntries - entries.length),
+        scopeDropped,
+      );
+      onLog(`${panelName}: ${line.text}`, line.level);
+    },
+    [entries, loading, onLog, panelName, selectionScope, selectedPaths, totalEntries],
+  );
+
+  const applyNumpadAction = useCallback(
+    (action: NumpadSelectionAction) => {
+      switch (action.kind) {
+        case 'group':
+          openMarkGroup(action.mode, action.target);
+          return;
+        case 'all':
+          selectAll();
+          return;
+        case 'whole':
+          applyWholeMark(action.mode, action.target);
+          return;
+        case 'invert':
+          invertSelection(action.target);
+          return;
+        case 'extension':
+          selectByExtension(undefined, action.mode);
+          return;
+        case 'restore':
+          restoreSelection();
+          return;
+      }
+    },
+    [applyWholeMark, invertSelection, openMarkGroup, restoreSelection, selectAll, selectByExtension],
+  );
 
   /// Пресет фильтра (TC 1.4): маска ложится в поле фильтра, перезагрузку списка
   /// делает эффект `query`. «Все файлы» — пустая маска, то есть снятие фильтра.
@@ -2914,12 +3003,12 @@ export function FilePanel({
     } else if (command.kind === 'mark-group' || command.kind === 'unmark-group') {
       // TC 1.5: у пункта меню и у клавиши один вход в окно — иначе отказ на
       // загружаемом каталоге и строка журнала разошлись бы по источникам.
-      openMarkGroup(command.kind === 'mark-group' ? 'add' : 'remove');
+      openMarkGroup(command.kind === 'mark-group' ? 'add' : 'remove', 'all');
     } else if (command.kind === 'invert-selection') {
       // Тот же общий вход для `Num *` и пункта «Команды» → «Обратить выделение».
-      invertSelection();
+      invertSelection('all');
     } else if (command.kind === 'mark-by-extension') {
-      selectByExtension();
+      selectByExtension(undefined, 'add');
     } else if (command.kind === 'save-selection') {
       saveSelection('menu');
     } else if (command.kind === 'auto-save-selection') {
@@ -3286,33 +3375,14 @@ export function FilePanel({
       selectAll();
       return;
     }
-    // Клавиши цифровой группы (TC 1.5): донор называет именно её, а не символ —
-    // `event.key` на той же клавише меняется от NumLock («+» и «Insert»), поэтому
-    // разбор идёт по `event.code`. Отдельной ветки на Shift нет: донорский Shift+Num+
-    // меняет только состав отметки (файлы или файлы с каталогами), а это поле
-    // «Тип объекта» внутри окна — см. docs/PARITY.md.
-    if (event.code === 'NumpadAdd' && !event.ctrlKey && !event.metaKey) {
+    // Клавиши цифровой группы (TC 1.5, #350): донор называет именно её, а не
+    // символ — `event.key` на той же клавише меняется от NumLock («+» и «Insert»),
+    // поэтому разбор идёт по `event.code`. Вся таблица сочетаний живёт в слое
+    // `numpadSelection.ts`: здесь только «гасим ли клавишу» и «какое действие».
+    const numpad = numpadSelectionAction(event);
+    if (numpad) {
       event.preventDefault();
-      if (event.altKey) selectByExtension();
-      else openMarkGroup('add');
-      return;
-    }
-    if (event.code === 'NumpadSubtract' && !event.ctrlKey && !event.metaKey) {
-      event.preventDefault();
-      openMarkGroup('remove');
-      return;
-    }
-    if (event.code === 'NumpadMultiply' && !event.ctrlKey && !event.metaKey && !event.altKey) {
-      event.preventDefault();
-      invertSelection();
-      return;
-    }
-    // `Num /` (TC 1.5, #348): донорская клавиша «Restore selection». Разбор по
-    // `code` — тот же повод, что у `Num +`: без NumLock та клавиша отдаёт «/» и
-    // «Delete», а быстрый переход по «/» не должен мешать восстановлению.
-    if (event.code === 'NumpadDivide' && !event.ctrlKey && !event.metaKey && !event.altKey) {
-      event.preventDefault();
-      restoreSelection();
+      applyNumpadAction(numpad);
       return;
     }
     // TC 3.6, шаг 2: Shift+F1 — свой набор колонок, повтор возвращает подробный.
@@ -3762,18 +3832,18 @@ export function FilePanel({
         void copyColumnsToOs(targets);
         break;
       case 'selection.invert':
-        invertSelection();
+        invertSelection('all');
         break;
       case 'selection.by-ext':
-        selectByExtension(targets[0]?.path);
+        selectByExtension(targets[0]?.path, 'add');
         break;
       // TC 1.5: пункты зовут то же открытие окна, что и клавиши цифровой группы,
       // поэтому отказ на загружаемом каталоге и строка журнала у них общие.
       case 'selection.mark-group':
-        openMarkGroup('add');
+        openMarkGroup('add', 'all');
         break;
       case 'selection.unmark-group':
-        openMarkGroup('remove');
+        openMarkGroup('remove', 'all');
         break;
       case 'shell.os-menu':
         void runShellMenu(targets);
