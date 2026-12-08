@@ -244,6 +244,10 @@ function localMenu(input: ContextMenuInput, flags: Flags, multi: boolean): MenuN
     DIVIDER,
     { label: 'Инвертировать выделение', action: 'selection.invert', icon: ListChecks },
     { label: 'Выделить по расширению', action: 'selection.by-ext', icon: Filter },
+    // TC 1.5: донор зовёт эти пункты из меню Mark и с клавиш цифровой группы
+    // (`.sandbox/tc-help/options_mark.htm`), многоточие называет открытие окна.
+    { label: 'Отметить группу…', shortcut: 'Num+', action: 'selection.mark-group', icon: Check },
+    { label: 'Снять отметку с группы…', shortcut: 'Num-', action: 'selection.unmark-group', icon: X },
     // Пресеты фильтра (TC 1.4) — состояние списка, выполняет их сама панель.
     { ...filterSubmenu(), icon: Filter },
     DIVIDER,
@@ -294,6 +298,8 @@ function remoteMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     DIVIDER,
     { label: 'Инвертировать выделение', action: 'selection.invert', icon: ListChecks },
     { label: 'Выделить по расширению', action: 'selection.by-ext', icon: Filter },
+    { label: 'Отметить группу…', shortcut: 'Num+', action: 'selection.mark-group', icon: Check },
+    { label: 'Снять отметку с группы…', shortcut: 'Num-', action: 'selection.unmark-group', icon: X },
     { ...filterSubmenu(), icon: Filter },
     DIVIDER,
     { label: 'Свойства', shortcut: 'Alt+Enter', action: 'file.properties', icon: Info },

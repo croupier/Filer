@@ -39,6 +39,23 @@ describe('MenuBar', () => {
     expect(onAction).toHaveBeenCalledWith('panel.terminal', ['Команды', 'Открыть терминал']);
   });
 
+  it('подключает отметку группы и её снятие (TC 1.5)', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
+    // Клавиши печатаются в меню, как у сравнения: пользователь сверяет привычку
+    // по подсказке, а пункт обязан звать тот же обработчик, что и клавиша.
+    expect(screen.getByText('Num+')).toBeTruthy();
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Отметить группу/ }));
+    expect(onAction).toHaveBeenCalledWith('selection.mark-group', ['Команды', 'Отметить группу…']);
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
+    expect(screen.getByText('Num-')).toBeTruthy();
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Снять отметку с группы/ }));
+    expect(onAction).toHaveBeenCalledWith('selection.unmark-group', ['Команды', 'Снять отметку с группы…']);
+  });
+
   it('подключает внутренний буфер файлов', () => {
     const onAction = vi.fn();
     render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);

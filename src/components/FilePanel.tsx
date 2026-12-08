@@ -74,6 +74,7 @@ import {
   type ContentHit,
   type ContentResult,
   type ListingProgress,
+  type SearchFilter,
   type SearchHit,
   type SearchRequest,
   type SearchResult,
@@ -121,6 +122,14 @@ import { TabListDialog } from './TabListDialog';
 import { HistoryDialog } from './HistoryDialog';
 import { CmdHistoryDialog } from './CmdHistoryDialog';
 import { CmdOutputDialog } from './CmdOutputDialog';
+import { MarkGroupDialog } from './MarkGroupDialog';
+import {
+  applyMarkGroup,
+  emptyMarkGroupDraft,
+  markGroupLog,
+  type MarkGroupDraft,
+  type MarkGroupMode,
+} from '../lib/markGroup';
 import { PreviewDialog } from './PreviewDialog';
 import type { MenuNode } from './MenuSurface';
 import { SearchResults, type SearchState } from './SearchResults';
@@ -636,6 +645,12 @@ export function FilePanel({
   /// Окно истории команд (`Alt+F8`, `Ctrl+↓`): список держит `App`, окно только
   /// показывает его и передаёт выбор и удаление.
   const [cmdDialog, setCmdDialog] = useState(false);
+  /// Окно группы (TC 1.5, донорские `Num +` и `Num -`): какой режим открыт.
+  /// Черновик условий живёт в панели между открытиями — набирать границы заново
+  /// после каждой отметки пользователь не просил, а в настройки они не попадают
+  /// по той же причине, что и история строки: условия меняют список, а не вид.
+  const [groupDialog, setGroupDialog] = useState<MarkGroupMode | null>(null);
+  const [groupDraft, setGroupDraft] = useState<MarkGroupDraft>(emptyMarkGroupDraft);
   /// Ответ последней завершённой команды: окно полного вывода (TC 3.7, #255 (б))
   /// показывает тело целиком, а журнал — только его начало. Живёт в панели, а не в
   /// `App`: вывод относится к каталогу запуска, и на другой панели он другой. В
@@ -2209,6 +2224,47 @@ export function FilePanel({
     [cursor, entries, loading, onLog, panelName, visibleEntries],
   );
 
+  /// Окно группы (TC 1.5, донорские `Num +` и `Num -`). На пустой странице окно не
+  /// открывается: отметка по условиям не имеет наблюдаемого результата, а молчание
+  /// пользователь прочёл бы как «группа отмечена». Во время загрузки страница ещё
+  /// описывает прошлый каталог — тот же страж, что у инверсии и `Alt+Num +`.
+  const openMarkGroup = useCallback(
+    (mode: MarkGroupMode) => {
+      if (loading) {
+        onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
+        return;
+      }
+      if (entries.length === 0) {
+        onLog(`${panelName}: группа — каталог пуст`, 'warning');
+        return;
+      }
+      setGroupDialog(mode);
+    },
+    [entries.length, loading, onLog, panelName],
+  );
+
+  const closeMarkGroup = useCallback(() => {
+    setGroupDialog(null);
+    // Клавиши списка должны вернуться к списку: без этого стрелки и `Num+` после
+    // закрытия уходят `body`, и следующая комбинация молчит.
+    listRef.current?.focus();
+  }, []);
+
+  /// Группа применяется к загруженной странице и снимает backend-скоуп: после
+  /// отметки по условию сообщение «выделен весь каталог» значило бы, что условия
+  /// прошли и объекты остальных страниц (#254 (б)).
+  const applyMarkGroupDraft = useCallback(
+    (mode: MarkGroupMode, filter: SearchFilter) => {
+      const outcome = applyMarkGroup(entries, filter, mode, selectedPaths);
+      setSelectedPaths(outcome.paths);
+      setSelectionScope(null);
+      const line = markGroupLog(mode, filter, outcome, entries.length);
+      onLog(`${panelName}: ${line.text}`, line.level);
+      closeMarkGroup();
+    },
+    [closeMarkGroup, entries, onLog, panelName, selectedPaths],
+  );
+
   /// Пресет фильтра (TC 1.4): маска ложится в поле фильтра, перезагрузку списка
   /// делает эффект `query`. «Все файлы» — пустая маска, то есть снятие фильтра.
   const applyFilterPreset = useCallback(
@@ -2809,6 +2865,15 @@ export function FilePanel({
       previewUnderCursor();
     } else if (command.kind === 'columns-custom') {
       toggleCustomColumns();
+    } else if (command.kind === 'mark-group' || command.kind === 'unmark-group') {
+      // TC 1.5: у пункта меню и у клавиши один вход в окно — иначе отказ на
+      // загружаемом каталоге и строка журнала разошлись бы по источникам.
+      openMarkGroup(command.kind === 'mark-group' ? 'add' : 'remove');
+    } else if (command.kind === 'invert-selection') {
+      // Тот же общий вход для `Num *` и пункта «Команды» → «Обратить выделение».
+      invertSelection();
+    } else if (command.kind === 'mark-by-extension') {
+      selectByExtension();
     } else if (command.kind === 'file-next' || command.kind === 'file-prev') {
       // TC 3.2, #331 (б): `n`/`p` быстрого просмотра двигают курсор списка так же,
       // как стрелки самой панели, — с той же прокруткой и тем же сбросом отметок на
@@ -2816,7 +2881,7 @@ export function FilePanel({
       // покажут стрелки, и «следующий файл» зависел бы от того, где стоял фокус.
       moveCursor(command.kind === 'file-next' ? cursorIndex + 1 : cursorIndex - 1, false);
     }
-  }, [cursorIndex, editUnderCursor, goUp, loadDirectory, moveCursor, moveInHistory, onLog, openHistoryDialog, panelName, previewUnderCursor, revertActiveTabLock, side, toggleCustomColumns, toggleTabLock, treeOn]);
+  }, [cursorIndex, editUnderCursor, goUp, invertSelection, loadDirectory, moveCursor, moveInHistory, onLog, openHistoryDialog, openMarkGroup, panelName, previewUnderCursor, revertActiveTabLock, selectByExtension, side, toggleCustomColumns, toggleTabLock, treeOn]);
 
   // Диалог «Расширенный поиск» открыт из `App`: панель применяет условия как их
   // задал пользователь, включая список каталогов.
@@ -3165,6 +3230,27 @@ export function FilePanel({
     if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'a') {
       event.preventDefault();
       selectAll();
+      return;
+    }
+    // Клавиши цифровой группы (TC 1.5): донор называет именно её, а не символ —
+    // `event.key` на той же клавише меняется от NumLock («+» и «Insert»), поэтому
+    // разбор идёт по `event.code`. Отдельной ветки на Shift нет: донорский Shift+Num+
+    // меняет только состав отметки (файлы или файлы с каталогами), а это поле
+    // «Тип объекта» внутри окна — см. docs/PARITY.md.
+    if (event.code === 'NumpadAdd' && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      if (event.altKey) selectByExtension();
+      else openMarkGroup('add');
+      return;
+    }
+    if (event.code === 'NumpadSubtract' && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      openMarkGroup('remove');
+      return;
+    }
+    if (event.code === 'NumpadMultiply' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      invertSelection();
       return;
     }
     // TC 3.6, шаг 2: Shift+F1 — свой набор колонок, повтор возвращает подробный.
@@ -3618,6 +3704,14 @@ export function FilePanel({
         break;
       case 'selection.by-ext':
         selectByExtension(targets[0]?.path);
+        break;
+      // TC 1.5: пункты зовут то же открытие окна, что и клавиши цифровой группы,
+      // поэтому отказ на загружаемом каталоге и строка журнала у них общие.
+      case 'selection.mark-group':
+        openMarkGroup('add');
+        break;
+      case 'selection.unmark-group':
+        openMarkGroup('remove');
         break;
       case 'shell.os-menu':
         void runShellMenu(targets);
@@ -4567,6 +4661,18 @@ export function FilePanel({
           onPick={applyHistoryLine}
           onDrop={dropHistoryLine}
           onClose={() => setCmdDialog(false)}
+        />
+      )}
+      {groupDialog && (
+        <MarkGroupDialog
+          mode={groupDialog}
+          draft={groupDraft}
+          onDraftChange={setGroupDraft}
+          entries={entries}
+          selected={selectedPaths}
+          directory={currentPath}
+          onApply={applyMarkGroupDraft}
+          onClose={closeMarkGroup}
         />
       )}
       {historyDialog && (

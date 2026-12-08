@@ -365,7 +365,10 @@ function ContentToggle({
   );
 }
 
-function AttributeSelect({
+/// Поля условий вынесены в экспорт: окно отметки группы (строка 1.5) держит те
+/// же размеры, даты и атрибуты, что и поиск, — донор прямо говорит про него
+/// «the same options as the search function!».
+export function AttributeSelect({
   label,
   value,
   onChange,
@@ -391,7 +394,7 @@ function AttributeSelect({
   );
 }
 
-function Field({ label, hint, children }: { label: string; hint: string; children: ReactNode }) {
+export function Field({ label, hint, children }: { label: string; hint: string; children: ReactNode }) {
   return (
     <label className="block text-[11px] text-slate-400" title={hint}>
       <span className="mb-1 block">{label}</span>

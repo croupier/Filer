@@ -73,7 +73,34 @@ export type DragScope = SelectionScope & { path: string };
 /// TC 3.2, #331 (б)): у донора quick view — окно Lister, и его клавиши листают
 /// каталог, чью строку показывают. Курсор и его прокрутку знает только панель,
 /// поэтому поверхность отдаёт команду вверх, а не двигает список сама.
-export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab' | 'tab-revert' | 'tree' | 'history-recent' | 'history-frequent' | 'cmd-history' | 'edit' | 'preview' | 'columns-custom' | 'file-next' | 'file-prev';
+export type PanelCommandKind =
+  | 'up'
+  | 'back'
+  | 'forward'
+  | 'refresh'
+  | 'search'
+  | 'filter'
+  | 'sort'
+  | 'open'
+  | 'tabs'
+  | 'lock-tab'
+  | 'tab-revert'
+  | 'tree'
+  | 'history-recent'
+  | 'history-frequent'
+  | 'cmd-history'
+  | 'edit'
+  | 'preview'
+  | 'columns-custom'
+  | 'file-next'
+  | 'file-prev'
+  /// Выделение (TC 1.5): инверсия, группа по расширению и окно группы по размеру,
+  /// дате и атрибутам. Команды идут панели, а не разбираются в `App`: отметка
+  /// считается по загруженной странице каталога, и её знает только панель.
+  | 'invert-selection'
+  | 'mark-by-extension'
+  | 'mark-group'
+  | 'unmark-group';
 
 export interface PanelCommand {
   side: PanelSide;

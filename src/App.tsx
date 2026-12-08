@@ -2928,6 +2928,22 @@ export default function App() {
             token: current.token + 1,
           }));
           break;
+        // TC 1.5: эти четыре команды относятся к загруженной странице каталога,
+        // а её знает панель, поэтому пункт меню только передаёт команду активной
+        // панели. `selection.all`/`none` идут своим каналом: у них есть отдельная
+        // ветка для открытого списка находок.
+        case 'selection.invert':
+          runPanelCommand('invert-selection');
+          break;
+        case 'selection.by-ext':
+          runPanelCommand('mark-by-extension');
+          break;
+        case 'selection.mark-group':
+          runPanelCommand('mark-group');
+          break;
+        case 'selection.unmark-group':
+          runPanelCommand('unmark-group');
+          break;
         case 'panel.sync':
           void syncFlowRef.current(false);
           break;

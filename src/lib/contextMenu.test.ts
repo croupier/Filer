@@ -50,6 +50,8 @@ describe('контекстное меню локального файла', () =
       'entry.copy-columns',
       'selection.invert',
       'selection.by-ext',
+      'selection.mark-group',
+      'selection.unmark-group',
       'file.properties',
       'file.space',
       // TC 1.12: сверка сумм — последнее действие списка, перед группой «Система».
@@ -73,6 +75,32 @@ describe('контекстное меню локального файла', () =
       'filter.preset:programs',
       'filter.preset:extended',
     ]);
+  });
+
+  it('пункты группы идут одним блоком после «по расширению» и называют клавиши (TC 1.5)', () => {
+    const items = build();
+    const at = items.findIndex((item) => item.action === 'selection.by-ext');
+    expect(at).toBeGreaterThan(-1);
+    // Соседство читается по самому списку, а не по действиям: вставленный между
+    // пунктами разделитель разорвал бы группу, и `actions()` этого не увидел бы.
+    expect(items.slice(at - 2, at + 3).map((item) => (item.separator ? 'разделитель' : item.action ?? ''))).toEqual([
+      'разделитель',
+      'selection.invert',
+      'selection.by-ext',
+      'selection.mark-group',
+      'selection.unmark-group',
+    ]);
+    expect(items[at + 3]?.label).toBe('Фильтр');
+    expect(items[at + 1]?.shortcut).toBe('Num+');
+    expect(items[at + 2]?.shortcut).toBe('Num-');
+    expect(labels(items)).toContain('Отметить группу…');
+    expect(labels(items)).toContain('Снять отметку с группы…');
+
+    // Пустой список не получает пунктов группы: окно считает строки страницы, а
+    // их нет — тот же список иначе принял бы правку не в своём меню.
+    const idle = build({ context: 'list-empty', entries: [] });
+    expect(actions(idle)).not.toContain('selection.mark-group');
+    expect(actions(idle)).not.toContain('selection.unmark-group');
   });
 
   it('на macOS нет меню оболочки и диалога выбора программы', () => {
@@ -175,6 +203,23 @@ describe('контекстное меню SSH-панели', () => {
     expect(items.some((item) => item.label === 'Система')).toBe(false);
     // Фильтр живёт в списке, а не в оболочке: на SSH маска работает так же.
     expect(group(items, 'Фильтр').map((item) => item.action)).toContain('filter.preset:programs');
+  });
+
+  it('отметка группы доступна и на удалённой панели', () => {
+    // Условия считаются по строкам списка, а они приходят с SSH-листинга: ни
+    // обхода, ни чтения площадки пункту не нужно — в отличие от подсчёта места.
+    const items = build({
+      ...remote,
+      entries: [{ path: 'deploy@artsmolensk.ru:/var/log/app.txt', isDir: false }],
+    });
+    const at = items.findIndex((item) => item.action === 'selection.by-ext');
+    expect(items.slice(at, at + 3).map((item) => item.action ?? '')).toEqual([
+      'selection.by-ext',
+      'selection.mark-group',
+      'selection.unmark-group',
+    ]);
+    expect(items[at + 1]?.shortcut).toBe('Num+');
+    expect(items[at + 2]?.shortcut).toBe('Num-');
   });
 
   it('подсчёта занятого места в удалённом меню нет', () => {

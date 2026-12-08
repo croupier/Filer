@@ -574,6 +574,16 @@ vi.mock('./components/MenuBar', () => ({
         // проверка перехода идёт через другой слой (замер 08.12, Этап 197).
         'file.checksumList:md5',
         'file.checksumList:crc32',
+        // TC 1.5: четыре команды выделения считаются по загруженной странице, а её
+        // знает панель — моку нужны оба входа пункта, чтобы проверка перехода не пошла
+        // через другой слой. `all`/`none` стоят рядом как отрицание: они обязаны
+        // остаться на собственном канале, а не уехать в команду панели.
+        'selection.all',
+        'selection.none',
+        'selection.invert',
+        'selection.by-ext',
+        'selection.mark-group',
+        'selection.unmark-group',
         'bookmark.home',
         // TC 3.6, шаг 2: оба входа в свой набор живут в меню «Вид».
         'panel.columns-custom',
@@ -6515,5 +6525,66 @@ describe('внешний SSH-клиент активной панели (WINSCP 
     expect(row).toContain('Ctrl+P');
     expect(row).toContain('локальная панель — отказ');
     expect(row).toContain('штатный клиент площадки');
+  });
+});
+
+describe('команды группы из меню «Команды» (TC 1.5)', () => {
+  const command = (side: 'left' | 'right' = 'left') =>
+    document.querySelector(`[data-panel="${side}"]`)?.getAttribute('data-command');
+  const press = (action: string) => fireEvent.click(screen.getByRole('button', { name: action }));
+
+  it('оба пункта уходят активной панели и каждый раз новым токеном', async () => {
+    render(<App />);
+    expect(command()).toBe('left:refresh:0');
+
+    press('selection.mark-group');
+    await waitFor(() => expect(command()).toBe('left:mark-group:1'));
+
+    press('selection.unmark-group');
+    await waitFor(() => expect(command()).toBe('left:unmark-group:2'));
+
+    // Повтор того же пункта обязан поднять токен: с прежним значением панель не
+    // открыла бы окно второй раз, и второй вход выглядел бы сломанным.
+    press('selection.mark-group');
+    await waitFor(() => expect(command()).toBe('left:mark-group:3'));
+  });
+
+  it('группа идёт активной панели, а не левой', async () => {
+    render(<App />);
+    fireEvent.keyDown(document.querySelector('[data-panel="left"]')!, { key: 'Tab' });
+    await waitFor(() =>
+      expect(document.querySelector('[data-panel="right"]')?.getAttribute('data-active')).toBe('true'),
+    );
+
+    press('selection.mark-group');
+    await waitFor(() => expect(command('right')).toBe('right:mark-group:1'));
+
+    // Команда одна и видна обоим мокам: сторону выбирает панель, а приложение
+    // обязано поставить в неё именно активную сторону, а не `left`.
+    expect(command('left')).toBe('right:mark-group:1');
+  });
+
+  it('обращение выделения и группа по расширению идут тем же каналом', async () => {
+    render(<App />);
+
+    press('selection.invert');
+    await waitFor(() => expect(command()).toBe('left:invert-selection:1'));
+
+    press('selection.by-ext');
+    await waitFor(() => expect(command()).toBe('left:mark-by-extension:2'));
+  });
+
+  it('«Выделить всё» и «Снять» остаются на своём канале', async () => {
+    render(<App />);
+
+    press('selection.all');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(command()).toBe('left:refresh:0');
+
+    // Перевод этих двух пунктов на канал панели снял бы отдельную ветку для
+    // открытого списка находок, где выделение считается по результатам.
+    press('selection.none');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(command()).toBe('left:refresh:0');
   });
 });

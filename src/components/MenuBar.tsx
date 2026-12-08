@@ -130,6 +130,13 @@ const menus: MenuDefinition[] = [
     items: [
       { label: 'Выделить всё', icon: Check, shortcut: 'Ctrl+A', action: 'selection.all' },
       { label: 'Снять выделение', icon: Settings2, action: 'selection.none' },
+      // TC 1.5: донорские клавиши — цифровая группа (`Num +`, `Num -`, `Num *`,
+      // `Alt+Num +`, `.sandbox/tc-help/keyboard.htm`). Пункты зовут те же обработчики,
+      // что и клавиши: у команды с окном два входа с разными отказами быть не должно.
+      { label: 'Обратить выделение', icon: ListChecks, shortcut: 'Num*', action: 'selection.invert' },
+      { label: 'Выделить по расширению', icon: ListChecks, shortcut: 'Alt+Num+', action: 'selection.by-ext' },
+      { label: 'Отметить группу…', icon: ListChecks, shortcut: 'Num+', action: 'selection.mark-group' },
+      { label: 'Снять отметку с группы…', icon: X, shortcut: 'Num-', action: 'selection.unmark-group' },
       { label: 'Обновить', icon: PanelsTopLeft, shortcut: 'Ctrl+R', action: 'panel.refresh' },
       { label: 'Поиск', icon: ListTree, shortcut: 'Ctrl+F', action: 'panel.search' },
       { label: 'Расширенный поиск', icon: ListChecks, shortcut: 'Alt+F7', action: 'panel.searchAdvanced' },

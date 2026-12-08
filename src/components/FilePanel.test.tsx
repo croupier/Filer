@@ -1,4 +1,4 @@
-import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import type {
@@ -8699,5 +8699,505 @@ describe('цвет вкладки на подключение (WINSCP 1.6, «Ses
     });
     expect(items.length).toBe(8);
     expect(items.filter((item) => checkedMark(item)).map((item) => item.textContent)).toEqual(['Зелёный']);
+  });
+});
+
+describe('окно «Отметить группу» (TC 1.5, донорские Num+ / Num− / Num*)', () => {
+  const MIB = 1024 * 1024;
+
+  // Три строки нужны, чтобы условие по размеру разделил страницу: файл выше
+  // границы, файл ниже и каталог, у которого размера в списке нет.
+  const threeRows = async (_path: string, query: { offset?: number }) => ({
+    entries: [
+      { ...entry('big.bin'), extension: 'bin', size: 5 * MIB },
+      { ...entry('small.txt'), extension: 'txt', size: 1024 },
+      { ...entry('sub'), isDir: true, extension: null, size: null, modified: null },
+    ],
+    total: 3,
+    offset: query.offset ?? 0,
+    limit: 200,
+  });
+
+  const shell = () => document.querySelector<HTMLElement>('[data-mark-group]');
+  const minField = () => screen.getByRole('textbox', { name: 'Минимальный размер группы' });
+  const maxField = () => screen.getByRole('textbox', { name: 'Максимальный размер группы' });
+  const unitField = () => screen.getByLabelText('Единица размера группы');
+  const afterField = () => screen.getByLabelText('Дата изменения группы не раньше');
+  const hiddenField = () => screen.getByLabelText('Атрибут: Скрытый');
+  const applyButton = () => document.querySelector<HTMLButtonElement>('[data-mark-group-apply]');
+  const row = (name: string) => document.querySelector(`[data-entry-path="/tmp/home/${name}"]`);
+  const shownNames = () =>
+    Array.from(document.querySelectorAll('[data-entry-path]')).map((node) =>
+      node.getAttribute('data-entry-path')?.split('/').pop(),
+    );
+  const payload = (onSelectionChange: ReturnType<typeof vi.fn>) =>
+    onSelectionChange.mock.calls.at(-1)?.[1] as { entries: FileEntry[]; scope?: unknown };
+  const names = (onSelectionChange: ReturnType<typeof vi.fn>) =>
+    payload(onSelectionChange).entries.map((item) => item.name);
+  const openBy = (code: 'NumpadAdd' | 'NumpadSubtract', modifiers: Record<string, boolean> = {}) =>
+    fireEvent.keyDown(screen.getByRole('listbox'), { code, key: code === 'NumpadAdd' ? '+' : '-', ...modifiers });
+
+  it('Num+ открывает окно, где ни одного условия не задано', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+
+    openBy('NumpadAdd');
+
+    expect(shell()?.getAttribute('data-mark-group-mode')).toBe('add');
+    expect(shell()?.getAttribute('data-mark-group-blocked')).toBe('true');
+    expect(applyButton()).toBeDisabled();
+    expect(screen.getByText('Условия не заданы.')).toBeInTheDocument();
+    // Причина отказа стоит на кнопке: без подсказки мёртвая кнопка выглядит сломанной поверхностью.
+    expect(applyButton()?.title).toContain('Не задано ни одного условия');
+    // Подвал называет глагол той же формы, что и кнопка: «отметить» для отметки.
+    expect(shell()?.textContent).toContain('Enter — отметить · Esc — закрыть без изменения');
+    expect(props.onLog).not.toHaveBeenCalledWith(expect.stringContaining('Группа'), expect.anything());
+  });
+
+  it('Num− открывает снятие отметки с группы', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    renderPanel();
+    await screen.findByText('small.txt');
+
+    openBy('NumpadSubtract');
+
+    expect(screen.getByRole('dialog', { name: 'Снять отметку с группы' })).toBeInTheDocument();
+    expect(shell()?.getAttribute('data-mark-group-mode')).toBe('remove');
+    expect(applyButton()?.textContent).toBe('Снять');
+    expect(shell()?.textContent).toContain('Enter — снять · Esc — закрыть без изменения');
+  });
+
+  it('Enter без условий не трогает выделение и оставляет окно открытым', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    openBy('NumpadAdd');
+    fireEvent.click(row('big.bin')!);
+    const calls = props.onSelectionChange.mock.calls.length;
+
+    fireEvent.keyDown(shell() as Element, { key: 'Enter' });
+
+    expect(screen.queryByRole('dialog', { name: 'Отметить группу' })).toBeInTheDocument();
+    expect(props.onSelectionChange.mock.calls.length).toBe(calls);
+    expect(props.onLog).not.toHaveBeenCalledWith(expect.stringContaining('Группа'), expect.anything());
+  });
+
+  it('Num* обращает выделение без окна', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+
+    fireEvent.keyDown(screen.getByRole('listbox'), { code: 'NumpadMultiply', key: '*' });
+
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['big.bin', 'small.txt', 'sub']));
+    expect(shell()).toBeNull();
+  });
+
+  it('Alt+Num+ отмечает по расширению и не открывает окно', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    fireEvent.click(row('big.bin')!);
+
+    openBy('NumpadAdd', { altKey: true });
+
+    // Снятая проверка `altKey` открыла бы окно вместо группы по маске — здесь это
+    // видно по тому, что поверхности окна нет вовсе.
+    expect(names(props.onSelectionChange)).toEqual(['big.bin']);
+    expect(shell()).toBeNull();
+
+    // Alt+Num* — донорской команды нет: страж ветки умножения не даёт обращению
+    // сработать поверх группы по расширению. Отрицание построено на том же входе,
+    // что и зелёный `Num*` выше, иначе снятый страж остался бы невидим.
+    const calls = props.onSelectionChange.mock.calls.length;
+    fireEvent.keyDown(screen.getByRole('listbox'), { code: 'NumpadMultiply', key: '*', altKey: true });
+    expect(props.onSelectionChange.mock.calls.length).toBe(calls);
+  });
+
+  it('размер от 2 МиБ отмечает файл выше границы и каталог, журнал называет счётчики', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    openBy('NumpadAdd');
+
+    fireEvent.change(minField(), { target: { value: '2' } });
+
+    expect(shell()?.getAttribute('data-mark-group-blocked')).toBeNull();
+    expect(applyButton()).toBeEnabled();
+    expect(screen.getByText('Подходит 2 из 3 строк, отметка изменится у 2.')).toBeInTheDocument();
+
+    fireEvent.click(applyButton() as HTMLButtonElement);
+
+    // Каталог проходит условие по размеру: у него значения нет в списке, и
+    // отсеивание такой строки молча сузило бы группу до файлов.
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['big.bin', 'sub']));
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Группа: отмечено 2 из 3 строк, подошло 2 (размер ≥ 2 МиБ)',
+      'info',
+    );
+    expect(shownNames()).toEqual(['big.bin', 'small.txt', 'sub']);
+  });
+
+  it('ни одна строка не подходит — журнал пишет отказ уровнем warning', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    openBy('NumpadAdd');
+
+    // Тип «файлы» обязателен: каталог условие размера проходит всегда, и с типом
+    // «всё» нулевой счётчик означал бы лишь то, что границы выбраны неверно.
+    fireEvent.click(within(shell() as HTMLElement).getByRole('button', { name: 'файлы' }));
+    fireEvent.change(minField(), { target: { value: '900' } });
+
+    expect(shell()?.getAttribute('data-mark-group-matched')).toBe('0');
+    expect(shell()?.getAttribute('data-mark-group-blocked')).toBeNull();
+    expect(applyButton()).toBeEnabled();
+
+    fireEvent.click(applyButton() as HTMLButtonElement);
+
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Группа: ни одна строка не подходит · только файлы · размер ≥ 900 МиБ · строк 3',
+      'warning',
+    );
+    expect(names(props.onSelectionChange)).toEqual([]);
+    expect(shell()).toBeNull();
+  });
+
+  it('снятие убирает только подходящие строки, остальное выделение живёт', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    fireEvent.click(row('big.bin')!);
+    fireEvent.click(row('small.txt')!, { ctrlKey: true });
+    openBy('NumpadSubtract');
+
+    fireEvent.change(minField(), { target: { value: '2' } });
+
+    // Подошло 2 (big.bin и каталог), а изменится 1: каталог не был отмечен.
+    expect(shell()?.getAttribute('data-mark-group-matched')).toBe('2');
+    expect(shell()?.getAttribute('data-mark-group-changed')).toBe('1');
+    expect(screen.getByText('Подходит 2 из 3 строк, отметка изменится у 1.')).toBeInTheDocument();
+
+    fireEvent.click(applyButton() as HTMLButtonElement);
+
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['small.txt']));
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Группа: снято 1 из 3 строк, подошло 2 (размер ≥ 2 МиБ)',
+      'info',
+    );
+  });
+
+  it('мусор в поле размера блокирует кнопку и называет поле, пустое поле ведёт отказ по-другому', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    openBy('NumpadAdd');
+
+    fireEvent.change(minField(), { target: { value: 'abc' } });
+
+    expect(screen.getByText('«Размер от»: «abc» — не число')).toBeInTheDocument();
+    // Причина другая, и подписываться она обязана другой строкой: «условий нет»
+    // поверх битого поля скрыло бы, что пользователь именно опечатался.
+    expect(screen.queryByText(/Не задано ни одного условия — отметка/)).toBeNull();
+    expect(shell()?.getAttribute('data-mark-group-blocked')).toBe('true');
+    expect(applyButton()).toBeDisabled();
+    fireEvent.keyDown(shell() as Element, { key: 'Enter' });
+    expect(shell()).not.toBeNull();
+
+    // Оба отказа рисуются по-разному: «нет условий» и «условие неразборчиво» —
+    // разные причины, и подмена одной другой молчала бы о настоящем.
+    fireEvent.change(minField(), { target: { value: '' } });
+    expect(screen.queryByText(/не число/)).toBeNull();
+    expect(screen.getByText('Условия не заданы.')).toBeInTheDocument();
+    expect(shell()?.getAttribute('data-mark-group-blocked')).toBe('true');
+    expect(props.onLog).not.toHaveBeenCalledWith(expect.stringContaining('Группа'), expect.anything());
+  });
+
+  it('верхняя граница размера и смена единицы меняют состав группы', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    openBy('NumpadAdd');
+
+    fireEvent.change(maxField(), { target: { value: '1' } });
+
+    // Файл выше границы отсеивается, каталог остаётся: «до 1 МиБ» берётся из
+    // правого поля, а не из левого.
+    expect(screen.getByText('Подходит 2 из 3 строк, отметка изменится у 2.')).toBeInTheDocument();
+    fireEvent.click(applyButton() as HTMLButtonElement);
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['small.txt', 'sub']));
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Группа: отмечено 2 из 3 строк, подошло 2 (размер ≤ 1 МиБ)',
+      'info',
+    );
+
+    openBy('NumpadAdd');
+    fireEvent.change(unitField(), { target: { value: 'b' } });
+
+    // Та же цифра в другой единице — другое условие: с зашитой «МиБ» переключатель
+    // поля ничего бы не менял.
+    expect(screen.getByText('Подходит 1 из 3 строк, отметка изменится у 0.')).toBeInTheDocument();
+    fireEvent.click(applyButton() as HTMLButtonElement);
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Группа: подошло 1 из 3 строк, отмечать нечего (размер ≤ 1 Б)',
+      'info',
+    );
+  });
+
+  it('тип «каталоги» и дата «не раньше» отсеивают файлы страницы', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    openBy('NumpadAdd');
+
+    fireEvent.click(within(shell() as HTMLElement).getByRole('button', { name: 'каталоги' }));
+    fireEvent.change(afterField(), { target: { value: '2026-12-01' } });
+
+    expect(screen.getByText('Подходит 1 из 3 строк, отметка изменится у 1.')).toBeInTheDocument();
+    fireEvent.click(applyButton() as HTMLButtonElement);
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['sub']));
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Группа: отмечено 1 из 3 строк, подошло 1 (только каталоги · изменён с 2026-12-01)',
+      'info',
+    );
+  });
+
+  it('условие по скрытому атрибуту уходит в фильтр тем же полем', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    openBy('NumpadAdd');
+
+    fireEvent.change(hiddenField(), { target: { value: 'yes' } });
+
+    // Ни одна строка страницы не скрыта: условие обязано дать нулевой счётчик, а
+    // не молча отметить весь каталог.
+    expect(shell()?.getAttribute('data-mark-group-matched')).toBe('0');
+    fireEvent.click(applyButton() as HTMLButtonElement);
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Группа: ни одна строка не подходит · скрытый: да · строк 3',
+      'warning',
+    );
+    expect(names(props.onSelectionChange)).toEqual([]);
+  });
+
+  it('окно забирает фокус сразу и закрывается кликом по подложке', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    openBy('NumpadAdd');
+    const calls = props.onSelectionChange.mock.calls.length;
+
+    // Без начального фокуса первые клавиши ушли бы списку: `Esc` закрыл бы панель,
+    // а не окно, и `Enter` отметил бы строку под курсором.
+    expect(shell()).toHaveFocus();
+
+    fireEvent.pointerDown(shell() as Element);
+    expect(shell()).not.toBeNull();
+    fireEvent.pointerDown(shell()?.parentElement as Element);
+    expect(shell()).toBeNull();
+    expect(props.onSelectionChange.mock.calls.length).toBe(calls);
+  });
+
+  it('группа считается по загруженной странице, а не по показанному списку', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const panel = renderPanel();
+    await screen.findByText('small.txt');
+    fireEvent.click(row('big.bin')!);
+    panel.rerender(<FilePanel {...panel.props} selectedOnly />);
+    await waitFor(() => expect(shownNames()).toEqual(['big.bin']));
+
+    openBy('NumpadAdd');
+    fireEvent.change(minField(), { target: { value: '2' } });
+
+    // Предпросмотр окна тоже обязан смотреть страницу: срез на показанный список
+    // дал бы «1 из 1» — каталог `sub` скрыт режимом и в нём нечего было бы отметить.
+    expect(shell()?.getAttribute('data-mark-group-matched')).toBe('2');
+    expect(screen.getByText('Подходит 2 из 3 строк, отметка изменится у 1.')).toBeInTheDocument();
+
+    fireEvent.click(applyButton() as HTMLButtonElement);
+
+    // `sub` скрыт режимом «только выделенные», потому что ещё не отмечен: по
+    // показанному списку команда не добавила бы ничего.
+    await waitFor(() => expect(shownNames()).toEqual(['big.bin', 'sub']));
+    expect(names(panel.props.onSelectionChange)).toEqual(['big.bin', 'sub']);
+  });
+
+  it('отметка группы снимает объявленную область выделения', async () => {
+    const { props } = renderPanel();
+    await screen.findByText('file-0');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() => expect(payload(props.onSelectionChange).scope).toBeTruthy());
+
+    openBy('NumpadAdd');
+    fireEvent.change(minField(), { target: { value: '2' } });
+    fireEvent.click(applyButton() as HTMLButtonElement);
+
+    // Каталог на 401 объект остаётся целиком неразвёрнутым: сообщение «выделен
+    // весь каталог» после отметки по странице врало бы о размере операции.
+    await waitFor(() => expect(payload(props.onSelectionChange).scope ?? null).toBeNull());
+  });
+
+  it('все подходящие уже отмечены — журнал говорит «отмечать нечего»', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    openBy('NumpadAdd');
+
+    fireEvent.change(minField(), { target: { value: '2' } });
+
+    expect(screen.getByText('Подходит 2 из 3 строк, отметка изменится у 0.')).toBeInTheDocument();
+
+    fireEvent.click(applyButton() as HTMLButtonElement);
+
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Группа: подошло 2 из 3 строк, отмечать нечего (размер ≥ 2 МиБ)',
+      'info',
+    );
+  });
+
+  it('снятие на пустом выделении говорит «снимать нечего»', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    openBy('NumpadSubtract');
+
+    fireEvent.change(minField(), { target: { value: '2' } });
+
+    fireEvent.click(applyButton() as HTMLButtonElement);
+
+    // Отдельная форма для съёма: «отмечать нечего» на снятии описывало бы не ту команду.
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: Группа: подошло 2 из 3 строк, снимать нечего (размер ≥ 2 МиБ)',
+      'info',
+    );
+    expect(names(props.onSelectionChange)).toEqual([]);
+  });
+
+  it('Esc закрывает окно, возвращает фокус списку и не уходит наружу', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+    fireEvent.click(row('big.bin')!);
+    const calls = props.onSelectionChange.mock.calls.length;
+    let leaked = 0;
+    const spy = () => {
+      leaked += 1;
+    };
+
+    openBy('NumpadAdd');
+    // Слушатель навешивается после открытия: клавиша, которая сама открыла окно,
+    // тоже уходит в `window`, и счётчик утечки ловил бы её.
+    window.addEventListener('keydown', spy);
+    // Предпосылка возврата фокуса: пока клавиши у окна, `Esc` читается ему. Клик
+    // по строке сам ставит фокус на список, поэтому он обязан быть ДО открытия —
+    // иначе снятие возврата фокуса остаётся невидимым.
+    expect(shell()).toHaveFocus();
+
+    fireEvent.keyDown(shell() as Element, { key: 'Escape' });
+    window.removeEventListener('keydown', spy);
+
+    expect(leaked).toBe(0);
+    expect(shell()).toBeNull();
+    expect(screen.getByRole('listbox')).toHaveFocus();
+    expect(props.onSelectionChange.mock.calls.length).toBe(calls);
+  });
+
+  it('повторное открытие окна показывает набранные границы', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    renderPanel();
+    await screen.findByText('small.txt');
+    openBy('NumpadAdd');
+    fireEvent.change(minField(), { target: { value: '2' } });
+    fireEvent.keyDown(shell() as Element, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    openBy('NumpadSubtract');
+
+    // Черновик живёт в панели: сброс при закрытии стирал бы границу, которую
+    // пользователь набрал для второй команды подряд.
+    expect(minField()).toHaveValue('2');
+    // В снятии при пустом выделении меняется только глагол предпросчёта:
+    // подходящих строк два, а отметку снимает не с чего.
+    expect(screen.getByText('Подходит 2 из 3 строк, отметка изменится у 0.')).toBeInTheDocument();
+  });
+
+  it('пункты контекстного меню открывают обе формы окна', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    renderPanel();
+    await screen.findByText('small.txt');
+
+    rightClick(row('big.bin'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Отметить группу/ }));
+    expect(screen.getByRole('dialog', { name: 'Отметить группу' })).toBeInTheDocument();
+    fireEvent.keyDown(shell() as Element, { key: 'Escape' });
+
+    rightClick(row('small.txt'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Снять отметку с группы/ }));
+    expect(shell()?.getAttribute('data-mark-group-mode')).toBe('remove');
+
+    // Отрицание держит `break` своего случая: без него пункт проваливается в
+    // соседнюю ветку оболочки, и снятие отметки ещё и открывает системное меню.
+    expect(mocks.openShellContextMenu).not.toHaveBeenCalled();
+  });
+
+  it('команда приложения выбирает форму окна по виду команды', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('small.txt');
+
+    // Команда подаётся после загрузки: брошенная на монтировании, она упёрлась бы
+    // в страж загрузки и отказала бы журналом вместо окна.
+    rerender(<FilePanel {...props} panelCommand={{ side: 'left', kind: 'mark-group', token: 1 }} />);
+    expect(shell()?.getAttribute('data-mark-group-mode')).toBe('add');
+
+    rerender(<FilePanel {...props} panelCommand={{ side: 'left', kind: 'unmark-group', token: 2 }} />);
+    expect(shell()?.getAttribute('data-mark-group-mode')).toBe('remove');
+
+    // Чужая сторона команду не исполняет: панель читает только свою, и окно
+    // остаётся в прежней форме.
+    rerender(<FilePanel {...props} panelCommand={{ side: 'right', kind: 'mark-group', token: 3 }} />);
+    expect(shell()?.getAttribute('data-mark-group-mode')).toBe('remove');
+  });
+
+  it('пустой каталог отказывает без окна', async () => {
+    mocks.listDirectory.mockImplementation(async (_path: string, query: { offset?: number }) => ({
+      entries: [],
+      total: 0,
+      offset: query.offset ?? 0,
+      limit: 200,
+    }));
+    const { props } = renderPanel();
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalled());
+
+    openBy('NumpadAdd');
+
+    // Пустая страница не имеет наблюдаемого результата, а молчание читалось бы
+    // как «группа отмечена».
+    expect(shell()).toBeNull();
+    expect(props.onLog).toHaveBeenCalledWith('Левая панель: группа — каталог пуст', 'warning');
+  });
+
+  it('незавершённая загрузка отказывает без окна', async () => {
+    mocks.listDirectory.mockImplementation(threeRows);
+    const { props } = renderPanel();
+    await screen.findByText('small.txt');
+
+    // Курсор на каталоге: вход в него подвешивает запрос, и панель в этот момент
+    // показывает строки прежнего пути — группа отметила бы не тот каталог.
+    fireEvent.click(row('sub')!);
+    mocks.listDirectory.mockImplementationOnce(() => new Promise<DirectoryPage>(() => {}));
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'Enter' });
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledTimes(2));
+
+    openBy('NumpadSubtract');
+
+    expect(shell()).toBeNull();
+    expect(props.onLog).toHaveBeenCalledWith(
+      'Левая панель: дождитесь завершения загрузки каталога',
+      'warning',
+    );
   });
 });
