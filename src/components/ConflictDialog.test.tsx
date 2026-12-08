@@ -48,8 +48,25 @@ const modeButton = (source: string, mode: string) =>
 const nameField = (source: string) =>
   document.querySelector(`[data-conflict-name="${source}"]`) as HTMLInputElement;
 const applyButton = () => document.querySelector('[data-conflict-apply]') as HTMLButtonElement;
+const ruleButton = (rule: string) => document.querySelector(`[data-conflict-rule="${rule}"]`) as HTMLButtonElement;
+const bulkLine = () => document.querySelector('[data-conflict-bulk-note]') as HTMLElement | null;
+const allButton = (mode: string) => document.querySelector(`[data-conflict-all="${mode}"]`) as HTMLButtonElement;
 const type = (source: string, value: string) =>
   fireEvent.change(nameField(source), { target: { value } });
+
+/// Каталог без размеров: правила по размеру решают мимо него, и панель обязана
+/// показать, что строка осталась с прежним выбором.
+const dirRow = (name = 'sub'): Conflict => ({
+  name,
+  source: `/tmp/src/${name}`,
+  target: `/tmp/dst/${name}`,
+  sourceIsDir: true,
+  targetIsDir: true,
+  sourceSize: null,
+  sourceModified: 2_000,
+  targetSize: null,
+  targetModified: 1_000,
+});
 
 beforeEach(() => {
   mocks.compareContents.mockReset();
@@ -135,7 +152,7 @@ describe('панель конфликта (TC 2.2)', () => {
     // Строка без обоих времён остаётся как была: у диалога нет права
     // догадываться, какой объект новее.
     fireEvent.click(modeButton('/tmp/src/blind.txt', 'overwrite'));
-    fireEvent.click(document.querySelector('[data-conflict-older]') as HTMLButtonElement);
+    fireEvent.click(ruleButton('older'));
     expect(modeButton('/tmp/src/a.txt', 'overwrite').className).toContain('border-red-400');
     expect(modeButton('/tmp/src/newer.txt', 'skip').className).toContain('border-blue-400');
     expect(modeButton('/tmp/src/blind.txt', 'overwrite').className).toContain('border-red-400');
@@ -223,5 +240,90 @@ describe('панель конфликта (TC 2.2)', () => {
     );
     expect(screen.getAllByRole('button', { name: 'Отмена' })).toHaveLength(1);
     expect(document.querySelector('[data-conflict-apply]')).not.toBeNull();
+  });
+});
+
+describe('массовые правила в панели конфликта', () => {
+  it('строка правила появляется под кнопками только после применения правила', () => {
+    renderPanel();
+    expect(bulkLine()).toBeNull();
+    fireEvent.click(ruleButton('older'));
+    expect(bulkLine()?.textContent).toContain('правило «Заменить более старые»');
+    expect(bulkLine()?.textContent).toContain('строк с решением: 1 из 1');
+  });
+
+  it('правило с равными заменяет пару с одинаковым временем, обычное пропускает', () => {
+    renderPanel([conflict({ sourceModified: 1_500, targetModified: 1_500 })]);
+    fireEvent.click(ruleButton('older'));
+    expect(modeButton('/tmp/src/a.txt', 'skip').className).toContain('border-blue-400');
+    expect(bulkLine()?.textContent).toContain('равных по времени: 1, они пропустятся');
+    fireEvent.click(ruleButton('olderSame'));
+    expect(modeButton('/tmp/src/a.txt', 'overwrite').className).toContain('border-red-400');
+    expect(bulkLine()?.textContent).toContain('равных по времени: 1, они заменятся');
+  });
+
+  it('правило по размеру игнорирует время правки той же пары', () => {
+    renderPanel([
+      conflict({ sourceSize: 512, sourceModified: 2_000, targetSize: 4_096, targetModified: 1_000 }),
+    ]);
+    fireEvent.click(ruleButton('larger'));
+    expect(modeButton('/tmp/src/a.txt', 'skip').className).toContain('border-blue-400');
+    expect(screen.getByText('пропустится: 1')).toBeInTheDocument();
+    expect(bulkLine()?.textContent).toContain('правило «Заменить, если источник больше»');
+  });
+
+  it('строка без размера остаётся с прежним выбором и называется в итоге правила', () => {
+    renderPanel([conflict(), dirRow()]);
+    // Источник тоньше приёмника: правило по размеру решает файл и проходит мимо
+    // каталога без размеров, поэтому каталог остаётся с решением по умолчанию.
+    fireEvent.click(ruleButton('smaller'));
+    expect(modeButton('/tmp/src/sub', 'skip').className).toContain('border-blue-400');
+    expect(bulkLine()?.textContent).toContain('без решения: 1 — нет размера хотя бы у одной стороны');
+    expect(screen.getByText('заменится: 1')).toBeInTheDocument();
+    expect(screen.getByText('пропустится: 1')).toBeInTheDocument();
+    // Та же клавиша после «перезаписать всё» оставляет каталог заменённым: слепая
+    // строка наследует прежний выбор, а не получает решение правила.
+    fireEvent.click(allButton('overwrite'));
+    fireEvent.click(ruleButton('smaller'));
+    expect(modeButton('/tmp/src/sub', 'overwrite').className).toContain('border-red-400');
+    expect(screen.getByText('заменится: 2')).toBeInTheDocument();
+    expect(bulkLine()?.textContent).toContain('без решения: 1 — нет размера хотя бы у одной стороны');
+  });
+
+  it('ручной выбор строки и кнопка пропустить всё снимают строку правила', () => {
+    renderPanel();
+    fireEvent.click(ruleButton('older'));
+    expect(bulkLine()).not.toBeNull();
+    fireEvent.click(modeButton('/tmp/src/a.txt', 'rename'));
+    expect(bulkLine()).toBeNull();
+    fireEvent.click(ruleButton('older'));
+    expect(bulkLine()).not.toBeNull();
+    fireEvent.click(allButton('skip'));
+    expect(bulkLine()).toBeNull();
+  });
+
+  it('правило по размеру глухо, когда ни у одной пары нет размера', () => {
+    renderPanel([dirRow()]);
+    expect(ruleButton('older').textContent).toBe('Заменить более старые');
+    expect(ruleButton('olderSame').textContent).toBe('Заменить более старые и равные');
+    expect(ruleButton('larger').textContent).toBe('Заменить, если источник больше');
+    expect(ruleButton('smaller').textContent).toBe('Заменить, если источник меньше');
+    expect(ruleButton('larger')).toBeDisabled();
+    expect(ruleButton('smaller')).toBeDisabled();
+    expect(ruleButton('larger').title).toBe('Нечем решать: нет размера хотя бы у одной стороны');
+    expect(ruleButton('older')).not.toBeDisabled();
+    expect(ruleButton('older').title).toBe('Сравнит время правки: строк с решением 1 из 1');
+    fireEvent.click(ruleButton('larger'));
+    expect(bulkLine()).toBeNull();
+  });
+
+  it('применить после правила отдаёт решения и по строкам без данных', () => {
+    const onApply = renderPanel([conflict(), dirRow()]);
+    fireEvent.click(ruleButton('smaller'));
+    fireEvent.click(applyButton());
+    expect(onApply).toHaveBeenCalledWith([
+      { source: '/tmp/src/a.txt', action: 'overwrite' },
+      { source: '/tmp/src/sub', action: 'skip' },
+    ]);
   });
 });

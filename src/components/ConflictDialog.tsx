@@ -2,12 +2,27 @@ import { useState } from 'react';
 import type { Conflict } from '../types';
 import { compareContents, isRemotePath } from '../lib/files';
 import { formatBytes, formatDateTime, formatNumber } from '../lib/format';
+import {
+  applyBulkRule,
+  BULK_LABELS,
+  BULK_RULES,
+  bulkHint,
+  bulkNote,
+  type BulkOutcome,
+  type BulkRule,
+} from '../lib/conflictRules';
 
 /// Диалог конфликта уровня Total Commander (TC 2.2): занятое имя показывается
 /// вместе с двумя объектами, а решение принимается по каждому имени отдельно —
 /// «заменить», «пропустить» или «новое имя». Кнопки «применить ко всем» экономят
 /// клики на длинном списке, сравнение по содержимому снимает главный вопрос
 /// диалога: «это тот же файл?».
+///
+/// Массовые правила («более старые», «более старые и равные», «больше», «меньше»)
+/// живут в `lib/conflictRules` и решают только по строкам, где есть обе стороны
+/// сравниваемого поля. Остальные строки остаются с прежним решением, а их число
+/// показывает строка правила под кнопками: молча пропустить половину списка диалог
+/// не имеет права.
 
 export interface ConflictDecision {
   source: string;
@@ -85,27 +100,32 @@ export function ConflictPanel({
   });
   const [verdicts, setVerdicts] = useState<Record<string, string>>({});
   const [pending, setPending] = useState<string | null>(null);
+  // Последнее применённое правило: его строка итога висит под кнопками, пока
+  // пользователь не решит какую-то строку руками — иначе панель показывала бы
+  // счётчики правила, которое уже ни к чему не применялось.
+  const [bulk, setBulk] = useState<BulkOutcome | null>(null);
 
-  const setMode = (source: string, mode: Mode) =>
+  const setMode = (source: string, mode: Mode) => {
+    setBulk(null);
     setModes((current) => ({ ...current, [source]: mode }));
+  };
 
-  const setAll = (mode: Mode) =>
+  const setAll = (mode: Mode) => {
+    setBulk(null);
     setModes(Object.fromEntries(conflicts.map((conflict) => [conflict.source, mode])));
+  };
 
-  /// «Заменить более старые» из окна TC: решение по времени правки. Строки без
-  /// обоих времён (каталоги, удалённая сторона) остаются как были — у диалога нет
-  /// права догадываться, какой объект новее.
-  const applyOlderOnly = () => {
+  /// Правило отдаёт решение по своей паре значений. Строки, которым нечем решать
+  /// (каталог без размера, удалённая сторона без метаданных), сохраняют прежний
+  /// выбор: у диалога нет права догадываться, какой объект новее или больше.
+  const runBulk = (rule: BulkRule) => {
+    const outcome = applyBulkRule(conflicts, rule);
     setModes((current) => {
       const next = { ...current };
-      for (const conflict of conflicts) {
-        const source = conflict.sourceModified;
-        const target = conflict.targetModified;
-        if (source === null || target === null) continue;
-        next[conflict.source] = source > target ? 'overwrite' : 'skip';
-      }
+      for (const [source, choice] of Object.entries(outcome.choices)) next[source] = choice;
       return next;
     });
+    setBulk(outcome);
   };
 
   const compare = async (conflict: Conflict) => {
@@ -171,7 +191,6 @@ export function ConflictPanel({
     },
     { overwrite: 0, skip: 0, rename: 0 },
   );
-  const comparableCount = conflicts.filter((conflict) => conflict.sourceModified !== null && conflict.targetModified !== null).length;
   const merges = conflicts.filter((conflict) => conflict.sourceIsDir && conflict.targetIsDir).length;
   const invalid = Object.keys(errors).length;
   // «Применить» доступно всегда, кроме случаев с битым именем: отказ принять
@@ -209,21 +228,30 @@ export function ConflictPanel({
         <button type="button" data-conflict-all="skip" onClick={() => setAll('skip')} className={bulkClass}>
           Пропустить всё
         </button>
-        <button
-          type="button"
-          data-conflict-older
-          onClick={applyOlderOnly}
-          disabled={comparableCount === 0}
-          title={
-            comparableCount === 0
-              ? 'Нет ни одной пары с временем обеих сторон: по датам судить не о чем'
-              : `Сравнит время правки для ${comparableCount} пар`
-          }
-          className={comparableCount === 0 ? disabledBulkClass : bulkClass}
-        >
-          Заменить более старые
-        </button>
+        {BULK_RULES.map((rule) => {
+          const preview = applyBulkRule(conflicts, rule);
+          const muted = preview.overwrite + preview.skip === 0;
+          return (
+            <button
+              key={rule}
+              type="button"
+              data-conflict-rule={rule}
+              onClick={() => runBulk(rule)}
+              disabled={muted}
+              title={bulkHint(preview)}
+              className={muted ? disabledBulkClass : bulkClass}
+            >
+              {BULK_LABELS[rule]}
+            </button>
+          );
+        })}
       </div>
+
+      {bulk && (
+        <p data-conflict-bulk-note className="text-[11px] text-slate-400">
+          {bulkNote(bulk)}
+        </p>
+      )}
 
       <div data-conflict-list className="max-h-64 space-y-1 overflow-y-auto rounded-md border border-white/8 bg-[#0e1219] p-1">
         {conflicts.map((conflict) => {
