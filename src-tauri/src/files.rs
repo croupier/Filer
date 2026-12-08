@@ -62,7 +62,7 @@ pub fn export_bookmarks(path: String, bookmarks: Vec<Bookmark>) -> Result<(), St
 /// Атомарная запись готового содержимого: временный файл рядом, резервная копия
 /// заменяемого, откат при неудаче. Общая для закладок и списков файлов (TC 2.4):
 /// опечатка в пути не должна съедать прежнее содержимое.
-fn write_file_atomically(target: &PathBuf, payload: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file_atomically(target: &PathBuf, payload: &[u8]) -> Result<(), String> {
     let parent = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

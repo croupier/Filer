@@ -31,6 +31,8 @@ mod tests {
                 crate::capacity::cancel_directory_footprint,
                 crate::capacity::cancel_selection_footprint,
                 crate::checksums::cancel_verify_checksums,
+                crate::checksums::cancel_build_checksum_lists,
+                crate::checksums::save_checksum_list,
                 crate::remote::remote_parent_directory,
                 crate::sync::sync_plan,
                 crate::tree::tree_children,
@@ -525,6 +527,75 @@ mod tests {
             false,
             "несуществующий запрос снят"
         );
+    }
+
+    /// Команда снятия расчёта идёт через моку, потому что у неё нет ручки приложения:
+    /// сам расчёт (`build_checksum_lists`) держит `AppHandle` и в этом списке быть не
+    /// может. Порядок строк, отказы по объекту и снятие проверяются прямо на
+    /// `build_entries` в `checksums.rs`.
+    #[test]
+    fn cancel_build_checksum_lists_answers_false_for_an_unknown_request() {
+        assert_eq!(
+            invoke(
+                "cancel_build_checksum_lists",
+                json!({ "requestId": "нет-такого-запроса-204" })
+            )
+            .expect("снятие должно ответить"),
+            false,
+            "несуществующий расчёт отменён"
+        );
+    }
+
+    /// Запись списка — обычная команда без `AppHandle`, поэтому она обязана быть
+    /// вызываемой и через моку: фронт зовёт её именно по этому имени, а не напрямую.
+    #[test]
+    fn save_checksum_list_writes_and_refuses_a_busy_target() {
+        let root = crate::test_sandbox("ipc-checksum-list");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("песочница проверки не создана");
+        let list = root.join("photos.md5");
+        let text = "d41d8cd98f00b204e9800998ecf8427e  a.txt\n";
+
+        let written = invoke(
+            "save_checksum_list",
+            json!({ "path": list.to_string_lossy(), "text": text, "overwrite": false }),
+        )
+        .expect("запись списка не ответила");
+        // 40 байт названы литералом: сверка с `text.len()` из этого же теста не ловила
+        // бы ни лишнего `CR`, ни ответа «0 записано».
+        assert_eq!(written, json!(40), "размер ответа не равен длине текста");
+        assert_eq!(fs::read_to_string(&list).expect("список читается"), text);
+
+        // Занятое имя без согласия: молчаливая перезапись чужого списка — потеря данных.
+        let busy = invoke(
+            "save_checksum_list",
+            json!({ "path": list.to_string_lossy(), "text": "other\n", "overwrite": false }),
+        );
+        assert!(busy.is_err(), "существующий список перезаписан без согласия");
+        assert_eq!(fs::read_to_string(&list).expect("список читается"), text);
+
+        let again = invoke(
+            "save_checksum_list",
+            json!({ "path": list.to_string_lossy(), "text": "other\n", "overwrite": true }),
+        )
+        .expect("согласованная перезапись не ответила");
+        // Размер отвечает площадка: `other\n` — это 6 байт, и ответ фронту обязан быть
+        // именно им, иначе диалог напечатал бы чужую длину.
+        assert_eq!(again, json!(6), "согласованная перезапись не ответила размером");
+        assert_eq!(fs::read_to_string(&list).expect("список читается"), "other\n");
+
+        // Пустое тело и каталог вместо файла.
+        assert!(invoke(
+            "save_checksum_list",
+            json!({ "path": root.join("empty.md5").to_string_lossy(), "text": "", "overwrite": false })
+        )
+        .is_err());
+        assert!(invoke(
+            "save_checksum_list",
+            json!({ "path": root.to_string_lossy(), "text": text, "overwrite": true })
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1054,6 +1125,34 @@ mod tests {
             streams.iter().any(|stream| stream == crate::checksums::VERIFY_EVENT),
             "имя потока сверки не совпадает с константой бэкенда {}: {streams:?}",
             crate::checksums::VERIFY_EVENT
+        );
+    }
+
+    /// Расчёт отпечатков для списка стримится по своему каналу. Имя держится в
+    /// константе бэкенда, а фронт пишет его литералом, поэтому расхождение слоёв не
+    /// сломало бы сборку — диалог просто молчал бы до самого ответа команды.
+    #[test]
+    fn frontend_build_stream_matches_backend_event() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri лежит в корне проекта")
+            .to_path_buf();
+        let files = fs::read_to_string(root.join("src/lib/files.ts"))
+            .expect("мост фронта читается: src/lib/files.ts");
+        let mut streams: Vec<String> = Vec::new();
+        for line in files.lines() {
+            if let Some((_head, rest)) = line.split_once("await listen<") {
+                if let Some(name) = rest.split('\'').nth(1) {
+                    streams.push(name.to_owned());
+                }
+            }
+        }
+        assert!(
+            streams
+                .iter()
+                .any(|stream| stream == crate::checksums::BUILD_EVENT),
+            "имя потока расчёта не совпадает с константой бэкенда {}: {streams:?}",
+            crate::checksums::BUILD_EVENT
         );
     }
 
