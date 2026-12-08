@@ -638,14 +638,9 @@ fn remote_real_path(host: &str, path: &str) -> Option<String> {
     }
     let script = format!("CDPATH= cd {} && pwd -P", sh_quote(path));
     let output = quiet_command("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=8",
-            host,
-            &script,
-        ])
+        .args(crate::remote::SSH_OPTIONS)
+        .arg(host)
+        .arg(&script)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -758,7 +753,8 @@ pub fn build_plan(
                 command.arg("--delete");
             }
             if from.is_remote() || to.is_remote() {
-                command.args(["-e", "ssh"]);
+                let transport = crate::remote::rsync_transport();
+                command.args(["-e", transport.as_str()]);
             }
             let output = command
                 .arg(from.trailing())
@@ -1268,14 +1264,9 @@ fn remote_rsync_cached(host: &str, cache: &mut HashMap<String, bool>) -> bool {
         return *value;
     }
     let available = quiet_command("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=8",
-            host,
-            rsync_probe_script().as_str(),
-        ])
+        .args(crate::remote::SSH_OPTIONS)
+        .arg(host)
+        .arg(rsync_probe_script().as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1293,7 +1284,8 @@ fn rsync_copy_command(from: &Endpoint, to: &Endpoint, overwrite: bool) -> Extern
     // `--progress` понятен и GNU rsync, и openrsync из macOS (замер 05.12.2026:
     // `--info=progress2` openrsync отвергает с кодом 1). Строки прогресса идут в
     // stdout по `\r`, и планировщик считает по ним байты шага, не дожидаясь сводки.
-    let mut args = vec!["-a", "--stats", "--progress", "-e", "ssh"];
+    let transport = crate::remote::rsync_transport();
+    let mut args: Vec<&str> = vec!["-a", "--stats", "--progress", "-e", transport.as_str()];
     if !overwrite {
         args.push("--ignore-existing");
     }
@@ -1338,11 +1330,12 @@ fn rsync_endpoint(endpoint: &Endpoint) -> String {
 }
 
 fn scp_copy(from: &Endpoint, to: &Endpoint) -> ExternalCommand {
-    ExternalCommand::new(
-        "Скопировать",
-        "scp",
-        &["-s", "-r", "-p", &scp_endpoint(from), &scp_endpoint(to)],
-    )
+    let mut args = crate::remote::SSH_OPTIONS.to_vec();
+    args.extend(["-s", "-r", "-p"]);
+    let source = scp_endpoint(from);
+    let destination = scp_endpoint(to);
+    args.extend([source.as_str(), destination.as_str()]);
+    ExternalCommand::new("Скопировать", "scp", &args)
 }
 
 fn scp_endpoint(endpoint: &Endpoint) -> String {
@@ -1374,7 +1367,10 @@ pub fn apply_commands(
                 args.push("-c".to_string());
             }
             if from.is_remote() || to.is_remote() {
-                args.extend(["-e".to_string(), "ssh".to_string()]);
+                args.extend([
+                    "-e".to_string(),
+                    crate::remote::rsync_transport(),
+                ]);
                 // Тот же расширенный PATH, что у предпроверки: план уже выбрал
                 // rsync, и серверная половина обязана найти ту же программу.
                 args.extend(["--rsync-path".to_string(), remote_rsync_path()]);
@@ -1490,10 +1486,13 @@ pub fn apply_commands(
                 }
                 Endpoint::Remote { host, path } => {
                     let staged = remote_sibling(path, &format!(".filer-sync-{stamp}.tar"));
+                    let target = format!("{host}:{staged}");
+                    let mut args = crate::remote::SSH_OPTIONS.to_vec();
+                    args.extend(["-q", archive.as_str(), target.as_str()]);
                     commands.push(ExternalCommand::new(
                         "Синхронизировать (tar: доставка)",
                         "scp",
-                        &["-q", &archive, &format!("{host}:{staged}")],
+                        &args,
                     ));
                     // Эти кавычки разбирает оболочка на той стороне ssh, поэтому
                     // они POSIX-одиночные.
@@ -1504,10 +1503,13 @@ pub fn apply_commands(
                     // ошибки, и после отмены.
                     let script = format!("tar -xf {} -C {}", sh_quote(&staged), sh_quote(path));
                     commands.push(
-                        ExternalCommand::new(
+                        // Тот же блок опций, что у остальных запусков: отдельный
+                        // `ExternalCommand::new(…, "ssh", …)` здесь наследовал
+                        // политику host-ключа из конфига площадки.
+                        crate::remote::ssh_command(
                             "Синхронизировать (tar: распаковка)",
-                            "ssh",
-                            &[host, &script],
+                            host,
+                            &script,
                         )
                         // TAR распадается на приёмнике по целевым именам: обрыв
                         // оставляет частично обновлённый каталог и недописанный
@@ -1582,10 +1584,17 @@ pub(crate) fn ssh_wrap(host: &str, command: &ExternalCommand) -> ExternalCommand
     // Та же дополненная PATH, что и в `ssh_command`: завернутая команда ищет
     // программу на другой стороне через shell sshd, а не через терминальный PATH.
     let script = format!("{}{}", crate::remote::remote_path_prelude(), script);
+    // Транспортная политика та же, что у прямого запуска: без опций эта команда
+    // наследовала бы `StrictHostKeyChecking` из конфига площадки.
+    let mut args: Vec<String> = crate::remote::SSH_OPTIONS
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+    args.extend([host.to_string(), script]);
     ExternalCommand {
         label: command.label.clone(),
         program: "ssh".to_string(),
-        args: vec![host.to_string(), script],
+        args,
         success: command.success.clone(),
         report_skipped: command.report_skipped,
         requires_success: command.requires_success,
@@ -1895,7 +1904,7 @@ mod tests {
         assert_eq!(commands.len(), 4);
         assert_eq!(commands[0].program, "ssh");
         assert_eq!(commands[1].program, "scp");
-        assert!(commands[1].args[4].contains(".filer-stage-"));
+        assert!(commands[1].args.last().unwrap().contains(".filer-stage-"));
         assert_eq!(commands[2].program, "ssh");
         assert!(commands[2].args.last().unwrap().contains("ln --"));
         assert!(commands[3].run_on_failure);
@@ -1972,7 +1981,19 @@ mod tests {
         // той стороне не прочитала его как программу.
         assert_eq!(commands[1].args[2], "--progress");
         assert_eq!(commands[1].args[3], "-e");
-        assert_eq!(commands[1].args[4], "ssh");
+        // Транспорт rsync — тот же `ssh` с тем же блоком опций, иначе передача
+        // проверяет host-ключ по конфигу площадки, а листинг — по нашему.
+        assert_eq!(commands[1].args[4], crate::remote::rsync_transport());
+        assert!(
+            commands[1].args[4].starts_with("ssh -o BatchMode=yes"),
+            "{}",
+            commands[1].args[4]
+        );
+        assert!(
+            commands[1].args[4].contains("StrictHostKeyChecking=yes"),
+            "{}",
+            commands[1].args[4]
+        );
         assert!(!commands[1].args.contains(&"--ignore-existing".to_string()));
         assert!(commands[1].args.last().unwrap().contains(".filer-stage-"));
         assert_eq!(commands[2].program, "ssh");
@@ -2160,7 +2181,11 @@ mod tests {
         assert_eq!(copy.args[at + 1], remote_rsync_path());
         // Флаг и значение стоят рядом: иначе следующий аргумент оболочка той
         // стороны примет за программу, а адрес источника уедет в режимы rsync.
-        assert_eq!(copy.args[at - 1], "ssh");
+        assert!(
+            copy.args[at - 1].starts_with("ssh -o "),
+            "-e обязан нести наш транспорт: {:?}",
+            copy.args[at - 1]
+        );
         assert_eq!(copy.args[at + 2], "/tmp/a");
         assert_eq!(copy.args.last().unwrap(), "macmini:/tmp/out");
 
@@ -2196,19 +2221,123 @@ mod tests {
         );
     }
 
+    /// Транспортная политика обязана дойти до каждой площадки: `scp` в отличие от
+    /// `rsync` не получает `-e`, и снятие блока опций у него молча возвращает
+    /// наследование `StrictHostKeyChecking` из конфига пользователя.
+    #[test]
+    fn scp_and_rsync_carry_the_same_transport_policy() {
+        let options = crate::remote::SSH_OPTIONS;
+        let copy = scp_copy(
+            &Endpoint::Remote {
+                host: "macmini".into(),
+                path: "/tmp/in".into(),
+            },
+            &Endpoint::Local(PathBuf::from("/tmp/out")),
+        );
+        assert_eq!(&copy.args[..options.len()], options);
+        assert_eq!(
+            copy.args[options.len()..options.len() + 3].join(" "),
+            "-s -r -p"
+        );
+        assert_eq!(copy.args.last().unwrap(), "/tmp/out");
+        assert_eq!(&copy.args[copy.args.len() - 2], "macmini:/tmp/in");
+
+        let rsync = rsync_copy_command(
+            &Endpoint::Remote {
+                host: "macmini".into(),
+                path: "/tmp/in".into(),
+            },
+            &Endpoint::Local(PathBuf::from("/tmp/out")),
+            true,
+        );
+        let transport = rsync
+            .args
+            .iter()
+            .find(|arg| arg.starts_with("ssh -o "))
+            .expect("rsync обязан ехать нашим транспортом");
+        assert_eq!(transport, &crate::remote::rsync_transport());
+        for pair in options.chunks(2) {
+            assert!(transport.contains(&format!("{} {}", pair[0], pair[1])), "{transport}");
+        }
+        // Адрес источника — до приёмника: перестановка поменяла бы направление.
+        assert_eq!(rsync.args.first().unwrap(), "-a");
+        assert_eq!(&rsync.args[rsync.args.len() - 2], "macmini:/tmp/in");
+        assert_eq!(rsync.args.last().unwrap(), "/tmp/out");
+
+        // План целиком: у каждой площадки с удалённой стороной транспорт обязан
+        // остаться нашим. `scp` и `ssh` несут блок опций первыми аргументами,
+        // `rsync` — той же строкой внутри `-e`. Tar-пайп строится только с
+        // локальным источником (#340), поэтому комбинации перечислены явно.
+        let copy_task = |source: &str, destination: &str| crate::platform::Task::Copy {
+            sources: vec![source.to_string()],
+            destination: destination.to_string(),
+            overwrite: false,
+            base: String::new(),
+            renamed: vec![],
+        };
+        let mut plans: Vec<(&str, Vec<ExternalCommand>)> = Vec::new();
+        for (label, from, to, engine) in [
+            ("rsync ↓", "macmini:/tmp/in", "/tmp/out", Engine::Rsync),
+            ("rsync ↑", "/tmp/in", "macmini:/tmp/out", Engine::Rsync),
+            ("tar ↑", "/tmp/in", "macmini:/tmp/out", Engine::TarPipe),
+            ("robocopy", "/tmp/in", "macmini:/tmp/out", Engine::Robocopy),
+        ] {
+            plans.push((label, apply_commands(from, to, false, engine, false)));
+        }
+        for (label, use_rsync) in [("копия rsync", true), ("копия tar", false)] {
+            let task = copy_task("macmini:/tmp/a.txt", "/tmp/out/a.txt");
+            plans.push((
+                label,
+                remote_copy_commands_with(&task, use_rsync).expect("план копии собран"),
+            ));
+        }
+        for (label, plan) in &plans {
+            assert!(!plan.is_empty(), "{label}: шагов нет");
+            for command in plan {
+                let name = command
+                    .program
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                match name.strip_suffix(".exe").unwrap_or(&name) {
+                    "scp" | "ssh" => assert_eq!(
+                        &command.args[..options.len()],
+                        options,
+                        "{} потерял блок опций: {:?}",
+                        command.label,
+                        command.args
+                    ),
+                    "rsync" => assert!(
+                        command.args.iter().any(|arg| arg.starts_with("ssh -o ")),
+                        "{} едет чужим транспортом: {:?}",
+                        command.label,
+                        command.args
+                    ),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     #[test]
     fn ssh_wrap_carries_the_same_path_prelude_as_scripts() {
         let wrapped = ssh_wrap("host", &ExternalCommand::new("Проверить", "du", &["-h", "/srv"]));
-        assert_eq!(wrapped.args[0], "host");
+        // Блок опций стоит до адреса: всё, что после хоста, та сторона читает
+        // как команду.
+        let options = crate::remote::SSH_OPTIONS.len();
+        assert_eq!(wrapped.args.len(), options + 2);
+        assert_eq!(&wrapped.args[..options], crate::remote::SSH_OPTIONS);
+        assert_eq!(wrapped.args[options], "host");
         assert!(
-            wrapped.args[1].starts_with("PATH=\"${PATH:-/usr/bin:/bin}:"),
+            wrapped.args[options + 1].starts_with("PATH=\"${PATH:-/usr/bin:/bin}:"),
             "{}",
-            wrapped.args[1]
+            wrapped.args[options + 1]
         );
         assert!(
-            wrapped.args[1].ends_with("'du' '-h' '/srv'"),
+            wrapped.args[options + 1].ends_with("'du' '-h' '/srv'"),
             "{}",
-            wrapped.args[1]
+            wrapped.args[options + 1]
         );
     }
 

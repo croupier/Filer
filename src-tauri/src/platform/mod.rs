@@ -788,6 +788,128 @@ fn ssh_family_hint(name: &str, code: i32) -> Option<String> {
     }
 }
 
+/// Сколько хвостовых строк вывода читает `ssh_failure_reason`.
+const SSH_REASON_TAIL: usize = 40;
+
+/// Названная причина отказа SSH-транспорта по выводу команды.
+///
+/// Код 255 говорит только «сессия не установилась», а действовать нужно по
+/// причине: ключ хоста, вход, адрес или порт. Разбор идёт по строкам, которые
+/// площадка напечатала действительно: замер OpenSSH 10.5p1 на macOS (08.12.2026,
+/// `/tmp/filer-x-check/hk`) —
+///
+/// * неизвестный ключ: `No ED25519 host key is known for 127.0.0.1 and you have
+///   requested strict checking.` и `Host key verification failed.`;
+/// * изменившийся ключ: блок `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!`
+///   с отпечатком `SHA256:…` и строкой `Offending ED25519 key in <файл>:<номер>`;
+/// * отказ входа: `nobodyatall@127.0.0.1: Permission denied (publickey).`;
+/// * закрытый порт: `ssh: connect to host 127.0.0.1 port 2222: Connection refused`;
+/// * нет ответа: `Connection timed out during banner exchange`;
+/// * не разрешилось имя: `ssh: Could not resolve hostname x: nodename nor
+///   servname provided, or not known`.
+///
+/// Тот же замер задал потолок: `scp` при любом отказе транспорта печатает только
+/// `scp: Connection closed`, причину он не отдаёт (#339). `rsync -e "ssh …"` —
+/// отдаёт, его stderr попадает в общий вывод.
+///
+/// `None` — вывод не похож ни на одну из измеренных форм: текст площадки
+/// показывается как есть, без домыслов.
+pub fn ssh_failure_reason(lines: &[String]) -> Option<String> {
+    let shown = lines.len().saturating_sub(SSH_REASON_TAIL);
+    let text = lines[shown..].join("\n");
+    let lower = text.to_lowercase();
+    if lower.contains("remote host identification has changed") {
+        let fingerprint = ssh_fingerprint(&text);
+        let offending = ssh_offending_key(&text);
+        let mut reason = "ключ хоста изменился".to_string();
+        if let Some(fingerprint) = fingerprint {
+            reason = format!("{reason}: сервер прислал {fingerprint}");
+        }
+        if let Some(offending) = offending {
+            reason = format!("{reason}, прежний ключ — {offending}");
+        }
+        return Some(format!(
+            "{reason}. Возможны переустановка сервера или перехват трафика, поэтому \
+             соединение не установлено и приёмник не изменён"
+        ));
+    }
+    if lower.contains("host key is known") || lower.contains("host key verification failed") {
+        return Some(
+            "ключа хоста нет в списке доверенных, а запуск неинтерактивный: ssh не спрашивает \
+             подтверждение, поэтому соединение не установлено"
+                .to_string(),
+        );
+    }
+    if lower.contains("permission denied (") {
+        // Скобка обязательна: `rsync: mkstemp "…" failed: Permission denied` и
+        // `grep: …: Permission denied` — это права на файл, а не отказ входа.
+        let account = ssh_denied_account(&text);
+        return Some(match account {
+            Some(account) => format!(
+                "сервер `{account}` не принял ключи и запросил пароль, а запуск неинтерактивный \
+                 (BatchMode): вход не выполнен"
+            ),
+            None => "сервер не принял ключи и запросил пароль, а запуск неинтерактивный \
+                     (BatchMode): вход не выполнен"
+                .to_string(),
+        });
+    }
+    if lower.contains("could not resolve hostname") {
+        return Some("имя хоста не разрешилось: проверка адреса подключения".to_string());
+    }
+    if lower.contains("connection refused") {
+        return Some(
+            "ssh-сервер отказал в соединении: порт закрыт или служба не запущена".to_string(),
+        );
+    }
+    if lower.contains("timed out") {
+        return Some(
+            "ssh-сервер не ответил за отведённое время (ConnectTimeout) — адрес доступен, но \
+             служба молчит"
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Отпечаток `SHA256:…` из вывода ssh: баз64-алфавит, до первого пробела.
+fn ssh_fingerprint(text: &str) -> Option<String> {
+    let start = text.find("SHA256:")?;
+    let rest = &text[start..];
+    let value: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | ':'))
+        .collect();
+    if value.len() > "SHA256:".len() {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// Адрес прежнего ключа из строки `Offending ED25519 key in <файл>:<номер>`.
+fn ssh_offending_key(text: &str) -> Option<String> {
+    let line = text.lines().find(|line| line.trim_start().starts_with("Offending "))?;
+    let (_, location) = line.split_once(" key in ")?;
+    let location = location.trim().trim_end_matches('.');
+    if location.is_empty() {
+        None
+    } else {
+        Some(location.to_string())
+    }
+}
+
+/// Учётная запись из строки `user@host: Permission denied (…)`.
+fn ssh_denied_account(text: &str) -> Option<String> {
+    let line = text.lines().find(|line| line.contains("Permission denied"))?;
+    let (account, _) = line.split_once(": Permission denied")?;
+    let account = account.trim();
+    account
+        .contains('@')
+        .then(|| account.to_string())
+        .filter(|value| !value.chars().any(char::is_control))
+}
+
 /// Коды возврата rsync по man-страницам GNU rsync 3.4.1 (WSL) и openrsync из
 /// macOS — сверены 30.11.2026. Семейства расходятся в кодах 1 и 2: `/usr/bin/
 /// rsync` в macOS это openrsync, у которого 1 — любая ошибка, а 2 — удалённая
@@ -1766,6 +1888,174 @@ mod tests {
         assert!(scp.contains("не дописан"), "{scp}");
         assert!(explain_exit_code("ssh", Some(1)).is_none());
         assert!(explain_exit_code("sftp", Some(2)).is_none());
+    }
+
+    fn output(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| line.to_string()).collect()
+    }
+
+    /// Формы отказа взяты из замера OpenSSH 10.5p1 на macOS (08.12.2026,
+    /// `/tmp/filer-x-check/hk`): общий текст про «сессию SSH» не отличает
+    /// недоверенный ключ от смены ключа и от запроса пароля, а действовать нужно
+    /// по-разному.
+    #[test]
+    fn ssh_refusals_are_named_from_measured_output() {
+        let unknown = output(&[
+            "No ED25519 host key is known for 127.0.0.1 and you have requested strict checking.",
+            "Host key verification failed.",
+        ]);
+        let reason = ssh_failure_reason(&unknown).expect("неизвестный ключ не назван");
+        assert!(reason.contains("ключа хоста нет в списке доверенных"), "{reason}");
+        assert!(reason.contains("неинтерактивный"), "{reason}");
+
+        // BatchMode с настройкой по умолчанию печатает только финальную строку.
+        let silent = output(&["Host key verification failed."]);
+        assert!(
+            ssh_failure_reason(&silent)
+                .unwrap_or_default()
+                .contains("ключа хоста"),
+            "молчаливый отказ по ключу прочтён как сетевой сбой"
+        );
+
+        let changed = output(&[
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @",
+            "It is also possible that a host key has just been changed.",
+            "The fingerprint for the ED25519 key sent by the remote host is",
+            "SHA256:wxCQMb0QaQfnXiX9HS5ckLOZy8l2XqQVMjHDn94Wqnc.",
+            "Add correct host key in /tmp/filer-x-check/hk/kh_c to get rid of this message.",
+            "Offending ED25519 key in /tmp/filer-x-check/hk/kh_c:1",
+            "Host key for 127.0.0.1 has changed and you have requested strict checking.",
+            "Host key verification failed.",
+        ]);
+        let reason = ssh_failure_reason(&changed).expect("смена ключа не названа");
+        assert!(reason.contains("ключ хоста изменился"), "{reason}");
+        assert!(
+            reason.contains("SHA256:wxCQMb0QaQfnXiX9HS5ckLOZy8l2XqQVMjHDn94Wqnc"),
+            "отпечаток сервера потерян: {reason}"
+        );
+        assert!(
+            reason.contains("/tmp/filer-x-check/hk/kh_c:1"),
+            "адрес прежнего ключа потерян: {reason}"
+        );
+        assert!(reason.contains("приёмник не изменён"), "{reason}");
+
+        let auth = output(&["nobodyatall@127.0.0.1: Permission denied (publickey)."]);
+        let reason = ssh_failure_reason(&auth).expect("отказ входа не назван");
+        assert!(reason.contains("не принял ключи"), "{reason}");
+        assert!(reason.contains("nobodyatall@127.0.0.1"), "счётка потеряна: {reason}");
+
+        let dns = output(&[
+            "ssh: Could not resolve hostname net-such-host-9z7.invalid: nodename nor servname provided, or not known",
+        ]);
+        assert!(ssh_failure_reason(&dns)
+            .unwrap_or_default()
+            .contains("имя хоста не разрешилось"));
+
+        let refused = output(&["ssh: connect to host 127.0.0.1 port 2222: Connection refused"]);
+        assert!(ssh_failure_reason(&refused)
+            .unwrap_or_default()
+            .contains("порт закрыт"));
+
+        let timeout = output(&[
+            "Connection timed out during banner exchange",
+            "Connection to 127.0.0.1 port 22 timed out",
+        ]);
+        assert!(ssh_failure_reason(&timeout)
+            .unwrap_or_default()
+            .contains("не ответил за отведённое время"));
+    }
+
+    /// Классификатор не выдумывает причину: права на файл — не отказ входа, а
+    /// отсутствующий путь — не сетевой сбой.
+    #[test]
+    fn ssh_refusal_classifier_keeps_quiet_about_other_failures() {
+        assert!(ssh_failure_reason(&output(&[
+            "rsync: mkstemp \"/tmp/нет-такого\" failed: Permission denied",
+        ]))
+        .is_none());
+        assert!(ssh_failure_reason(&output(&[
+            "grep: /tmp/нет: Permission denied",
+            "grep: ещё: Input/output error",
+        ]))
+        .is_none());
+        assert!(ssh_failure_reason(&output(&[
+            "ls: /tmp/gone: No such file or directory",
+        ]))
+        .is_none());
+        assert!(ssh_failure_reason(&[]).is_none());
+    }
+
+    /// Каждая ветка классификатора обязана иметь своё наблюдаемое следствие,
+    /// иначе мутант «условие снято» проходит зелёным. Замер 08.12.2026 дал две
+    /// разные формы одного отказа по ключу: с полным блоком strict checking и
+    /// только с финальной строкой (`BatchMode` с настройкой по умолчанию).
+    #[test]
+    fn each_ssh_rule_has_its_own_trigger_line() {
+        // Строка strict checking без финальной строки: окно хвоста или другой
+        // вариант площадки может обрезать «Host key verification failed.».
+        let strict_only = output(&[
+            "No ED25519 host key is known for macmini and you have requested strict checking.",
+        ]);
+        assert!(
+            ssh_failure_reason(&strict_only)
+                .unwrap_or_default()
+                .contains("ключа хоста нет в списке доверенных"),
+            "строка strict checking прочитана как сетевой сбой"
+        );
+
+        // Прежних ключей в блоке несколько — называется первый, он же тот,
+        // который ssh подсвечивает пользователю.
+        let two_offenders = output(&[
+            "REMOTE HOST IDENTIFICATION HAS CHANGED!",
+            "The fingerprint for the ED25519 key sent by the remote host is",
+            "SHA256:abcdef.",
+            "Offending ED25519 key in /tmp/filer-x-check/hk/kh_c:1",
+            "Offending RSA key in /tmp/другой-файл:7",
+            "Host key verification failed.",
+        ]);
+        let reason = ssh_failure_reason(&two_offenders).expect("смена ключа не названа");
+        assert!(reason.contains("/tmp/filer-x-check/hk/kh_c:1"), "{reason}");
+        assert!(!reason.contains("другой-файл"), "назван не первый ключ: {reason}");
+        assert!(reason.contains("SHA256:abcdef"), "отпечаток потерян: {reason}");
+
+        // Пустой отпечаток («SHA256:» без значения) не должен превращаться в
+        // заголовок со словом SHA256 — иначе пользователь ищет несуществующий ключ.
+        let bare = output(&["REMOTE HOST IDENTIFICATION HAS CHANGED!", "SHA256:"]);
+        let reason = ssh_failure_reason(&bare).expect("смена ключа без отпечатка не названа");
+        assert!(!reason.contains("прислал SHA256"), "отпечаток выдуман: {reason}");
+        assert!(reason.contains("ключ хоста изменился"), "{reason}");
+
+        // Учётка с управляющим символом не попадает в сообщение: строка может
+        // прийти из вывода площадки, а не из наших аргументов.
+        let messy = output(&["bad\u{7}name@host: Permission denied (publickey)."]);
+        let reason = ssh_failure_reason(&messy).expect("отказ входа не назван");
+        assert!(!reason.contains("name@host"), "управляющий символ ушёл в текст: {reason:?}");
+        assert!(reason.contains("не принял ключи"), "{reason}");
+
+        // Счётка без `@` — не учётка: имя узла из другой строки не подставляется.
+        let no_account = output(&["host: Permission denied (publickey,password)."]);
+        let reason = ssh_failure_reason(&no_account).expect("отказ входа не назван");
+        assert!(!reason.contains("host"), "в сообщение попало чужое слово: {reason}");
+    }
+
+    /// Причина ищется в хвосте: перед отказом у листинга сотни строк прогресса,
+    /// а строки профиля стоят до сообщения ssh — полных буфер не читается.
+    #[test]
+    fn ssh_refusal_reads_only_the_tail_of_a_long_log() {
+        let mut lines: Vec<String> = (0..400)
+            .map(|index| format!("FILER-PROGRESS\tmeta\t{index}"))
+            .collect();
+        lines.push("Host key verification failed.".to_string());
+        assert!(ssh_failure_reason(&lines)
+            .unwrap_or_default()
+            .contains("ключа хоста"));
+
+        let mut buried = vec!["Host key verification failed.".to_string()];
+        buried.extend((0..80).map(|index| format!("профиль: строка {index}")));
+        assert!(
+            ssh_failure_reason(&buried).is_none(),
+            "причина за пределами хвоста выдана за текущий отказ"
+        );
     }
 
     /// Частичная передача и усечённый поток должны называться своими словами:

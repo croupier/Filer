@@ -221,26 +221,52 @@ pub(crate) fn remote_env_prefix() -> String {
     format!("env PATH=\"${{PATH:-/usr/bin:/bin}}:{REMOTE_EXTRA_PATH}\"")
 }
 
+/// Транспортная политика OpenSSH: одна таблица для `ssh` напрямую, для `scp` и для
+/// `rsync -e`. До этой правки те же четыре `-o` повторялись в четырёх местах, а
+/// `ssh_wrap` и `rsync` не получали ни одной опции — то есть политика зависела от
+/// `~/.ssh/config` площадки, где может стоять `StrictHostKeyChecking accept-new`
+/// или `no`.
+///
+/// `StrictHostKeyChecking=yes` стоит явно по замеру OpenSSH 10.5p1 (macOS,
+/// 08.12.2026): при неизвестном ключе соединение отклоняется строками «No ED25519
+/// host key is known for …» и «Host key verification failed.» с кодом 255, при
+/// изменившемся — блоком «WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!» с
+/// отпечатком сервера и адресом прежнего ключа. Молчаливого принятия нового ключа
+/// нет ни в одном из этих случаев.
+pub(crate) const SSH_OPTIONS: &[&str] = &[
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=8",
+    "-o",
+    "ServerAliveInterval=10",
+    "-o",
+    "ServerAliveCountMax=3",
+    "-o",
+    "StrictHostKeyChecking=yes",
+];
+
+/// Тот же блок одной строкой: `rsync` разбирает значение `-e` как командную
+/// строку. Замер openrsync (протокол 29, macOS): stderr вложенного ssh попадает в
+/// вывод rsync, поэтому причина отказа остаётся читаемой и после обёртки.
+pub(crate) fn rsync_transport() -> String {
+    let options = SSH_OPTIONS
+        .chunks(2)
+        .map(|pair| format!("{} {}", pair[0], pair[1]))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("ssh {options}")
+}
+
 pub(crate) fn ssh_command(label: &str, host: &str, script: &str) -> ExternalCommand {
     // Префикс идёт до текста скрипта: `set -e`, trap и маркер ответа остаются в
     // своей последовательности, а назначения PATH на stdout не печатают.
     let script = format!("{}{}", remote_path_prelude(), script);
-    ExternalCommand::new(
-        label,
-        "ssh",
-        &[
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=8",
-            "-o",
-            "ServerAliveInterval=10",
-            "-o",
-            "ServerAliveCountMax=3",
-            host,
-            script.as_str(),
-        ],
-    )
+    // Опции обязаны стоять до адреса: всё, что идёт после хоста, ssh отдаёт
+    // оболочке той стороны как команду.
+    let mut args = SSH_OPTIONS.to_vec();
+    args.extend([host, script.as_str()]);
+    ExternalCommand::new(label, "ssh", &args)
 }
 
 #[tauri::command]
@@ -854,6 +880,21 @@ fn parse_progress(line: &str) -> Option<(&'static str, usize)> {
     Some((stage, value))
 }
 
+/// Причина отказа над сырыми строками.
+///
+/// Порядок значим: в журнале первой читается строка заголовка, а «Host key
+/// verification failed.» само по себе не говорит пользователю, что делать.
+/// Если причина не распознана, остаётся сырой вывод: текст площадки не
+/// подменяется догадкой. Пустой хвост не оставляет висящего пробела в журнале.
+fn ssh_error_text(host: &str, lines: &[String], detail: &str) -> String {
+    let detail = detail.trim();
+    let text = match crate::platform::ssh_failure_reason(lines) {
+        Some(reason) => format!("SSH {host}: {reason}\n{detail}"),
+        None => format!("SSH {host}: {detail}"),
+    };
+    text.trim_end().to_string()
+}
+
 /// Текст ошибки по собранному stderr.
 ///
 /// Строки прогресса печатает наш скрипт, и в сообщении они только мешают.
@@ -1296,16 +1337,7 @@ fn ssh_bytes_tracked(
     }
     let mut builder = quiet_command("ssh");
     builder
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=8",
-            "-o",
-            "ServerAliveInterval=10",
-            "-o",
-            "ServerAliveCountMax=3",
-        ])
+        .args(SSH_OPTIONS)
         .arg(host)
         .arg(marked_script(script))
         .stdin(Stdio::null())
@@ -1404,8 +1436,7 @@ fn ssh_bytes_tracked(
         return Err(LISTING_CANCELLED.to_string());
     }
     if !status.success() {
-        let detail = error_detail(&stderr_lines);
-        return Err(format!("SSH {host}: {}", detail.trim()));
+        return Err(ssh_error_text(host, &stderr_lines, &error_detail(&stderr_lines)));
     }
     Ok(bytes)
 }
@@ -2055,6 +2086,54 @@ mod tests {
         assert!(!script.contains("echo"), "{script}");
     }
 
+    /// Транспортная политика читается из одного места: `ssh` получает блок до
+    /// адреса, а `rsync -e` — ту же таблицу одной строкой. Мутант, убравший
+    /// опцию из константы, краснит обе проверки.
+    #[test]
+    fn ssh_options_precede_the_host_and_match_the_rsync_transport() {
+        // Таблица приписана целиком: снимется одна опция — проверка краснеет.
+        // Самостоятельные проверки на каждую строку были бы само согласованы с
+        // константой и не заметили бы пропажи мёртвого датчика (`ConnectTimeout`).
+        assert_eq!(
+            SSH_OPTIONS,
+            [
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "-o",
+                "ServerAliveInterval=10",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "StrictHostKeyChecking=yes",
+            ]
+        );
+        let command = ssh_command("Проверить", "macmini", "pwd");
+        let options = SSH_OPTIONS.len();
+        assert_eq!(command.args.len(), options + 2);
+        assert_eq!(&command.args[..options], SSH_OPTIONS);
+        assert_eq!(command.args[options], "macmini");
+        assert!(
+            SSH_OPTIONS.windows(2).any(|pair| pair[1] == "BatchMode=yes"),
+            "неинтерактивность снята: {SSH_OPTIONS:?}"
+        );
+        assert!(
+            SSH_OPTIONS.windows(2).any(|pair| pair[1] == "StrictHostKeyChecking=yes"),
+            "политика host-ключа унаследована от конфига площадки: {SSH_OPTIONS:?}"
+        );
+
+        let transport = rsync_transport();
+        // Строка `-e` разбирается оболочкой на той стороне, поэтому она
+        // приписана целиком: склейка через другой разделитель или потеря пары
+        // опций меняют именно эту строку.
+        assert_eq!(
+            transport,
+            "ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 \
+             -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes"
+        );
+    }
+
     #[test]
     fn remote_env_prefix_matches_the_script_prelude() {
         // Одна и та же цепочка каталогов в обеих формах: предпроверка `rsync`
@@ -2277,6 +2356,32 @@ mod tests {
         let detail = error_detail(&many);
         assert!(detail.starts_with("…пропущено строк: 13"), "{detail}");
         assert!(detail.ends_with("финальная причина"), "{detail}");
+    }
+
+    /// Разница между «ключ не доверен» и «сетью не пахнет» видна пользователю,
+    /// а не только в сырых строках площадки: причина становится заголовком, а
+    /// вывод остаётся под ней. Непохожий вывод трогать нельзя.
+    #[test]
+    fn ssh_error_text_leads_with_the_reason_and_keeps_the_raw_tail() {
+        let lines = vec![
+            "ssh: connect to host 127.0.0.1 port 22: Connection refused".to_string(),
+        ];
+        let text = ssh_error_text("macmini", &lines, "ssh: connect to host 127.0.0.1 port 22: Connection refused");
+        let mut shown = text.lines();
+        assert_eq!(
+            shown.next().unwrap(),
+            "SSH macmini: ssh-сервер отказал в соединении: порт закрыт или служба не запущена"
+        );
+        assert_eq!(
+            shown.next().unwrap(),
+            "ssh: connect to host 127.0.0.1 port 22: Connection refused"
+        );
+        assert!(shown.next().is_none(), "к сообщению добавилась отсебятина: {text}");
+        // Причина не угадывается: чужой вывод отдаётся как есть, без дописок.
+        let noise = vec!["zsh:1: command not found: du".to_string()];
+        assert_eq!(ssh_error_text("macmini", &noise, "zsh:1: command not found: du"), "SSH macmini: zsh:1: command not found: du");
+        // Пустой хвост не оставляет висячего перевода строки.
+        assert_eq!(ssh_error_text("macmini", &noise, ""), "SSH macmini:");
     }
 
     /// Реестр листингов — единственная точка, по которой отмена находит процесс.
@@ -3057,10 +3162,14 @@ mod tests {
         };
         let commands = crate::sync::remote_copy_commands_with(&task, false).unwrap();
         assert!(
-            commands
-                .iter()
-                .any(|command| command.program == "scp" && command.args.len() == 5),
-            "scp должен получать два удалённых адреса: {commands:?}"
+            commands.iter().any(|command| {
+                let options = crate::remote::SSH_OPTIONS.len();
+                command.program == "scp"
+                    && command.args.len() == options + 5
+                    && &command.args[..options] == crate::remote::SSH_OPTIONS
+                    && command.args[options..options + 3] == ["-s", "-r", "-p"][..]
+            }),
+            "scp должен получать блок опций и два удалённых адреса: {commands:?}"
         );
         assert!(run_commands(commands), "{task:?}");
         let read = |relative: &str| {

@@ -7,7 +7,8 @@
 use crate::capacity::explain_os_error;
 use crate::limits::{apply_limits, apply_priority, Limits, Priority};
 use crate::platform::{
-    explain_exit_code, is_error_line, plan, quiet_command, ExternalCommand, Task,
+    explain_exit_code, is_error_line, plan, quiet_command, ssh_failure_reason, ExternalCommand,
+    Task,
 };
 use crate::progress::{tracker_for, Feed, RsyncProgress};
 use serde::Serialize;
@@ -1248,6 +1249,7 @@ fn run_one_inner(
             &command.program,
             status.code(),
             summary.error.as_deref(),
+            &lines,
         ))
     }
 }
@@ -1704,17 +1706,41 @@ fn summarize_step(label: &str, report_skipped: bool, lines: &[String]) -> StepSu
 /// Причина падения шага: строка ошибки из вывода, код возврата и подсказка
 /// утилиты. Ошибки в хвосте может не оказаться (ее срезало ограничением), тогда
 /// пользователь видит хотя бы код и то, что он значит для приёмника.
-fn failure_detail(program: &str, code: Option<i32>, error: Option<&str>) -> String {
+fn failure_detail(program: &str, code: Option<i32>, error: Option<&str>, lines: &[String]) -> String {
     let code_text = match code {
         Some(code) => format!("код возврата {code}"),
         None => "процесс завершён сигналом".to_string(),
     };
-    match (error, explain_exit_code(program, code)) {
+    // Для транспорта SSH вывод даёт причину: код 255 у всех отказов общий, а
+    // «Host key verification failed.» и «Permission denied (publickey)» требуют
+    // разных действий. Локальные команды (`rm`, `grep`) под тот же разбор
+    // не попадают — у них «Permission denied» значит отсутствие прав.
+    let hint = if is_ssh_transport(program) {
+        ssh_failure_reason(lines).or_else(|| explain_exit_code(program, code))
+    } else {
+        explain_exit_code(program, code)
+    };
+    match (error, hint) {
         (Some(line), Some(hint)) => format!("{line} ({code_text}: {hint})"),
         (Some(line), None) => line.to_string(),
         (None, Some(hint)) => format!("{code_text}: {hint}"),
         (None, None) => code_text,
     }
+}
+
+/// Программа, чей вывод читается как отказ SSH-транспорта. `rsync` входит: его
+/// `-e ssh` печатает строки вложенного ssh в общий вывод (замер openrsync,
+/// 08.12.2026).
+fn is_ssh_transport(program: &str) -> bool {
+    let name = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    matches!(
+        name.strip_suffix(".exe").unwrap_or(&name),
+        "ssh" | "scp" | "sftp" | "rsync"
+    )
 }
 
 fn emit_event(app: &AppHandle, event: &JobEvent) {
@@ -4183,15 +4209,79 @@ mod tests {
 
     #[test]
     fn failure_detail_prefers_a_line_from_output_over_the_exit_hint() {
-        let detail = failure_detail("rsync", Some(23), Some("rsync: error: read failure"));
+        let empty: [String; 0] = [];
+        let detail = failure_detail("rsync", Some(23), Some("rsync: error: read failure"), &empty);
         assert!(detail.starts_with("rsync: error: read failure (код возврата 23: "));
         assert_eq!(
-            failure_detail("sh", Some(2), Some("rm: permission denied")),
+            failure_detail("sh", Some(2), Some("rm: permission denied"), &empty),
             "rm: permission denied"
         );
-        assert_eq!(failure_detail("sh", Some(2), None), "код возврата 2");
-        assert!(failure_detail("rsync", Some(23), None).starts_with("код возврата 23: rsync:"));
-        assert_eq!(failure_detail("sh", None, None), "процесс завершён сигналом");
+        assert_eq!(failure_detail("sh", Some(2), None, &empty), "код возврата 2");
+        assert!(
+            failure_detail("rsync", Some(23), None, &empty).starts_with("код возврата 23: rsync:")
+        );
+        assert_eq!(failure_detail("sh", None, None, &empty), "процесс завершён сигналом");
+    }
+
+    /// Транспорт SSH: названная причина из вывода важнее общего текста про код 255,
+    /// а локальной команде разбор не навязывается.
+    #[test]
+    fn failure_detail_names_the_ssh_refusal_from_the_output() {
+        let refusal = vec![
+            "debug1: Compatibility string received from remote".to_string(),
+            "No ED25519 host key is known for macmini and you have requested strict checking."
+                .to_string(),
+            "Host key verification failed.".to_string(),
+        ];
+        let detail = failure_detail("ssh", Some(255), Some("Host key verification failed."), &refusal);
+        assert!(
+            detail.contains("ключа хоста нет в списке доверенных"),
+            "{detail}"
+        );
+        assert!(detail.contains("код возврата 255"), "{detail}");
+        assert!(
+            !detail.contains("сессия SSH оборвалась"),
+            "общий текст про 255 закрыл названную причину: {detail}"
+        );
+
+        // Та же строка вывода у `rm` — это права на файл, а не отказ входа.
+        let file = vec!["rm: /tmp/a: Permission denied".to_string()];
+        let detail = failure_detail("rm", Some(1), Some("rm: /tmp/a: Permission denied"), &file);
+        assert_eq!(detail, "rm: /tmp/a: Permission denied");
+
+        // `rsync` входит в транспорт: его `-e ssh` печатает строки вложенного ssh
+        // в общий вывод (замер openrsync, 08.12.2026), и отказ по ключу виден там.
+        let through_rsync = vec![
+            "ssh: connect to host 127.0.0.1 port 2222: Connection refused".to_string(),
+            "rsync(45299): error: unexpected end of file".to_string(),
+        ];
+        let detail = failure_detail(
+            "rsync",
+            Some(255),
+            Some("rsync(45299): error: unexpected end of file"),
+            &through_rsync,
+        );
+        assert!(detail.contains("порт закрыт"), "{detail}");
+
+        // Права на файл у rsync — не отказ входа: скобка в правиле обязательна,
+        // иначе сообщение про ключи подставляется на пустом месте.
+        let mkstemp = vec!["rsync: mkstemp \"/tmp/x\" failed: Permission denied".to_string()];
+        let detail = failure_detail("rsync", Some(23), Some("rsync: mkstemp \"/tmp/x\" failed: Permission denied"), &mkstemp);
+        assert!(!detail.contains("не принял ключи"), "придумана отказная причина: {detail}");
+        assert!(detail.contains("код возврата 23"), "{detail}");
+
+        // Список транспорта читается по имени программы, а не по пути: на
+        // Windows это `C:\\Windows\\System32\\OpenSSH\\ssh.exe`.
+        assert!(is_ssh_transport("C:\\Windows\\System32\\OpenSSH\\ssh.exe"));
+        assert!(is_ssh_transport("/usr/bin/scp"));
+        // `sftp` приложение не запускает само, но список обязан совпадать с
+        // разбором кодов в `explain_exit_code`: пользовательская команда из
+        // настроек может быть и пакетным `sftp -b`.
+        assert!(is_ssh_transport("sftp"));
+        assert!(!is_ssh_transport("tar"));
+        assert!(!is_ssh_transport("robocopy"));
+        assert!(!is_ssh_transport("rm"));
+        assert!(!is_ssh_transport("sh"));
     }
 
     #[test]
