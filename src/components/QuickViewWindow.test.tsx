@@ -61,19 +61,21 @@ afterEach(() => {
 
 function renderWindow(over: Partial<ComponentProps<typeof QuickViewWindow>> = {}) {
   const onClose = vi.fn();
-  const onFocusPanel = vi.fn();
+  // Владелец исполняет то, чего окно не может само: закрытие, возврат фокуса, шаг списком и
+  // перечитку (TC 3.2, #331 (б)). Проверки считают, какие действия уходят наружу.
+  const onWindowKey = vi.fn();
   const props: ComponentProps<typeof QuickViewWindow> = {
     side: 'right',
     entry: file(),
     view: textView(),
     footprint: { status: 'idle' },
     onClose,
-    onFocusPanel,
+    onWindowKey,
   };
   mounted = render(<QuickViewWindow {...props} {...over} />);
   const rerenderProps = (next: Partial<ComponentProps<typeof QuickViewWindow>> = {}) =>
     mounted?.rerender(<QuickViewWindow {...props} {...over} {...next} />);
-  return { ...mounted, rerenderProps, onClose, onFocusPanel };
+  return { ...mounted, rerenderProps, onClose, onWindowKey };
 }
 
 const shell = () => screen.getByRole('dialog', { name: 'Быстрый просмотр *' });
@@ -167,27 +169,32 @@ describe('отдельное окно быстрого просмотра (TC 3.
     expect(document.activeElement).not.toBe(shell());
   });
 
-  it('Esc и Ctrl+Q в окне закрывают окно, Tab возвращает фокус панели', () => {
-    const { onClose, onFocusPanel } = renderWindow();
+  it('Esc, голая q и Ctrl+Q уходят владельцу как закрытие, Tab — как возврат фокуса', () => {
+    const { onClose, onWindowKey } = renderWindow();
     expect(fireEvent.keyDown(shell(), { key: 'Escape' })).toBe(false);
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onWindowKey).toHaveBeenLastCalledWith('deactivate');
+    // Голая `q` — донорская клавиша закрытия Lister, и окно обязана отвечать на неё так же,
+    // как док: обе поверхности у донора одно окно («which is also based on Lister»).
+    expect(fireEvent.keyDown(shell(), { key: 'q' })).toBe(false);
+    expect(onWindowKey).toHaveBeenLastCalledWith('deactivate');
     expect(fireEvent.keyDown(shell(), { key: 'q', ctrlKey: true })).toBe(false);
-    expect(onClose).toHaveBeenCalledTimes(2);
+    expect(onWindowKey).toHaveBeenCalledTimes(3);
     expect(fireEvent.keyDown(shell(), { key: 'Tab' })).toBe(false);
-    expect(onFocusPanel).toHaveBeenCalledTimes(1);
-    // Возврат фокуса не закрывает окно: у дока та же семантика.
-    expect(onClose).toHaveBeenCalledTimes(2);
+    expect(onWindowKey).toHaveBeenLastCalledWith('return');
+    // Закрытие — дело владельца: само окно не имеет права звать `onClose` с клавиатуры,
+    // иначе решён был бы не тот вектор (кнопка в строке закрывает, клавиша просит закрыть).
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it('Ctrl+Shift+Q не глотается окном: клавиша доходит до переключателя режима', () => {
-    const { onClose, onFocusPanel } = renderWindow();
+    const { onClose, onWindowKey } = renderWindow();
     expect(fireEvent.keyDown(shell(), { key: 'q', ctrlKey: true, shiftKey: true })).toBe(true);
     expect(onClose).not.toHaveBeenCalled();
-    expect(onFocusPanel).not.toHaveBeenCalled();
+    expect(onWindowKey).not.toHaveBeenCalled();
   });
 
   it('стрелки и страницы листают тело окна сами, без вызова наружу', () => {
-    const { onClose, onFocusPanel } = renderWindow();
+    const { onClose, onWindowKey } = renderWindow();
     const box = query('[data-qv-body]') as HTMLElement;
     Object.defineProperty(box, 'scrollHeight', { configurable: true, value: 2000 });
     Object.defineProperty(box, 'clientHeight', { configurable: true, value: 400 });
@@ -198,7 +205,37 @@ describe('отдельное окно быстрого просмотра (TC 3.
     expect(box.scrollTop).toBe(424);
     expect(fireEvent.keyDown(shell(), { key: 'F3' })).toBe(true);
     expect(onClose).not.toHaveBeenCalled();
-    expect(onFocusPanel).not.toHaveBeenCalled();
+    expect(onWindowKey).not.toHaveBeenCalled();
+  });
+
+  /// Этап 194 (#331 (б)): окно получает те же клавиши Lister, что док, — общий хук обязан
+  /// показать это на обеих поверхностях, а не только на той, где их придумали.
+  it('зум и страница работают в окне так же, как в доке', () => {
+    const { onWindowKey, rerenderProps } = renderWindow();
+    const text = () => query('[data-qv-text]') as HTMLElement;
+    expect(text().style.fontSize).toBe('11px');
+    expect(fireEvent.keyDown(shell(), { key: '=' })).toBe(false);
+    expect(text().style.fontSize).toBe('17px');
+    expect(query('[data-qw-zoom]')?.textContent).toBe('масштаб 150 %');
+    expect(fireEvent.keyDown(shell(), { key: '0', ctrlKey: true })).toBe(false);
+    expect(query('[data-qw-zoom]')).toBeNull();
+
+    const koi8 = new Uint8Array([0xd0, 0xd2, 0xc9, 0xd7, 0xc5, 0xd4]);
+    rerenderProps({ entry: file({ size: koi8.length }), view: { status: 'ready', bytes: koi8, endReached: true } });
+    expect(fireEvent.keyDown(shell(), { key: '3' })).toBe(false);
+    expect(bodyText()).toBe('привет');
+    expect(query('[data-qw-mode]')?.textContent).toBe('кодировка KOI8-R');
+    expect(onWindowKey).not.toHaveBeenCalled();
+  });
+
+  it('шаг по списку и перечитка из окна уходят владельцу', () => {
+    const { onWindowKey } = renderWindow();
+    expect(fireEvent.keyDown(shell(), { key: 'n' })).toBe(false);
+    expect(onWindowKey).toHaveBeenLastCalledWith('next');
+    expect(fireEvent.keyDown(shell(), { key: 'p' })).toBe(false);
+    expect(onWindowKey).toHaveBeenLastCalledWith('prev');
+    expect(fireEvent.keyDown(shell(), { key: 'F2' })).toBe(false);
+    expect(onWindowKey).toHaveBeenLastCalledWith('reload');
   });
 
   it('подвал окна называет его клавишу и независимость от дока', () => {
@@ -208,5 +245,10 @@ describe('отдельное окно быстрого просмотра (TC 3.
     expect(hint).toContain('окно следует за курсором');
     expect(hint).toContain('Esc — закрытие');
     expect(hint).toContain('Tab — фокус панели');
+    // Шаг #331 (б) (Этап 194): собственные клавиши Lister названы в том же подвале.
+    expect(hint).toContain('+/- и Ctrl+0 — масштаб');
+    expect(hint).toContain('цифры — кодировка');
+    expect(hint).toContain('n и p — соседние файлы');
+    expect(hint).toContain('F2 — перечитать');
   });
 });

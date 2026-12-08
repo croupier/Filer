@@ -4122,3 +4122,144 @@ describe('положение и размер окна (TC 3.2, #331 (г) шаг 
     expect(menu()).toBe('0');
   });
 });
+/// Клавиши Lister в поверхностях приложения (TC 3.2, #331 (б), Этап 194). Зум и страницу
+/// док и окно держат при себе, шаг курсора и перечитку исполняют панель и собственное
+/// чтение тела, — здесь проверяются переход клавиши в команду панели и независимость двух
+/// поверхностей: команда обязана идти панели-источнику, а не той, что стала активной.
+describe('клавиши Lister в доке и окне (TC 3.2, #331 (б), приложение)', () => {
+  const utf8 = new TextEncoder();
+  const dock = () => document.querySelector('[data-quick-view-dock]') as HTMLElement;
+  const win = () => document.querySelector('[data-quick-view-window]') as HTMLElement;
+  const panel = (side: 'left' | 'right') => document.querySelector(`[data-file-panel="${side}"]`) as HTMLElement;
+  const listFocus = (side: 'left' | 'right') =>
+    document.querySelector(`[data-file-panel="${side}"] [data-panel-focus]`);
+  const mode = () => document.querySelector('main')?.getAttribute('data-quick-view');
+  /// Команда одна на обе панели: мок пишет атрибут из общего объекта `panelCommand`, поэтому
+  /// сторона читается из значения, а не сравнением двух узлов (замер 08.12, Этап 191).
+  const command = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
+  /// Тела обеих поверхностей: док рисуется раньше окна, поэтому порядок в DOM фиксирован.
+  const bodies = () => [...document.querySelectorAll('[data-qv-text]')].map((node) => node.textContent);
+  const reads = () => mocks.readPreviewBytes.mock.calls.length;
+  const enable = () => fireEvent.keyDown(window, { key: 'q', ctrlKey: true });
+  const openWin = () => fireEvent.keyDown(window, { key: 'q', ctrlKey: true, shiftKey: true });
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+
+  beforeEach(() => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) =>
+      utf8.encode(path.endsWith('b.txt') ? 'тело B' : 'тело A'));
+  });
+
+  it('n и p из дока шагают курсором панели-источника', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    await waitFor(() => expect(bodies()).toEqual(['тело A']));
+    expect(command()).toBe('left:refresh:0');
+
+    fireEvent.keyDown(dock(), { key: 'n' });
+    await waitFor(() => expect(command()).toBe('left:file-next:1'));
+    fireEvent.keyDown(dock(), { key: 'p' });
+    await waitFor(() => expect(command()).toBe('left:file-prev:2'));
+    // Шаг — команда списку, а не новое чтение: тело остаётся на показанном объекте, пока
+    // панель не отдаст другой курсор.
+    expect(reads()).toBe(1);
+  });
+
+  it('F2 в доке перечитывает тот же файл и не двигает курсор', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    await waitFor(() => expect(bodies()).toEqual(['тело A']));
+    expect(reads()).toBe(1);
+
+    fireEvent.keyDown(dock(), { key: 'F2' });
+    await waitFor(() => expect(reads()).toBe(2));
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/left/a.txt');
+    expect(bodies()).toEqual(['тело A']);
+    // Перечитка — не шаг по списку и не переименование: команда панели не уходила, и
+    // глобальная `F2` списка не должна была открыть диалог.
+    expect(command()).toBe('left:refresh:0');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    // Фокус остаётся у дока: перечитка не имеет права выбрасывать его в список — после
+    // `F2` пользователь продолжает листать тело, а не панель.
+    expect(document.activeElement).not.toBe(listFocus('left'));
+  });
+
+  it('зум и кодировка остаются внутри дока: панель не получает команд', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    await waitFor(() => expect(bodies()).toEqual(['тело A']));
+    const before = command();
+
+    fireEvent.keyDown(dock(), { key: '+' });
+    fireEvent.keyDown(dock(), { key: '3' });
+    await flush();
+    expect(document.querySelector('[data-qv-zoom]')?.textContent).toBe('масштаб 150 %');
+    expect(document.querySelector('[data-qv-mode]')?.textContent).toBe('кодировка KOI8-R');
+    expect(command()).toBe(before);
+  });
+
+  it('окно шагает своей панелью, а перечитывается независимо от дока', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    openWin();
+    await waitFor(() => expect(bodies()).toEqual(['тело A']));
+
+    // Активная панель уходит вправо: окно обязано остаться на левой, чью строку показывает.
+    fireEvent.keyDown(panel('left'), { key: 'Tab' });
+    await waitFor(() => expect(panel('right').getAttribute('data-active')).toBe('true'));
+    fireEvent.keyDown(win(), { key: 'n' });
+    // Без явной стороны команда ушла бы активной правой панели — тот же токен, другой префикс.
+    await waitFor(() => expect(command()).toBe('left:file-next:1'));
+
+    // Док включается уже за правой панелью: поверхности читают разные строки одновременно.
+    click('Курсор на другой файл right');
+    enable();
+    await waitFor(() => expect(bodies()).toEqual(['тело B', 'тело A']));
+    expect(win()?.getAttribute('data-quick-view-window')).toBe('left');
+
+    fireEvent.keyDown(win(), { key: 'F2' });
+    await waitFor(() => expect(reads()).toBe(3));
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/left/a.txt');
+    expect(bodies()).toEqual(['тело B', 'тело A']);
+    // Перечитка окна не тронула его шаг и не двигала курсор: счётчик команд тот же.
+    expect(command()).toBe('left:file-next:1');
+    // `F2` только перечитывает: возврат фокуса панели-источнику относится к деактивации, а не
+    // к перечитке, иначе окно выбрасывало бы пользователя в список (замер серии 194, a17).
+    expect(document.activeElement).not.toBe(listFocus('left'));
+    // Перечитка дока относится к его собственному файлу: обработчики поверхностей не
+    // взаимозаменяемы — иначе `F2` одной поверхности перечитывала бы тело другой.
+    fireEvent.keyDown(dock(), { key: 'F2' });
+    await waitFor(() => expect(reads()).toBe(4));
+    expect(mocks.readPreviewBytes).toHaveBeenLastCalledWith('/tmp/right/b.txt');
+    // Обратный шаг окна идёт той же левой панели, что и прямой: без явной стороны он ушёл бы
+    // активной правой (замер серии 194, a03).
+    fireEvent.keyDown(win(), { key: 'p' });
+    await waitFor(() => expect(command()).toBe('left:file-prev:2'));
+  });
+
+  it('Esc в окне закрывает окно и оставляет док', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    openWin();
+    await waitFor(() => expect(bodies()).toEqual(['тело A']));
+    enable();
+    await waitFor(() => expect(bodies()).toEqual(['тело A', 'тело A']));
+
+    fireEvent.keyDown(win(), { key: 'Escape' });
+    await flush();
+    expect(document.querySelector('[data-quick-view-window]')).toBeNull();
+    // У донора окно Lister закрывается своим Esc, а соседний режим дока при этом живёт
+    // отдельно: выключение окна не имело права снять док.
+    expect(dock()).toBeTruthy();
+    expect(mode()).toBe('left');
+    expect(document.activeElement).toBe(listFocus('left'));
+  });
+});

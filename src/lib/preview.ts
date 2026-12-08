@@ -44,6 +44,24 @@ export type PreviewEncoding =
 /// как у донора. Однобайтные страницы переключает пользователь, а не слой разбора.
 export const PREVIEW_DEFAULT_ENCODING: PreviewEncoding = 'windows-1251';
 
+/// Что показывает слой разбора: автоопределение либо страница, выбранная пользователем.
+/// Тип живёт здесь, а не в окне `F3`, потому что та же шкала нужна поверхностям быстрого
+/// просмотра (TC 3.2, #331 (б)): у дока и окна свои клавиши, но тот же разбор байт.
+export type PreviewMode = PreviewEncoding | 'auto';
+
+/// Цифра клавиатуры → режим: позиция страницы в списке `PREVIEW_ENCODING_CHOICES`. Числом
+/// подписан каждый пункт и у донора (`.sandbox/tc-help/lister__encoding_menu.htm`), но там в
+/// скобках номер кодовой страницы — «ANSI (local codepage) (0)», «Cyrillic KOI8-R (20866)»,
+/// а не порядок в меню, поэтому нумерация своя и с донорскими числами не совпадает.
+/// Нуль — возврат к автоопределению: своего пункта у донора нет, но без выхода из ручного
+/// режима цифра 0 была бы ловушкой.
+export function previewModeOfDigit(digit: string): PreviewMode | null {
+  if (digit === '0') return 'auto';
+  const index = Number(digit) - 1;
+  if (!Number.isInteger(index) || index < 0 || index >= PREVIEW_ENCODING_CHOICES.length) return null;
+  return PREVIEW_ENCODING_CHOICES[index].id;
+}
+
 /// Что показывает автоопределение и что предлагает пользователю окно просмотра.
 /// Порядок — как в донорском меню Encoding: сначала однобайтные страницы, затем Unicode.
 export const PREVIEW_ENCODING_CHOICES: { id: PreviewEncoding; label: string }[] = [

@@ -14,7 +14,7 @@ import {
   type QuickViewEdge,
   type QuickViewEntry,
 } from '../lib/quickView';
-import { QuickViewBody, quickViewSurfaceOf, useQuickViewKeys } from './QuickViewBody';
+import { QuickViewBody, quickViewScalePlaques, useQuickViewSurface, type QuickViewOwnerAction } from './QuickViewBody';
 import type { PreviewView } from '../lib/preview';
 import type { PanelSide } from '../types';
 
@@ -56,9 +56,10 @@ export interface QuickViewPaneProps {
   /// иначе скрытая панель освобождает свою колонку, и док уезжает на рельс.
   className?: string;
   onClose: () => void;
-  /// Клавиша дока, которую компонент не может исполнить сам: выключение и возврат фокуса
-  /// к списку панели-источника (TC 3.2, #331 (б)).
-  onDockKey: (action: 'deactivate' | 'return') => void;
+  /// Клавиша дока, которую компонент не может исполнить сам (TC 3.2, #331 (б), (г)):
+  /// выключение и возврат фокуса к списку панели-источника, шаг по списку и перечитка тела.
+  /// Зум и кодировку док держит при себе — они видны в плашках строки.
+  onDockKey: (action: QuickViewOwnerAction) => void;
   /// Живое значение ширины во время перетаскивания (TC 3.2, #331 (г)). Ведётся к владельцу
   /// раскладки, потому что сетку задаёт `<main>`, а не док. На хранилище это не влияет:
   /// ширина сохраняется отдельной командой меню — донорская `Configuration/Save position`.
@@ -70,8 +71,9 @@ export function QuickViewPane({
 }: QuickViewPaneProps) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const shellRef = useRef<HTMLElement | null>(null);
-  const surface = quickViewSurfaceOf(entry, view, 'dock');
-  const handleKeyDown = useQuickViewKeys(bodyRef, onDockKey);
+  const quickView = useQuickViewSurface(bodyRef, entry, view, 'dock', onDockKey);
+  const { surface, zoom, mode } = quickView;
+  const plaques = quickViewScalePlaques(zoom, mode, surface);
   /// Перетаскивание: стартовая ширина и стартовая координата мыши берутся на `mousedown`,
   /// дальше каждое движение отдаёт владельцу новое число. Состояние локальное, а не пропс:
   /// `width` во время движения меняется, и отсчитывать дельту от него значило бы
@@ -117,7 +119,8 @@ export function QuickViewPane({
       role="region"
       tabIndex={0}
       aria-label={`Быстрый просмотр, панель ${side === 'left' ? 'левая' : 'правая'}`}
-      onKeyDown={handleKeyDown}
+      onKeyDown={quickView.handleKeyDown}
+      onWheel={quickView.handleWheel}
       className={`relative flex min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border border-white/8 bg-[#121720] text-[12px] text-slate-200 outline-none focus-visible:border-blue-400/60 focus-visible:ring-2 focus-visible:ring-blue-400/30${className ? ` ${className}` : ''}`}
     >
       <span
@@ -139,6 +142,12 @@ export function QuickViewPane({
             {quickViewSizeLabel(entry.size)}
           </span>
         )}
+        {plaques.zoom !== null && (
+          <span className="shrink-0 text-[11px] text-sky-300/80" data-qv-zoom>{plaques.zoom}</span>
+        )}
+        {plaques.mode !== null && (
+          <span className="shrink-0 text-[11px] text-sky-300/80" data-qv-mode>{plaques.mode}</span>
+        )}
         <button
           type="button"
           onClick={onClose}
@@ -149,7 +158,7 @@ export function QuickViewPane({
         </button>
       </div>
 
-      <QuickViewBody entry={entry} surface={surface} footprint={footprint} bodyRef={bodyRef} />
+      <QuickViewBody entry={entry} surface={surface} footprint={footprint} zoom={zoom} bodyRef={bodyRef} />
 
       <p className="shrink-0 border-t border-white/8 px-3 py-1.5 text-[11px] text-slate-500" data-qv-hint>
         {QUICK_VIEW_HINT}

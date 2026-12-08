@@ -121,7 +121,7 @@ import { TabListDialog } from './TabListDialog';
 import { HistoryDialog } from './HistoryDialog';
 import { CmdHistoryDialog } from './CmdHistoryDialog';
 import { CmdOutputDialog } from './CmdOutputDialog';
-import { PreviewDialog, type PreviewMode } from './PreviewDialog';
+import { PreviewDialog } from './PreviewDialog';
 import type { MenuNode } from './MenuSurface';
 import { SearchResults, type SearchState } from './SearchResults';
 import { DirTree } from './DirTree';
@@ -134,7 +134,7 @@ import {
   type DirectorySessionCache,
 } from '../lib/directoryCache';
 import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from '../lib/format';
-import { appendPreviewBytes, previewMoreRequest, previewWindowReachedEnd, type PreviewView } from '../lib/preview';
+import { appendPreviewBytes, previewMoreRequest, previewWindowReachedEnd, type PreviewMode, type PreviewView } from '../lib/preview';
 import { quickViewEntryOf, type QuickViewEntry } from '../lib/quickView';
 import {
   clearSearchSelection,
@@ -2775,8 +2775,14 @@ export function FilePanel({
       previewUnderCursor();
     } else if (command.kind === 'columns-custom') {
       toggleCustomColumns();
+    } else if (command.kind === 'file-next' || command.kind === 'file-prev') {
+      // TC 3.2, #331 (б): `n`/`p` быстрого просмотра двигают курсор списка так же,
+      // как стрелки самой панели, — с той же прокруткой и тем же сбросом отметок на
+      // строку курсора. Иначе шаг по списку из дока показывал бы другой объект, чем
+      // покажут стрелки, и «следующий файл» зависел бы от того, где стоял фокус.
+      moveCursor(command.kind === 'file-next' ? cursorIndex + 1 : cursorIndex - 1, false);
     }
-  }, [editUnderCursor, goUp, loadDirectory, moveInHistory, onLog, openHistoryDialog, panelName, previewUnderCursor, revertActiveTabLock, side, toggleCustomColumns, toggleTabLock, treeOn]);
+  }, [cursorIndex, editUnderCursor, goUp, loadDirectory, moveCursor, moveInHistory, onLog, openHistoryDialog, panelName, previewUnderCursor, revertActiveTabLock, side, toggleCustomColumns, toggleTabLock, treeOn]);
 
   // Диалог «Расширенный поиск» открыт из `App`: панель применяет условия как их
   // задал пользователь, включая список каталогов.

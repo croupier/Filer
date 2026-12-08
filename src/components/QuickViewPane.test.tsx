@@ -327,6 +327,11 @@ describe('док быстрого просмотра (TC 3.2, шаг 1)', () => 
     expect(hint).toContain('Tab — войти в док');
     expect(hint).toContain('PgUp/PgDn');
     expect(hint).toContain('Esc и Tab — выход');
+    // Шаг #331 (б) (Этап 194): собственные клавиши Lister названы в том же подвале.
+    expect(hint).toContain('+/- и Ctrl+0 — масштаб');
+    expect(hint).toContain('цифры — кодировка');
+    expect(hint).toContain('n и p — соседние файлы');
+    expect(hint).toContain('F2 — перечитать');
   });
 
   /// Шаг #331 (б) (Этап 187): собственные клавиши дока, пока фокус в нём.
@@ -393,6 +398,285 @@ describe('док быстрого просмотра (TC 3.2, шаг 1)', () => 
     expect(fireEvent.keyDown(shell(), { key: 'Tab', altKey: true })).toBe(true);
     expect(box.scrollTop).toBe(0);
     expect(onDockKey).not.toHaveBeenCalled();
+  });
+
+  /// Растр масштабируется тем же процентом, что и текст (донор: «Zoom in/out: ... or the
+  /// keyboard's plus and minus»). Без этой проверки мутант «стиль картинки не зависит от
+  /// масштаба» выживал: остальные кейсы смотрят только на кегль текста.
+  it('растр множит тот же процент: стиль картинки держит размер от масштаба', () => {
+    renderPane({ entry: file({ name: 'shot.png', size: PNG.length }), view: body(PNG) });
+    const img = query('[data-qv-image]') as HTMLImageElement;
+    // jsdom не декодирует растр: натуральный размер задаётся руками, как браузер делает
+    // это до `onLoad`. Без него картинка остаётся `maxWidth: 100 %`, и сверять нечего.
+    Object.defineProperty(img, 'naturalWidth', { value: 40, configurable: true });
+    Object.defineProperty(img, 'naturalHeight', { value: 20, configurable: true });
+    fireEvent.load(img);
+    expect(img.style.width).toBe('40px');
+    expect(img.style.height).toBe('20px');
+    expect(query('[data-qv-zoom]')).toBeNull();
+
+    expect(fireEvent.keyDown(shell(), { key: '+' })).toBe(false);
+    expect(img.style.width).toBe('60px');
+    expect(img.style.height).toBe('30px');
+    expect(query('[data-qv-zoom]')?.textContent).toBe('масштаб 150 %');
+
+    // Шаг вниз из 150 % встаёт на 100 %, а не на 75 %: лестница масштаба дискретна
+    // (`ZOOM_STEPS`), поэтому до уменьшения картинки нужен второй жест (замер серии 194).
+    expect(fireEvent.keyDown(shell(), { key: '-' })).toBe(false);
+    expect(img.style.width).toBe('40px');
+    expect(img.style.height).toBe('20px');
+    expect(query('[data-qv-zoom]')).toBeNull();
+
+    expect(fireEvent.keyDown(shell(), { key: 'Subtract' })).toBe(false);
+    expect(img.style.width).toBe('30px');
+    expect(img.style.height).toBe('15px');
+    expect(query('[data-qv-zoom]')?.textContent).toBe('масштаб 75 %');
+  });
+
+  /// Этап 194 (#331 (б)): док — окно Lister, и его клавиши читают тело, а не просятся наружу.
+  /// Кегль сверяется через объект `style`: jsdom разбирает инлайн-стиль в свойства, а
+  /// `getAttribute('style')` отдаёт строку React и не подтверждает, что число применено.
+  it('плюс и минус множат кегль текста, плашка называет процент', () => {
+    const { onDockKey } = renderPane();
+    const text = () => query('[data-qv-text]') as HTMLElement;
+    expect(text().style.fontSize).toBe('11px');
+    expect(text().style.lineHeight).toBe('16px');
+    expect(query('[data-qv-zoom]')).toBeNull();
+
+    // 100 % → 150 %: 11 px × 1.5 = 16.5 → 17 px, межстрочный держит пропорцию 16/11.
+    expect(fireEvent.keyDown(shell(), { key: '+' })).toBe(false);
+    expect(text().style.fontSize).toBe('17px');
+    expect(text().style.lineHeight).toBe('25px');
+    expect(query('[data-qv-zoom]')?.textContent).toBe('масштаб 150 %');
+
+    expect(fireEvent.keyDown(shell(), { key: '-' })).toBe(false);
+    expect(text().style.fontSize).toBe('11px');
+    expect(query('[data-qv-zoom]')).toBeNull();
+
+    // 75 % дали бы 8.25 px — кегль упирается в нижнюю границу слоя, а процент остаётся
+    // настоящим: плашка обязана показывать именно шаг лестницы, а не то, что нарисовалось.
+    expect(fireEvent.keyDown(shell(), { key: 'Subtract' })).toBe(false);
+    expect(text().style.fontSize).toBe('9px');
+    expect(query('[data-qv-zoom]')?.textContent).toBe('масштаб 75 %');
+
+    expect(fireEvent.keyDown(shell(), { key: '0', ctrlKey: true })).toBe(false);
+    expect(text().style.fontSize).toBe('11px');
+    expect(query('[data-qv-zoom]')).toBeNull();
+    // Зум — дело самого дока: наружу уходят только чужие клавиши.
+    expect(onDockKey).not.toHaveBeenCalled();
+  });
+
+  it('цифра меняет разбор тела, 0 возвращает автоопределение', () => {
+    // Байты «привет» в KOI8-R: автоопределение отдаёт их windows-1251, цифра `3` — KOI8-R.
+    const koi8 = new Uint8Array([0xd0, 0xd2, 0xc9, 0xd7, 0xc5, 0xd4]);
+    const { onDockKey } = renderPane({
+      // Один показ на проверку: второй `renderPane` дал бы вторую панель в том же `document`,
+      // и `getByRole` нашёл бы два региона вместо одного (замер серии 194, фильтр p_digit).
+      entry: file({ size: koi8.length }),
+      view: { status: 'ready', bytes: koi8, endReached: true },
+    });
+    expect(bodyText()).not.toBe('привет');
+    expect(query('[data-qv-mode]')).toBeNull();
+
+    expect(fireEvent.keyDown(shell(), { key: '3' })).toBe(false);
+    expect(bodyText()).toBe('привет');
+    expect(query('[data-qv-mode]')?.textContent).toBe('кодировка KOI8-R');
+    expect(bar()).toContain('KOI8-R');
+
+    expect(fireEvent.keyDown(shell(), { key: '0' })).toBe(false);
+    expect(bodyText()).not.toBe('привет');
+    expect(query('[data-qv-mode]')).toBeNull();
+    expect(onDockKey).not.toHaveBeenCalled();
+  });
+
+  it('страница переживает шаг курсора, масштаб — нет', () => {
+    const koi8 = new Uint8Array([0xd0, 0xd2, 0xc9, 0xd7, 0xc5, 0xd4]);
+    const props = {
+      entry: file({ size: koi8.length }),
+      view: { status: 'ready' as const, bytes: koi8, endReached: true },
+    };
+    const { rerenderProps } = renderPane(props);
+    expect(fireEvent.keyDown(shell(), { key: '+' })).toBe(false);
+    expect(fireEvent.keyDown(shell(), { key: '3' })).toBe(false);
+    expect(query('[data-qv-zoom]')).not.toBeNull();
+
+    // Шаг по списку: новый объект читается заново, и масштаб первой картинки не обязан
+    // доезжать до второй, а выбранная страница остаётся — пользователь выбрал её для
+    // чтения подряд.
+    rerenderProps({ entry: file({ name: 'other.txt', path: 'D:\\notes\\other.txt', size: koi8.length }) });
+    expect(query('[data-qv-zoom]')).toBeNull();
+    expect(query('[data-qv-mode]')?.textContent).toBe('кодировка KOI8-R');
+    expect(bodyText()).toBe('привет');
+  });
+
+  it('колесо с Ctrl масштабит, голое колесо остаётся прокруткой тела', () => {
+    const { onDockKey } = renderPane();
+    // Возвращаемое значение события не смотрят: React регистрирует `wheel` пассивным
+    // слушателем, и `preventDefault` внутри него пустой и в браузере, и в jsdom. Видимое
+    // состояние — единственный наблюдаемый признак жеста (замер серии 194, кейс b11).
+    fireEvent.wheel(shell(), { deltaY: -120, ctrlKey: true });
+    expect(query('[data-qv-zoom]')?.textContent).toBe('масштаб 150 %');
+    expect((query('[data-qv-text]') as HTMLElement).style.fontSize).toBe('17px');
+
+    // Голым колесом док листают: перехват каждого события лишил бы поверхность
+    // единственного мышиного способа прокрутить текст. Признак — неизменный процент.
+    fireEvent.wheel(shell(), { deltaY: 120 });
+    expect(query('[data-qv-zoom]')?.textContent).toBe('масштаб 150 %');
+    // `Shift+колесо` у донора — горизонтальная прокрутка, поэтому и оно остаётся прокруткой.
+    fireEvent.wheel(shell(), { deltaY: -120, ctrlKey: true, shiftKey: true });
+    expect(query('[data-qv-zoom]')?.textContent).toBe('масштаб 150 %');
+    expect(onDockKey).not.toHaveBeenCalled();
+  });
+
+  it('n, p и F2 уходят владельцу, голая q выключает режим', () => {
+    const { onDockKey } = renderPane();
+    expect(fireEvent.keyDown(shell(), { key: 'n' })).toBe(false);
+    expect(onDockKey).toHaveBeenLastCalledWith('next');
+    expect(fireEvent.keyDown(shell(), { key: 'p' })).toBe(false);
+    expect(onDockKey).toHaveBeenLastCalledWith('prev');
+    expect(fireEvent.keyDown(shell(), { key: 'F2' })).toBe(false);
+    expect(onDockKey).toHaveBeenLastCalledWith('reload');
+    expect(fireEvent.keyDown(shell(), { key: 'q' })).toBe(false);
+    expect(onDockKey).toHaveBeenLastCalledWith('deactivate');
+    expect(onDockKey).toHaveBeenCalledTimes(4);
+  });
+
+  it('обработанная клавиша дока не уходит наружу: слушатель окна её не видит', () => {
+    // Приложение слушает `keydown` на `window`: там `F2` — переименование, а стрелки —
+    // история команд. `false` из `fireEvent` доказывает только `preventDefault`, который док
+    // ставит и на тех клавишах, что исполняет сам, поэтому здесь смотрят на распространение
+    // (TC 3.2, #331 (б), мутант b06).
+    const seen: string[] = [];
+    const spy = (event: KeyboardEvent) => {
+      seen.push(event.key);
+    };
+    const { onDockKey } = renderPane();
+    window.addEventListener('keydown', spy);
+    try {
+      fireEvent.keyDown(shell(), { key: 'ArrowDown' });
+      fireEvent.keyDown(shell(), { key: 'n' });
+      fireEvent.keyDown(shell(), { key: 'F2' });
+      fireEvent.keyDown(shell(), { key: '+' });
+      expect(seen).toEqual([]);
+      // Чужая клавиша обязана дожить до приложения: док не имеет права глушить окно.
+      fireEvent.keyDown(shell(), { key: 'F5' });
+      expect(seen).toEqual(['F5']);
+    } finally {
+      window.removeEventListener('keydown', spy);
+    }
+    expect(onDockKey).toHaveBeenCalledTimes(2);
+  });
+
+  it('клавиши масштаба и страницы молчат там, где показ их не принимает', () => {
+    // Плеер: растра нет, а кодировка звука ничего не меняет (TC 3.2, #331 (б)).
+    const { onDockKey } = renderPane({
+      entry: file({ name: 'song.mp3', path: 'D:\\notes\\song.mp3', size: MP3.length }),
+      view: body(MP3),
+    });
+    expect(fireEvent.keyDown(shell(), { key: '+' })).toBe(true);
+    expect(fireEvent.keyDown(shell(), { key: '1' })).toBe(true);
+    expect(fireEvent.keyDown(shell(), { key: '0', ctrlKey: true })).toBe(true);
+    expect(query('[data-qv-zoom]')).toBeNull();
+    expect(query('[data-qv-mode]')).toBeNull();
+    expect(onDockKey).not.toHaveBeenCalled();
+  });
+
+  it('пока файл читается, зум и страница не меняют невидимое состояние', () => {
+    const { onDockKey } = renderPane({ view: { status: 'loading' } });
+    expect(fireEvent.keyDown(shell(), { key: '+' })).toBe(true);
+    expect(fireEvent.keyDown(shell(), { key: '1' })).toBe(true);
+    expect(query('[data-qv-zoom]')).toBeNull();
+    expect(query('[data-qv-mode]')).toBeNull();
+    // Выключение при этом обязано работать: отказ по клавиатуре — не ловушка.
+    expect(fireEvent.keyDown(shell(), { key: 'Escape' })).toBe(false);
+    expect(onDockKey).toHaveBeenLastCalledWith('deactivate');
+  });
+
+  it('двоичное тело остаётся отказом для масштаба и встаёт текстом от цифры', () => {
+    // Страница разбора — единственный способ прочитать файл, который автоопределение посчитало
+    // двоичным: цифра обязана снять отказ, а не остаться декорацией (TC 3.2, #331 (б)).
+    const bytes = new Uint8Array([0, 1, 0, 2, 0, 3, 0, 4]);
+    const { onDockKey } = renderPane({
+      entry: file({ name: 'raw.bin', path: 'D:\\notes\\raw.bin', size: bytes.length }),
+      view: body(bytes),
+    });
+    expect(notice()).toContain('двоичное тело');
+    expect(query('[data-qv-text]')).toBeNull();
+    // Масштаб отказу чужой: клавиша обязана остаться владельцу, а не менять невидимое состояние.
+    expect(fireEvent.keyDown(shell(), { key: '+' })).toBe(true);
+    expect(query('[data-qv-zoom]')).toBeNull();
+    // Колесо с `Ctrl` на отказе масштаба не даёт: жест не должен менять невидимое
+    // состояние (TC 3.2, #331 (б)). Возврат события не смотрят — колесо пассивное.
+    fireEvent.wheel(shell(), { deltaY: -120, ctrlKey: true });
+    expect(query('[data-qv-zoom]')).toBeNull();
+
+    expect(fireEvent.keyDown(shell(), { key: '1' })).toBe(false);
+    expect(query('[data-qv-text]')).not.toBeNull();
+    expect(query('[data-qv-mode]')?.textContent).toBe('кодировка ANSI (1251)');
+    expect(onDockKey).not.toHaveBeenCalled();
+  });
+  it('колесо на двоичном отказе не двигает масштаб: цифра встаёт на штатный процент', () => {
+    // Возвращаемое значение колеса ничего не утверждает: React вешает его пассивным
+    // слушателем, и `preventDefault` внутри игнорируется и браузером, и jsdom. Смотрят на
+    // состояние: жест, который док проигнорировал на отказе, не должен всплыть плашкой,
+    // когда цифра снимет отказ (TC 3.2, #331 (б), мутант b10).
+    const bytes = new Uint8Array([0, 1, 0, 2, 0, 3, 0, 4]);
+    renderPane({
+      entry: file({ name: 'raw.bin', path: 'D:\\notes\\raw.bin', size: bytes.length }),
+      view: body(bytes),
+    });
+    expect(notice()).toContain('двоичное тело');
+    fireEvent.wheel(shell(), { deltaY: -120, ctrlKey: true });
+    expect(query('[data-qv-zoom]')).toBeNull();
+
+    expect(fireEvent.keyDown(shell(), { key: '1' })).toBe(false);
+    expect(query('[data-qv-text]')).not.toBeNull();
+    expect(query('[data-qv-zoom]')).toBeNull();
+  });
+
+  it('пустой файл не принимает ни масштаб, ни страницу', () => {
+    // Ни байт, ни форма не зависят от выбора: клавиша обязана остаться владельцу списка.
+    const { onDockKey } = renderPane({ entry: file({ size: 0 }), view: body(new Uint8Array([])) });
+    expect(query('[data-qv-empty]')?.textContent).toBe('файл пуст');
+    expect(fireEvent.keyDown(shell(), { key: '+' })).toBe(true);
+    // Колесо пассивное, поэтому здесь тоже только плашки: жест не имеет права менять состояние.
+    fireEvent.wheel(shell(), { deltaY: -120, ctrlKey: true });
+    expect(fireEvent.keyDown(shell(), { key: '3' })).toBe(true);
+    expect(query('[data-qv-zoom]')).toBeNull();
+    expect(query('[data-qv-mode]')).toBeNull();
+    expect(onDockKey).not.toHaveBeenCalled();
+  });
+
+  it('плашка страницы скрыта там, где разбор ничего не меняет, и возвращается к тексту', () => {
+    const koi8 = new Uint8Array([0xd0, 0xd2, 0xc9, 0xd7, 0xc5, 0xd4]);
+    const props = {
+      entry: file({ size: koi8.length }),
+      view: { status: 'ready' as const, bytes: koi8, endReached: true },
+    };
+    const { rerenderProps } = renderPane(props);
+    fireEvent.keyDown(shell(), { key: '3' });
+    expect(query('[data-qv-mode]')?.textContent).toBe('кодировка KOI8-R');
+
+    // Растр и пустой файл разбору не подлежат: плашка не должна обещать действие, которого
+    // нет. Выбранная страница при этом остаётся — показ к ней вернётся вместе с текстом.
+    rerenderProps({
+      entry: file({ name: 'shot.png', path: 'D:\\notes\\shot.png', size: PNG.length }),
+      view: body(PNG),
+    });
+    expect(query('[data-qv-mode]')).toBeNull();
+    rerenderProps({ entry: file({ size: 0 }), view: body(new Uint8Array([])) });
+    expect(query('[data-qv-mode]')).toBeNull();
+
+    // Каталог страницей не становится телом: цифра меняет только выбранную страницу,
+    // и она же не имеет права появляться над отказом, где разбор не применим (мутант b07).
+    rerenderProps({ entry: file({ name: 'docs', path: 'D:\\notes\\docs', isDir: true }) });
+    expect(notice()).toContain('каталог');
+    expect(fireEvent.keyDown(shell(), { key: '3' })).toBe(false);
+    expect(query('[data-qv-text]')).toBeNull();
+    expect(query('[data-qv-mode]')).toBeNull();
+
+    rerenderProps(props);
+    expect(query('[data-qv-mode]')?.textContent).toBe('кодировка KOI8-R');
   });
 });
 

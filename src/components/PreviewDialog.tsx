@@ -71,25 +71,11 @@ import {
   previewTruncationNotice,
   type PreviewDecoded,
   type PreviewEncoding,
+  type PreviewMode,
   type PreviewView,
+  previewModeOfDigit,
 } from '../lib/preview';
 import { formatBytes } from '../lib/format';
-
-/// Режим разбора: `auto` — признаки из слоя, остальное — страница, выбранная пользователем.
-export type PreviewMode = PreviewEncoding | 'auto';
-
-/// Цифра клавиатуры → режим: позиция страницы в списке `PREVIEW_ENCODING_CHOICES`. Числом
-/// подписан каждый пункт и у донора (`.sandbox/tc-help/lister__encoding_menu.htm`), но там в
-/// скобках номер кодовой страницы — «ANSI (local codepage) (0)», «Cyrillic KOI8-R (20866)»,
-/// а не порядок в меню, поэтому нумерация окна своя и с донорскими числами не совпадает.
-/// Нуль — возврат к автоопределению: своего пункта у донора нет, но без выхода из ручного
-/// режима цифра 0 была бы ловушкой.
-export function previewModeOfDigit(digit: string): PreviewMode | null {
-  if (digit === '0') return 'auto';
-  const index = Number(digit) - 1;
-  if (!Number.isInteger(index) || index < 0 || index >= PREVIEW_ENCODING_CHOICES.length) return null;
-  return PREVIEW_ENCODING_CHOICES[index].id;
-}
 
 /// Подпись пункта: имя страницы и её клавиша — позиция в списке окна, а не код-пейдж.
 export function previewEncodingLabel(id: PreviewEncoding): string {

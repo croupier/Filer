@@ -3,6 +3,7 @@ import {
   appendPreviewBytes,
   decodePreview,
   previewLoadLimitNotice,
+  previewModeOfDigit,
   previewMoreRequest,
   previewNearBodyEnd,
   previewNextWindow,
@@ -430,5 +431,32 @@ describe('отказ догрузки по состоянию тела (TC 3.1, 
     expect(previewMoreRequest(body, 2 * MEB)).toBeNull();
     expect(previewMoreRequest(body, null)).toBeNull();
     expect(previewMoreRequest({ status: 'ready', bytes: bytes(8 * MEB) }, 64 * MEB)).toBeNull();
+  });
+});
+
+// Этап 194 (TC 3.2, #331 (б)): нумерация страниц переехала из окна `F3` в общий слой, потому
+// что тот же список нужен поверхностям быстрого просмотра. Проверка держит связь «цифра →
+// пункт списка», иначе док и окно начали бы считать страницы по-разному.
+describe('цифра клавиатуры → страница разбора (TC 3.1, TC 3.2, #331 (б))', () => {
+  it('единица берёт первый пункт, последняя цифра списка — последний', () => {
+    expect(previewModeOfDigit('1')).toBe(PREVIEW_ENCODING_CHOICES[0].id);
+    expect(previewModeOfDigit('6')).toBe(PREVIEW_ENCODING_CHOICES[5].id);
+    // Порядок списка проверяется числами, а не строками: перестановка пункта меняет значащую
+    // клавишу, и «цифра 3 → KOI8-R» обязана быть видна именно как договорённость.
+    expect(previewModeOfDigit('3')).toBe('koi8-r');
+    expect(previewModeOfDigit('4')).toBe('utf-8');
+  });
+
+  it('ноль возвращает автоопределение', () => {
+    expect(previewModeOfDigit('0')).toBe('auto');
+  });
+
+  it('цифра вне списка и нецифра не выбирают страницу', () => {
+    expect(previewModeOfDigit('7')).toBeNull();
+    expect(previewModeOfDigit('9')).toBeNull();
+    expect(previewModeOfDigit('a')).toBeNull();
+    expect(previewModeOfDigit('')).toBeNull();
+    // Дробная строка — не клавиша: `Number('1.5') - 1` дал бы нецелой индекс.
+    expect(previewModeOfDigit('1.5')).toBeNull();
   });
 });

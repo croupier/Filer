@@ -9,20 +9,30 @@ import {
   QUICK_VIEW_FIRST_DRAG_PX,
   quickViewBar,
   quickViewBasePx,
+  quickViewCaps,
   quickViewCoord,
   quickViewDockKey,
   quickViewEntryOf,
+  quickViewFontPx,
   quickViewLog,
+  quickViewModeLabel,
   quickViewPxLabel,
   quickViewRefusal,
   quickViewResizePx,
   quickViewScrollTop,
   quickViewSizeLabel,
   quickViewSizeLog,
+  quickViewWheelZoom,
+  quickViewZoomable,
+  quickViewZoomOfKey,
   quickWindowLog,
   quickWindowTitle,
   QUICK_VIEW_EMPTY_BAR,
+  QUICK_VIEW_FONT_MAX_PX,
+  QUICK_VIEW_FONT_MIN_PX,
+  QUICK_VIEW_FONT_PX,
   QUICK_VIEW_HINT,
+  QUICK_VIEW_LINE_PX,
   QUICK_VIEW_PAGE_STEP,
   QUICK_VIEW_SCROLL_STEP,
   QUICK_WINDOW_HINT,
@@ -316,7 +326,10 @@ describe('клавиши дока, пока фокус в нём (TC 3.2, #331 (
     expect(quickViewDockKey(withCtrl('q'))).toBe('deactivate');
     expect(quickViewDockKey(withCtrl('Q'))).toBe('deactivate');
     expect(quickViewDockKey({ ...bare('q'), metaKey: true })).toBe('deactivate');
-    expect(quickViewDockKey(bare('q'))).toBe('none');
+    // Голая `q` — донорская клавиша закрытия Lister: «Close: Closes lister. Keys: ESC or q
+    // or ALT+F4» (`.sandbox/lister-donor-text.txt:45`). Обе наши поверхности — тот же
+    // Lister, поэтому `q` выключает и док, и окно, а не остаётся необработанной.
+    expect(quickViewDockKey(bare('q'))).toBe('deactivate');
     expect(quickViewDockKey(withCtrl('Escape'))).toBe('none');
   });
 
@@ -371,6 +384,175 @@ describe('клавиши дока, пока фокус в нём (TC 3.2, #331 (
   it('клавиша вне списка не двигает тело', () => {
     expect(quickViewScrollTop('a', 137, 2000, 400)).toBe(137);
     expect(quickViewScrollTop('Enter', 137, 2000, 400)).toBe(137);
+  });
+});
+
+// Этап 194 (#331 (б)): обе поверхности читаются как окно Lister, поэтому клавиши берутся из
+// донорских строк, а не из догадки: «you can switch from one file to the next/previous using
+// the keys n (next) and p (previous file)» и «Reload file Reloads the currently displayed
+// file. Hotkey: F2» (`.sandbox/lister-donor-text.txt`, строки 7 и 44).
+describe('клавиши Lister в поверхности: шаг, перечитка, зум, кодировка (TC 3.2, #331 (б))', () => {
+  const bare = (key: string): QuickViewKeySignal => ({
+    key,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+  });
+  const withCtrl = (key: string): QuickViewKeySignal => ({ ...bare(key), ctrlKey: true });
+
+  it('шаг по списку — голые n и p, прочие сочетания остаются владельцам', () => {
+    expect(quickViewDockKey(bare('n'))).toBe('next');
+    expect(quickViewDockKey(bare('p'))).toBe('prev');
+    // Регистр не меняет клавишу: `N` с Caps Lock та же донорская команда.
+    expect(quickViewDockKey(bare('N'))).toBe('next');
+    expect(quickViewDockKey(bare('P'))).toBe('prev');
+    // `Ctrl+A` — выделение текста у own-слоя, `Alt+←/→` — запасной донорский шаг окна Lister,
+    // а он остаётся приложению; с `Shift`Letter у поверхности своих команд нет.
+    expect(quickViewDockKey(withCtrl('n'))).toBe('none');
+    expect(quickViewDockKey({ ...bare('n'), altKey: true })).toBe('none');
+    expect(quickViewDockKey({ ...bare('n'), shiftKey: true })).toBe('none');
+    expect(quickViewDockKey({ ...bare('p'), metaKey: true })).toBe('none');
+  });
+
+  it('перечитка — голый F2, со сдвигом и с Ctrl клавиша чужая', () => {
+    expect(quickViewDockKey(bare('F2'))).toBe('reload');
+    // `Shift+F2` в списке значит сравнение каталогов: перехват менял бы команду окна.
+    expect(quickViewDockKey({ ...bare('F2'), shiftKey: true })).toBe('none');
+    expect(quickViewDockKey(withCtrl('F2'))).toBe('none');
+    expect(quickViewDockKey({ ...bare('F2'), altKey: true })).toBe('none');
+  });
+
+  it('масштаб берётся с основной клавиатуры и с цифровой', () => {
+    // Донор: «The font size can be increased or decreased using the +/- keys on the numeric
+    // keypad or with Ctrl+mouse wheel. Ctrl+0 resets the font size to the stored size».
+    expect(quickViewDockKey(bare('+'))).toBe('zoom-in');
+    expect(quickViewDockKey(bare('='))).toBe('zoom-in');
+    expect(quickViewDockKey(bare('-'))).toBe('zoom-out');
+    expect(quickViewDockKey(bare('Add'))).toBe('zoom-in');
+    expect(quickViewDockKey(bare('Subtract'))).toBe('zoom-out');
+    expect(quickViewDockKey(withCtrl('0'))).toBe('zoom-reset');
+    // С `Ctrl` клавиши не масштабируют: `Ctrl+=` принадлежит акселераторам окна, а
+    // `Ctrl+Shift+0` — ничего донорского.
+    expect(quickViewDockKey(withCtrl('+'))).toBe('none');
+    expect(quickViewDockKey(withCtrl('-'))).toBe('none');
+    expect(quickViewDockKey({ ...withCtrl('0'), shiftKey: true })).toBe('none');
+    expect(quickViewDockKey({ ...bare('+'), altKey: true })).toBe('none');
+  });
+
+  it('цифра выбирает страницу разбора, вне списка страниц — молчание', () => {
+    for (const digit of ['1', '2', '3', '4', '5', '6']) {
+      expect(quickViewDockKey(bare(digit))).toBe('encoding');
+    }
+    // `0` — возврат к автоопределению: своего пункта у донора нет, но без выхода из ручного
+    // режима цифра стала бы ловушкой.
+    expect(quickViewDockKey(bare('0'))).toBe('encoding');
+    // Пунктов шесть — седьмая цифра не должна ставить первую попавшуюся страницу.
+    expect(quickViewDockKey(bare('7'))).toBe('none');
+    expect(quickViewDockKey(bare('9'))).toBe('none');
+    expect(quickViewDockKey(withCtrl('1'))).toBe('none');
+    expect(quickViewDockKey({ ...bare('1'), shiftKey: true })).toBe('none');
+  });
+
+  it('кегль текста растёт с процентом и упирается в границы', () => {
+    expect(quickViewFontPx(100)).toEqual({ fontPx: QUICK_VIEW_FONT_PX, linePx: QUICK_VIEW_LINE_PX });
+    expect(quickViewFontPx(200).fontPx).toBe(QUICK_VIEW_FONT_PX * 2);
+    // Промежуточный шаг лестницы округляется до целого пикселя.
+    expect(quickViewFontPx(150).fontPx).toBe(Math.round(QUICK_VIEW_FONT_PX * 1.5));
+    expect(quickViewFontPx(25).fontPx).toBe(QUICK_VIEW_FONT_MIN_PX);
+    expect(quickViewFontPx(800).fontPx).toBe(QUICK_VIEW_FONT_MAX_PX);
+    // Межстрочный держит пропорцию к базовой паре, иначе строки склеились бы на 400 %.
+    expect(quickViewFontPx(400).linePx).toBeGreaterThan(quickViewFontPx(400).fontPx);
+    expect(quickViewFontPx(400).linePx).toBe(Math.round(QUICK_VIEW_FONT_MAX_PX * (QUICK_VIEW_LINE_PX / QUICK_VIEW_FONT_PX)));
+  });
+
+  it('колесо масштабирует только голый Ctrl', () => {
+    const wheel = (over: Partial<{ ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean; deltaY: number }> = {}) => ({
+      ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, deltaY: -120, ...over,
+    });
+    expect(quickViewWheelZoom(wheel({ ctrlKey: true }))).toBe(1);
+    expect(quickViewWheelZoom(wheel({ ctrlKey: true, deltaY: 120 }))).toBe(-1);
+    // Голым колесом док листают: `preventDefault` на каждом событии лишил бы поверхность
+    // единственного мышиного способа прокрутить текст.
+    expect(quickViewWheelZoom(wheel())).toBeNull();
+    expect(quickViewWheelZoom(wheel({ ctrlKey: true, metaKey: true }))).toBeNull();
+    expect(quickViewWheelZoom(wheel({ ctrlKey: true, altKey: true }))).toBeNull();
+    // `Shift+колесо` у донора — горизонтальная прокрутка («scroll … horizontally using
+    // Shift+mouse wheel»), а не жест масштаба.
+    expect(quickViewWheelZoom(wheel({ ctrlKey: true, shiftKey: true }))).toBeNull();
+    expect(quickViewWheelZoom(wheel({ ctrlKey: true, deltaY: 0 }))).toBeNull();
+  });
+
+  it('зум принимают текст и растр, отказ и плеер — нет', () => {
+    expect(quickViewZoomable({ kind: 'text', bar: 'текст', text: 'x', notice: null })).toBe(true);
+    expect(quickViewZoomable({
+      kind: 'image', bar: 'картинка', mime: 'image/png', label: 'PNG',
+      bytes: new Uint8Array(4), notice: null,
+    })).toBe(true);
+    expect(quickViewZoomable({ kind: 'notice', bar: 'читаю', text: 'читаю файл…' })).toBe(false);
+    expect(quickViewZoomable({ kind: 'empty', bar: 'пустой файл', text: 'файл пуст' })).toBe(false);
+    expect(quickViewZoomable({
+      kind: 'media', bar: 'аудио', mime: 'audio/mpeg', element: 'audio', label: 'MP3',
+      bytes: new Uint8Array(4), notice: null,
+    })).toBe(false);
+  });
+
+  it('клавиши разрешаются готовым телом и той формой, что на экране', () => {
+    const text = ready(utf8Text);
+    expect(quickViewCaps(text, planQuickView(entry(), text))).toEqual({ zoom: true, mode: true });
+    // Пока файл читается, ни масштаб, ни страница не видны: клавиша меняла бы невидимое
+    // состояние, и журнал показал бы действие без результата.
+    expect(quickViewCaps({ status: 'loading' }, planQuickView(entry(), { status: 'loading' })))
+      .toEqual({ zoom: false, mode: false });
+    // Плеер не масштабируется, но страница ему тоже чужая: звук разбора байт не касается.
+    const audioBytes = new Uint8Array(ID3);
+    const audio = ready(audioBytes, { endReached: true });
+    expect(quickViewCaps(audio, planQuickView(entry({ name: 'a.mp3', path: '/tmp/src/a.mp3', size: audioBytes.length }), audio)))
+      .toEqual({ zoom: false, mode: false });
+    // Двоичное тело — отказ по строке разбора, но цифра как раз обязана его снять: явный
+    // выбор показывается как есть, иначе переключатель был бы декорацией.
+    const binary = ready(BINARY);
+    expect(quickViewCaps(binary, planQuickView(entry({ name: 'a.bin', path: '/tmp/src/a.bin', size: BINARY.length }), binary)))
+      .toEqual({ zoom: false, mode: true });
+  });
+
+  it('подпись страницы молчит об автоопределении и называет ручной выбор', () => {
+    expect(quickViewModeLabel('auto')).toBeNull();
+    expect(quickViewModeLabel('koi8-r')).toBe('KOI8-R');
+    expect(quickViewModeLabel('utf-16be')).toBe('UTF-16 BE');
+  });
+
+  it('процент зума: шаг лестницей, сброс на штатный, край — отказ', () => {
+    expect(quickViewZoomOfKey(100, 'zoom-in')).toBeGreaterThan(100);
+    expect(quickViewZoomOfKey(100, 'zoom-out')).toBeLessThan(100);
+    expect(quickViewZoomOfKey(400, 'zoom-reset')).toBe(100);
+    expect(quickViewZoomOfKey(100, 'scroll')).toBeNull();
+    expect(quickViewZoomOfKey(100, 'encoding')).toBeNull();
+    expect(quickViewZoomOfKey(100, 'next')).toBeNull();
+    // За верхом лестницы состояние не обязано обновляться впустую: иначе плашка масштаба
+    // появилась бы при нажатии `+` на 800 %.
+    expect(quickViewZoomOfKey(800, 'zoom-in')).toBeNull();
+    expect(quickViewZoomOfKey(25, 'zoom-out')).toBeNull();
+  });
+
+  it('страница из поверхности меняет разбор байт, а не только плашку', () => {
+    // KOI8-R и windows-1251 дают из этих байт разный текст: проверка по слову, а не по
+    // длине строки, иначе оба разбора сошлись бы на «мусоре» одинаковой длины. Байты —
+    // «привет» в KOI8-R: п=D0 р=D2 и=C9 в=D7 е=C5 т=D4.
+    const koi8 = new Uint8Array([0xd0, 0xd2, 0xc9, 0xd7, 0xc5, 0xd4]);
+    const view = ready(koi8);
+    const target = entry({ name: 'k.txt', path: '/tmp/src/k.txt', size: koi8.length });
+    const auto = planQuickView(target, view);
+    const manual = planQuickView(target, view, 'koi8-r');
+    expect(auto.kind).toBe('text');
+    expect(manual.kind).toBe('text');
+    if (auto.kind === 'text' && manual.kind === 'text') {
+      expect(manual.text).toBe('привет');
+      expect(auto.text).not.toBe(manual.text);
+    }
+    // Плашка называет только ручной выбор: автоопределение уже читается в строке над телом.
+    expect(quickViewModeLabel('auto')).toBeNull();
+    expect(quickViewBar(target, manual)).toContain('KOI8-R');
   });
 });
 

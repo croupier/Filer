@@ -8464,3 +8464,92 @@ describe('донорские клавиши правки строки панел
     expect(title).toContain('~ и переменные окружения');
   });
 });
+// Этап 194 (TC 3.2, #331 (б)): `n`/`p` быстрого просмотра шагают курсором этого списка.
+// Команда идёт панели, а не читается поверх неё из `App`: позицию курсора, прокрутку строки и
+// отметки знает только список.
+describe('шаг курсора командой из быстрого просмотра (TC 3.2, #331 (б))', () => {
+  const step = (kind: 'file-next' | 'file-prev', token: number): PanelCommand => ({
+    side: 'left', kind, token,
+  });
+  const cursorPath = () => document.querySelector('[data-cursor]')?.getAttribute('data-entry-path') ?? null;
+
+  function threeRows() {
+    mocks.listDirectory.mockImplementation(async (_path, query) => ({
+      offset: query.offset,
+      limit: 200,
+      total: 3,
+      entries: [entry('apple.txt'), entry('banana.txt'), entry('cherry.txt')],
+    }));
+  }
+
+  it('file-next и file-prev двигают курсор на строку', async () => {
+    threeRows();
+    const { rerender, props } = renderPanel();
+    await screen.findByText('apple.txt');
+    expect(cursorPath()).toBe('/tmp/home/apple.txt');
+
+    rerender(<FilePanel {...props} panelCommand={step('file-next', 1)} />);
+    expect(cursorPath()).toBe('/tmp/home/banana.txt');
+    expect(screen.getByRole('option', { name: /banana/ })).toHaveAttribute('aria-selected', 'true');
+    expect(props.onCursorChange).toHaveBeenLastCalledWith(
+      'left',
+      expect.objectContaining({ name: 'banana.txt' }),
+    );
+
+    rerender(<FilePanel {...props} panelCommand={step('file-prev', 2)} />);
+    expect(cursorPath()).toBe('/tmp/home/apple.txt');
+  });
+
+  it('тот же токен не двигает курсор дважды', async () => {
+    threeRows();
+    const { rerender, props } = renderPanel();
+    await screen.findByText('apple.txt');
+    rerender(<FilePanel {...props} panelCommand={step('file-next', 1)} />);
+    expect(cursorPath()).toBe('/tmp/home/banana.txt');
+    // Перерисовка с уже применённым счётчиком — не новое нажатие.
+    rerender(<FilePanel {...props} panelCommand={step('file-next', 1)} />);
+    expect(cursorPath()).toBe('/tmp/home/banana.txt');
+  });
+
+  it('команда чужой панели курсор не трогает', async () => {
+    threeRows();
+    const { rerender, props } = renderPanel();
+    await screen.findByText('apple.txt');
+    rerender(<FilePanel {...props} panelCommand={{ side: 'right', kind: 'file-next', token: 1 }} />);
+    expect(cursorPath()).toBe('/tmp/home/apple.txt');
+  });
+
+  it('краи списка держат курсор: за границу команда не уходит', async () => {
+    threeRows();
+    const { rerender, props } = renderPanel();
+    await screen.findByText('apple.txt');
+    rerender(<FilePanel {...props} panelCommand={step('file-prev', 1)} />);
+    expect(cursorPath()).toBe('/tmp/home/apple.txt');
+
+    for (let token = 2; token <= 5; token += 1) {
+      rerender(<FilePanel {...props} panelCommand={step('file-next', token)} />);
+    }
+    expect(cursorPath()).toBe('/tmp/home/cherry.txt');
+  });
+
+  it('шаг из быстрого просмотра снимает набранное отметкой выделение', async () => {
+    threeRows();
+    const { rerender, props } = renderPanel();
+    await screen.findByText('apple.txt');
+    const listbox = screen.getByRole('listbox');
+    // `Insert` набирает выделение на нескольких строках…
+    fireEvent.keyDown(listbox, { key: 'Insert' });
+    fireEvent.keyDown(listbox, { key: 'Insert' });
+    expect(screen.getByRole('option', { name: /apple/ })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('option', { name: /banana/ })).toHaveAttribute('aria-selected', 'true');
+    expect(cursorPath()).toBe('/tmp/home/cherry.txt');
+    // …а `file-prev` ведёт себя как стрелка вверх: курсор становится единственным
+    // выделением — тот же признак, что у `ArrowUp` в списке, иначе показ и будущая
+    // операция разошлись бы.
+    rerender(<FilePanel {...props} panelCommand={step('file-prev', 1)} />);
+    expect(cursorPath()).toBe('/tmp/home/banana.txt');
+    expect(screen.getByRole('option', { name: /banana/ })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('option', { name: /apple/ })).toHaveAttribute('aria-selected', 'false');
+    expect(screen.getByRole('option', { name: /cherry/ })).toHaveAttribute('aria-selected', 'false');
+  });
+});

@@ -1,5 +1,19 @@
-import { decodePreview, PREVIEW_ENCODING_CHOICES, previewTruncationNotice, type PreviewView } from './preview';
-import { planImagePreview, rasterLabel } from './imagePreview';
+import {
+  decodePreview,
+  PREVIEW_ENCODING_CHOICES,
+  previewModeOfDigit,
+  previewTruncationNotice,
+  type PreviewMode,
+  type PreviewView,
+} from './preview';
+import {
+  planImagePreview,
+  rasterLabel,
+  ZOOM_DEFAULT,
+  zoomByStep,
+  zoomByWheel,
+  zoomStepOfKey,
+} from './imagePreview';
 import { planMediaPreview, type MediaElement } from './mediaPreview';
 import { formatBytes, pluralize } from './format';
 import type { DirectoryFootprint } from './files';
@@ -83,8 +97,8 @@ export type QuickViewSurface =
     notice: string | null;
   };
 
-/// Подпись страницы разбора без клавиши-номера окна `F3`: док не переключает кодировку,
-/// ему важно назвать то, чем тело показано.
+/// Подпись страницы разбора в плашке имени: док называет то, чем тело показано, и держит
+/// короткий формат — плашка дока уже содержит имя файла, а док умеет сузиться до 160 px.
 function encodingLabel(id: string): string {
   return PREVIEW_ENCODING_CHOICES.find((choice) => choice.id === id)?.label ?? id;
 }
@@ -95,7 +109,16 @@ function encodingLabel(id: string): string {
 ///
 /// Догрузки по прокрутке у дока нет: он показывает префикс одного чтения и обязан назвать
 /// усечение тем же текстом, что и окно.
-export function planQuickView(entry: QuickViewEntry, view: PreviewView): QuickViewSurface {
+///
+/// `mode` — страница, выбранная пользователем цифрой в поверхности (TC 3.2, #331 (б)):
+/// у донора быстрый просмотр и есть окно Lister, а у Lister кодировка меняется с клавиатуры.
+/// Явный выбор показывается как есть, даже если тело похоже на двоичное, — та же пара
+/// правил, что у окна `F3` («окно не имеет права „исправлять“ его своим решением»).
+export function planQuickView(
+  entry: QuickViewEntry,
+  view: PreviewView,
+  mode: PreviewMode = 'auto',
+): QuickViewSurface {
   if (view.status === 'loading') return { kind: 'notice', bar: 'читаю файл', text: 'читаю файл…' };
   if (view.status === 'error') {
     return { kind: 'notice', bar: 'ошибка чтения', text: `не прочитать: ${view.message}` };
@@ -140,7 +163,7 @@ export function planQuickView(entry: QuickViewEntry, view: PreviewView): QuickVi
     return { kind: 'empty', bar: 'пустой файл', text: 'файл пуст' };
   }
 
-  const decoded = decodePreview(bytes, 'auto');
+  const decoded = decodePreview(bytes, mode);
   const notice = previewTruncationNotice(bytes.length, entry.size ?? bytes.length);
   if (decoded.binary) {
     return {
@@ -241,12 +264,12 @@ export const QUICK_VIEW_EMPTY_BAR = 'быстрый просмотр — спи�
 /// Подсказка в подвале дока: чем выключить и почему список продолжает слушаться.
 /// Строка называет и активацию (TC 3.2, #331 (б)): док принимает фокус по `Tab`,
 /// а его клавиши действуют только пока фокус в доке.
-export const QUICK_VIEW_HINT = 'Ctrl+Q — выключить; стрелки панели листают список, док следует за курсором; Tab — войти в док, в доке: стрелки и PgUp/PgDn листают тело, Esc и Tab — выход';
+export const QUICK_VIEW_HINT = 'Ctrl+Q — выключить; стрелки панели листают список, док следует за курсором; Tab — войти в док, в доке: стрелки и PgUp/PgDn листают тело, +/- и Ctrl+0 — масштаб, цифры — кодировка, n и p — соседние файлы, F2 — перечитать, Esc и Tab — выход';
 
 /// Подсказка в подвале отдельного окна (TC 3.2, #331 (в)). Окно не мешает панели: у донора
 /// это окно Lister, открытое поверх, а список продолжает вести показ, поэтому строка
 /// называет и клавишу закрытия, и независимость от дока.
-export const QUICK_WINDOW_HINT = 'Ctrl+Shift+Q — закрыть окно; стрелки панели листают список, окно следует за курсором; в окне: стрелки и PgUp/PgDn листают тело, Esc — закрытие, Tab — фокус панели';
+export const QUICK_WINDOW_HINT = 'Ctrl+Shift+Q — закрыть окно; стрелки панели листают список, окно следует за курсором; в окне: стрелки и PgUp/PgDn листают тело, +/- и Ctrl+0 — масштаб, цифры — кодировка, n и p — соседние файлы, F2 — перечитать, Esc — закрытие, Tab — фокус панели';
 
 /// Подпись размера дока для подсказки и журнала: `null` — «по панели», потому что
 /// собственная ширина ещё не сохранена и док делит дорожку противоположной панели.
@@ -331,13 +354,29 @@ export function quickViewSizeLog(px: number | null): string {
 export const QUICK_VIEW_SCROLL_STEP = 24;
 export const QUICK_VIEW_PAGE_STEP = 400;
 
-/// Клавиши дока (TC 3.2, #331 (б)). Донор: «The Quick view pane is actually a Lister
-/// window, so when the Quick view panel is active, you can use the same keyboard
-/// shortcuts as in Lister. For example CTRL+F (or F7) to search»
-/// (`.sandbox/tc-help/quick_view.htm`). Здесь только то, что док делает сам:
-/// выключение (`Esc`, `Ctrl+Q`), возврат фокуса к списку (`Tab`) и прокрутка тела
-/// стрелками и страницами. Поиск и зум Lister — следующий шаг строки плана.
-export type QuickViewDockKey = 'deactivate' | 'return' | 'scroll' | 'none';
+/// Клавиши поверхности быстрого просмотра (TC 3.2, #331 (б)). Донор: «The Quick view pane is
+/// actually a Lister window, so when the Quick view panel is active, you can use the same
+/// keyboard shortcuts as in Lister. For example CTRL+F (or F7) to search»
+/// (`.sandbox/tc-help/quick_view.htm`). Здесь то, что поверхность исполняет сама или просит
+/// у владельца: выключение (`Esc`, `q`, `Ctrl+Q`), возврат фокуса к списку (`Tab`), прокрутка
+/// тела, шаг по списку источника (`n`/`p` — «switch from one file to the next/previous using
+/// the keys n (next) and p (previous file)», `.sandbox/tc-help/listercontents.htm`), перечитка
+/// (`F2`), зум (`+`/`-`, `Ctrl+0` — «The font size can be increased or decreased using the
+/// +/- keys on the numeric keypad … Ctrl+0 resets» там же) и выбор страницы цифрой
+/// (`.sandbox/tc-help/lister__encoding_menu.htm`). Поиск `Ctrl+F`/`F7` — следующий шаг строки:
+/// он требует своего поля ввода, а не новой ветки в этом разборе.
+export type QuickViewDockKey =
+  | 'deactivate'
+  | 'return'
+  | 'scroll'
+  | 'next'
+  | 'prev'
+  | 'reload'
+  | 'zoom-in'
+  | 'zoom-out'
+  | 'zoom-reset'
+  | 'encoding'
+  | 'none';
 
 export interface QuickViewKeySignal {
   key: string;
@@ -349,19 +388,40 @@ export interface QuickViewKeySignal {
 
 export function quickViewDockKey(signal: QuickViewKeySignal): QuickViewDockKey {
   // `Alt` у донора держат акселераторы меню, а в браузере — системные переходы, поэтому
-  // док не отвечает ни на одну комбинацию с ним.
+  // поверхность не отвечает ни на одну комбинацию с ним.
   if (signal.altKey) return 'none';
   const cmd = signal.ctrlKey || signal.metaKey;
+  // Регистр важен только у буквенных клавиш: `Escape` и `F2` — имена, их `toLowerCase()`
+  // превратил бы в ветку, которая никогда не срабатывает.
+  const letter = signal.key.length === 1 ? signal.key.toLowerCase() : signal.key;
   if (!cmd && signal.key === 'Escape') return 'deactivate';
   // Голый `Ctrl+Q` выключает поверхность, но не со сдвигом: `Ctrl+Shift+Q` — отдельное окно
   // (TC 3.2, #331 (в)), и перехват клавиши сдвигом доком лишил бы её настоящего владельца.
-  if (cmd && !signal.shiftKey && signal.key.toLowerCase() === 'q') return 'deactivate';
-  // `Ctrl+Tab` остаётся системным переходом по контролам: док отвечает на голый `Tab`
+  if (cmd && !signal.shiftKey && letter === 'q') return 'deactivate';
+  // Голая `q` — донорская клавиша закрытия Lister («Close: Closes lister. Keys: ESC or q or
+  // ALT+F4», `.sandbox/lister-donor-text.txt:45`); `F2` — перечитка того же файла («Reload
+  // file … Hotkey: F2», там же, строка 44). Со сдвигом `F2` поверхности чужой: в списке это
+  // сравнение каталогов, и перехват доком менял бы команду окна.
+  if (!cmd && letter === 'q') return 'deactivate';
+  if (!cmd && !signal.shiftKey && signal.key === 'F2') return 'reload';
+  // `Ctrl+Tab` остаётся системным переходом по контролам: поверхность отвечает на голый `Tab`
   // и на `Shift+Tab`, которые в списке ничем другим не заняты.
   if (!cmd && signal.key === 'Tab') return 'return';
-  // Модифицированные стрелки остаются панели: `Ctrl+↓` зовёт историю команд, а док
-  // перехватывает только голые клавиши прокрутки.
-  if (cmd || signal.shiftKey) return 'none';
+  // `Ctrl+0` — донорский сброс масштаба. Остальные клавиши с `Ctrl`/`Meta` поверхности чужие:
+  // `Ctrl+F` и `Ctrl+A` у own-слоёв, `Ctrl+стрелка` у панели.
+  if (cmd) return !signal.shiftKey && signal.key === '0' ? 'zoom-reset' : 'none';
+  // `Shift` здесь нужен самой клавише: на основной строке `+` — это `Shift+=`, и отказ по
+  // сдвигу отрезал бы донорское приближение. Остальные клавиши с `Shift` остаются владельцам:
+  // `Shift+стрелка` расширяет выделение, `Shift+Tab` отдаёт фокус назад — её обрабатывает
+  // ветка выше.
+  const zoom = zoomStepOfKey(signal.key);
+  if (zoom !== null) return zoom > 0 ? 'zoom-in' : 'zoom-out';
+  if (signal.shiftKey) return 'none';
+  // Цифра — страница разбора: `0` возвращает автоопределение, `1`…`6` берут пункт из списка.
+  if (letter >= '1' && letter <= '9') return previewModeOfDigit(letter) === null ? 'none' : 'encoding';
+  if (letter === '0') return 'encoding';
+  if (letter === 'n') return 'next';
+  if (letter === 'p') return 'prev';
   if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(signal.key)) {
     return 'scroll';
   }
@@ -398,4 +458,85 @@ export function quickViewScrollTop(
     default:
       return current;
   }
+}
+
+/// Базовый кегль тела дока: те же 11 px, что классом `text-[11px]` до Этапа 194, и межстрочный
+/// интервал 16 px (`leading-4`). Зум множит оба числа, иначе строки склеились бы при 200 %.
+export const QUICK_VIEW_FONT_PX = 11;
+export const QUICK_VIEW_LINE_PX = 16;
+/// Границы кегля: ниже 9 px русская текстовка нечитаема, выше 44 px в док шириной 160 px не
+/// помещается и одно слово, а прокрутка по горизонтали у тела выключена переносом.
+export const QUICK_VIEW_FONT_MIN_PX = 9;
+export const QUICK_VIEW_FONT_MAX_PX = 44;
+
+/// Кегль и межстрочный по проценту зума. Округление до целого: дробный `font-size` движок
+/// рисует размытием по границе пикселя, а проверка сверяет число, а не строку стиля.
+export function quickViewFontPx(zoom: number): { fontPx: number; linePx: number } {
+  const factor = zoom / 100;
+  const fontPx = Math.min(
+    QUICK_VIEW_FONT_MAX_PX,
+    Math.max(QUICK_VIEW_FONT_MIN_PX, Math.round(QUICK_VIEW_FONT_PX * factor)),
+  );
+  return { fontPx, linePx: Math.round(fontPx * (QUICK_VIEW_LINE_PX / QUICK_VIEW_FONT_PX)) };
+}
+
+/// Процент зума по колесу с `Ctrl` — второй донорский вход («… or Ctrl+mouse wheel»,
+/// `.sandbox/tc-help/listercontents.htm`). `Alt` и `Meta` исключены: у браузера это системные
+/// жесты, а поверхность отвечает только за голый `Ctrl`. `Shift+колесо` у донора — горизонталь
+/// («scroll … horizontally using Shift+mouse wheel»), поэтому и оно остаётся прокруткой.
+export function quickViewWheelZoom(signal: {
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  deltaY: number;
+}): 1 | -1 | null {
+  if (!signal.ctrlKey || signal.metaKey || signal.altKey || signal.shiftKey) return null;
+  return zoomByWheel(signal.deltaY);
+}
+
+/// Форма принимает зум: текст множит кегль, растр — размер в пикселях. У отказа, пустого
+/// файла и плеера масштаба нет, и клавиша обязана остаться владельцу, а не менять невидимое
+/// состояние (тот же приём, что у окна `F3`: «клавиши берутся только на показанном растре»).
+/// плеер не масштабируется: у дока нет своего окна видео, а `transform` по плееру менял бы
+/// только картинку, оставляя элементы управления на месте.
+export function quickViewZoomable(surface: QuickViewSurface): boolean {
+  return surface.kind === 'text' || surface.kind === 'image';
+}
+
+/// Что поверхность принимает от клавиатуры на текущем показе. `mode` живёт отдельно от `zoom`:
+/// страница меняет разбор байт, поэтому она доступна на любом готовом теле, кроме растра и
+/// медиа — их форма определяется магическими байтами до разбора, и цифра не изменила бы ни
+/// картинки, ни плеера. До готовности тела цифра тоже молчит: «читаю файл…» не имеет байт.
+export function quickViewCaps(view: PreviewView, surface: QuickViewSurface): { zoom: boolean; mode: boolean } {
+  const raster = surface.kind === 'image' || surface.kind === 'media';
+  return {
+    zoom: quickViewZoomable(surface),
+    mode: view.status === 'ready' && !raster && surface.kind !== 'empty',
+  };
+}
+
+/// Подпись выбранной страницы в плашке: `null` — автоопределение, и плашка не нужна, потому
+/// что её уже называет строка над содержимым («текст KOI8-R»). Ручной выбор показывается
+/// всегда: после цифры `1` строка дока сказала бы «ANSI (1251)», и без плашки нечем было бы
+/// отличить её от такого же автоопределения.
+export function quickViewModeLabel(mode: PreviewMode): string | null {
+  if (mode === 'auto') return null;
+  return PREVIEW_ENCODING_CHOICES.find((choice) => choice.id === mode)?.label ?? mode;
+}
+
+/// Масштаб по строке разбора: новый процент либо `null`, если клавиша не про зум. Шаг берётся
+/// из донорской лестницы растра, потому что у Lister текст и картинка двигаются одними и теми
+/// же клавишами, и две шкалы в одном окне были бы хуже одной общей. За краем лестницы
+/// возвращается `null`, а не тот же процент: состояние не должно обновляться впустую, иначе
+/// плашка масштаба появилась бы при нажатии `+` на 800 %.
+export function quickViewZoomOfKey(
+  zoom: number,
+  action: QuickViewDockKey,
+): number | null {
+  if (action === 'zoom-reset') return ZOOM_DEFAULT;
+  const delta = action === 'zoom-in' ? 1 : action === 'zoom-out' ? -1 : null;
+  if (delta === null) return null;
+  const next = zoomByStep(zoom, delta);
+  return next === zoom ? null : next;
 }

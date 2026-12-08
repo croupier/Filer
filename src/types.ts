@@ -69,7 +69,11 @@ export type DragScope = SelectionScope & { path: string };
 /// `tab-revert` — ручной возврат активной вкладки на закреплённый каталог
 /// (`Ctrl+\`, TC 2.7, #332 (в) шаг 3): сохранённый путь живёт в её `lockRoot`,
 /// а список вкладок знает только панель.
-export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab' | 'tab-revert' | 'tree' | 'history-recent' | 'history-frequent' | 'cmd-history' | 'edit' | 'preview' | 'columns-custom';
+/// `file-next`/`file-prev` — шаг курсором по строкам из быстрого просмотра (`n`/`p`,
+/// TC 3.2, #331 (б)): у донора quick view — окно Lister, и его клавиши листают
+/// каталог, чью строку показывают. Курсор и его прокрутку знает только панель,
+/// поэтому поверхность отдаёт команду вверх, а не двигает список сама.
+export type PanelCommandKind = 'up' | 'back' | 'forward' | 'refresh' | 'search' | 'filter' | 'sort' | 'open' | 'tabs' | 'lock-tab' | 'tab-revert' | 'tree' | 'history-recent' | 'history-frequent' | 'cmd-history' | 'edit' | 'preview' | 'columns-custom' | 'file-next' | 'file-prev';
 
 export interface PanelCommand {
   side: PanelSide;
