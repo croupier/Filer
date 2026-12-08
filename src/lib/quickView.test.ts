@@ -7,6 +7,7 @@ import {
   MIN_QUICK_VIEW_PX,
   planQuickView,
   QUICK_VIEW_FIRST_DRAG_PX,
+  QUICK_VIEW_SEARCH_MAX_HITS,
   quickViewBar,
   quickViewBasePx,
   quickViewCaps,
@@ -14,12 +15,18 @@ import {
   quickViewDockKey,
   quickViewEntryOf,
   quickViewFontPx,
+  quickViewFieldKey,
+  quickViewFieldOwns,
+  quickViewHitStep,
+  quickViewHitWraps,
+  quickViewHits,
   quickViewLog,
   quickViewModeLabel,
   quickViewPxLabel,
   quickViewRefusal,
   quickViewResizePx,
   quickViewScrollTop,
+  quickViewSearchLabel,
   quickViewSizeLabel,
   quickViewSizeLog,
   quickViewWheelZoom,
@@ -350,7 +357,7 @@ describe('клавиши дока, пока фокус в нём (TC 3.2, #331 (
     expect(quickViewDockKey({ ...bare('PageDown'), shiftKey: true })).toBe('none');
     expect(quickViewDockKey({ ...bare('ArrowDown'), altKey: true })).toBe('none');
     expect(quickViewDockKey(bare('F3'))).toBe('none');
-    expect(quickViewDockKey(withCtrl('f'))).toBe('none');
+    expect(quickViewDockKey(withCtrl('p'))).toBe('none');
   });
 
   it('шаг и страница берутся из констант слоя', () => {
@@ -499,21 +506,36 @@ describe('клавиши Lister в поверхности: шаг, перечи�
 
   it('клавиши разрешаются готовым телом и той формой, что на экране', () => {
     const text = ready(utf8Text);
-    expect(quickViewCaps(text, planQuickView(entry(), text))).toEqual({ zoom: true, mode: true });
+    expect(quickViewCaps(text, planQuickView(entry(), text))).toEqual({ zoom: true, mode: true, search: true });
     // Пока файл читается, ни масштаб, ни страница не видны: клавиша меняла бы невидимое
     // состояние, и журнал показал бы действие без результата.
     expect(quickViewCaps({ status: 'loading' }, planQuickView(entry(), { status: 'loading' })))
-      .toEqual({ zoom: false, mode: false });
+      .toEqual({ zoom: false, mode: false, search: false });
     // Плеер не масштабируется, но страница ему тоже чужая: звук разбора байт не касается.
     const audioBytes = new Uint8Array(ID3);
     const audio = ready(audioBytes, { endReached: true });
     expect(quickViewCaps(audio, planQuickView(entry({ name: 'a.mp3', path: '/tmp/src/a.mp3', size: audioBytes.length }), audio)))
-      .toEqual({ zoom: false, mode: false });
+      .toEqual({ zoom: false, mode: false, search: false });
     // Двоичное тело — отказ по строке разбора, но цифра как раз обязана его снять: явный
     // выбор показывается как есть, иначе переключатель был бы декорацией.
     const binary = ready(BINARY);
     expect(quickViewCaps(binary, planQuickView(entry({ name: 'a.bin', path: '/tmp/src/a.bin', size: BINARY.length }), binary)))
-      .toEqual({ zoom: false, mode: true });
+      .toEqual({ zoom: false, mode: true, search: false });
+  });
+
+  it('поиск разрешён только текстовому показу', () => {
+    // Над отказом, пустым файлом, растром и плеером поля нет: клавиша остаётся панели,
+    // иначе `Ctrl+F` открывал бы строку, которая никогда ничего не найдёт.
+    const image = { kind: 'image', bar: 'картинка', mime: 'image/png', label: 'PNG', bytes: new Uint8Array(4), notice: null } as const;
+    const media = { kind: 'media', bar: 'аудио', mime: 'audio/mpeg', element: 'audio', label: 'MP3', bytes: new Uint8Array(4), notice: null } as const;
+    expect(quickViewCaps(ready(utf8Text), image)).toEqual({ zoom: true, mode: false, search: false });
+    expect(quickViewCaps(ready(utf8Text), media)).toEqual({ zoom: false, mode: false, search: false });
+    // Отказ по строке разбора остаётся текстовым телом для цифры: страница снимает сам
+    // отказ (Этап 194), поэтому `mode` здесь true, а поля поиска всё равно нет.
+    expect(quickViewCaps(ready(utf8Text), { kind: 'notice', bar: 'читаю', text: 'читаю файл…' }))
+      .toEqual({ zoom: false, mode: true, search: false });
+    expect(quickViewCaps(ready(utf8Text), { kind: 'empty', bar: 'пустой файл', text: 'файл пуст' }))
+      .toEqual({ zoom: false, mode: false, search: false });
   });
 
   it('подпись страницы молчит об автоопределении и называет ручной выбор', () => {
@@ -693,5 +715,139 @@ describe('ширина дока быстрого просмотра (TC 3.2, #33
     expect(HANDLE_CLASS.bottom).toContain('cursor-row-resize');
     // Четыре разных набора: одинаковый класс на двух гранях схлопнул бы ручку внутрь дока.
     expect(new Set(Object.values(HANDLE_CLASS)).size).toBe(4);
+  });
+});
+
+// Шаг 7 (Этап 195, TC 3.2, #331 (б)): поиск по показанному тексту. Числа и подписи
+// считает чистый слой, поэтому совпадения, переход через край, потолок и клавиши поля
+// проверяются здесь — в компонентах те же границы были бы только косвенным следом.
+describe('поиск по тексту поверхности (TC 3.2, #331 (б), шаг 7)', () => {
+  const bare = (key: string): QuickViewKeySignal => ({
+    key,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+  });
+  const withCtrl = (key: string): QuickViewKeySignal => ({ ...bare(key), ctrlKey: true });
+  const label = (over: Partial<Parameters<typeof quickViewSearchLabel>[0]> = {}) => quickViewSearchLabel({
+    open: true, query: 'ab', total: 3, at: 0, capped: false, wrapped: false, direction: 1, ...over,
+  });
+
+  it('совпадения ищутся без регистра и по всем вхождениям', () => {
+    expect(quickViewHits('aA b', 'a')).toEqual([{ start: 0, end: 1 }, { start: 1, end: 2 }]);
+    expect(quickViewHits('арбуз АРБУЗ', 'арбуз')).toEqual([{ start: 0, end: 5 }, { start: 6, end: 11 }]);
+    expect(quickViewHits('хх', 'а')).toEqual([]);
+    expect(quickViewHits('что угодно', '')).toEqual([]);
+  });
+
+  it('запрос — буквальный текст, а не регулярное выражение', () => {
+    // Без экранирования точка искала бы «любой символ», и счётчик показал бы всё тело.
+    expect(quickViewHits('a.b axb', '.')).toEqual([{ start: 1, end: 2 }]);
+    expect(quickViewHits('x+y x*y x?z', 'x*')).toEqual([{ start: 4, end: 6 }]);
+    expect(quickViewHits('a\\b', '\\')).toEqual([{ start: 1, end: 2 }]);
+  });
+
+  it('число совпадений ограничено потолком, и он достижим', () => {
+    const many = `a${'b'.repeat(10)}a`.repeat(10);
+    expect(quickViewHits(many, 'a').length).toBe(20);
+    const huge = 'a'.repeat(QUICK_VIEW_SEARCH_MAX_HITS * 2);
+    expect(quickViewHits(huge, 'a')).toHaveLength(QUICK_VIEW_SEARCH_MAX_HITS);
+  });
+
+  it('шаг идёт по кругу в обе стороны и стоит на одном совпадении', () => {
+    expect(quickViewHitStep(0, -1, 1)).toBeNull();
+    expect(quickViewHitStep(0, 2, -1)).toBeNull();
+    // Пока пользователь ещё не выбирал (`at` = -1), первое `Enter` даёт начало списка.
+    expect(quickViewHitStep(3, -1, 1)).toBe(0);
+    expect(quickViewHitStep(3, -1, -1)).toBe(2);
+    expect(quickViewHitStep(3, 0, 1)).toBe(1);
+    expect(quickViewHitStep(3, 2, 1)).toBe(0);
+    expect(quickViewHitStep(3, 0, -1)).toBe(2);
+    expect(quickViewHitStep(1, 0, 1)).toBe(0);
+    expect(quickViewHitStep(1, 0, -1)).toBe(0);
+  });
+
+  it('переход через край называется, а обычный шаг — нет', () => {
+    expect(quickViewHitWraps(0, -1, 1)).toBe(false);
+    // Пустой список не замыкается ни в какую сторону: «совпадений нет» и переход — взаимоисключающие
+    // строки статуса, иначе счётчик обещал бы круг там, где идти некуда.
+    expect(quickViewHitWraps(0, 0, 1)).toBe(false);
+    expect(quickViewHitWraps(0, 2, -1)).toBe(false);
+    expect(quickViewHitWraps(3, -1, 1)).toBe(false);
+    expect(quickViewHitWraps(3, 1, 1)).toBe(false);
+    expect(quickViewHitWraps(3, 1, -1)).toBe(false);
+    expect(quickViewHitWraps(3, 2, 1)).toBe(true);
+    expect(quickViewHitWraps(3, 0, -1)).toBe(true);
+    // Одно совпадение — всегда круг: пользователю важно, что дальше идти некуда.
+    expect(quickViewHitWraps(1, 0, 1)).toBe(true);
+  });
+
+  it('строка статуса называет счётчик, отказ и границу потолка', () => {
+    expect(quickViewSearchLabel({ open: false, query: 'ab', total: 3, at: 0, capped: false, wrapped: false, direction: 1 })).toBeNull();
+    expect(label({ query: '' })).toBe('введите текст поиска');
+    expect(label({ total: 0, at: -1 })).toBe('совпадений нет');
+    expect(label()).toBe('1 из 3');
+    expect(label({ at: 2 })).toBe('3 из 3');
+    // Число за подписью — фактический счётчик, а не константа: «не менее» обязана
+    // совпадать с тем, что слой реально нашёл.
+    expect(label({ capped: true, total: QUICK_VIEW_SEARCH_MAX_HITS }))
+      .toBe(`1 из не менее ${QUICK_VIEW_SEARCH_MAX_HITS}`);
+    expect(label({ wrapped: true })).toBe('1 из 3 · с начала');
+    expect(label({ at: 2, wrapped: true, direction: -1 })).toBe('3 из 3 · с конца');
+  });
+
+  it('поле ввода имеет приоритет над клавишами поверхности', () => {
+    expect(quickViewFieldKey(bare('Enter'))).toBe('next');
+    expect(quickViewFieldKey({ ...bare('Enter'), shiftKey: true })).toBe('prev');
+    expect(quickViewFieldKey(bare('Escape'))).toBe('close');
+    expect(quickViewFieldKey(withCtrl('f'))).toBe('again');
+    expect(quickViewFieldKey(bare('F7'))).toBe('again');
+    // Набор текста — буквы и свои клавиши браузера: поверхность обязана их не трогать.
+    for (const key of ['n', 'p', 'q', '1', 'ArrowDown', 'Tab', 'Backspace', ' ']) {
+      expect(quickViewFieldKey(bare(key))).toBe('none');
+    }
+    expect(quickViewFieldKey({ ...bare('F7'), shiftKey: true })).toBe('none');
+    expect(quickViewFieldKey({ ...bare('F7'), altKey: true })).toBe('none');
+    // `Ctrl+Shift+F` донорским не считается: со сдвигом поле читает только голый ввод, иначе
+    // строка перехватила бы клавишу, которую поверхность не просит.
+    expect(quickViewFieldKey({ ...withCtrl('f'), shiftKey: true })).toBe('none');
+    expect(quickViewFieldKey({ ...withCtrl('f'), metaKey: true })).toBe('none');
+    expect(quickViewFieldKey({ ...withCtrl('f'), altKey: true })).toBe('none');
+    expect(quickViewFieldKey({ ...bare('Enter'), altKey: true })).toBe('none');
+    expect(quickViewFieldKey({ ...withCtrl('a'), })).toBe('none');
+    expect(quickViewFieldKey({ ...bare('Escape'), ctrlKey: true })).toBe('none');
+  });
+
+  it('владение клавишами определяется якорем поля, а не тегом', () => {
+    const input = document.createElement('input');
+    expect(quickViewFieldOwns(input)).toBe(false);
+    input.setAttribute('data-qv-field', '');
+    expect(quickViewFieldOwns(input)).toBe(true);
+    expect(quickViewFieldOwns(null)).toBe(false);
+    expect(quickViewFieldOwns(document.createElement('div'))).toBe(false);
+  });
+
+  it('поверхность берёт донорские клавиши поиска', () => {
+    // «CTRL+F (or F7) to search» — `.sandbox/lister-donor-text.txt:52`.
+    expect(quickViewDockKey(withCtrl('f'))).toBe('search');
+    expect(quickViewDockKey(withCtrl('F'))).toBe('search');
+    expect(quickViewDockKey({ ...bare('f'), metaKey: true })).toBe('search');
+    expect(quickViewDockKey(bare('F7'))).toBe('search');
+    // Сдвиг и `Alt` остаются своими владельцами: `Shift+F7` — каталог в приёмнике,
+    // `Alt+F7` — расширенный поиск, `Ctrl+Shift+F` — ничего из донорского списка.
+    expect(quickViewDockKey({ ...bare('F7'), shiftKey: true })).toBe('none');
+    expect(quickViewDockKey({ ...bare('F7'), altKey: true })).toBe('none');
+    // `Ctrl+F7` в списке донора не значится: с `Ctrl` поверхность читает только `F`.
+    expect(quickViewDockKey({ ...bare('F7'), ctrlKey: true })).toBe('none');
+    expect(quickViewDockKey({ ...withCtrl('f'), shiftKey: true })).toBe('none');
+    expect(quickViewDockKey(bare('f'))).toBe('none');
+  });
+
+  it('подвалы обеих поверхностей называют поиск', () => {
+    expect(QUICK_VIEW_HINT).toContain('Ctrl+F и F7 — поиск по тексту');
+    expect(QUICK_WINDOW_HINT).toContain('Ctrl+F и F7 — поиск по тексту');
+    expect(QUICK_VIEW_HINT).toContain('Shift+Enter — предыдущее');
+    expect(QUICK_WINDOW_HINT).toContain('Shift+Enter — предыдущее');
   });
 });

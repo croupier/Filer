@@ -3,6 +3,7 @@ import type { RenderResult } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 import { QuickViewWindow } from './QuickViewWindow';
+import { QuickViewPane } from './QuickViewPane';
 import type { QuickViewEntry } from '../lib/quickView';
 import type { DirectoryFootprint } from '../lib/files';
 import type { PreviewView } from '../lib/preview';
@@ -250,5 +251,153 @@ describe('отдельное окно быстрого просмотра (TC 3.
     expect(hint).toContain('цифры — кодировка');
     expect(hint).toContain('n и p — соседние файлы');
     expect(hint).toContain('F2 — перечитать');
+  });
+});
+
+// Шаг 7 (Этап 195, TC 3.2, #331 (б)): поиск в отдельном окне. Форма общая с доком, поэтому
+// здесь проверяются отличия: свои якоря разметки, закрытие строки вместо закрытия окна
+// и то, что две открытые поверхности не делят поле и подсветку (замер Этапа 191).
+describe('окно: поиск по тексту (TC 3.2, #331 (б), шаг 7)', () => {
+  const barEl = () => query('[data-qw-search-bar]');
+  const field = () => document.querySelector<HTMLInputElement>('[data-qw-search]');
+  const status = () => query('[data-qw-search-status]')?.textContent;
+  const hitText = () => query('[data-qw-hit]')?.textContent;
+
+  it('Ctrl+F и F7 открывают строку окна, не закрывая его', () => {
+    const { onClose, onWindowKey } = renderWindow({ view: textView('раз два три\nраз') });
+    expect(fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true })).toBe(false);
+    expect(barEl()).not.toBeNull();
+    expect(field()).not.toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onWindowKey).not.toHaveBeenCalled();
+    // Строка снимается своей кнопкой: на оболочке `Esc` закрывает окно, а не поиск, и это
+    // главное отличие окна от дока (TC 3.2, #331 (б), шаг 7).
+    fireEvent.click(screen.getByRole('button', { name: 'Закрыть поиск в быстром просмотре' }));
+    expect(barEl()).toBeNull();
+    expect(onClose, 'кнопка поиска не закрывает окно').not.toHaveBeenCalled();
+    expect(fireEvent.keyDown(shell(), { key: 'F7' })).toBe(false);
+    expect(barEl()).not.toBeNull();
+    expect(onWindowKey).not.toHaveBeenCalled();
+  });
+
+  it('поле окна получает фокус и не исполняет его клавиши', () => {
+    const { onWindowKey } = renderWindow({ view: textView('раз два три\nраз') });
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    const input = field()!;
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: 'раз' } });
+    expect(status()).toBe('1 из 2');
+    expect(hitText()).toBe('раз');
+    expect(fireEvent.keyDown(input, { key: 'q' })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: 'n' })).toBe(true);
+    expect(onWindowKey, 'буквы набора — не команды окна').not.toHaveBeenCalled();
+  });
+
+  it('Enter в поле шагает, а не закрывает окно', () => {
+    const { onClose, onWindowKey } = renderWindow({ view: textView('раз два три\nраз') });
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    const input = field()!;
+    fireEvent.change(input, { target: { value: 'раз' } });
+    expect(fireEvent.keyDown(input, { key: 'Enter' })).toBe(false);
+    expect(status()).toBe('2 из 2');
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+    expect(status()).toBe('1 из 2');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onWindowKey).not.toHaveBeenCalled();
+  });
+
+  it('Esc в поле снимает строку и оставляет окно, фокус возвращается оболочке', () => {
+    const { onClose, onWindowKey } = renderWindow({ view: textView('раз два три\nраз') });
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    const input = field()!;
+    fireEvent.change(input, { target: { value: 'раз' } });
+    expect(fireEvent.keyDown(input, { key: 'Escape' })).toBe(false);
+    expect(barEl()).toBeNull();
+    expect(query('[data-qw-hit]')).toBeNull();
+    expect(onClose, 'Esc внутри строки не закрывает окно').not.toHaveBeenCalled();
+    expect(onWindowKey).not.toHaveBeenCalled();
+    expect(document.activeElement, 'фокус остаётся в окне, а не падает в body').toBe(shell());
+    // Вне строки та же клавиша по-прежнему закрывает окно.
+    expect(fireEvent.keyDown(shell(), { key: 'Escape' })).toBe(false);
+    expect(onWindowKey).toHaveBeenLastCalledWith('deactivate');
+  });
+
+  it('подсветка не правит показанные байты', () => {
+    const content = 'раз два три\nраз';
+    renderWindow({ view: textView(content) });
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    fireEvent.change(field()!, { target: { value: 'два' } });
+    expect(hitText()).toBe('два');
+    expect(bodyText()).toBe(content);
+  });
+
+  it('на растре клавиша поиска остаётся приложению', () => {
+    const { onWindowKey } = renderWindow({
+      entry: file({ name: 'shot.png', path: 'D:\\notes\\shot.png', size: PNG.length }),
+      view: { status: 'ready', bytes: PNG, endReached: true },
+    });
+    const seen: string[] = [];
+    const spy = (event: KeyboardEvent) => {
+      seen.push(event.key);
+    };
+    window.addEventListener('keydown', spy);
+    try {
+      expect(fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true })).toBe(true);
+      expect(fireEvent.keyDown(shell(), { key: 'F7' })).toBe(true);
+    } finally {
+      window.removeEventListener('keydown', spy);
+    }
+    expect(barEl()).toBeNull();
+    expect(seen).toEqual(['f', 'F7']);
+    expect(onWindowKey).not.toHaveBeenCalled();
+  });
+
+  it('док и окно имеют свои поле, строку и подсветку', () => {
+    const view = textView('раз два три\nраз');
+    const surface = render(
+      <>
+        <QuickViewPane
+          side="right"
+          edge="left"
+          width={null}
+          entry={file()}
+          view={view}
+          footprint={{ status: 'idle' }}
+          onClose={vi.fn()}
+          onDockKey={vi.fn()}
+          onWidth={vi.fn()}
+        />
+        <QuickViewWindow side="right" entry={file()} view={view} footprint={{ status: 'idle' }} onClose={vi.fn()} onWindowKey={vi.fn()} />
+      </>,
+    );
+    try {
+      // Порядок в DOM фиксирует владельца: док рисуется раньше окна (замер Этапа 191).
+      const fields = document.querySelectorAll('[data-qv-field]');
+      expect(fields).toHaveLength(0);
+      fireEvent.keyDown(document.querySelector('[data-quick-view-dock="right"]')!, { key: 'f', ctrlKey: true });
+      fireEvent.keyDown(document.querySelector('[data-quick-view-window="right"]')!, { key: 'f', ctrlKey: true });
+      expect(document.querySelectorAll('[data-qv-search-bar]')).toHaveLength(1);
+      expect(document.querySelectorAll('[data-qw-search-bar]')).toHaveLength(1);
+      const all = document.querySelectorAll('[data-qv-field]');
+      expect(all).toHaveLength(2);
+      const dockField = all[0] as HTMLInputElement;
+      const windowField = all[1] as HTMLInputElement;
+      // Доступные имена полей различаются: одинаковая подпись превратила бы «Найти в тексте»
+      // в одно имя на две поверхности, и расширитель экрана не сказал бы, где курсор.
+      expect(dockField.getAttribute('aria-label')).toBe('Текст поиска в доке быстрого просмотра');
+      expect(windowField.getAttribute('aria-label')).toBe('Текст поиска в окне быстрого просмотра');
+      fireEvent.change(dockField, { target: { value: 'раз' } });
+      fireEvent.change(windowField, { target: { value: 'два' } });
+      expect(document.querySelectorAll('[data-qv-hit]')).toHaveLength(1);
+      expect(document.querySelectorAll('[data-qw-hit]')).toHaveLength(1);
+      expect(document.querySelector('[data-quick-view-dock="right"] [data-qv-hit]')?.textContent).toBe('раз');
+      expect(document.querySelector('[data-quick-view-window="right"] [data-qw-hit]')?.textContent).toBe('два');
+      // Шаг в доке не двигает окно: счётчики принадлежат поверхностям, а не приложению.
+      fireEvent.keyDown(dockField, { key: 'Enter' });
+      expect(document.querySelector('[data-qv-search-status]')?.textContent).toBe('2 из 2');
+      expect(document.querySelector('[data-qw-search-status]')?.textContent).toBe('1 из 1');
+    } finally {
+      surface.unmount();
+    }
   });
 });

@@ -9,7 +9,7 @@ import {
   type FootprintState,
   type QuickViewEntry,
 } from '../lib/quickView';
-import { QuickViewBody, quickViewScalePlaques, useQuickViewSurface, type QuickViewOwnerAction } from './QuickViewBody';
+import { QuickViewBody, QuickViewSearchBar, quickViewScalePlaques, useQuickViewSurface, type QuickViewOwnerAction } from './QuickViewBody';
 import type { PreviewView } from '../lib/preview';
 import type { PanelSide } from '../types';
 
@@ -26,6 +26,10 @@ import type { PanelSide } from '../types';
 /// поверхность одна и та же — «which is also based on Lister». Зум, страница разбора, шаг
 /// по списку и перечитка берутся из того же хука, что у дока; разнятся рамка, заголовок и
 /// то, что делает клавиша выключения.
+///
+/// Этап 195 (TC 3.2, #331 (б), шаг 7): там же живёт и поиск по телу (`Ctrl+F`, `F7`). Для
+/// окна он важнее, чем для дока: у донора отдельное окно Quick View — полноценный Lister,
+/// а `Esc` внутри строки снимает именно строку, потому что тот же `Esc` вне её закрывает окно.
 
 export interface QuickViewWindowProps {
   /// Сторона-источник: чей курсор показывает окно. Нужна разметке, чтобы проверка отличила
@@ -43,12 +47,14 @@ export interface QuickViewWindowProps {
 
 export function QuickViewWindow({ side, entry, view, footprint, onClose, onWindowKey }: QuickViewWindowProps) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const quickView = useQuickViewSurface(bodyRef, entry, view, 'window', onWindowKey);
+  const shellRef = useRef<HTMLElement | null>(null);
+  const quickView = useQuickViewSurface(shellRef, bodyRef, entry, view, 'window', onWindowKey);
   const { surface, zoom, mode } = quickView;
   const plaques = quickViewScalePlaques(zoom, mode, surface);
 
   return (
     <section
+      ref={shellRef}
       data-quick-view-window={side}
       role="dialog"
       aria-label={quickWindowTitle()}
@@ -86,7 +92,25 @@ export function QuickViewWindow({ side, entry, view, footprint, onClose, onWindo
         </button>
       </div>
 
-      <QuickViewBody entry={entry} surface={surface} footprint={footprint} zoom={zoom} bodyRef={bodyRef} />
+      <QuickViewSearchBar
+        owner="window"
+        search={quickView.search}
+        fieldRef={quickView.fieldRef}
+        onQuery={quickView.setQuery}
+        onStep={quickView.stepSearch}
+        onClose={quickView.closeSearch}
+      />
+
+      <QuickViewBody
+        entry={entry}
+        surface={surface}
+        footprint={footprint}
+        zoom={zoom}
+        bodyRef={bodyRef}
+        owner="window"
+        hit={quickView.hit}
+        hitRef={quickView.hitRef}
+      />
 
       <p className="shrink-0 border-t border-white/8 px-3 py-1.5 text-[11px] text-slate-500" data-qw-hint>
         {QUICK_WINDOW_HINT}

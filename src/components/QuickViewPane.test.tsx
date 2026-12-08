@@ -821,3 +821,208 @@ describe('ширина дока быстрого просмотра (TC 3.2, #33
     expect(onWidth).not.toHaveBeenCalled();
   });
 });
+
+// Шаг 7 (Этап 195, TC 3.2, #331 (б)): поиск по телу дока. Чистый слой считает числа,
+// здесь проверяется то, чего слой не видит: что строка появляется от своей клавиши, поле
+// получает фокус, набор текста не исполняет клавиши поверхности и что найденное подсвечено.
+describe('док: поиск по тексту (TC 3.2, #331 (б), шаг 7)', () => {
+  const barEl = () => query('[data-qv-search-bar]');
+  const field = () => document.querySelector<HTMLInputElement>('[data-qv-field]');
+  const status = () => query('[data-qv-search-status]')?.textContent;
+  const hitText = () => query('[data-qv-hit]')?.textContent;
+  const hits = () => document.querySelectorAll('[data-qv-hit]');
+
+  it('пока поиск не позван, строки и подсветки нет', () => {
+    renderPane({ view: textView('раз два три\nраз') });
+    expect(barEl()).toBeNull();
+    expect(hits()).toHaveLength(0);
+  });
+
+  it('Ctrl+F и F7 открывают строку и не уходят владельцу', () => {
+    const { onDockKey } = renderPane({ view: textView('раз два три\nраз') });
+    expect(fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true })).toBe(false);
+    expect(barEl()).not.toBeNull();
+    expect(field()).not.toBeNull();
+    expect(onDockKey).not.toHaveBeenCalled();
+    // `F7` — та же донорская клавиша: без сдвига и `Alt` её берёт док, а не «Новый каталог».
+    // Строка снимается своей кнопкой: `Esc` на оболочке относится к выключению режима, а не
+    // к поиску, и закрытия строки от него не наступает.
+    fireEvent.click(screen.getByRole('button', { name: 'Закрыть поиск в быстром просмотре' }));
+    expect(barEl()).toBeNull();
+    expect(fireEvent.keyDown(shell(), { key: 'F7' })).toBe(false);
+    expect(barEl()).not.toBeNull();
+    expect(onDockKey).not.toHaveBeenCalled();
+  });
+
+  it('поле получает фокус, и клавиши поверхности внутри поля — набор текста', () => {
+    const { onDockKey } = renderPane({ view: textView('раз два три\nраз') });
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    const input = field();
+    expect(input).not.toBeNull();
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input!, { target: { value: 'раз' } });
+    expect(status()).toBe('1 из 2');
+    expect(hitText()).toBe('раз');
+    // `n`, `p`, `q`, `F2` и цифры — команды дока; внутри поля это буквы, и док
+    // не имеет права их ни исполнять, ни глушить.
+    for (const key of ['n', 'p', 'q', '1', 'F2']) {
+      expect(fireEvent.keyDown(input!, { key })).toBe(true);
+    }
+    expect(onDockKey).not.toHaveBeenCalled();
+    expect(status(), 'буква в поле не сбивает выбранное совпадение').toBe('1 из 2');
+  });
+
+  it('Enter и Shift+Enter шагают по совпадениям через край', () => {
+    const { onDockKey } = renderPane({ view: textView('раз два три\nраз') });
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    const input = field()!;
+    fireEvent.change(input, { target: { value: 'раз' } });
+    expect(status()).toBe('1 из 2');
+    expect(fireEvent.keyDown(input, { key: 'Enter' })).toBe(false);
+    expect(status()).toBe('2 из 2');
+    // Переход через край назван: без подписи пользователь не понял бы, что список замкнулся.
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(status()).toBe('1 из 2 · с начала');
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+    expect(status()).toBe('2 из 2 · с конца');
+    expect(onDockKey).not.toHaveBeenCalled();
+    expect(hits()).toHaveLength(1);
+  });
+
+  it('найденное подсвечено, и тело от поиска не изменилось', () => {
+    const content = 'раз два три\nраз';
+    renderPane({ view: textView(content) });
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    fireEvent.change(field()!, { target: { value: 'два' } });
+    expect(hitText()).toBe('два');
+    expect(bodyText(), 'подсветка не имеет права править показанные байты').toBe(content);
+  });
+
+  it('пустой запрос и его отсутствие названы строкой, а не молчанием', () => {
+    renderPane({ view: textView('раз два три\nраз') });
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    expect(status()).toBe('введите текст поиска');
+    fireEvent.change(field()!, { target: { value: 'кошка' } });
+    expect(status()).toBe('совпадений нет');
+    expect(hits()).toHaveLength(0);
+  });
+
+  it('повторный Ctrl+F в поле перебирает счётчик с начала', () => {
+    renderPane({ view: textView('раз два три\nраз') });
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    const input = field()!;
+    fireEvent.change(input, { target: { value: 'раз' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(status()).toBe('2 из 2');
+    fireEvent.keyDown(input, { key: 'f', ctrlKey: true });
+    expect(status()).toBe('1 из 2');
+  });
+
+  it('Esc снимает строку, оставляет поверхность открытой и возвращает фокус доку', () => {
+    const { onClose, onDockKey } = renderPane({ view: textView('раз два три\nраз') });
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    const input = field()!;
+    fireEvent.change(input, { target: { value: 'раз' } });
+    expect(fireEvent.keyDown(input, { key: 'Escape' })).toBe(false);
+    expect(barEl()).toBeNull();
+    expect(hits(), 'гаснет и подсветка: строки нет, а указала бы она на чужой кадр').toHaveLength(0);
+    expect(onDockKey, 'Esc внутри строки — не выключение режима').not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(document.activeElement, 'фокус обязан остаться в доке, а не упасть в body').toBe(shell());
+    // Снятие строки не стирает набор: повторный вызов возвращает прошлый запрос выделенным
+    // целиком, как донорская строка Lister, что помнит предыдущий поиск (`replace 1`).
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    expect(field()?.value).toBe('раз');
+    expect(field()?.selectionStart, 'набор выделен: ввод сразу заменяет прошлый запрос').toBe(0);
+    expect(field()?.selectionEnd).toBe(3);
+  });
+
+  it('кнопки строки шагают и закрывают поиск', () => {
+    const { onDockKey } = renderPane({ view: textView('раз два три\nраз') });
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    fireEvent.change(field()!, { target: { value: 'раз' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Следующее совпадение' }));
+    expect(status()).toBe('2 из 2');
+    fireEvent.click(screen.getByRole('button', { name: 'Предыдущее совпадение' }));
+    expect(status()).toBe('1 из 2');
+    fireEvent.click(screen.getByRole('button', { name: 'Закрыть поиск в быстром просмотре' }));
+    expect(barEl()).toBeNull();
+    expect(document.activeElement).toBe(shell());
+    expect(onDockKey).not.toHaveBeenCalled();
+  });
+
+  it('поиск берётся только на тексте: растр оставляет клавишу панели', () => {
+    const { onDockKey } = renderPane({
+      entry: file({ name: 'shot.png', path: 'D:\\notes\\shot.png', size: PNG.length }),
+      view: body(PNG),
+    });
+    const seen: string[] = [];
+    const spy = (event: KeyboardEvent) => {
+      seen.push(event.key);
+    };
+    window.addEventListener('keydown', spy);
+    try {
+      expect(fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true })).toBe(true);
+      expect(fireEvent.keyDown(shell(), { key: 'F7' })).toBe(true);
+    } finally {
+      window.removeEventListener('keydown', spy);
+    }
+    expect(barEl()).toBeNull();
+    expect(seen, 'на растре клавиша обязана дожить до приложения').toEqual(['f', 'F7']);
+    expect(onDockKey).not.toHaveBeenCalled();
+  });
+
+  it('смена запроса начинает счётчик с первого совпадения', () => {
+    renderPane({ view: textView('раз два три\nраз') });
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    const input = field()!;
+    fireEvent.change(input, { target: { value: 'а' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(status()).toBe('2 из 3');
+    // Узкий запрос короче прошлой позиции: счётчик обязан вернуться на первое совпадение,
+    // иначе он показал бы «2 из 1» и подсветка указала бы в пустоту.
+    fireEvent.change(input, { target: { value: 'два' } });
+    expect(status()).toBe('1 из 1');
+    expect(hitText()).toBe('два');
+  });
+
+  it('новое тело начинает счётчик заново', () => {
+    const { rerenderProps } = renderPane({ view: textView('раз два три\nраз') });
+    fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+    fireEvent.change(field()!, { target: { value: 'раз' } });
+    fireEvent.keyDown(field()!, { key: 'Enter' });
+    expect(status()).toBe('2 из 2');
+    // Шаг курсора по списку: запрос живёт, но позиция считается по новому телу.
+    rerenderProps({ view: textView('раз\nраз\nраз') });
+    expect(status()).toBe('1 из 3');
+    // Первый шаг после смены тела обязан считаться от первого совпадения нового файла:
+    // без признака тела он продолзил бы позицию прошлого («3 из 3») и подсветка указала бы
+    // в другую строку того же слова.
+    fireEvent.keyDown(field()!, { key: 'Enter' });
+    expect(status()).toBe('1 из 3');
+    fireEvent.keyDown(field()!, { key: 'Enter' });
+    expect(status()).toBe('2 из 3');
+    expect(hitText()).toBe('раз');
+  });
+
+  it('прокрутка к совпадению идёт после подсветки', () => {
+    const calls: Element[] = [];
+    const proto = Element.prototype as unknown as { scrollIntoView?: (this: Element) => void };
+    const prev = proto.scrollIntoView;
+    proto.scrollIntoView = function scrollIntoView(this: Element) {
+      calls.push(this);
+    };
+    try {
+      renderPane({ view: textView('раз два три\nраз') });
+      fireEvent.keyDown(shell(), { key: 'f', ctrlKey: true });
+      expect(calls, 'без совпадений прокрутки быть не может').toHaveLength(0);
+      fireEvent.change(field()!, { target: { value: 'раз' } });
+      expect(calls).toHaveLength(1);
+      fireEvent.keyDown(field()!, { key: 'Enter' });
+      expect(calls).toHaveLength(2);
+    } finally {
+      if (prev === undefined) delete proto.scrollIntoView;
+      else proto.scrollIntoView = prev;
+    }
+  });
+});

@@ -14,7 +14,7 @@ import {
   type QuickViewEdge,
   type QuickViewEntry,
 } from '../lib/quickView';
-import { QuickViewBody, quickViewScalePlaques, useQuickViewSurface, type QuickViewOwnerAction } from './QuickViewBody';
+import { QuickViewBody, QuickViewSearchBar, quickViewScalePlaques, useQuickViewSurface, type QuickViewOwnerAction } from './QuickViewBody';
 import type { PreviewView } from '../lib/preview';
 import type { PanelSide } from '../types';
 
@@ -71,7 +71,7 @@ export function QuickViewPane({
 }: QuickViewPaneProps) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const shellRef = useRef<HTMLElement | null>(null);
-  const quickView = useQuickViewSurface(bodyRef, entry, view, 'dock', onDockKey);
+  const quickView = useQuickViewSurface(shellRef, bodyRef, entry, view, 'dock', onDockKey);
   const { surface, zoom, mode } = quickView;
   const plaques = quickViewScalePlaques(zoom, mode, surface);
   /// Перетаскивание: стартовая ширина и стартовая координата мыши берутся на `mousedown`,
@@ -158,7 +158,25 @@ export function QuickViewPane({
         </button>
       </div>
 
-      <QuickViewBody entry={entry} surface={surface} footprint={footprint} zoom={zoom} bodyRef={bodyRef} />
+      <QuickViewSearchBar
+        owner="dock"
+        search={quickView.search}
+        fieldRef={quickView.fieldRef}
+        onQuery={quickView.setQuery}
+        onStep={quickView.stepSearch}
+        onClose={quickView.closeSearch}
+      />
+
+      <QuickViewBody
+        entry={entry}
+        surface={surface}
+        footprint={footprint}
+        zoom={zoom}
+        bodyRef={bodyRef}
+        owner="dock"
+        hit={quickView.hit}
+        hitRef={quickView.hitRef}
+      />
 
       <p className="shrink-0 border-t border-white/8 px-3 py-1.5 text-[11px] text-slate-500" data-qv-hint>
         {QUICK_VIEW_HINT}

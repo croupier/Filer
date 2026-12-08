@@ -263,13 +263,14 @@ export const QUICK_VIEW_EMPTY_BAR = 'быстрый просмотр — спи�
 
 /// Подсказка в подвале дока: чем выключить и почему список продолжает слушаться.
 /// Строка называет и активацию (TC 3.2, #331 (б)): док принимает фокус по `Tab`,
-/// а его клавиши действуют только пока фокус в доке.
-export const QUICK_VIEW_HINT = 'Ctrl+Q — выключить; стрелки панели листают список, док следует за курсором; Tab — войти в док, в доке: стрелки и PgUp/PgDn листают тело, +/- и Ctrl+0 — масштаб, цифры — кодировка, n и p — соседние файлы, F2 — перечитать, Esc и Tab — выход';
+/// а его клавиши действуют только пока фокус в доке. Поиск назван со своими клавишами
+/// (шаг 7, Этап 195), потому что `Esc` внутри строки снимает строку, а вне её — выход.
+export const QUICK_VIEW_HINT = 'Ctrl+Q — выключить; стрелки панели листают список, док следует за курсором; Tab — войти в док, в доке: стрелки и PgUp/PgDn листают тело, +/- и Ctrl+0 — масштаб, цифры — кодировка, Ctrl+F и F7 — поиск по тексту (Enter — следующее совпадение, Shift+Enter — предыдущее, Esc — снять строку), n и p — соседние файлы, F2 — перечитать, Esc и Tab — выход';
 
 /// Подсказка в подвале отдельного окна (TC 3.2, #331 (в)). Окно не мешает панели: у донора
 /// это окно Lister, открытое поверх, а список продолжает вести показ, поэтому строка
 /// называет и клавишу закрытия, и независимость от дока.
-export const QUICK_WINDOW_HINT = 'Ctrl+Shift+Q — закрыть окно; стрелки панели листают список, окно следует за курсором; в окне: стрелки и PgUp/PgDn листают тело, +/- и Ctrl+0 — масштаб, цифры — кодировка, n и p — соседние файлы, F2 — перечитать, Esc — закрытие, Tab — фокус панели';
+export const QUICK_WINDOW_HINT = 'Ctrl+Shift+Q — закрыть окно; стрелки панели листают список, окно следует за курсором; в окне: стрелки и PgUp/PgDn листают тело, +/- и Ctrl+0 — масштаб, цифры — кодировка, Ctrl+F и F7 — поиск по тексту (Enter — следующее совпадение, Shift+Enter — предыдущее, Esc — снять строку), n и p — соседние файлы, F2 — перечитать, Esc — закрытие, Tab — фокус панели';
 
 /// Подпись размера дока для подсказки и журнала: `null` — «по панели», потому что
 /// собственная ширина ещё не сохранена и док делит дорожку противоположной панели.
@@ -363,8 +364,9 @@ export const QUICK_VIEW_PAGE_STEP = 400;
 /// the keys n (next) and p (previous file)», `.sandbox/tc-help/listercontents.htm`), перечитка
 /// (`F2`), зум (`+`/`-`, `Ctrl+0` — «The font size can be increased or decreased using the
 /// +/- keys on the numeric keypad … Ctrl+0 resets» там же) и выбор страницы цифрой
-/// (`.sandbox/tc-help/lister__encoding_menu.htm`). Поиск `Ctrl+F`/`F7` — следующий шаг строки:
-/// он требует своего поля ввода, а не новой ветки в этом разборе.
+/// (`.sandbox/tc-help/lister__encoding_menu.htm`). Поиск — `quickViewFieldKey` ниже: у донора
+/// он начинается с той же клавиши, что и здесь (`CTRL+F (or F7) to search`), но требует своего
+/// поля ввода, а не новой ветки в этом разборе.
 export type QuickViewDockKey =
   | 'deactivate'
   | 'return'
@@ -376,6 +378,7 @@ export type QuickViewDockKey =
   | 'zoom-out'
   | 'zoom-reset'
   | 'encoding'
+  | 'search'
   | 'none';
 
 export interface QuickViewKeySignal {
@@ -407,9 +410,22 @@ export function quickViewDockKey(signal: QuickViewKeySignal): QuickViewDockKey {
   // `Ctrl+Tab` остаётся системным переходом по контролам: поверхность отвечает на голый `Tab`
   // и на `Shift+Tab`, которые в списке ничем другим не заняты.
   if (!cmd && signal.key === 'Tab') return 'return';
-  // `Ctrl+0` — донорский сброс масштаба. Остальные клавиши с `Ctrl`/`Meta` поверхности чужие:
-  // `Ctrl+F` и `Ctrl+A` у own-слоёв, `Ctrl+стрелка` у панели.
-  if (cmd) return !signal.shiftKey && signal.key === '0' ? 'zoom-reset' : 'none';
+  // Поиск (TC 3.2, #331 (б), шаг 7): `Ctrl+F` и `F7` — донорские клавиши Lister («CTRL+F (or
+  // F7) to search», `.sandbox/lister-donor-text.txt:52`, и там же про док: «you can use the
+  // same keyboard shortcuts as in Lister. For example CTRL+F (or F7) to search»). Голая `F7`
+  // вне поверхности остаётся приложением «Новый каталог», а `Shift+F7` — своим (каталог в
+  // приёмнике): поверхность берёт только голые клавиши, и то лишь пока тело показано текстом
+  // (`quickViewCaps.search`). `Alt` здесь не проверяется: `Alt+F7` (расширенный поиск) отсекается
+  // стражем в начале функции, и второе условие на том же входе было бы мёртвым кодом.
+  if (!cmd && !signal.shiftKey && signal.key === 'F7') return 'search';
+  // `Ctrl+0` — донорский сброс масштаба. `Ctrl+F` — донорский поиск. Остальные клавиши с
+  // `Ctrl`/`Meta` поверхности чужие: `Ctrl+A` у own-слоёв, `Ctrl+стрелка` у панели.
+  if (cmd) {
+    if (signal.shiftKey) return 'none';
+    if (signal.key === '0') return 'zoom-reset';
+    if (letter === 'f') return 'search';
+    return 'none';
+  }
   // `Shift` здесь нужен самой клавише: на основной строке `+` — это `Shift+=`, и отказ по
   // сдвигу отрезал бы донорское приближение. Остальные клавиши с `Shift` остаются владельцам:
   // `Shift+стрелка` расширяет выделение, `Shift+Tab` отдаёт фокус назад — её обрабатывает
@@ -508,11 +524,18 @@ export function quickViewZoomable(surface: QuickViewSurface): boolean {
 /// страница меняет разбор байт, поэтому она доступна на любом готовом теле, кроме растра и
 /// медиа — их форма определяется магическими байтами до разбора, и цифра не изменила бы ни
 /// картинки, ни плеера. До готовности тела цифра тоже молчит: «читаю файл…» не имеет байт.
-export function quickViewCaps(view: PreviewView, surface: QuickViewSurface): { zoom: boolean; mode: boolean } {
+/// `search` — текст: у отказа, пустого файла, растра и плеера нет байт, в которых есть что
+/// подбирать, и поле над ними обещало бы поиск, который ничего не найдёт никогда.
+export function quickViewCaps(view: PreviewView, surface: QuickViewSurface): {
+  zoom: boolean;
+  mode: boolean;
+  search: boolean;
+} {
   const raster = surface.kind === 'image' || surface.kind === 'media';
   return {
     zoom: quickViewZoomable(surface),
     mode: view.status === 'ready' && !raster && surface.kind !== 'empty',
+    search: surface.kind === 'text',
   };
 }
 
@@ -539,4 +562,110 @@ export function quickViewZoomOfKey(
   if (delta === null) return null;
   const next = zoomByStep(zoom, delta);
   return next === zoom ? null : next;
+}
+
+/// Поиск по тексту поверхности (TC 3.2, #331 (б), шаг 7). Донор: «Find: Allows you to search
+/// for a string from the current position forward … If a string is found, lister scrolls to
+/// the line where it is found and shows the string inverted», «Find next: Continues a search.
+/// The current search string is stored both in Total Commander and in Lister for future
+/// searches» (`.sandbox/lister-donor-text.txt:52-58`).
+///
+/// Регистронезависимая подстрока — то, что Lister делает по умолчанию. Пункты «whole words
+/// only», «Case sensitive» и «Search hex string» у донора относятся к диалогу поиска, а не к
+/// строке результата, поэтому в выпуск не входят: поле живёт в поверхности, и три переключателя
+/// в его строке съели бы место, которого и так нет при ширине дока 160 px.
+
+export interface QuickViewHit {
+  start: number;
+  end: number;
+}
+
+/// Потолок совпадений: односимвольный запрос по всему префиксу тела дал бы сотни тысяч
+/// объектов, а счётчик «N из M» всё равно нечитаем. За потолком число называется нижней
+/// границей — тот же приём, что у занятого места каталога (#331 (а)).
+export const QUICK_VIEW_SEARCH_MAX_HITS = 2000;
+
+/// Спецсимволы регулярки снимаются: у донора поиск поддерживает регулярные выражения, а здесь
+/// запрос — литерал, иначе `(` в имени файла уронил бы поверхность исключением. Донорские
+/// `\t`, `\n` и `\\` в этот слой не переезжают — они часть его синтаксиса поиска.
+function escapeSearchLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/// Все вхождения запроса. Пустой запрос не даёт ни одного: поле открыто, а подбирать нечего,
+/// и счётчик не обязан показывать «1 из 0» на нулевом смещении. Совпадения не
+/// перекрываются — продолжение идёт от конца найденного, иначе запрос «aa» в «aaa» листался
+/// бы по одному и тому же месту.
+export function quickViewHits(text: string, query: string): QuickViewHit[] {
+  if (query === '') return [];
+  const pattern = new RegExp(escapeSearchLiteral(query), 'gi');
+  const hits: QuickViewHit[] = [];
+  let found = pattern.exec(text);
+  while (found !== null && hits.length < QUICK_VIEW_SEARCH_MAX_HITS) {
+    hits.push({ start: found.index, end: found.index + found[0].length });
+    found = pattern.exec(text);
+  }
+  return hits;
+}
+
+/// Следующее или предыдущее совпадение. `current` = `-1` — показ ещё не выбран, и первый шаг
+/// берёт первое (или последнее) совпадение. Переход через край замкнут: донор описывает поиск
+/// «from the current position forward» и молчит про конец файла, поэтому край называется
+/// словами в статусе («с начала»/«с конца»), а не оставлен молчанием.
+export function quickViewHitStep(total: number, current: number, delta: 1 | -1): number | null {
+  if (total === 0) return null;
+  if (current < 0) return delta > 0 ? 0 : total - 1;
+  if (delta > 0) return current + 1 >= total ? 0 : current + 1;
+  return current - 1 < 0 ? total - 1 : current - 1;
+}
+
+/// Тот ли шаг замкнулся через край — признак отдельной строки, потому что «2 из 2», а затем
+/// «1 из 2» без слова о переходе неотличимы от того, что пользователь листал назад.
+export function quickViewHitWraps(total: number, current: number, delta: 1 | -1): boolean {
+  if (total === 0 || current < 0) return false;
+  return delta > 0 ? current + 1 >= total : current - 1 < 0;
+}
+
+/// Строка статуса поиска в строке поля: `null` — строка не нужна (поле закрыто). Пустой
+/// запрос называет ожидание, иначе поле выглядело бы сломанным, а ноль совпадений обязан быть
+/// назван, а не показать пустое тело. Переход через край называется направлением: «2 из 2»,
+/// а следом «1 из 2» без слова о переходе неотличимы от того, что пользователь листал назад.
+export function quickViewSearchLabel(state: {
+  open: boolean;
+  query: string;
+  total: number;
+  at: number;
+  capped: boolean;
+  wrapped: boolean;
+  direction: 1 | -1;
+}): string | null {
+  if (!state.open) return null;
+  if (state.query === '') return 'введите текст поиска';
+  if (state.total === 0) return 'совпадений нет';
+  const count = `${state.at + 1} из ${state.capped ? 'не менее ' : ''}${state.total}`;
+  return state.wrapped ? `${count} · ${state.direction > 0 ? 'с начала' : 'с конца'}` : count;
+}
+
+/// Ключ поля ввода: поле принимает только свои клавиши. `Enter` — дальше, `Shift+Enter` — назад,
+/// `Esc` закрывает поле, но не поверхность: у дока `Esc` уже значит «выключить», и потеря
+/// набранного запроса вместо закрытия поля была бы хуже второго нажатия. `Ctrl+F` и голая `F7`
+/// внутри поля — «again»: строка уже открыта, и повтор клавиши обязан перебрать совпадения
+/// заново, а не увести фокус в поле поиска панели.
+export type QuickViewFieldKey = 'next' | 'prev' | 'close' | 'again' | 'none';
+
+export function quickViewFieldKey(signal: QuickViewKeySignal): QuickViewFieldKey {
+  if (signal.altKey || signal.metaKey) return 'none';
+  const letter = signal.key.length === 1 ? signal.key.toLowerCase() : signal.key;
+  if (signal.ctrlKey) return !signal.shiftKey && letter === 'f' ? 'again' : 'none';
+  if (signal.key === 'Escape') return 'close';
+  if (signal.key === 'F7') return signal.shiftKey ? 'none' : 'again';
+  if (signal.key !== 'Enter') return 'none';
+  return signal.shiftKey ? 'prev' : 'next';
+}
+
+/// Принадлежит ли клавиша полю ввода, а не поверхности: `data-qv-field` стоит на `<input>` обеих
+/// поверхностей, и проверка идёт по цели события, а не по `querySelector` — две открытые
+/// поверхности нашли бы чужое поле (класс замера Этапа 191).
+export function quickViewFieldOwns(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && target.hasAttribute('data-qv-field');
 }

@@ -4263,3 +4263,144 @@ describe('клавиши Lister в доке и окне (TC 3.2, #331 (б), пр
     expect(document.activeElement).toBe(listFocus('left'));
   });
 });
+
+/// Поиск в поверхностях приложения (TC 3.2, #331 (б), Этап 195). Компонент доказывает свою
+/// строку и подсветку; здесь проверяется только владение клавишей: на тексте её берёт
+/// поверхность, а на отказе она обязана дойти до прежнего владельца — поиска панели (`Ctrl+F`)
+/// и создания каталога (`F7`).
+describe('поиск в доке и окне (TC 3.2, #331 (б), приложение)', () => {
+  const utf8 = new TextEncoder();
+  const BINARY = new Uint8Array([0, 1, 0, 2, 0, 3, 0, 4]);
+  const dock = () => document.querySelector('[data-quick-view-dock]') as HTMLElement;
+  const win = () => document.querySelector('[data-quick-view-window]') as HTMLElement;
+  const mode = () => document.querySelector('main')?.getAttribute('data-quick-view');
+  const bodies = () => [...document.querySelectorAll('[data-qv-text]')].map((node) => node.textContent);
+  const bar = () => document.querySelector('[data-qv-search-bar]');
+  const winBar = () => document.querySelector('[data-qw-search-bar]');
+  const field = () => document.querySelector('[data-qv-field]');
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const enable = () => fireEvent.keyDown(window, { key: 'q', ctrlKey: true });
+  const openWin = () => fireEvent.keyDown(window, { key: 'q', ctrlKey: true, shiftKey: true });
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+
+  // Глобальный мок отдаёт отказ просмотра (строка 506), поэтому тело обязано быть задано
+  // здесь же: без него док показывает «не прочитать», и поиск на нём недоступен по замыслу.
+  beforeEach(() => {
+    mocks.readPreviewBytes.mockImplementation(async (path: string) =>
+      utf8.encode(path.endsWith('b.txt') ? 'тело B' : 'тело A'));
+  });
+
+  it('Ctrl+F в доке на тексте открывает строку дока', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    await waitFor(() => expect(bodies()).toEqual(['тело A']));
+
+    expect(fireEvent.keyDown(dock(), { key: 'f', ctrlKey: true })).toBe(false);
+    expect(bar()).toBeTruthy();
+    expect(document.activeElement).toBe(field());
+    // Панель-источник скрыта доком (`hidden={quickViewPaneSide === side}`), поэтому её поля
+    // поиска в DOM нет: клавиша не могла бы уйти и туда, и спор о владельце решается здесь
+    // только самим фактом открытой строки дока.
+    expect(document.querySelector('[data-search-input="left"]')).toBeNull();
+  });
+
+  it('F7 в доке на тексте ищет, а не заводит диалог нового каталога', async () => {
+    render(<App />);
+    // Выделение обязательно: иначе «диалога нет» верно и при снятой защите поверхности —
+    // приложение само отказалось бы создавать каталог без открытого пути.
+    click('Выделить один файл слева');
+    click('Курсор на файл left');
+    enable();
+    await waitFor(() => expect(bodies()).toEqual(['тело A']));
+
+    fireEvent.keyDown(dock(), { key: 'F7' });
+    expect(bar()).toBeTruthy();
+    expect(screen.queryByRole('dialog', { name: 'Новый каталог' })).toBeNull();
+  });
+
+  it('шаг и подсветка работают на живом теле: совпадений столько, сколько в файле', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    mocks.readPreviewBytes.mockImplementation(async () => utf8.encode('аа аа'));
+    enable();
+    await waitFor(() => expect(bodies()).toEqual(['аа аа']));
+
+    fireEvent.keyDown(dock(), { key: 'f', ctrlKey: true });
+    fireEvent.change(field()!, { target: { value: 'а' } });
+    expect(document.querySelector('[data-qv-search-status]')?.textContent).toBe('1 из 4');
+    fireEvent.keyDown(field()!, { key: 'Enter' });
+    expect(document.querySelector('[data-qv-search-status]')?.textContent).toBe('2 из 4');
+    expect(document.querySelector('[data-qv-hit]')?.textContent).toBe('а');
+    // Поиск относится к показу, а не к панели: ни шаг курсора, ни перечитка не звались.
+    expect(document.querySelector('[data-panel="left"]')?.getAttribute('data-command')).toBe('left:refresh:0');
+  });
+
+  it('на отказе клавиши остаются приложению: поиска дока нет, F7 создаёт каталог', async () => {
+    render(<App />);
+    // Окно создания берёт каталог из выделения активной панели, поэтому курсора мало:
+    // без выделения `askCreate` отвечает «в активной панели не открыт каталог», и проверка
+    // ловит собственную дыру в данных, а не отказ поверхности.
+    click('Выделить один файл слева');
+    click('Курсор на файл left');
+    mocks.readPreviewBytes.mockImplementation(async () => BINARY);
+    enable();
+    await waitFor(() => expect(document.querySelector('[data-qv-notice]')?.textContent).toContain('двоичное'));
+
+    // Возврат события ничего не доказывает: `preventDefault` ставит и приложение на своей
+    // ветке `Ctrl+F`. Признак владения — слышит ли окно: панель-источник скрыта доком,
+    // поэтому её поля поиска в DOM нет, и остаётся только дожившая до `window` клавиша.
+    const seen: string[] = [];
+    const spy = (event: KeyboardEvent) => {
+      seen.push(event.ctrlKey ? `${event.key}+ctrl` : event.key);
+    };
+    window.addEventListener('keydown', spy);
+    try {
+      fireEvent.keyDown(dock(), { key: 'f', ctrlKey: true });
+      fireEvent.keyDown(dock(), { key: 'F7' });
+    } finally {
+      window.removeEventListener('keydown', spy);
+    }
+    expect(seen).toEqual(['f+ctrl', 'F7']);
+    expect(bar()).toBeNull();
+    await screen.findByRole('dialog', { name: 'Новый каталог' });
+    expect(winBar()).toBeNull();
+  });
+
+  it('окно берёт поиск себе, а док оставляет закрытым', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    openWin();
+    await waitFor(() => expect(bodies()).toEqual(['тело A']));
+
+    fireEvent.keyDown(win(), { key: 'f', ctrlKey: true });
+    expect(winBar()).toBeTruthy();
+    expect(bar()).toBeNull();
+    expect(document.querySelectorAll('[data-qv-field]')).toHaveLength(1);
+    expect(document.activeElement).toBe(document.querySelector('[data-qw-search]'));
+    // Строка дока при этом не открыта: поверхности не делят ни поле, ни подсветку.
+    fireEvent.change(document.querySelector('[data-qw-search]')!, { target: { value: 'о' } });
+    expect(document.querySelector('[data-qw-hit]')?.textContent).toBe('о');
+    expect(document.querySelectorAll('[data-qv-hit]')).toHaveLength(0);
+  });
+
+  it('набор в поле не исполняет оконные клавиши: Ctrl+Q не выключает док', async () => {
+    render(<App />);
+    click('Курсор на файл left');
+    enable();
+    await waitFor(() => expect(bodies()).toEqual(['тело A']));
+    fireEvent.keyDown(dock(), { key: 'f', ctrlKey: true });
+    fireEvent.change(field()!, { target: { value: 'q' } });
+
+    fireEvent.keyDown(field()!, { key: 'q', ctrlKey: true });
+    await flush();
+    expect(mode(), 'поле не выключает режим: `Ctrl+Q` внутри набора — символ, а не команда').toBe('left');
+    expect(bar()).toBeTruthy();
+    expect((field() as HTMLInputElement).value).toBe('q');
+  });
+});
