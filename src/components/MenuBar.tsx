@@ -28,6 +28,7 @@ import {
   MonitorCog,
   PanelsTopLeft,
   Plus,
+  Repeat,
   RotateCcw,
   Rows3,
   Save,
@@ -128,6 +129,11 @@ const menus: MenuDefinition[] = [
       },
       { separator: true },
       { label: 'Синхронизировать', icon: Upload, action: 'panel.sync' },
+      // WINSCP 1.9: донор ставит «Synchronize Browsing (Ctrl+Alt+B)» соседним пунктом сразу за
+      // «Synchronize (Ctrl+S)» (https://winscp.net/eng/docs/ui_commander_menu), поэтому слежение
+      // за навигацией живёт рядом с синхронизацией файлов, а не в «Виде». Флажок показывает
+      // включённый режим: без него переключатель неотличим от однократной команды.
+      { label: 'Синхронизировать навигацию панелей', icon: Repeat, shortcut: 'Ctrl+Alt+B', action: 'panel.syncBrowse' },
       // TC 2.11: сравнение каталогов панелей. Плоское — на горячей клавише, рекурсивное
       // только в меню: у донора для `cm_CompareDirsWithSubdirs` сочетания по умолчанию нет.
       { label: 'Сравнить каталоги', icon: ArrowLeftRight, shortcut: 'Shift+F2', action: 'panel.compare' },
@@ -260,6 +266,9 @@ interface MenuBarProps {
   /** TC 3.2 (#331 (г) шаг 2): сколько положений окна запомнено — пункт «Забыть» нужен,
    *  только когда есть что стирать; «Сохранить» активно всегда, оно пишет новую запись. */
   windowGeometryCount?: number;
+  /** WINSCP 1.9: включённое зеркалирование навигации — флажок у пункта «Команды». Режим
+   *  двигает вторую панель без запроса, поэтому пользователь обязан видеть, что он включён. */
+  syncBrowse?: boolean;
 }
 
 export function MenuBar({
@@ -275,6 +284,7 @@ export function MenuBar({
   quickViewWidth = null,
   quickViewWidthSaved = null,
   windowGeometryCount = 0,
+  syncBrowse = false,
 }: MenuBarProps) {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const hoverOpenedRef = useRef<string | null>(null);
@@ -314,6 +324,9 @@ export function MenuBar({
           if (item.action === 'view.selectedOnly') return { ...item, checked: selectedOnly };
           if (item.action === 'view.quickView') return { ...item, checked: quickView };
           if (item.action === 'view.quickWindow') return { ...item, checked: quickWindow };
+          // WINSCP 1.9: режим переключается и клавишей, и пунктом, поэтому флажок обязан
+          // показывать состояние настроек, а не только последний клик мышью.
+          if (item.action === 'panel.syncBrowse') return { ...item, checked: syncBrowse };
           // TC 3.2, #331 (г): «Сохранить» активна, когда есть живая ширина (док открыт и
           // её перетащили либо она пришла из настроек); «Вернуть» — когда есть что снимать.
           if (item.action === 'view.saveQuickViewWidth') return { ...item, disabled: quickViewWidth === null };

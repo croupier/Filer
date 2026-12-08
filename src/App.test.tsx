@@ -212,6 +212,34 @@ vi.mock('./components/FilePanel', () => ({
       >
         Открыть корень {side}
       </button>
+      {/* WINSCP 1.9: зеркалирование считает шаг по паре «прежний путь → новый», а живой список
+          замоканной панели его не даёт, поэтому спуск и прыжок приходят кнопками. */}
+      <button
+        type="button"
+        onClick={() => onSelectionChange(side, side === 'left'
+          ? { path: '/tmp/src/deep', entries: [] }
+          : { path: '/tmp/dst/deep', entries: [] })}
+      >
+        Войти в подкаталог {side}
+      </button>
+      <button
+        type="button"
+        onClick={() => onSelectionChange(side, side === 'left'
+          ? { path: '/var/log', entries: [] }
+          : { path: '/tmp/other', entries: [] })}
+      >
+        Прыгнуть в другой раздел {side}
+      </button>
+      {/* WINSCP 1.9: пара «ведущая в спуске · приёмник в своём корне» нужна отказу на потолке —
+          подъёма из корня панель не знает, и режим обязан назвать это, а не послать пустую команду. */}
+      <button
+        type="button"
+        onClick={() => onSelectionChange(side, side === 'left'
+          ? { path: '/tmp/src/deep', entries: [] }
+          : { path: '/', entries: [] })}
+      >
+        Вести спуском, приёмник в корень {side}
+      </button>
       <button
         type="button"
         onClick={() => onSelectionChange(side, side === 'left'
@@ -394,6 +422,7 @@ vi.mock('./components/MenuBar', () => ({
     quickViewWidth,
     quickViewWidthSaved,
     windowGeometryCount,
+    syncBrowse,
   }: {
     onAction: (action: string, path: string[]) => void;
     compareActive?: boolean;
@@ -405,6 +434,9 @@ vi.mock('./components/MenuBar', () => ({
     quickViewWidth?: number | null;
     quickViewWidthSaved?: number | null;
     windowGeometryCount?: number;
+    // WINSCP 1.9: флажок пункта — единственное наблюдаемое состояние режима, и проверка обязана
+    // видеть, что приложение передаёт ему именно настройку, а не локальный флаг мока.
+    syncBrowse?: boolean;
   }) => (
     <div
       data-menu={compareActive ? 'active' : 'idle'}
@@ -421,6 +453,7 @@ vi.mock('./components/MenuBar', () => ({
       // TC 3.2, #331 (г) шаг 2: число сохранённых положений — оно же решает, активен ли
       // пункт «Забыть», поэтому проверка видит его из приложения, а не из мока.
       data-menu-window-geometries={windowGeometryCount ?? 0}
+      data-menu-sync-browse={syncBrowse ? 'on' : 'off'}
     >
       {[
         'panel.compare',
@@ -462,6 +495,9 @@ vi.mock('./components/MenuBar', () => ({
         'goto.root',
         'goto.home',
         'goto.other',
+        // WINSCP 1.9: у режима два входа — пункт меню и клавиша Ctrl+Alt+B; флажок наблюдаем
+        // через data-menu-sync-browse выше.
+        'panel.syncBrowse',
         'bookmark.home',
         // TC 3.6, шаг 2: оба входа в свой набор живут в меню «Вид».
         'panel.columns-custom',
@@ -1961,6 +1997,7 @@ describe('App editor settings', () => {
       tabLockReturnOnSwitch: true,
       quickViewWidth: null,
       windowGeometries: {},
+      syncBrowse: false,
     });
     expect(gear().getAttribute('title')).toBe('Настройки — правка: notepad2.exe');
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -4593,5 +4630,173 @@ describe('переходы меню «Перейти» (WINSCP 1.5)', () => {
     expect(root?.textContent).toContain('возврат закреплённой вкладки');
     const home = within(dialog).getByText('Перейти → Домашняя папка').parentElement;
     expect(home?.textContent).toContain('занята скрытыми файлами');
+  });
+});
+
+// WINSCP 1.9 («Synchronize Browsing»): режим переносит изменение пути, а не цель, поэтому
+// проверке нужна пара «прежний каталог → новый» на живой стороне. Отдельно держатся три
+// границы: эхо собственной команды не должно двигать ведущую панель, переход без направления
+// не имеет права уводить приёмник, и отказ обязан быть назван уровнем журнала.
+describe('зеркалирование навигации панелей (WINSCP 1.9)', () => {
+  const panel = (side: 'left' | 'right') => document.querySelector(`[data-panel="${side}"]`) as HTMLElement;
+  const command = (side: 'left' | 'right') => panel(side)?.getAttribute('data-command');
+  const commandPath = (side: 'left' | 'right') => panel(side)?.getAttribute('data-command-path');
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const told = (fragment: string, level = 'warning') =>
+    Array.from(document.querySelectorAll(`[data-log="${level}"]`)).some((line) => (line.textContent ?? '').includes(fragment));
+  /// Любой уровень журнала: «первый листинг не зеркалится» утверждается отсутствием строки
+  /// режима вообще, потому что согласие и отказ различаются только уровнем.
+  const said = (fragment: string) =>
+    Array.from(document.querySelectorAll('[data-log]')).some((line) => (line.textContent ?? '').includes(fragment));
+  const stored = () => JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}');
+  const flag = () => document.querySelector('[data-menu-sync-browse]')?.getAttribute('data-menu-sync-browse');
+  const on = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...DEFAULT_SETTINGS, syncBrowse: true }));
+  /// Базовая пара: обе стороны получили путь впервые, а первый листинг зеркалированию
+  /// не подлежит — направление из пустоты придумала бы сама программа.
+  const base = () => {
+    click('Выделить всё слева');
+    click('Открыть правый приёмник');
+  };
+
+  it('выключенный режим не двигает вторую панель и молчит', () => {
+    render(<App />);
+    base();
+    const before = command('right');
+    click('Войти в подкаталог left');
+    expect(command('right'), 'пока настройка снята, команда приёмнику недопустима').toBe(before);
+    expect(told('следует за', 'info')).toBe(false);
+  });
+
+  it('вход в подкаталог открывает то же имя во второй панели', () => {
+    on();
+    render(<App />);
+    base();
+    click('Войти в подкаталог left');
+    expect(command('right')).toMatch(/^right:open:/);
+    expect(commandPath('right')).toBe('/tmp/dst/deep');
+    expect(told('правая панель следует за левой', 'info')).toBe(true);
+  });
+
+  it('подъём на уровень поднимает и вторую панель', () => {
+    on();
+    render(<App />);
+    base();
+    click('Войти в подкаталог left');
+    click('Войти в подкаталог right');
+    click('Выделить всё слева');
+    expect(command('right')).toMatch(/^right:open:/);
+    expect(commandPath('right')).toBe('/tmp/dst');
+  });
+
+  it('эхо собственной команды не возвращает панель-источник', () => {
+    on();
+    render(<App />);
+    base();
+    click('Войти в подкаталог left');
+    const source = command('left');
+    click('Войти в подкаталог right');
+    expect(command('left'), 'приёмник отдал ровно приказанный путь — это эхо, а не навигация').toBe(source);
+    expect(told('левая панель следует за правой', 'info')).toBe(false);
+  });
+
+  it('прыжок без направления оставляет приёмник на месте и назван отказом', () => {
+    on();
+    render(<App />);
+    base();
+    const before = command('right');
+    click('Прыгнуть в другой раздел left');
+    expect(command('right'), 'у перехода нет направления — приёмник не едет').toBe(before);
+    expect(told('переход не вход в подкаталог и не подъём')).toBe(true);
+  });
+
+  it('подъём из потолка приёмника назван отказом, а не пустой командой', () => {
+    on();
+    render(<App />);
+    click('Вести спуском, приёмник в корень right');
+    click('Вести спуском, приёмник в корень left');
+    const before = command('right');
+    click('Выделить всё слева');
+    expect(command('right'), 'из корня подъёма нет — команда ушла бы в тот же каталог').toBe(before);
+    expect(told('вторая панель уже в своём корневом каталоге')).toBe(true);
+  });
+
+  it('пустая приёмная сторона названа отказом, а не входом в пустоту', () => {
+    on();
+    render(<App />);
+    click('Выделить всё слева');
+    const before = command('right');
+    click('Войти в подкаталог left');
+    expect(command('right')).toBe(before);
+    expect(told('во второй панели не открыт каталог')).toBe(true);
+  });
+
+  it('пункт меню переключает режим, флажок и хранилище', () => {
+    render(<App />);
+    expect(flag()).toBe('off');
+    click('panel.syncBrowse');
+    expect(flag()).toBe('on');
+    expect(stored().syncBrowse).toBe(true);
+    expect(told('Синхронизация навигации: включена', 'info')).toBe(true);
+    click('panel.syncBrowse');
+    expect(flag()).toBe('off');
+    expect(stored().syncBrowse).toBe(false);
+    expect(told('Синхронизация навигации: выключена', 'info')).toBe(true);
+  });
+
+  it('донорская Ctrl+Alt+B ведёт тот же переключатель, что пункт меню', () => {
+    render(<App />);
+    // Событие с русской клавишей: сверка идёт по `code`, а не по символу, иначе сочетание
+    // работало бы только для половины раскладок.
+    fireEvent.keyDown(window, { key: 'б', code: 'KeyB', ctrlKey: true, altKey: true });
+    expect(flag()).toBe('on');
+    expect(stored().syncBrowse).toBe(true);
+    fireEvent.keyDown(window, { key: 'б', code: 'KeyB', ctrlKey: true, altKey: true });
+    expect(flag()).toBe('off');
+  });
+
+  it('в одной панели режим отказывает и не пишется в хранилище', () => {
+    render(<App />);
+    click('view.single');
+    click('panel.syncBrowse');
+    expect(told('Синхронизация навигации: включите две панели')).toBe(true);
+    expect(stored().syncBrowse ?? false).toBe(false);
+    expect(flag()).toBe('off');
+  });
+
+  it('строка справки называет клавишу и границу перехода без направления', async () => {
+    render(<App />);
+    click('help.keys.navigation');
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+    const row = within(dialog).getByText('Ctrl+Alt+B').parentElement;
+    expect(row?.textContent).toContain('вторая панель повторяет вход в подкаталог');
+    expect(row?.textContent).toContain('Путь из другой панели');
+  });
+
+  it('первое открытие каталога ни одной из сторон не двигает соседа и не пишет отказа', () => {
+    on();
+    render(<App />);
+    click('Выделить всё слева');
+    click('Открыть правый приёмник');
+    // Направление из пустого пути придумал бы сам режим: здесь обе стороны только что
+    // получили первый листинг, и строки журнала о слежении не должно быть ни на уровне
+    // согласия, ни на уровне отказа.
+    expect(said('Синхронизация навигации:')).toBe(false);
+  });
+
+  it('в одной панели включённый в хранилище режим не зеркалит молча', () => {
+    on();
+    render(<App />);
+    click('view.single');
+    base();
+    click('Войти в подкаталог left');
+    expect(said('следует за')).toBe(false);
+    expect(commandPath('right')).not.toBe('/tmp/dst/deep');
+  });
+
+  it('Ctrl+B без Alt остаётся свободной клавишей', () => {
+    render(<App />);
+    fireEvent.keyDown(window, { key: 'b', code: 'KeyB', ctrlKey: true });
+    expect(flag()).toBe('off');
+    expect(said('Синхронизация навигации:')).toBe(false);
   });
 });

@@ -83,7 +83,7 @@ describe('SettingsPanel', () => {
     fireEvent.change(field(), { target: { value: '  code  ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Применить' }));
 
-    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true, quickViewWidth: null, windowGeometries: {} });
+    expect(onApplySettings).toHaveBeenCalledWith({ editor: 'code', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true, quickViewWidth: null, windowGeometries: {}, syncBrowse: false });
     expect(onClose).toHaveBeenCalledOnce();
   });
 
@@ -104,6 +104,7 @@ describe('SettingsPanel', () => {
       tabLockReturnOnSwitch: true,
       quickViewWidth: null,
       windowGeometries: {},
+      syncBrowse: false,
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -205,6 +206,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       tabLockReturnOnSwitch: true,
       quickViewWidth: null,
       windowGeometries: {},
+      syncBrowse: false,
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
@@ -242,6 +244,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       tabLockReturnOnSwitch: true,
       quickViewWidth: null,
       windowGeometries: {},
+      syncBrowse: false,
     });
   });
 
@@ -263,6 +266,7 @@ describe('SettingsPanel: состав колонок (TC 3.6 шаг 1)', () => {
       tabLockReturnOnSwitch: true,
       quickViewWidth: null,
       windowGeometries: {},
+      syncBrowse: false,
     });
   });
 
@@ -429,6 +433,7 @@ describe('порядок колонок в окне настроек (TC 3.6 ш�
       tabLockReturnOnSwitch: true,
       quickViewWidth: null,
       windowGeometries: {},
+      syncBrowse: false,
     });
   });
 

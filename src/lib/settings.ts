@@ -89,6 +89,13 @@ export interface AppSettings {
   /// (`.sandbox/tc-help/inisettings3.htm`, строка 104). Ключ записи — та самая подпись
   /// монитора из `windowState.ts`, пустая карта значит «пользователь ещё не сохранял».
   windowGeometries: WindowGeometryMap;
+  /// Зеркалирование навигации панелей (строка 1.9 плана WINSCP). Донор держит состояние
+  /// на сайт: «State of the synchronized browsing is saved per-site»
+  /// (https://winscp.net/eng/docs/task_navigate). Объекта «сайт» с профилем поведения у Filer
+  /// ещё нет (волна 2 заблокирована транспортом), поэтому значение одно на обе панели и
+  /// переживает запуск. Штатно выключено: слежение двигает панель без запроса пользователя,
+  /// и включённым по умолчанию оно быть не должно.
+  syncBrowse: boolean;
 }
 
 /// Стороны панелей: те же слова, что `side` у `FilePanel`, и те же ключи, что у
@@ -121,6 +128,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   tabLockReturnOnSwitch: true,
   quickViewWidth: null,
   windowGeometries: {},
+  syncBrowse: false,
 };
 
 /// Потолок значения: путь длиннее почти наверняка вставлен случайно, и показывать
@@ -172,6 +180,7 @@ export function parseSettings(value: unknown): AppSettings {
     editor?: unknown; columns?: unknown; columnWidths?: unknown; hexBytesPerLine?: unknown;
     saveCmdHistory?: unknown; cmdHistory?: unknown; showTabLockMark?: unknown;
     tabLockReturnOnSwitch?: unknown; quickViewWidth?: unknown; windowGeometries?: unknown;
+    syncBrowse?: unknown;
   };
   // Флаг читается строго как `true`: всё остальное — «не сохранять», иначе
   // «история: null» или «история: "включи"» в файле включила бы запись секретов
@@ -198,6 +207,11 @@ export function parseSettings(value: unknown): AppSettings {
   // битыми записями дают пустую карту, а не половину схемы, потому что частичная
   // геометрия восстановила бы окно в координатах, которых пользователь не сохранял.
   const windowGeometries = parseWindowGeometries(raw.windowGeometries);
+  // Слежение включается действием пользователя, а не содержимым файла: строка «включи» или
+  // число в испорченном поле не должны двигать панель, которую никто не просил.
+  const syncBrowse = typeof raw.syncBrowse === 'boolean'
+    ? raw.syncBrowse
+    : DEFAULT_SETTINGS.syncBrowse;
   return {
     editor: cleanProgram(raw.editor),
     columns: parsePanelColumns(raw.columns),
@@ -209,6 +223,7 @@ export function parseSettings(value: unknown): AppSettings {
     tabLockReturnOnSwitch,
     quickViewWidth,
     windowGeometries,
+    syncBrowse,
   };
 }
 
@@ -307,6 +322,20 @@ export function setWindowGeometries(settings: AppSettings, map: WindowGeometryMa
   return { ...settings, windowGeometries: map };
 }
 
+/// Зеркалирование навигации панелей (WINSCP 1.9). Одна величина на обе панели: режим описывает
+/// связь между ними, а не свойство левой или правой стороны — у донора это один переключатель
+/// в меню `Commands`, только запомненный на сайт.
+export function setSyncBrowse(settings: AppSettings, on: boolean): AppSettings {
+  return { ...settings, syncBrowse: on };
+}
+
+/// Часть сводки про слежение. Выключенное — штатное значение, и в журнале оно ничего не
+/// добавляет. Включённое названо словами: пользователь смотрит на вторую панель и видит, что
+/// она поехала сама, — сводка обязана сказать, почему.
+export function syncBrowseNote(settings: AppSettings): string {
+  return settings.syncBrowse ? ' · навигация: панели следят друг за другом' : '';
+}
+
 /// Часть сводки про положение окна. Пустая карта — штатное значение, и в журнале она
 /// ничего не добавляет. Непустая называет число записей: их столько, сколько
 /// разрешений экрана пользователь сохранил, и «Забыть» обязано снять именно их.
@@ -347,7 +376,7 @@ export function cmdHistoryNote(settings: AppSettings): string {
 
 export function settingsSummary(settings: AppSettings): string {
   const { left, right } = settings.columns;
-  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}${tabLockMarkNote(settings)}${tabLockReturnNote(settings)}${quickViewWidthNote(settings.quickViewWidth)}${windowGeometryNote(settings.windowGeometries)}`;
+  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}${tabLockMarkNote(settings)}${tabLockReturnNote(settings)}${quickViewWidthNote(settings.quickViewWidth)}${windowGeometryNote(settings.windowGeometries)}${syncBrowseNote(settings)}`;
 }
 
 /// Часть сводки про ширину hex-строки. Штатное значение ничего не добавляет — по той

@@ -384,3 +384,38 @@ describe('меню «Перейти» (WINSCP 1.5)', () => {
     expect(onAction).toHaveBeenCalledWith('goto.other', ['Перейти', 'Путь из другой панели']);
   });
 });
+
+// WINSCP 1.9: переключатель режима обязан отличаться от однократной команды — и печатью
+// донорской клавиши, и флажком состояния. Соседний «Синхронизировать» (синхронизация файлов)
+// остаётся без флажка: иначе пункт врёт, что файлы уже синхронизированы.
+describe('пункт «Синхронизировать навигацию панелей» (WINSCP 1.9)', () => {
+  const openItem = () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
+    return screen.getByRole('menuitem', { name: /^Синхронизировать навигацию панелей/ });
+  };
+
+  it('печатает донорскую клавишу и шлёт своё действие', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    const item = openItem();
+    expect(item.textContent).toContain('Ctrl+Alt+B');
+    expect(checkedMark(item)).toBe(false);
+    // Соседний пункт файлов синхронизации не помечен: флажок принадлежит только режиму.
+    expect(checkedMark(screen.getByRole('menuitem', { name: /^Синхронизировать$/ }))).toBe(false);
+
+    fireEvent.click(item);
+    expect(onAction).toHaveBeenCalledWith('panel.syncBrowse', ['Команды', 'Синхронизировать навигацию панелей']);
+  });
+
+  it('флажок стоит только при включённом режиме', () => {
+    const onAction = vi.fn();
+    const off = render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+    expect(checkedMark(openItem())).toBe(false);
+    off.unmount();
+
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} syncBrowse />);
+    expect(checkedMark(openItem())).toBe(true);
+    expect(checkedMark(screen.getByRole('menuitem', { name: /^Синхронизировать$/ }))).toBe(false);
+  });
+});

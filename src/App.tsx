@@ -53,10 +53,17 @@ import {
   setHexWidth,
   setColumnWidth,
   setQuickViewWidth,
+  setSyncBrowse,
   setWindowGeometries,
   settingsSummary,
   type AppSettings,
 } from './lib/settings';
+import {
+  browseRefusal,
+  browseStep,
+  mirroredBrowsePath,
+  sameBrowsePath,
+} from './lib/syncBrowse';
 import type { ColumnKey } from './lib/columns';
 import { dropHistory, pushHistory } from './lib/cmdHistory';
 import type { Bookmark, CompareOutcome, DragScope, FileEntry, LogEntry, LogLevel, PanelCommand, PanelSelection, PanelSide, Task, TransferCapacity, TransferName } from './types';
@@ -1059,6 +1066,70 @@ export default function App() {
     runPanelCommand('open', path);
   }, [addLog, otherSide, runPanelCommand, selections]);
 
+  /// Зеркалирование навигации панелей (WINSCP 1.9, «Synchronize Browsing»). Режим переключают
+  /// два входа — пункт меню и донорская `Ctrl+Alt+B`, — и обе ведут сюда, иначе меню и клавиша
+  /// разошлись бы по состоянию. Значение ложится в хранилище: у донора состояние живёт на сайт
+  /// и переживает запуск (https://winscp.net/eng/docs/task_navigate), здесь оно одно на обе
+  /// панели, потому что объекта «сайт» с профилем поведения ещё нет.
+  const toggleSyncBrowse = useCallback(() => {
+    if (singlePanel) {
+      addLog('Синхронизация навигации: включите две панели', 'warning');
+      return;
+    }
+    const next = !settings.syncBrowse;
+    applySettings(setSyncBrowse(settings, next));
+    addLog(next
+      ? 'Синхронизация навигации: включена — вторая панель повторяет вход и подъём'
+      : 'Синхронизация навигации: выключена — панели ходят сами по себе');
+  }, [addLog, applySettings, settings, singlePanel]);
+
+  /// Прежние пути панелей: шаг навигации виден только в паре «откуда → куда», а выдача панели
+  /// приходит уже новым путём.
+  const browsePathsRef = useRef<Record<PanelSide, string>>({ left: '', right: '' });
+  /// Защита от эха: команда приёмнику меняет его собственный путь, и без метки приёмник повёл
+  /// бы назад панель-источник — тот же вход, применённый второй раз. Метка снимается на первом
+  /// же ответе этой стороны, иначе отказ приёмника заглушил бы его следующую навигацию.
+  const browseEchoRef = useRef<{ side: PanelSide; path: string } | null>(null);
+
+  /// Эффект следит за обоими путями и зеркалит тот, что изменился. Ведущая — панель, которая
+  /// двигалась, а не активная: у донора приёмник едет за источником в обеих сторонах.
+  /// Переносится изменение, а не цель (пример донора: `/public_html` → `/public_html/wiki`
+  /// открывает `D:\\documents\\www\\wiki`), поэтому прыжок на закладку, вкладку или в корень
+  /// направления не имеет и приёмника не касается.
+  useEffect(() => {
+    const paths: Record<PanelSide, string> = { left: selections.left.path, right: selections.right.path };
+    const previous = browsePathsRef.current;
+    browsePathsRef.current = paths;
+    if (!settings.syncBrowse || singlePanel) return;
+    const follow = (side: PanelSide) => {
+      const from = previous[side];
+      const to = paths[side];
+      // Первый листинг стороны — не навигация: из пустого пути направление не выводится.
+      if (!from || from === to) return;
+      const other: PanelSide = side === 'left' ? 'right' : 'left';
+      const echo = browseEchoRef.current;
+      if (echo && echo.side === side) {
+        browseEchoRef.current = null;
+        if (sameBrowsePath(echo.path, to)) return;
+      }
+      const otherName = other === 'left' ? 'левая' : 'правая';
+      const step = browseStep(from, to);
+      const target = mirroredBrowsePath(paths[other], step);
+      if (target === null) {
+        addLog(
+          `Синхронизация навигации: ${browseRefusal(step, paths[other])} — ${otherName} панель осталась на ${paths[other] || 'пусто'}`,
+          'warning',
+        );
+        return;
+      }
+      browseEchoRef.current = { side: other, path: target };
+      runPanelCommand('open', target, other);
+      addLog(`Синхронизация навигации: ${otherName} панель следует за ${side === 'left' ? 'левой' : 'правой'} — ${target}`);
+    };
+    follow('left');
+    follow('right');
+  }, [addLog, runPanelCommand, selections.left.path, selections.right.path, settings.syncBrowse, singlePanel]);
+
   const askAddBookmark = useCallback(() => {
     const path = selections[activePanel].path;
     if (!path) {
@@ -2007,6 +2078,7 @@ export default function App() {
             { label: 'Ctrl+F8', value: 'Дерево каталогов вместо списка активной панели' },
             quitHelpRow(currentPlatform()),
             { label: 'Alt+S', value: 'Синхронизация' },
+            { label: 'Ctrl+Alt+B', value: 'Зеркалирование навигации: вторая панель повторяет вход в подкаталог и подъём на уровень; переход без направления — закладка, вкладка, история, «В корень», «Путь из другой панели» — её не двигает' },
             { label: 'Esc', value: 'Отменить задачу' },
           ]
         : [
@@ -2102,6 +2174,12 @@ export default function App() {
           // по `key` оставила бы жест работающим только для половины раскладок.
           event.preventDefault();
           goToOtherPanelPath();
+        } else if (event.altKey && event.code === 'KeyB') {
+          // WINSCP 1.9: донорская `Ctrl+Alt+B` — «Synchronize Browsing (Ctrl+Alt+B)»
+          // (https://winscp.net/eng/docs/ui_commander_menu). Сверка по `code`, а не по символу,
+          // как у `Ctrl+.` выше: на русской раскладке «б» занимает другую клавишу.
+          event.preventDefault();
+          toggleSyncBrowse();
         } else if (event.key.toLowerCase() === 'v') {
           event.preventDefault();
           void pasteClipboard();
@@ -2203,7 +2281,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
-  }, [activePanel, activeJob, applyOrientation, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, goToOtherPanelPath, orientation, pasteClipboard, putSelectionOnClipboard, refreshPanels, toggleQuickView, toggleQuickWindow, transfer]);
+  }, [activePanel, activeJob, applyOrientation, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, goToOtherPanelPath, orientation, pasteClipboard, putSelectionOnClipboard, refreshPanels, toggleQuickView, toggleQuickWindow, toggleSyncBrowse, transfer]);
 
   /// Действия сводки сравнения в панели и пунктов меню. Объявлены до обработчика
   /// меню: `handleMenuAction` берёт их в зависимости, а ссылка на позднюю константу
@@ -2397,6 +2475,11 @@ export default function App() {
         case 'panel.sync':
           void syncFlowRef.current(false);
           break;
+        // WINSCP 1.9: у пункта и у `Ctrl+Alt+B` один переключатель, иначе два входа разошлись
+        // бы по состоянию режима и по строке журнала.
+        case 'panel.syncBrowse':
+          toggleSyncBrowse();
+          break;
         case 'panel.compare':
           void compareFlowRef.current(false);
           break;
@@ -2479,7 +2562,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, closeActivePanel, compareState, forgetWindowGeometries, goToHome, goToOtherPanelPath, goToRoot, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, resetDockWidth, runPanelCommand, saveDockWidth, saveWindowGeometry, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, transfer],
+    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, closeActivePanel, compareState, forgetWindowGeometries, goToHome, goToOtherPanelPath, goToRoot, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, resetDockWidth, runPanelCommand, saveDockWidth, saveWindowGeometry, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, toggleSyncBrowse, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -2694,6 +2777,7 @@ export default function App() {
           quickViewWidth={dockWidth}
           quickViewWidthSaved={settings.quickViewWidth}
           windowGeometryCount={Object.keys(settings.windowGeometries).length}
+          syncBrowse={settings.syncBrowse}
         />
         <div className="ml-auto flex items-center gap-3">
           <span className="rounded-full border border-blue-400/15 bg-blue-500/8 px-2 py-0.5 text-[10px] font-medium text-blue-300">
