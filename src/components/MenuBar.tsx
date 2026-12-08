@@ -7,6 +7,7 @@ import { currentPlatform } from '../lib/files';
 import { quitShortcutKey } from '../lib/hotkeys';
 import {
   ArrowLeftRight,
+  ArrowUp,
   Bookmark,
   Check,
   CircleHelp,
@@ -16,8 +17,11 @@ import {
   EyeOff,
   File,
   Folder,
+  FolderOpen,
   FolderPlus,
+  FolderUp,
   Hash,
+  House,
   LayoutPanelTop,
   ListChecks,
   ListTree,
@@ -83,6 +87,25 @@ const menus: MenuDefinition[] = [
       // Windows («File operations … ALT+F4 Exit», `.sandbox/tc-help/menu_fileoperations.htm`),
       // поэтому её печатает слой `quitShortcutKey` по платформе, а не разметка меню.
       { label: 'Закрыть', icon: X, action: 'file.quit' },
+    ],
+  },
+  {
+    // WINSCP 1.5: донор держит эти четыре перехода в подменю «Go To» обеих панелей
+    // (https://winscp.net/eng/docs/ui_commander_menu — «Parent Directory (BkSp)»,
+    // «Root Directory (Ctrl+\)», «Home Directory (Ctrl+H)», «Path from Other Panel (Ctrl+.)»).
+    // Меню одно, потому что переход относится к активной панели: у донора сторона выбирается
+    // тем, в каком меню стоит курсор, а здесь сторона — свойство самой панели.
+    // У «В корень» и «Домашняя папка» клавиши не напечатано: донорские `Ctrl+\` и `Ctrl+H`
+    // здесь заняты возвратом закреплённой вкладки и скрытыми файлами. Пункты не тухнут —
+    // отказ называет приложение журналом, как это делает `Backspace` на корне.
+    label: 'Перейти',
+    icon: FolderOpen,
+    items: [
+      { label: 'На уровень вверх', icon: ArrowUp, shortcut: 'Backspace', action: 'goto.parent' },
+      { label: 'В корень', icon: FolderUp, action: 'goto.root' },
+      { label: 'Домашняя папка', icon: House, action: 'goto.home' },
+      { separator: true },
+      { label: 'Путь из другой панели', icon: ArrowLeftRight, shortcut: 'Ctrl+.', action: 'goto.other' },
     ],
   },
   {

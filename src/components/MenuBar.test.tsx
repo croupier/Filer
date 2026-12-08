@@ -337,3 +337,50 @@ describe('пункты «Сохранить положение окна» и «�
     ]);
   });
 });
+
+// WINSCP 1.5: донор держит переходы в подменю «Go To» обеих панелей
+// (https://winscp.net/eng/docs/ui_commander_menu). Здесь меню одно, и пункты не тухнут:
+// отказ называет приложение журналом, поэтому проверка видит маршрут действия, а не флаг.
+describe('меню «Перейти» (WINSCP 1.5)', () => {
+  it('печатает донорские клавиши перехода', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Перейти' }));
+    expect(screen.getByText('Backspace')).toBeTruthy();
+    expect(screen.getByText('Ctrl+.')).toBeTruthy();
+  });
+
+  it('не печатает донорскую клавишу там, где она занята', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Перейти' }));
+    // `Ctrl+\` у донора — «Root Directory», но здесь её занял возврат закреплённой вкладки,
+    // `Ctrl+H` — скрытые файлы. Обещание занятой клавиши учило бы неверному жесту.
+    expect(screen.queryByText('Ctrl+\\')).toBeNull();
+    expect(screen.queryByText('Ctrl+H')).toBeNull();
+  });
+
+  it('шлёт четыре перехода своим действиям', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Перейти' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /На уровень вверх/ }));
+    expect(onAction).toHaveBeenCalledWith('goto.parent', ['Перейти', 'На уровень вверх']);
+
+    onAction.mockClear();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Перейти' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /В корень/ }));
+    expect(onAction).toHaveBeenCalledWith('goto.root', ['Перейти', 'В корень']);
+
+    onAction.mockClear();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Перейти' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Домашняя папка/ }));
+    expect(onAction).toHaveBeenCalledWith('goto.home', ['Перейти', 'Домашняя папка']);
+
+    onAction.mockClear();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Перейти' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Путь из другой панели/ }));
+    expect(onAction).toHaveBeenCalledWith('goto.other', ['Перейти', 'Путь из другой панели']);
+  });
+});

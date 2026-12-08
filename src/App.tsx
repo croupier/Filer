@@ -25,7 +25,7 @@ import { Dialog, type DialogRequest } from './components/Dialog';
 import type { SettingsPage } from './components/SettingsDialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { applyWindowFrame, cancelDirectoryFootprint, captureWindowFrame, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, type SearchRequest } from './lib/files';
+import { applyWindowFrame, cancelDirectoryFootprint, captureWindowFrame, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, remoteHostOf, rootDirectory, type SearchRequest } from './lib/files';
 import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
 import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
 import { quitGuard, runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
@@ -1004,16 +1004,60 @@ export default function App() {
       try {
         const path = await knownDirectory(kind);
         if (!path) {
-          addLog(`Закладка ${label}: каталог не найден`, 'warning');
+          addLog(`${label}: каталог не найден`, 'warning');
           return;
         }
         runPanelCommand('open', path);
       } catch (error) {
-        addLog(`Закладка ${label}: ${error instanceof Error ? error.message : String(error)}`, 'error');
+        addLog(`${label}: ${error instanceof Error ? error.message : String(error)}`, 'error');
       }
     },
     [addLog, runPanelCommand],
   );
+
+  /// WINSCP 1.5, донорское подменю «Go To» (https://winscp.net/eng/docs/ui_commander_menu).
+  /// «На уровень вверх» дискаунтируется в `runPanelCommand('up')`: родительский путь и отказ
+  /// на корне знает только панель, а у пункта и у `Backspace` обязан быть один владелец.
+  /// Остальные три перехода считают путь приложениями: корень — свойство строки пути, домашний
+  /// каталог — свойство источника (сервер или площадка), «другая панель» — живая строка соседа.
+  const goToRoot = useCallback(() => {
+    const current = selections[activePanel].path;
+    if (!current) {
+      addLog('Перейти: в активной панели не открыт каталог', 'warning');
+      return;
+    }
+    const root = rootDirectory(current);
+    if (!root) {
+      addLog(`Перейти: ${current} уже корневой каталог`, 'warning');
+      return;
+    }
+    runPanelCommand('open', root);
+  }, [activePanel, addLog, runPanelCommand, selections]);
+
+  /// «Home Directory»: локальная панель идёт в домашний каталог пользователя, SSH-панель —
+  /// в домашний каталог сервера. Для сервера путь отдаётся в форме `хост:` — того же входа,
+  /// что строка адреса: панель сама спросит у бэкенда home и назовёт отказ, если не получит.
+  const goToHome = useCallback(async () => {
+    const current = selections[activePanel].path;
+    const host = remoteHostOf(current);
+    if (host) {
+      runPanelCommand('open', `${host}:`);
+      return;
+    }
+    await openKnownDirectory('home', 'Домашняя папка');
+  }, [activePanel, openKnownDirectory, runPanelCommand, selections]);
+
+  /// «Path from Other Panel»: активная панель открывается на каталоге соседней. Каталог
+  /// берётся из живой выдачи панели, а не из журнала вкладок, иначе переход уехал бы по
+  /// пути, который сосед показывал до входа в другой каталог.
+  const goToOtherPanelPath = useCallback(() => {
+    const path = selections[otherSide].path;
+    if (!path) {
+      addLog('Перейти: в другой панели не открыт каталог', 'warning');
+      return;
+    }
+    runPanelCommand('open', path);
+  }, [addLog, otherSide, runPanelCommand, selections]);
 
   const askAddBookmark = useCallback(() => {
     const path = selections[activePanel].path;
@@ -1930,6 +1974,9 @@ export default function App() {
         ? [
             { label: 'Enter', value: 'Открыть' },
             { label: 'Backspace', value: 'На уровень вверх' },
+            { label: 'Ctrl+.', value: 'Путь из другой панели (Перейти): активная панель открывается на каталоге соседней' },
+            { label: 'Перейти → В корень', value: 'Корень текущего пути: `/`, `C:\\`, шара `\\\\сервер\\шара` или `хост:/`. Донорскую клавишу `Ctrl+\\` здесь занял возврат закреплённой вкладки, поэтому переход — только меню' },
+            { label: 'Перейти → Домашняя папка', value: 'Локальная панель — домашняя папка пользователя, SSH-панель — домашняя папка сервера (вход `хост:`). Донорская `Ctrl+H` занята скрытыми файлами, поэтому переход — только меню' },
             { label: 'Alt+Left', value: 'Назад по истории (или Alt+Down)' },
             { label: 'Alt+Right', value: 'Вперёд по истории (или Alt+Up)' },
             { label: 'Alt+Shift+Down', value: 'История каталогов с поиском' },
@@ -2048,6 +2095,13 @@ export default function App() {
           // активной панели, повтор выключает. Сдвиг разбирается веткой выше.
           event.preventDefault();
           toggleQuickView();
+        } else if (event.code === 'Period') {
+          // WINSCP 1.5, «Path from Other Panel» — донорская `Ctrl+.`
+          // (https://winscp.net/eng/docs/ui_commander_menu). Сочетание сверяется по `code`,
+          // а не по символу: на русской раскладке точка лежит на другой клавише, и проверка
+          // по `key` оставила бы жест работающим только для половины раскладок.
+          event.preventDefault();
+          goToOtherPanelPath();
         } else if (event.key.toLowerCase() === 'v') {
           event.preventDefault();
           void pasteClipboard();
@@ -2149,7 +2203,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
-  }, [activePanel, activeJob, applyOrientation, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, orientation, pasteClipboard, putSelectionOnClipboard, refreshPanels, toggleQuickView, toggleQuickWindow, transfer]);
+  }, [activePanel, activeJob, applyOrientation, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, goToOtherPanelPath, orientation, pasteClipboard, putSelectionOnClipboard, refreshPanels, toggleQuickView, toggleQuickWindow, transfer]);
 
   /// Действия сводки сравнения в панели и пунктов меню. Объявлены до обработчика
   /// меню: `handleMenuAction` берёт их в зависимости, а ссылка на позднюю константу
@@ -2268,8 +2322,26 @@ export default function App() {
         case 'file.hash':
           askHash();
           break;
+        // WINSCP 1.5: подменю «Перейти». Родительский путь отдаётся панели — он её, и отказ
+        // на корне она печатает тем же сообщением, что и `Backspace`.
+        case 'goto.parent':
+          runPanelCommand('up');
+          break;
+        case 'goto.root':
+          goToRoot();
+          break;
+        case 'goto.home':
+          void goToHome();
+          break;
+        case 'goto.other':
+          goToOtherPanelPath();
+          break;
         case 'bookmark.home':
-          void openKnownDirectory('home', 'Домашняя папка');
+          // Домашняя папка одна на оба входа: «Закладки» (TC) и «Перейти» (WINSCP 1.5).
+          // Из SSH-панели она ведёт в домашний каталог сервера — иначе два пункта с одним
+          // названием прыгали бы в разные каталоги, и пользователь не мог бы предсказать,
+          // где окажется.
+          void goToHome();
           break;
         case 'bookmark.projects':
           void openKnownDirectory('projects', 'Проекты');
@@ -2407,7 +2479,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, closeActivePanel, compareState, forgetWindowGeometries, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, resetDockWidth, runPanelCommand, saveDockWidth, saveWindowGeometry, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, transfer],
+    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, closeActivePanel, compareState, forgetWindowGeometries, goToHome, goToOtherPanelPath, goToRoot, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, resetDockWidth, runPanelCommand, saveDockWidth, saveWindowGeometry, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, transfer],
   );
 
   const handleToolbarAction = useCallback(

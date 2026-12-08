@@ -332,7 +332,7 @@ def check_app():
 
 @check("меню верхнего уровня")
 def check_menu():
-    want = ["Файл", "Команды", "Вид", "Закладки", "Справка"]
+    want = ["Файл", "Перейти", "Команды", "Вид", "Закладки", "Справка"]
     got = {node.get_name() for node in find_all("menu item")}
     missing = [item for item in want if item not in got]
     if missing:

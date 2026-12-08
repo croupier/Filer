@@ -17,6 +17,8 @@ import {
   openInEditor,
   openLink,
   readPreviewBytes,
+  remoteHostOf,
+  rootDirectory,
   runCommandLine,
   remoteHomePath,
   refreshObject,
@@ -815,5 +817,44 @@ describe('кадр окна приложения (строка 3.2, шаг #331 
     await expect(applyWindowFrame({ x: 1, y: 2, width: 1024, height: 768, maximized: false }))
       .rejects.toThrow('окно приложения недоступно');
     expect(frameCalls).toEqual([]);
+  });
+});
+
+// WINSCP 1.5 (донорское «Go To» → Root Directory): корень считается по форме пути, а не по
+// разделителю — иначе на Windows пункт вёл бы на диск `C:`, а на SSH — в каталог пользователя.
+describe('корень пути и хост удалённого пути (WINSCP 1.5)', () => {
+  it('отдаёт корень для каждой формы пути', () => {
+    expect(rootDirectory('/tmp/src/tree')).toBe('/');
+    expect(rootDirectory('C:\\Users\\a\\Docs')).toBe('C:\\');
+    expect(rootDirectory('D:\\архив')).toBe('D:\\');
+    expect(rootDirectory('\\\\file\\share\\2026\\dek')).toBe('\\\\file\\share');
+    expect(rootDirectory('macmini:/tmp/filer-x-check')).toBe('macmini:/');
+    expect(rootDirectory('user@macmini:/tmp')).toBe('user@macmini:/');
+  });
+
+  it('отказывается там, где идти некуда', () => {
+    expect(rootDirectory('')).toBeNull();
+    expect(rootDirectory('   ')).toBeNull();
+    expect(rootDirectory('/')).toBeNull();
+    expect(rootDirectory('C:')).toBeNull();
+    expect(rootDirectory('\\\\file\\share')).toBeNull();
+    expect(rootDirectory('\\\\file')).toBeNull();
+    expect(rootDirectory('macmini:/')).toBeNull();
+    expect(rootDirectory('macmini://')).toBeNull();
+  });
+
+  it('голый вход в сервер считает домашним, а не корневым каталогом', () => {
+    // `macmini:` — форма адреса, которой панель отвечает домашним каталогом сервера; её корень
+    // существует отдельно, и отказ «уже корень» на ней был бы неправдой.
+    expect(rootDirectory('macmini:')).toBe('macmini:/');
+  });
+
+  it('локальная строка с двоеточием в имени не уезжает в SSH', () => {
+    expect(rootDirectory('/tmp/backups:2026/x')).toBe('/');
+    expect(remoteHostOf('/tmp/backups:2026')).toBeNull();
+    expect(remoteHostOf('C:\\Users')).toBeNull();
+    expect(remoteHostOf('macmini:/tmp')).toBe('macmini');
+    expect(remoteHostOf('user@macmini:/tmp')).toBe('user@macmini');
+    expect(remoteHostOf('')).toBeNull();
   });
 });

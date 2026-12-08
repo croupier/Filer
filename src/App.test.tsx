@@ -14,6 +14,9 @@ const mocks = vi.hoisted(() => ({
   findLeftoverArtifacts: vi.fn(),
   checkTransferCapacity: vi.fn(),
   compareDirectories: vi.fn(),
+  // WINSCP 1.5: домашняя папка площадки — системный вызов; подстановка нужна, чтобы
+  // отказ и успех различались без демо-таймеров.
+  knownDirectory: vi.fn(),
   prepareTransfer: vi.fn(),
   prepareRename: vi.fn(),
   prepareCreate: vi.fn(),
@@ -54,6 +57,7 @@ vi.mock('./lib/files', async (importOriginal) => {
     findLeftoverArtifacts: mocks.findLeftoverArtifacts,
     checkTransferCapacity: mocks.checkTransferCapacity,
     compareDirectories: mocks.compareDirectories,
+    knownDirectory: mocks.knownDirectory,
     prepareTransfer: mocks.prepareTransfer,
     prepareRename: mocks.prepareRename,
     prepareCreate: mocks.prepareCreate,
@@ -87,7 +91,7 @@ vi.mock('./components/FilePanel', () => ({
     hidden: boolean;
     onSelectionChange: (side: 'left' | 'right', selection: unknown) => void;
     compare?: { data: { root: string }; token: number; deep: boolean; hideSame: boolean };
-    panelCommand?: { side: 'left' | 'right'; kind: string; token: number };
+    panelCommand?: { side: 'left' | 'right'; kind: string; token: number; path?: string };
     initialVisits?: ({ path: string; visits: number }[] | null)[];
     editorProgram?: string;
     columnKeys?: ColumnKey[] | null;
@@ -129,6 +133,8 @@ vi.mock('./components/FilePanel', () => ({
       data-column-keys={columnKeys ? JSON.stringify(columnKeys) : ''}
       data-initial-visits={initialVisits ? JSON.stringify(initialVisits) : undefined}
       data-command={panelCommand ? `${panelCommand.side}:${panelCommand.kind}:${panelCommand.token}` : undefined}
+      // WINSCP 1.5: переходам «Перейти» важен целевой путь, а не только сторона и род команды.
+      data-command-path={panelCommand?.path ?? ''}
       data-compare={compare ? `${compare.token}:${compare.data.root}` : undefined}
       data-compare-mode={compare ? `${compare.deep ? 'deep' : 'flat'}:${compare.hideSame ? 'hidden' : 'shown'}` : undefined}
       data-selected-only={selectedOnly ? 'on' : 'off'}
@@ -187,6 +193,24 @@ vi.mock('./components/FilePanel', () => ({
           : { path: '/tmp/dst', entries: [] })}
       >
         {side === 'left' ? 'Выделить всё слева' : 'Открыть правый приёмник'}
+      </button>
+      {/* WINSCP 1.5: «Перейти» считает доступность и цель по живому пути панели, поэтому
+          проверке нужны сторона в SSH и сторона в корне — здесь панель замокана. */}
+      <button
+        type="button"
+        onClick={() => onSelectionChange(side, side === 'left'
+          ? { path: 'macmini:/tmp/x', entries: [] }
+          : { path: '/tmp/dst', entries: [] })}
+      >
+        Открыть удалённый каталог {side}
+      </button>
+      <button
+        type="button"
+        onClick={() => onSelectionChange(side, side === 'left'
+          ? { path: '/', entries: [] }
+          : { path: '/tmp/dst', entries: [] })}
+      >
+        Открыть корень {side}
       </button>
       <button
         type="button"
@@ -431,6 +455,14 @@ vi.mock('./components/MenuBar', () => ({
         // поэтому строки «Горячих клавиш» наблюдаемы через этот же список.
         'help.keys.files',
         'help.keys.navigation',
+        // WINSCP 1.5: четыре перехода донорского «Go To» и домашняя папка из «Закладок».
+        // Последний нужен отдельной строкой: у двух меню обязан быть один владелец перехода,
+        // иначе «Закладки» остались бы с прежним локальным поведением на SSH-панели.
+        'goto.parent',
+        'goto.root',
+        'goto.home',
+        'goto.other',
+        'bookmark.home',
         // TC 3.6, шаг 2: оба входа в свой набор живут в меню «Вид».
         'panel.columns-custom',
         'settings.columns',
@@ -479,6 +511,9 @@ beforeEach(() => {
     return Promise.resolve();
   });
   mocks.findLeftoverArtifacts.mockReset().mockResolvedValue([]);
+  // Домашняя папка по умолчанию не найдена: подставить каталог обязана сама проверка,
+  // иначе она утверждала бы отказ там, где ожидает переход (замер 08.12, Этап 195).
+  mocks.knownDirectory.mockReset().mockResolvedValue(null);
   mocks.expandSelection.mockReset().mockResolvedValue([
     {
       name: 'a.txt', path: '/tmp/src/a.txt', isDir: false, size: 1, modified: 1,
@@ -4440,5 +4475,123 @@ describe('поиск в доке и окне (TC 3.2, #331 (б), приложе�
     expect(mode(), 'поле не выключает режим: `Ctrl+Q` внутри набора — символ, а не команда').toBe('left');
     expect(bar()).toBeTruthy();
     expect((field() as HTMLInputElement).value).toBe('q');
+  });
+});
+
+// WINSCP 1.5 (донорское «Go To» → Parent/Root/Home и «Path from Other Panel»). У переходов
+// два входа — пункт меню и донорская клавиша, и проверка обязана убедиться, что владелец один:
+// иначе меню и клавиша разъехались бы по состоянию, как это случалось с `F4`. Отказ тоже
+// наблюдаем — молчаливый возврат на том же каталоге неотличим от неработающего пункта.
+describe('переходы меню «Перейти» (WINSCP 1.5)', () => {
+  const command = () => document.querySelector('[data-panel="left"]')?.getAttribute('data-command');
+  const commandPath = () =>
+    document.querySelector('[data-panel="left"]')?.getAttribute('data-command-path');
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  // Уровень входит в признак: отказ обязан быть `warning`, а не `info`, иначе журнал пишет
+  // «не удалось» тем же тоном, что справочную строку (правило проекта о наблюдаемом следствии).
+  const told = (fragment: string, level = 'warning') =>
+    Array.from(document.querySelectorAll(`[data-log="${level}"]`)).some((line) => (line.textContent ?? '').includes(fragment));
+
+  it('«На уровень вверх» идёт командой панели, а не отдельным входом в историю', () => {
+    render(<App />);
+    click('Выделить всё слева');
+    click('goto.parent');
+    expect(command()).toMatch(/^left:up:/);
+  });
+
+  it('«В корень» открывает корень пути активной панели', () => {
+    render(<App />);
+    click('Выделить всё слева');
+    click('goto.root');
+    expect(command()).toMatch(/^left:open:/);
+    expect(commandPath()).toBe('/');
+  });
+
+  it('отказ на корне назван журналом и не тратит команду', () => {
+    render(<App />);
+    click('Открыть корень left');
+    const before = command();
+    click('goto.root');
+    expect(command(), 'отказ не имеет права слать новую команду').toBe(before);
+    expect(told('уже корневой каталог')).toBe(true);
+  });
+
+  it('отказ без открытого каталога назван журналом', () => {
+    render(<App />);
+    click('goto.root');
+    expect(told('Перейти: в активной панели не открыт каталог')).toBe(true);
+  });
+
+  it('«Путь из другой панели» ставит активную панель на каталог соседа', () => {
+    render(<App />);
+    click('Выделить всё слева');
+    click('Открыть правый приёмник');
+    click('goto.other');
+    expect(command()).toMatch(/^left:open:/);
+    expect(commandPath()).toBe('/tmp/dst');
+  });
+
+  it('донорская Ctrl+. ведёт тот же переход, что пункт меню', () => {
+    render(<App />);
+    click('Выделить всё слева');
+    click('Открыть правый приёмник');
+    fireEvent.keyDown(window, { key: '.', code: 'Period', ctrlKey: true });
+    expect(command()).toMatch(/^left:open:/);
+    expect(commandPath()).toBe('/tmp/dst');
+  });
+
+  it('Ctrl+. на закрытой соседней панели называет отказ, а не пустой вход', () => {
+    render(<App />);
+    const before = command();
+    fireEvent.keyDown(window, { key: '.', code: 'Period', ctrlKey: true });
+    expect(command(), 'отказ не имеет права слать новую команду').toBe(before);
+    expect(told('Перейти: в другой панели не открыт каталог')).toBe(true);
+  });
+
+  it('домашняя папка SSH-панели — вход по одному хосту', () => {
+    render(<App />);
+    click('Открыть удалённый каталог left');
+    click('goto.home');
+    expect(command()).toMatch(/^left:open:/);
+    expect(commandPath()).toBe('macmini:');
+  });
+
+  it('домашняя папка локальной панели берётся у площадки', async () => {
+    mocks.knownDirectory.mockResolvedValue('/home/demo');
+    render(<App />);
+    click('Выделить всё слева');
+    click('goto.home');
+    await waitFor(() => expect(command()).toMatch(/^left:open:/));
+    expect(commandPath()).toBe('/home/demo');
+    expect(mocks.knownDirectory).toHaveBeenCalledWith('home');
+  });
+
+  it('отказ домашней папки назван журналом', async () => {
+    render(<App />);
+    click('goto.home');
+    await waitFor(() => expect(told('Домашняя папка: каталог не найден')).toBe(true));
+    expect(commandPath(), 'отказ не обязан открывать каталог').toBe('');
+  });
+
+  it('«Закладки → Домашняя папка» ведёт тот же переход, что «Перейти»', () => {
+    render(<App />);
+    click('Открыть удалённый каталог left');
+    click('bookmark.home');
+    expect(command()).toMatch(/^left:open:/);
+    expect(commandPath()).toBe('macmini:');
+  });
+
+  it('справка называет переходы и то, чем заняты донорские клавиши', async () => {
+    render(<App />);
+    click('help.keys.navigation');
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+
+    const other = within(dialog).getByText('Ctrl+.').parentElement;
+    expect(other?.textContent).toContain('Путь из другой панели');
+    expect(other?.textContent).toContain('соседней');
+    const root = within(dialog).getByText('Перейти → В корень').parentElement;
+    expect(root?.textContent).toContain('возврат закреплённой вкладки');
+    const home = within(dialog).getByText('Перейти → Домашняя папка').parentElement;
+    expect(home?.textContent).toContain('занята скрытыми файлами');
   });
 });

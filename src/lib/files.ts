@@ -79,6 +79,42 @@ export function isRemotePath(path: string) {
   return !host.includes('/') && !host.includes('\\');
 }
 
+/// Хост удалённого пути без каталога: `macmini:/tmp` → `macmini`, `user@macmini:/tmp` →
+/// `user@macmini`; для локального пути — `null`. Нужен донорскому «Home Directory»
+/// (WINSCP 1.5): на удалённой панели домашний — это каталог сервера, а вход в него — тот
+/// же `хост:`, что и в строке адреса.
+export function remoteHostOf(path: string) {
+  if (!isRemotePath(path)) return null;
+  return path.slice(0, path.indexOf(':'));
+}
+
+/// Корень пути — донорский «Root Directory» (WINSCP 1.5,
+/// https://winscp.net/eng/docs/ui_commander_menu): POSIX — `/`, диск Windows — `C:\`,
+/// UNC — шара `\\сервер\шара`, дальше которой только пространство имён сервера, а его
+/// панель не перечисляет; удалённый путь — `хост:/`. `null` означает «идти некуда»: пути
+/// нет или он уже стоит в корне. Отказ обязан называть вызывающий — молчаливая перезагрузка
+/// того же каталога выглядела бы как неработающий пункт.
+export function rootDirectory(path: string): string | null {
+  const trimmed = path.trim();
+  if (!trimmed) return null;
+  if (isRemotePath(trimmed)) {
+    const separator = trimmed.indexOf(':');
+    const raw = trimmed.slice(separator + 1);
+    // Голый `хост:` — это домашний каталог, а не корень: у него свой корень `хост:/` есть.
+    // `хост:/` и `хост://` — уже корень, идти некуда.
+    if (raw && !raw.replace(/\/+$/, '')) return null;
+    return `${trimmed.slice(0, separator)}:/`;
+  }
+  if (trimmed.startsWith('\\\\')) {
+    const parts = trimmed.replace(/^\\+/, '').split(/\\+/).filter(Boolean);
+    return parts.length >= 3 ? `\\\\${parts[0]}\\${parts[1]}` : null;
+  }
+  if (/^[A-Za-z]:/.test(trimmed)) {
+    return trimmed.replace(/[\\/]+$/, '').length > 2 ? `${trimmed.slice(0, 2)}\\` : null;
+  }
+  return trimmed === '/' ? null : '/';
+}
+
 export async function openTerminal(path: string) {
   if (!isTauri()) throw new Error('В демо-режиме терминал недоступен');
   await invoke('open_system_terminal', { path });
