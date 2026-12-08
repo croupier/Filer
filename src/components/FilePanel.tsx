@@ -49,6 +49,7 @@ import {
   cancelRemoteListing,
   currentPlatform,
   DIRECTORY_PAGE_SIZE,
+  expandSelection,
   exportFileList,
   homeDirectory,
   hostOnlyEntry,
@@ -123,6 +124,7 @@ import { HistoryDialog } from './HistoryDialog';
 import { CmdHistoryDialog } from './CmdHistoryDialog';
 import { CmdOutputDialog } from './CmdOutputDialog';
 import { MarkGroupDialog } from './MarkGroupDialog';
+import { SelectionFileDialog } from './SelectionFileDialog';
 import {
   applyMarkGroup,
   emptyMarkGroupDraft,
@@ -139,6 +141,19 @@ import {
   type SaveSource,
   type SelectionSnapshot,
 } from '../lib/savedSelection';
+import {
+  parseSelectionBody,
+  planSelectionLoad,
+  planSelectionSave,
+  SELECTION_FILE_MAX_BYTES,
+  selectionBinaryLog,
+  selectionFileTarget,
+  selectionFileTargetLog,
+  selectionFailureLog,
+  selectionLoadLog,
+  selectionSaveLog,
+  selectionToSave,
+} from '../lib/selectionFile';
 import {
   numpadSelectionAction,
   wholeMarkLog,
@@ -159,7 +174,14 @@ import {
   type DirectorySessionCache,
 } from '../lib/directoryCache';
 import { baseName, formatBytes, formatCount, formatDateTime, formatNumber } from '../lib/format';
-import { appendPreviewBytes, previewMoreRequest, previewWindowReachedEnd, type PreviewMode, type PreviewView } from '../lib/preview';
+import {
+  appendPreviewBytes,
+  decodePreview,
+  previewMoreRequest,
+  previewWindowReachedEnd,
+  type PreviewMode,
+  type PreviewView,
+} from '../lib/preview';
 import { quickViewEntryOf, type QuickViewEntry } from '../lib/quickView';
 import { sessionColorOf, sessionTint } from '../lib/sessionColor';
 import {
@@ -667,6 +689,10 @@ export function FilePanel({
   /// по той же причине, что и история строки: условия меняют список, а не вид.
   const [groupDialog, setGroupDialog] = useState<MarkGroupMode | null>(null);
   const [groupDraft, setGroupDraft] = useState<MarkGroupDraft>(emptyMarkGroupDraft);
+  /// Окно донорской пары «Save selection to file» / «Load selection from file»
+  /// (TC 1.5, #349): какое действие открыто. Путь между открытиями не держится —
+  /// набор лежит рядом с каталогом панели, а он меняется вместе с навигацией.
+  const [selectionFileDialog, setSelectionFileDialog] = useState<'save' | 'load' | null>(null);
   /// Ответ последней завершённой команды: окно полного вывода (TC 3.7, #255 (б))
   /// показывает тело целиком, а журнал — только его начало. Живёт в панели, а не в
   /// `App`: вывод относится к каталогу запуска, и на другой панели он другой. В
@@ -2395,6 +2421,112 @@ export function FilePanel({
     setSelectionScope(plan.scope);
   }, [entries, loading, onLog, panelName]);
 
+  /// Файл набора путей (TC 1.5, #349). Окно открывается только на готовом списке:
+  /// во время загрузки страница описывает прошлый каталог, и запись унесла бы в
+  /// файл отметку того, чего пользователь уже не видит — тот же страж, что у
+  /// возврата снимка. Пустая страница окну не отказ: записывать нечего, и это
+  /// называется строкой журнала на самой команде.
+  const openSelectionFile = useCallback(
+    (mode: 'save' | 'load') => {
+      if (loading) {
+        onLog(`${panelName}: дождитесь завершения загрузки каталога`, 'warning');
+        return;
+      }
+      setSelectionFileDialog(mode);
+    },
+    [loading, onLog, panelName],
+  );
+
+  const closeSelectionFile = useCallback(() => {
+    setSelectionFileDialog(null);
+    // Клавиши списка должны вернуться к списку: без этого стрелки после закрытия
+    // уходят `body`, и следующая команда молчит.
+    listRef.current?.focus();
+  }, []);
+
+  /// И запись, и чтение идут через окно: у команды два входа (пункт меню и
+  /// «Файл → Команды»), и отказ на пустом пути не должен различаться по источнику.
+  /// Объявленная область «весь каталог» разворачивается перед записью — иначе файл
+  /// описал бы страницу, а не отметку (тот же смысл, что у `publishSelection`).
+  const applySelectionFile = useCallback(
+    async (mode: 'save' | 'load', file: string) => {
+      const target = selectionFileTarget(file);
+      if (!target.ok) {
+        const line = selectionFileTargetLog(mode, target.reason, file);
+        onLog(`${panelName}: ${line.text}`, line.level);
+        // Окно остаётся открытым: путь правится на месте, а закрытие выбросило бы
+        // то, что пользователь только что набрал.
+        return;
+      }
+      const pagePaths = entries.map((entry) => entry.path);
+      if (mode === 'save') {
+        let expanded: string[] | null = null;
+        if (selectionScope) {
+          try {
+            const listed = await expandSelection(currentPathRef.current, selectionScope);
+            expanded = listed.map((entry) => entry.path);
+          } catch (error) {
+            onLog(`${panelName}: ${selectionFailureLog('save', error).text}`, 'error');
+            closeSelectionFile();
+            return;
+          }
+        }
+        const plan = planSelectionSave(
+          target.path,
+          selectionToSave(pagePaths, selectedPaths, expanded),
+          selectionScope !== null,
+        );
+        if (plan.ok) {
+          try {
+            // Строка итога — после ответа команды: до него «сохранён» врал бы о
+            // результате, как это делает запись списка сумм.
+            await exportFileList(plan.file, plan.paths);
+            const line = selectionSaveLog(plan);
+            onLog(`${panelName}: ${line.text}`, line.level);
+          } catch (error) {
+            onLog(`${panelName}: ${selectionFailureLog('save', error).text}`, 'error');
+          }
+        } else {
+          const line = selectionSaveLog(plan);
+          onLog(`${panelName}: ${line.text}`, line.level);
+        }
+        closeSelectionFile();
+        return;
+      }
+      try {
+        const bytes = await readPreviewBytes(target.path, SELECTION_FILE_MAX_BYTES);
+        const decoded = decodePreview(bytes);
+        if (decoded.binary) {
+          const line = selectionBinaryLog(target.path);
+          onLog(`${panelName}: ${line.text}`, line.level);
+          closeSelectionFile();
+          return;
+        }
+        const plan = planSelectionLoad(
+          // Ровное окно чтения значит, что тело могло упереться в потолок: у
+          // обрезанного набора отметка описала бы его целиком.
+          parseSelectionBody(decoded.text, { truncated: bytes.length >= SELECTION_FILE_MAX_BYTES }),
+          {
+            file: target.path,
+            pagePaths,
+            selected: selectedPaths,
+            hadScope: selectionScope !== null,
+          },
+        );
+        const line = selectionLoadLog(plan);
+        onLog(`${panelName}: ${line.text}`, line.level);
+        if (plan.ok) {
+          setSelectedPaths(new Set(plan.paths));
+          if (plan.droppedScope) setSelectionScope(null);
+        }
+      } catch (error) {
+        onLog(`${panelName}: ${selectionFailureLog('load', error).text}`, 'error');
+      }
+      closeSelectionFile();
+    },
+    [closeSelectionFile, entries, onLog, panelName, selectedPaths, selectionScope],
+  );
+
   /// Отметка «всё» по цифровой группе (`Ctrl+Shift+Num +`, `Ctrl+Num -`,
   /// `Ctrl+Shift+Num -`): в отличие от `Ctrl+A` область «весь каталог» не
   /// объявляется — команда относится к загруженной странице, и число строк вне
@@ -3067,6 +3199,12 @@ export function FilePanel({
       saveSelection('auto');
     } else if (command.kind === 'restore-selection') {
       restoreSelection();
+    } else if (command.kind === 'save-selection-file') {
+      // #349: пункт меню и клавиша зовут одно открытие окна — иначе два входа
+      // разошлись бы по отказу и по строке журнала.
+      openSelectionFile('save');
+    } else if (command.kind === 'load-selection-file') {
+      openSelectionFile('load');
     } else if (command.kind === 'file-next' || command.kind === 'file-prev') {
       // TC 3.2, #331 (б): `n`/`p` быстрого просмотра двигают курсор списка так же,
       // как стрелки самой панели, — с той же прокруткой и тем же сбросом отметок на
@@ -3074,7 +3212,7 @@ export function FilePanel({
       // покажут стрелки, и «следующий файл» зависел бы от того, где стоял фокус.
       moveCursor(command.kind === 'file-next' ? cursorIndex + 1 : cursorIndex - 1, false);
     }
-  }, [cursorIndex, editUnderCursor, goUp, invertSelection, loadDirectory, moveCursor, moveInHistory, onLog, openHistoryDialog, openMarkGroup, panelName, previewUnderCursor, restoreSelection, revertActiveTabLock, saveSelection, selectByExtension, side, toggleCustomColumns, toggleTabLock, treeOn]);
+  }, [cursorIndex, editUnderCursor, goUp, invertSelection, loadDirectory, moveCursor, moveInHistory, onLog, openHistoryDialog, openMarkGroup, openSelectionFile, panelName, previewUnderCursor, restoreSelection, revertActiveTabLock, saveSelection, selectByExtension, side, toggleCustomColumns, toggleTabLock, treeOn]);
 
   // Диалог «Расширенный поиск» открыт из `App`: панель применяет условия как их
   // задал пользователь, включая список каталогов.
@@ -3894,6 +4032,14 @@ export function FilePanel({
         break;
       case 'selection.unmark-group':
         openMarkGroup('remove', 'all');
+        break;
+      // #349: пункт зовёт то же открытие окна, что и «Файл → Команды» (команда
+      // приходит через `panelCommand`), — иначе два входа разошлись бы по отказу.
+      case 'selection.save-file':
+        openSelectionFile('save');
+        break;
+      case 'selection.load-file':
+        openSelectionFile('load');
         break;
       case 'shell.os-menu':
         void runShellMenu(targets);
@@ -4855,6 +5001,16 @@ export function FilePanel({
           directory={currentPath}
           onApply={applyMarkGroupDraft}
           onClose={closeMarkGroup}
+        />
+      )}
+      {selectionFileDialog && (
+        <SelectionFileDialog
+          mode={selectionFileDialog}
+          directory={currentPath}
+          remote={isRemotePath(currentPath)}
+          markCount={selectedPaths.size}
+          onApply={(mode, file) => void applySelectionFile(mode, file)}
+          onClose={closeSelectionFile}
         />
       )}
       {historyDialog && (

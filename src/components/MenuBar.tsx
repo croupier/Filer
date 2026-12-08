@@ -141,6 +141,11 @@ const menus: MenuDefinition[] = [
       // одной команды обязаны совпадать и по отказу, и по строке журнала.
       { label: 'Сохранить выделение', icon: Save, action: 'selection.save' },
       { label: 'Восстановить выделение', icon: RotateCcw, shortcut: 'Num/', action: 'selection.restore' },
+      // #349: донорская пара «Save selection to file» / «Load selection from file».
+      // Пункт зовёт то же окно, что и контекстный: у команды с окном не должно быть
+      // двух входов с разными отказами.
+      { label: 'Сохранить выделение в файл…', icon: Save, action: 'selection.save-file' },
+      { label: 'Загрузить выделение из файла…', icon: RotateCcw, action: 'selection.load-file' },
       { label: 'Обновить', icon: PanelsTopLeft, shortcut: 'Ctrl+R', action: 'panel.refresh' },
       { label: 'Поиск', icon: ListTree, shortcut: 'Ctrl+F', action: 'panel.search' },
       { label: 'Расширенный поиск', icon: ListChecks, shortcut: 'Alt+F7', action: 'panel.searchAdvanced' },

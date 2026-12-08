@@ -2957,6 +2957,14 @@ export default function App() {
         case 'selection.restore':
           runPanelCommand('restore-selection');
           break;
+        // #349: файл набора путей — та же отметка, что снимок, но через текст на
+        // диске. Окно пути рисует панель, поэтому пункт только передаёт команду.
+        case 'selection.save-file':
+          runPanelCommand('save-selection-file');
+          break;
+        case 'selection.load-file':
+          runPanelCommand('load-selection-file');
+          break;
         case 'panel.sync':
           void syncFlowRef.current(false);
           break;

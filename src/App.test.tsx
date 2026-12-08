@@ -588,6 +588,10 @@ vi.mock('./components/MenuBar', () => ({
         // команды два входа — пункт меню и `Num /`.
         'selection.save',
         'selection.restore',
+        // #349: файловая пара ведёт себя как команда с окном — у мока обязаны быть оба
+        // id, иначе проверка перехода идёт через другой слой (замер 08.12, Этап 197).
+        'selection.save-file',
+        'selection.load-file',
         // #348: нужен и не-файловый вход, чтобы отрицание читалось на том же канале:
         // подсчёт суммы диска не меняет, и снимка после него быть не должно.
         'file.hash',
@@ -6579,6 +6583,18 @@ describe('команды группы из меню «Команды» (TC 1.5)'
 
     press('selection.by-ext');
     await waitFor(() => expect(command()).toBe('left:mark-by-extension:2'));
+  });
+
+  it('файловая пара отметки уходит панели двумя разными командами (TC 1.5, #349)', async () => {
+    render(<App />);
+
+    press('selection.save-file');
+    await waitFor(() => expect(command()).toBe('left:save-selection-file:1'));
+
+    // Отдельный id у каждого входа обязателен: с общим значением панель открыла бы
+    // окно записи и для чтения, а второй токен ловит поднятие счётчика повтором.
+    press('selection.load-file');
+    await waitFor(() => expect(command()).toBe('left:load-selection-file:2'));
   });
 
   it('«Выделить всё» и «Снять» остаются на своём канале', async () => {

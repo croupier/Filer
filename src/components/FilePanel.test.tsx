@@ -41,6 +41,8 @@ const mocks = vi.hoisted(() => ({
   exportFileList: vi.fn(),
   importFileList: vi.fn(),
   importTabSet: vi.fn(),
+  // #349: запись набора разворачивает объявленную область через обход каталога.
+  expandSelection: vi.fn(),
   openShellContextMenu: vi.fn(),
   openShellOpenWith: vi.fn(),
   openInEditor: vi.fn(),
@@ -71,6 +73,7 @@ vi.mock('../lib/files', async (importOriginal) => {
     exportFileList: mocks.exportFileList,
     importFileList: mocks.importFileList,
     importTabSet: mocks.importTabSet,
+    expandSelection: mocks.expandSelection,
     openShellContextMenu: mocks.openShellContextMenu,
     openShellOpenWith: mocks.openShellOpenWith,
     openInEditor: mocks.openInEditor,
@@ -227,6 +230,9 @@ beforeEach(() => {
   // Набор вкладок (TC 2.7): по умолчанию пустой файл — тесты подменяют строки,
   // когда им важен состав загруженного набора.
   mocks.importTabSet.mockReset().mockResolvedValue([]);
+  // Развёртка области «весь каталог» (#349): по умолчанию обход ничего не приносит —
+  // проверки подменяют список, когда им важен состав файла набора.
+  mocks.expandSelection.mockReset().mockResolvedValue([]);
   // Нативное меню оболочки: по умолчанию «закрыто без выбора» — тест на глагол
   // подставляет свой ответ явно.
   mocks.openShellContextMenu.mockReset().mockResolvedValue(null);
@@ -10197,5 +10203,481 @@ describe('модификаторы цифровой группы (TC 1.5, #350)'
     );
     expect(names(props.onSelectionChange)).toEqual(['sub']);
     expect(shell()).toBeNull();
+  });
+});
+
+describe('файл набора выделения (TC 1.5, #349)', () => {
+  // Потолок чтения набора назван в проверке числом, а не константой `selectionFile.ts`:
+  // проверка, которая берёт ожидаемое значение из того же места, что и код, молчит на
+  // мутанте, снявшем сам потолок (замер Этапа 201).
+  const MAX_BYTES = 4_194_304;
+  const rows = async (_path: string, query: { offset?: number }) => ({
+    entries: [entry('a.txt'), entry('b.txt'), entry('c.txt')],
+    total: 3,
+    offset: query.offset ?? 0,
+    limit: 200,
+  });
+  // Каталог `sub` нужен отказу «список ещё грузится»: вход в него подвешивает запрос.
+  const dirRows = async (_path: string, query: { offset?: number }) => ({
+    entries: [entry('a.txt'), { ...entry('sub'), isDir: true, extension: null, size: null }, entry('c.txt')],
+    total: 3,
+    offset: query.offset ?? 0,
+    limit: 200,
+  });
+  const row = (name: string) => document.querySelector(`[data-entry-path="/tmp/home/${name}"]`);
+  const payload = (onSelectionChange: ReturnType<typeof vi.fn>) =>
+    (onSelectionChange.mock.calls.at(-1)?.[1] ?? { entries: [] }) as { entries: FileEntry[]; scope?: unknown };
+  const names = (onSelectionChange: ReturnType<typeof vi.fn>) =>
+    payload(onSelectionChange).entries.map((item) => item.name);
+  const command = (token: number, kind: PanelCommand['kind'], side: 'left' | 'right' = 'left') => ({
+    side,
+    kind,
+    token,
+  });
+  const shell = () => document.querySelector('[data-selection-file="true"]');
+  const mode = () => shell()?.getAttribute('data-selection-file-mode');
+  const field = () => document.querySelector('[data-selection-file-path]') as HTMLInputElement | null;
+  const applyButton = () => document.querySelector('[data-selection-file-apply]') as HTMLButtonElement | null;
+  const body = (text: string) => new TextEncoder().encode(text);
+  // Отметка кликами, а не `Ctrl+A`: у «выделить всё» есть объявленная область, и её
+  // развёртка печатается в строке журнала, мешая читать состав путей.
+  const markRows = (...items: string[]) =>
+    items.forEach((name, index) =>
+      fireEvent.click(row(name)!, index === 0 ? undefined : { ctrlKey: true }),
+    );
+  const typeFile = (value: string) => fireEvent.change(field()!, { target: { value } });
+  const pressEnter = () => fireEvent.keyDown(shell() as Element, { key: 'Enter' });
+  // Правый клик обязателен по уже отмеченной строке: по неотмеченной панель сузит
+  // отметку до неё (`narrowSelection`), и предпосылка «отмечено ровно это» перестала
+  // бы быть предпосылкой.
+  const openBy = async (label: RegExp) => {
+    rightClick(row('a.txt'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: label }));
+  };
+
+  it('пункт меню открывает окно записи с именем набора в каталоге панели', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    renderPanel();
+    await screen.findByText('b.txt');
+    markRows('a.txt', 'c.txt');
+
+    await openBy(/^Сохранить выделение в файл/);
+
+    expect(mode()).toBe('save');
+    // Стартовое значение — каталог панели: набор ложится в него, чтобы файл появился
+    // в том же списке, откуда отмечен.
+    expect(field()?.value).toBe('/tmp/home/selection.txt');
+    // Число отмеченных входит в заголовок: состав виден до обращения к диску.
+    expect(screen.getByRole('dialog', { name: 'Сохранить выделение в файл (2 объекта)' })).toBeTruthy();
+    expect(screen.getByText('Отмечено 2 объекта — в файл уйдёт по одному пути на строку.')).toBeTruthy();
+  });
+
+  it('удалённая панель открывает окно без имени набора в поле', async () => {
+    // Адрес длиннее одной буквы: `a:/tmp` разбирается как диск Windows `A:\`, и сторона
+    // проверялась бы на чужом признаке (замер Этапа 199).
+    mocks.listDirectory.mockImplementation(async (_path: string, query: { offset?: number }) => ({
+      entries: [
+        { ...entry('a.txt'), path: 'macmini:/tmp/a.txt' },
+        { ...entry('b.txt'), path: 'macmini:/tmp/b.txt' },
+      ],
+      total: 2,
+      offset: query.offset ?? 0,
+      limit: 200,
+    }));
+    const { props, rerender } = renderPanel({ initialPaths: ['macmini:/tmp'] });
+    await screen.findByText('b.txt');
+    fireEvent.click(document.querySelector('[data-entry-path="macmini:/tmp/a.txt"]')!);
+
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection-file')} />);
+    await waitFor(() => expect(mode()).toBe('save'));
+
+    // Набор пишется на локальный диск, поэтому удалённая панель не получает имени в
+    // поле: подставленное `macmini:/tmp/selection.txt` отказало бы на самой команде.
+    expect(field()?.value).toBe('');
+    // Подсказка тоже локальная: удалённая форма в ней прочиталась бы как разрешённый путь.
+    expect(field()?.placeholder).toBe('/tmp/selection.txt');
+  });
+
+  it('запись отдаёт пути в порядке списка, а не в порядке кликов', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    // Клики: сначала `c`, потом `a`. Зеркало выделения хранит порядок нажатий, и
+    // порядок обхода `marks` вместо порядка страницы дал бы в файле `c` раньше `a`.
+    markRows('c.txt', 'a.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['c.txt', 'a.txt']));
+
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection-file')} />);
+    await waitFor(() => expect(mode()).toBe('save'));
+    typeFile('/tmp/s.txt');
+    pressEnter();
+
+    await waitFor(() =>
+      expect(mocks.exportFileList).toHaveBeenCalledWith('/tmp/s.txt', ['/tmp/home/a.txt', '/tmp/home/c.txt']),
+    );
+    // Строка итога — после ответа команды: до неё «сохранён» врал бы о результате.
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Левая панель: Выделение в файл: сохранён /tmp/s.txt · записано 2 объекта',
+        'success',
+      ),
+    );
+    expect(shell()).toBeNull();
+  });
+
+  it('без отметки кнопка и Enter глушатся, клик по строке разблокирует окно', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    props.onLog.mockClear();
+
+    // Окно открывается командой, а не пунктом меню: правый клик по неотмеченной строке
+    // сам ставит на ней отметку, и блокировка проверялась бы на другой предпосылке.
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection-file')} />);
+    await waitFor(() => expect(mode()).toBe('save'));
+
+    expect(shell()?.getAttribute('data-selection-file-blocked')).toBe('true');
+    expect(applyButton()?.disabled).toBe(true);
+    expect(screen.getByText('Ни один объект не отмечен — в файл писать нечего.')).toBeTruthy();
+    pressEnter();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mocks.exportFileList).not.toHaveBeenCalled();
+    expect(props.onLog).not.toHaveBeenCalled();
+
+    // Разблокировка читается на том же открытом окне: `markCount` приходит пропом, и
+    // снятие этой связи оставило бы кнопку мёртвой до пересоздания панели.
+    markRows('a.txt');
+    await waitFor(() => expect(shell()?.getAttribute('data-selection-file-blocked')).toBeNull());
+    expect(applyButton()?.disabled).toBe(false);
+  });
+
+  it('команда чужой стороны не открывает окно набора', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    props.onLog.mockClear();
+
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection-file', 'right')} />);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(shell()).toBeNull();
+    expect(props.onLog).not.toHaveBeenCalled();
+  });
+
+  it('удалённая форма пути отказывает обоим входам и держит окно открытым', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    markRows('a.txt');
+
+    rerender(<FilePanel {...props} panelCommand={command(1, 'load-selection-file')} />);
+    await waitFor(() => expect(mode()).toBe('load'));
+    typeFile('macmini:/tmp/s.txt');
+    fireEvent.click(applyButton()!);
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Левая панель: Выделение из файла: набор лежит на локальном диске, а указано macmini:/tmp/s.txt',
+        'warning',
+      ),
+    );
+    expect(shell()).toBeTruthy();
+    expect(mocks.readPreviewBytes).not.toHaveBeenCalled();
+
+    // Второй вход — пункт меню записи: у команды два входа, и расхождение текстов
+    // спрятало бы причину отказа за одним из них.
+    fireEvent.keyDown(shell() as Element, { key: 'Escape' });
+    await waitFor(() => expect(shell()).toBeNull());
+    props.onLog.mockClear();
+    await openBy(/^Сохранить выделение в файл/);
+    typeFile('macmini:/tmp/s.txt');
+    pressEnter();
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Левая панель: Выделение в файл: набор лежит на локальном диске, а указано macmini:/tmp/s.txt',
+        'warning',
+      ),
+    );
+    expect(mocks.exportFileList).not.toHaveBeenCalled();
+    expect(shell()).toBeTruthy();
+  });
+
+  it('чтение заменяет отметку и называет вне страницы, снятое и пустую строку', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    // Тело с переводом на конце: пустая строка стоит внутри, потому что конец тела
+    // строку не добавляет.
+    mocks.readPreviewBytes.mockResolvedValue(body('/tmp/home/c.txt\n\n/other/x\n'));
+    const { props } = renderPanel();
+    await screen.findByText('b.txt');
+    markRows('a.txt', 'b.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt']));
+
+    await openBy(/^Загрузить выделение из файла/);
+    expect(mode()).toBe('load');
+    typeFile('/tmp/s.txt');
+    pressEnter();
+
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['c.txt']));
+    // Потолок чтения передаётся явно: без него панель прочитала бы файл целиком.
+    expect(mocks.readPreviewBytes).toHaveBeenCalledWith('/tmp/s.txt', MAX_BYTES);
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Левая панель: Выделение из файла: отмечено 1 объект · вне страницы: 1 объект · снято: 2 объекта · пустых строк: 1',
+        'success',
+      ),
+    );
+    expect(shell()).toBeNull();
+  });
+
+  it('пути чужого каталога отказывают числом, отметка остаётся прежней', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    mocks.readPreviewBytes.mockResolvedValue(body('/other/x\n/other/y\n'));
+    const { props } = renderPanel();
+    await screen.findByText('b.txt');
+    markRows('a.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt']));
+    props.onLog.mockClear();
+
+    await openBy(/^Загрузить выделение из файла/);
+    typeFile('/tmp/s.txt');
+    pressEnter();
+
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Левая панель: Выделение из файла: ни один путь не относится к списку каталога (путей: 2, строк страницы: 3)',
+        'warning',
+      ),
+    );
+    // Отказ обязан держать прежний набор: «ничего не применили» означает «как было».
+    expect(names(props.onSelectionChange)).toEqual(['a.txt']);
+    expect(shell()).toBeNull();
+  });
+
+  it('двоичное тело называется подменой файла, а не пустым набором', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    mocks.readPreviewBytes.mockResolvedValue(new Uint8Array([47, 116, 0, 109, 112]));
+    const { props } = renderPanel();
+    await screen.findByText('b.txt');
+    markRows('a.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt']));
+    props.onLog.mockClear();
+
+    await openBy(/^Загрузить выделение из файла/);
+    typeFile('/tmp/s.txt');
+    pressEnter();
+
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Левая панель: Выделение из файла: /tmp/s.txt не похож на текстовый набор путей',
+        'warning',
+      ),
+    );
+    expect(names(props.onSelectionChange)).toEqual(['a.txt']);
+    expect(shell()).toBeNull();
+  });
+
+  it('тело ровно в потолок чтения не применяется: отметка описала бы не файл', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    // Строка весит 16 байт, поэтому 262 144 повторов дают размер, равный потолку:
+    // признак обрезки ставится по нему, а не по превышению.
+    mocks.readPreviewBytes.mockResolvedValue(body('/tmp/home/a.txt\n'.repeat(MAX_BYTES / 16)));
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    markRows('b.txt');
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['b.txt']));
+    props.onLog.mockClear();
+
+    // Окно зовётся командой, а не пунктом меню: правый клик по неотмеченной строке
+    // сужает отметку до неё, и предпосылка «набор — b.txt» исчезла бы до отказа.
+    rerender(<FilePanel {...props} panelCommand={command(1, 'load-selection-file')} />);
+    await waitFor(() => expect(mode()).toBe('load'));
+    typeFile('/tmp/s.txt');
+    pressEnter();
+
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Левая панель: Выделение из файла: тело длиннее 4 194 304 байт (/tmp/s.txt) — набор не применяется',
+        'warning',
+      ),
+    );
+    // Первая строка обрезанного тела относится к списку, поэтому снятый флаг обрезки
+    // применила бы отметку и печатала «отмечено 1 объект» вместо отказа.
+    expect(names(props.onSelectionChange)).toEqual(['b.txt']);
+    expect(shell()).toBeNull();
+  });
+
+  it('сбой чтения идёт уровнем error, а не предупреждением об отказе', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    mocks.readPreviewBytes.mockRejectedValueOnce(new Error('файл не читается'));
+    const { props } = renderPanel();
+    await screen.findByText('b.txt');
+    markRows('a.txt');
+    props.onLog.mockClear();
+
+    await openBy(/^Загрузить выделение из файла/);
+    typeFile('/tmp/s.txt');
+    pressEnter();
+
+    // Уровень стоит в признаке строки, поэтому поиск подстроки по тексту держал бы
+    // мутант «error заменён на warning» зелёным (замер серии 197, кейс k19).
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith('Левая панель: Выделение из файла: файл не читается', 'error'),
+    );
+    expect(shell()).toBeNull();
+  });
+
+  it('область „весь каталог“ разворачивается до записи, а не после', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    // `d.txt` вне загруженной страницы: без развёртки файл описал бы страницу, а
+    // журнал назвал бы её отметкой всего каталога.
+    mocks.expandSelection.mockResolvedValue([entry('a.txt'), entry('d.txt')]);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']));
+    expect(payload(props.onSelectionChange).scope).toEqual({ query: '', showHidden: true, total: 3 });
+    props.onLog.mockClear();
+
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection-file')} />);
+    await waitFor(() => expect(mode()).toBe('save'));
+    typeFile('/tmp/s.txt');
+    pressEnter();
+
+    await waitFor(() =>
+      expect(mocks.expandSelection).toHaveBeenCalledWith('/tmp/home', { query: '', showHidden: true, total: 3 }),
+    );
+    await waitFor(() =>
+      expect(mocks.exportFileList).toHaveBeenCalledWith('/tmp/s.txt', [
+        '/tmp/home/a.txt',
+        '/tmp/home/d.txt',
+        '/tmp/home/b.txt',
+        '/tmp/home/c.txt',
+      ]),
+    );
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Левая панель: Выделение в файл: сохранён /tmp/s.txt · записано 4 объекта · область „весь каталог“ развёрнута',
+        'success',
+      ),
+    );
+  });
+
+  it('отказ развёртки области и отказ записи различаются текстом и уровнем', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('b.txt');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt', 'b.txt', 'c.txt']));
+    props.onLog.mockClear();
+    mocks.expandSelection.mockRejectedValueOnce(new Error('обход сорвался'));
+
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection-file')} />);
+    await waitFor(() => expect(mode()).toBe('save'));
+    typeFile('/tmp/s.txt');
+    pressEnter();
+    // Отказ обхода не должен превратиться в запись страницы: файл вышел бы целым
+    // набором, которого на самом деле никто не читал.
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith('Левая панель: Выделение в файл: обход сорвался', 'error'),
+    );
+    expect(mocks.exportFileList).not.toHaveBeenCalled();
+    expect(shell()).toBeNull();
+
+    // Вторая команда — та же область, но сбой уже у самой записи файла.
+    rerender(<FilePanel {...props} panelCommand={command(2, 'save-selection-file')} />);
+    await waitFor(() => expect(mode()).toBe('save'));
+    props.onLog.mockClear();
+    mocks.exportFileList.mockRejectedValueOnce(new Error('диск занят'));
+    typeFile('/tmp/s.txt');
+    pressEnter();
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith('Левая панель: Выделение в файл: диск занят', 'error'),
+    );
+    expect(shell()).toBeNull();
+  });
+
+  it('загружаемый набор снимает объявленную область и говорит об этом', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    mocks.readPreviewBytes.mockResolvedValue(body('/tmp/home/a.txt'));
+    const { props } = renderPanel();
+    await screen.findByText('b.txt');
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'a', ctrlKey: true });
+    await waitFor(() => expect(payload(props.onSelectionChange).scope).toBeTruthy());
+    props.onLog.mockClear();
+
+    await openBy(/^Загрузить выделение из файла/);
+    typeFile('/tmp/s.txt');
+    pressEnter();
+
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith(
+        'Левая панель: Выделение из файла: отмечено 1 объект · снято: 2 объекта · область „весь каталог“ снята',
+        'success',
+      ),
+    );
+    // Снятая область читается зеркалом выделения: без неё `F5` унёс бы весь каталог,
+    // хотя пользователь видит набор из одной строки.
+    await waitFor(() => expect(names(props.onSelectionChange)).toEqual(['a.txt']));
+    expect(payload(props.onSelectionChange).scope).toBeUndefined();
+  });
+
+  it('незавершённая загрузка отказывает окну набора без окна', async () => {
+    mocks.listDirectory.mockImplementation(dirRows);
+    const { props, rerender } = renderPanel();
+    await screen.findByText('c.txt');
+
+    // Курсор на каталоге: вход в него подвешивает запрос, и панель показывает строки
+    // прежнего пути — набор ушёл бы в файл чужого каталога.
+    fireEvent.click(row('sub')!);
+    mocks.listDirectory.mockImplementationOnce(() => new Promise<DirectoryPage>(() => {}));
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'Enter' });
+    await waitFor(() => expect(mocks.listDirectory).toHaveBeenCalledTimes(2));
+    props.onLog.mockClear();
+
+    rerender(<FilePanel {...props} panelCommand={command(1, 'save-selection-file')} />);
+
+    await waitFor(() =>
+      expect(props.onLog).toHaveBeenCalledWith('Левая панель: дождитесь завершения загрузки каталога', 'warning'),
+    );
+    expect(shell()).toBeNull();
+    expect(mocks.exportFileList).not.toHaveBeenCalled();
+  });
+
+  it('клавиши окна не уходят наружу, Esc возвращает фокус списку', async () => {
+    mocks.listDirectory.mockImplementation(rows);
+    const { props } = renderPanel();
+    await screen.findByText('b.txt');
+    // Предпосылка возврата фокуса: клик по строке сам ставит фокус на список, и он
+    // обязан быть ДО открытия — иначе снятие возврата невидимо (замер Этапа 205).
+    fireEvent.click(row('a.txt')!);
+    await waitFor(() => expect(screen.getByRole('listbox')).toHaveFocus());
+    props.onLog.mockClear();
+
+    await openBy(/^Сохранить выделение в файл/);
+    let leaked = 0;
+    const spy = () => {
+      leaked += 1;
+    };
+    // Слушатель навешивается после открытия: клавиша, которой окно только что
+    // открыли, попала бы в собственный счётчик (замер серии 205, кейс f18).
+    window.addEventListener('keydown', spy);
+    expect(shell()).toBeTruthy();
+
+    // Пустой путь глушит и кнопку, и Enter: отказ по пути не должен трогать диск.
+    typeFile('');
+    expect(shell()?.getAttribute('data-selection-file-blocked')).toBe('true');
+    fireEvent.keyDown(field() as Element, { key: 'b' });
+    fireEvent.keyDown(field() as Element, { key: 'Enter' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(leaked).toBe(0);
+    // Быстрый переход панели не набирает символ из поля: плашка поиска не появляется.
+    expect(document.querySelector('[data-quick-search]')).toBeNull();
+    expect(mocks.exportFileList).not.toHaveBeenCalled();
+    expect(props.onLog).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(shell() as Element, { key: 'Escape' });
+    window.removeEventListener('keydown', spy);
+    expect(leaked).toBe(0);
+    expect(shell()).toBeNull();
+    expect(screen.getByRole('listbox')).toHaveFocus();
   });
 });

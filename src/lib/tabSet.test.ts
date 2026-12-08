@@ -1,7 +1,27 @@
 import { describe, expect, it } from 'vitest';
-import { acceptTabSet, tabSetLines } from './tabSet';
+import { acceptTabSet, isPathLine, tabSetLines } from './tabSet';
 
 describe('набор вкладок как файл (TC 2.7, #229)', () => {
+  // Распознаватель общий у двух форматов файлов (#229 (д) и #349), поэтому у него
+  // есть собственный признак: без прямой проверки снятие `macmini:` из списка слоёв
+  // молчало бы — обе читалки принимают его через `isRemotePath`.
+  it('распознаватель принимает абсолютную форму обеих ОС и адрес хоста', () => {
+    expect(
+      ['/', '\\', '/tmp/a', 'C:/work', 'C:\\work', '\\\\server\\share', 'macmini:/tmp', 'macmini:'].map(isPathLine),
+    ).toEqual([true, true, true, true, true, true, true, true]);
+  });
+
+  it('распознаватель отказывает относительной строке, домашней форме и диску без разделителя', () => {
+    expect(['', 'tmp/logs', '~/Downloads', 'документы', 'C:work', 'macmini'].map(isPathLine)).toEqual([
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+    ]);
+  });
+
   it('строки идут в порядке вкладок', () => {
     expect(tabSetLines([{ path: '/tmp/b' }, { path: '/tmp/a' }])).toEqual(['/tmp/b', '/tmp/a']);
   });

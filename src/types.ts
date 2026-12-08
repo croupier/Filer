@@ -107,7 +107,12 @@ export type PanelCommandKind =
   /// лежит на загруженной странице знает только она.
   | 'save-selection'
   | 'auto-save-selection'
-  | 'restore-selection';
+  | 'restore-selection'
+  /// Донорская пара «Save selection to file» / «Load selection from file» (TC 1.5,
+  /// #349): набор путей уходит в текстовый файл и возвращается из него. Окно пути
+  /// рисует панель, и отметку применяет она же.
+  | 'save-selection-file'
+  | 'load-selection-file';
 
 export interface PanelCommand {
   side: PanelSide;

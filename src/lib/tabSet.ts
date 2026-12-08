@@ -7,6 +7,14 @@ import { isRemotePath } from './files';
 
 const ABSOLUTE = /^([/\\]|[A-Za-z]:[\\/])/;
 
+/// Строка является путём: абсолютная форма обеих семейств ОС либо донорская
+/// `хост:/каталог`. Тот же признак читает и файл набора выделения
+/// (`src/lib/selectionFile.ts`), чтобы две поверхности одного формата не
+/// расходились в том, что они считают случайным текстом.
+export function isPathLine(line: string): boolean {
+  return ABSOLUTE.test(line) || isRemotePath(line);
+}
+
 /// Строки для записи: порядок вкладок как есть, повторы свёрнуты в первое
 /// вхождение. Файл правится руками, и вторая строка того же каталога означала бы
 /// дубликат, который панель тут же предложила бы закрыть.
@@ -46,7 +54,7 @@ export function acceptTabSet(lines: string[]): AcceptedTabSet {
       if (line) duplicates += 1;
       continue;
     }
-    if (!ABSOLUTE.test(line) && !isRemotePath(line)) {
+    if (!isPathLine(line)) {
       invalid += 1;
       continue;
     }

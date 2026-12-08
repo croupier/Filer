@@ -196,6 +196,33 @@ function readFlags(input: ContextMenuInput): Flags {
 
 const DIVIDER: MenuNode = { separator: true };
 
+/// Семейство отметки (TC 1.5) — общий список локального и удалённого меню. Одна
+/// функция, а не два копированных блока: шесть пунктов уже стояли в обоих меню
+/// дословно, и правка «у одного из них» уходит в чужой список (замер Этапа 203,
+/// кейс c04). Удалённая панель участвует: файл набора лежит локально, а отметка
+/// ставится на строках загруженной страницы, каких бы ОС они ни были.
+function selectionItems(): MenuNode[] {
+  return [
+    { label: 'Инвертировать выделение', shortcut: 'Num*', action: 'selection.invert', icon: ListChecks },
+    // #350: клавиши названы у всех пунктов семейства отметки — у модификаторных
+    // сочетаний цифровой группы другого входа в интерфейс нет.
+    { label: 'Выделить по расширению', shortcut: 'Alt+Num+', action: 'selection.by-ext', icon: Filter },
+    // TC 1.5: донор зовёт эти пункты из меню Mark и с клавиш цифровой группы
+    // (`.sandbox/tc-help/options_mark.htm`), многоточие называет открытие окна.
+    { label: 'Отметить группу…', shortcut: 'Num+', action: 'selection.mark-group', icon: Check },
+    { label: 'Снять отметку с группы…', shortcut: 'Num-', action: 'selection.unmark-group', icon: X },
+    // #348: донорские «Save selection» и «Restore selection» (`.sandbox/tc-help/
+    // proc_select.htm`) стоят в том же семействе отметки. Многоточия нет: обе команды
+    // без окна, а отказ называется строкой журнала.
+    { label: 'Сохранить выделение', action: 'selection.save', icon: Save },
+    { label: 'Восстановить выделение', shortcut: 'Num/', action: 'selection.restore', icon: RotateCcw },
+    // #349: донорские «Save selection to file» / «Load selection from file» — те же
+    // объекты, что снимок, но через текст на диске. Многоточие называет окно пути.
+    { label: 'Сохранить выделение в файл…', action: 'selection.save-file', icon: Save },
+    { label: 'Загрузить выделение из файла…', action: 'selection.load-file', icon: RotateCcw },
+  ];
+}
+
 /// Подменю «Система»: всё, что делает сама ОС. На macOS и Linux нативного API
 /// для показа контекстного меню нет, поэтому пункт скрыт, а не отключён.
 function systemSubmenu(flags: Flags): MenuNode[] {
@@ -243,19 +270,7 @@ function localMenu(input: ContextMenuInput, flags: Flags, multi: boolean): MenuN
     { label: 'Скопировать имена', action: 'entry.copy-name', icon: ClipboardCopy },
     { label: 'Скопировать колонки', action: 'entry.copy-columns', icon: ClipboardCopy },
     DIVIDER,
-    { label: 'Инвертировать выделение', shortcut: 'Num*', action: 'selection.invert', icon: ListChecks },
-    // #350: клавиши названы у всех пунктов семейства отметки — у модификаторных
-    // сочетаний цифровой группы другого входа в интерфейс нет.
-    { label: 'Выделить по расширению', shortcut: 'Alt+Num+', action: 'selection.by-ext', icon: Filter },
-    // TC 1.5: донор зовёт эти пункты из меню Mark и с клавиш цифровой группы
-    // (`.sandbox/tc-help/options_mark.htm`), многоточие называет открытие окна.
-    { label: 'Отметить группу…', shortcut: 'Num+', action: 'selection.mark-group', icon: Check },
-    { label: 'Снять отметку с группы…', shortcut: 'Num-', action: 'selection.unmark-group', icon: X },
-    // #348: донорские «Save selection» и «Restore selection» (`.sandbox/tc-help/
-    // proc_select.htm`) стоят в том же семействе отметки. Многоточия нет: обе команды
-    // без окна, а отказ называется строкой журнала.
-    { label: 'Сохранить выделение', action: 'selection.save', icon: Save },
-    { label: 'Восстановить выделение', shortcut: 'Num/', action: 'selection.restore', icon: RotateCcw },
+    ...selectionItems(),
     // Пресеты фильтра (TC 1.4) — состояние списка, выполняет их сама панель.
     { ...filterSubmenu(), icon: Filter },
     DIVIDER,
@@ -304,12 +319,7 @@ function remoteMenu(input: ContextMenuInput, flags: Flags): MenuNode[] {
     { label: 'Скопировать имена', action: 'entry.copy-name', icon: ClipboardCopy },
     { label: 'Скопировать колонки', action: 'entry.copy-columns', icon: ClipboardCopy },
     DIVIDER,
-    { label: 'Инвертировать выделение', shortcut: 'Num*', action: 'selection.invert', icon: ListChecks },
-    { label: 'Выделить по расширению', shortcut: 'Alt+Num+', action: 'selection.by-ext', icon: Filter },
-    { label: 'Отметить группу…', shortcut: 'Num+', action: 'selection.mark-group', icon: Check },
-    { label: 'Снять отметку с группы…', shortcut: 'Num-', action: 'selection.unmark-group', icon: X },
-    { label: 'Сохранить выделение', action: 'selection.save', icon: Save },
-    { label: 'Восстановить выделение', shortcut: 'Num/', action: 'selection.restore', icon: RotateCcw },
+    ...selectionItems(),
     { ...filterSubmenu(), icon: Filter },
     DIVIDER,
     { label: 'Свойства', shortcut: 'Alt+Enter', action: 'file.properties', icon: Info },

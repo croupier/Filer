@@ -81,7 +81,9 @@ describe('MenuBar', () => {
 
     fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
     expect(screen.getByText('Num/')).toBeTruthy();
-    fireEvent.click(screen.getByRole('menuitem', { name: /^Сохранить выделение/ }));
+    // Якорь обязан быть с конца строки: пункт #349 «Сохранить выделение в файл…»
+    // начинается с тех же слов, и без `$` `getByRole` нашёл бы два элемента.
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Сохранить выделение$/ }));
     expect(onAction).toHaveBeenCalledWith('selection.save', ['Команды', 'Сохранить выделение']);
 
     // Клик по пункту закрывает список, поэтому второй вход обязан вернуть меню на
@@ -90,6 +92,30 @@ describe('MenuBar', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
     fireEvent.click(screen.getByRole('menuitem', { name: /^Восстановить выделение/ }));
     expect(onAction).toHaveBeenCalledWith('selection.restore', ['Команды', 'Восстановить выделение']);
+  });
+
+  it('подключает запись и чтение набора выделения из файла (TC 1.5, #349)', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    // Многоточие называет открытие окна пути: пункт без него стал бы вторым входом
+    // команды без окна, то есть копией #348.
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Сохранить выделение в файл/ }));
+    expect(onAction).toHaveBeenCalledWith('selection.save-file', ['Команды', 'Сохранить выделение в файл…']);
+
+    // Клик по пункту закрывает список, поэтому второй вход обязан вернуть меню.
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Загрузить выделение из файла/ }));
+    expect(onAction).toHaveBeenCalledWith('selection.load-file', ['Команды', 'Загрузить выделение из файла…']);
+
+    // Порядок и отсутствие клавиши читаются по тексту строк: `textContent` включает
+    // подсказку сочетания, поэтому выдуманная метка сюда уже попадает.
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Команды' }));
+    const labels = screen.getAllByRole('menuitem').map((node) => node.textContent ?? '');
+    const at = labels.findIndex((label) => label.startsWith('Сохранить выделение в файл'));
+    expect(labels[at]).toBe('Сохранить выделение в файл…');
+    expect(labels[at + 1]).toBe('Загрузить выделение из файла…');
   });
 
   it('подключает внутренний буфер файлов', () => {

@@ -55,6 +55,9 @@ describe('контекстное меню локального файла', () =
       // #348: снимок и возврат отметки — тот же блок, что и группы отметки.
       'selection.save',
       'selection.restore',
+      // #349: донорская пара файлов набора идёт сразу за снимком того же выделения.
+      'selection.save-file',
+      'selection.load-file',
       'file.properties',
       'file.space',
       // TC 1.12: сверка сумм — последнее действие списка, перед группой «Система».
@@ -86,7 +89,7 @@ describe('контекстное меню локального файла', () =
     expect(at).toBeGreaterThan(-1);
     // Соседство читается по самому списку, а не по действиям: вставленный между
     // пунктами разделитель разорвал бы группу, и `actions()` этого не увидел бы.
-    expect(items.slice(at - 2, at + 5).map((item) => (item.separator ? 'разделитель' : item.action ?? ''))).toEqual([
+    expect(items.slice(at - 2, at + 7).map((item) => (item.separator ? 'разделитель' : item.action ?? ''))).toEqual([
       'разделитель',
       'selection.invert',
       'selection.by-ext',
@@ -94,8 +97,10 @@ describe('контекстное меню локального файла', () =
       'selection.unmark-group',
       'selection.save',
       'selection.restore',
+      'selection.save-file',
+      'selection.load-file',
     ]);
-    expect(items[at + 5]?.label).toBe('Фильтр');
+    expect(items[at + 7]?.label).toBe('Фильтр');
     expect(items[at + 1]?.shortcut).toBe('Num+');
     expect(items[at + 2]?.shortcut).toBe('Num-');
     // #350: обе клавиши семейства называются в пункте — у модификаторных сочетаний
@@ -111,12 +116,24 @@ describe('контекстное меню локального файла', () =
     expect(items[at + 3]?.label).toBe('Сохранить выделение');
     expect(items[at + 4]?.label).toBe('Восстановить выделение');
     expect(items[at + 4]?.shortcut).toBe('Num/');
+    // #349: многоточие называет открытие окна пути — без него пункт читался бы как
+    // снимок #348, и два входа одного семейства стали бы неразличимы.
+    expect(items[at + 5]?.label).toBe('Сохранить выделение в файл…');
+    expect(items[at + 6]?.label).toBe('Загрузить выделение из файла…');
+    // Донорской горячей клавиши у пары нет, поэтому и метки нет: выдуманное
+    // сочетание стало бы отличием, которое паритет не оправдывает.
+    expect(items[at + 5]?.shortcut).toBeUndefined();
+    expect(items[at + 6]?.shortcut).toBeUndefined();
 
     // Пустой список не получает пунктов группы: окно считает строки страницы, а
     // их нет — тот же список иначе принял бы правку не в своём меню.
     const idle = build({ context: 'list-empty', entries: [] });
     expect(actions(idle)).not.toContain('selection.mark-group');
     expect(actions(idle)).not.toContain('selection.unmark-group');
+    // Файловый набор принадлежит меню строки: в меню пустой области отметки нет,
+    // и пункт там писал бы файл, содержимое которого нечем проверить.
+    expect(actions(idle)).not.toContain('selection.save-file');
+    expect(actions(idle)).not.toContain('selection.load-file');
   });
 
   it('на macOS нет меню оболочки и диалога выбора программы', () => {
@@ -229,12 +246,14 @@ describe('контекстное меню SSH-панели', () => {
       entries: [{ path: 'deploy@artsmolensk.ru:/var/log/app.txt', isDir: false }],
     });
     const at = items.findIndex((item) => item.action === 'selection.by-ext');
-    expect(items.slice(at, at + 5).map((item) => item.action ?? '')).toEqual([
+    expect(items.slice(at, at + 7).map((item) => item.action ?? '')).toEqual([
       'selection.by-ext',
       'selection.mark-group',
       'selection.unmark-group',
       'selection.save',
       'selection.restore',
+      'selection.save-file',
+      'selection.load-file',
     ]);
     expect(items[at + 1]?.shortcut).toBe('Num+');
     expect(items[at + 2]?.shortcut).toBe('Num-');
@@ -245,7 +264,12 @@ describe('контекстное меню SSH-панели', () => {
     // Клавиша названа и здесь: иначе снятая метка удалённого пункта разошлась бы с
     // локальным, а два входа (`Num /` и пункт) остались бы с разными подписями.
     expect(items[at + 4]?.shortcut).toBe('Num/');
-    expect(items[at + 5]?.label).toBe('Фильтр');
+    // #349: файл набора лежит локально, а отметка ставится на строках SSH-листинга,
+    // поэтому пара обязана быть и в этом меню — общий helper без этой строки молчал
+    // бы об удалённой половине.
+    expect(items[at + 5]?.label).toBe('Сохранить выделение в файл…');
+    expect(items[at + 6]?.label).toBe('Загрузить выделение из файла…');
+    expect(items[at + 7]?.label).toBe('Фильтр');
     // #350: та же пара меток и в удалённом меню — клавиши работают на обеих панелях.
     expect(items[at - 1]?.action).toBe('selection.invert');
     expect(items[at - 1]?.shortcut).toBe('Num*');
