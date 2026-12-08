@@ -3325,6 +3325,7 @@ export default function App() {
           onCursorChange={handleCursorChange}
           initialPaths={workspace.left.paths}
           initialVisits={workspace.left.visits}
+          initialLocks={workspace.left.locks}
           initialActiveIndex={workspace.left.active}
           onTabsChange={handleTabsChange}
           onTransferEntries={transferDropped}
@@ -3381,6 +3382,7 @@ export default function App() {
           onCursorChange={handleCursorChange}
           initialPaths={workspace.right.paths}
           initialVisits={workspace.right.visits}
+          initialLocks={workspace.right.locks}
           initialActiveIndex={workspace.right.active}
           onTabsChange={handleTabsChange}
           onTransferEntries={transferDropped}

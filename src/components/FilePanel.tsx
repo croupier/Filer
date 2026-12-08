@@ -217,7 +217,7 @@ import {
   filterPresetForAction,
   type FilterPreset,
 } from '../lib/filterPresets';
-import { WORKSPACE_TAB_LIMIT, type WorkspaceTab } from '../lib/workspace';
+import { WORKSPACE_TAB_LIMIT, type TabLock, type WorkspaceTab } from '../lib/workspace';
 import {
   canGoBack,
   canGoForward,
@@ -274,6 +274,10 @@ interface FilePanelProps {
   /** Журналы входов тех же вкладок, что и `initialPaths`, позициями. Нужны,
    *  чтобы «часто используемые» переживали перезапуск (#246 (а)). */
   initialVisits?: (Visit[] | null)[];
+  /** Замки тех же вкладок, что и `initialPaths`, позициями. Без них закреплённая
+   *  вкладка после перезапуска становится обычной, и пользователь теряет ровно то,
+   *  что закреплял (#232). */
+  initialLocks?: (TabLock | null)[];
   initialActiveIndex?: number;
   onTabsChange?: (side: PanelSide, tabs: WorkspaceTab[]) => void;
   onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean, scope?: DragScope) => void;
@@ -383,8 +387,8 @@ interface PanelTab {
   /// в авто-счётчике имён — пустое поле в диалоге возврата к авто-метке.
   custom?: string;
   /// Закреплённая вкладка (TC 2.7, #229 (а)): держит свой каталог, и любой
-  /// вход в другой уходит в новую вкладку. Флаг живёт только в панели —
-  /// рабочее пространство пишет пути, без замков.
+  /// вход в другой уходит в новую вкладку. Замок переживает перезапуск:
+  /// рабочее пространство пишет его позицией рядом с путём (#232).
   locked?: boolean;
   /// Мягкий замок (TC 2.7, #332 (в)): путь, сохранённый при закреплении. Если он
   /// есть, вкладка принимает другой каталог, но возвращается к этому пути, когда в
@@ -606,6 +610,7 @@ export function FilePanel({
   panelCommand,
   initialPaths,
   initialVisits,
+  initialLocks,
   initialActiveIndex = 0,
   onTabsChange,
   onTransferEntries,
@@ -885,6 +890,7 @@ export function FilePanel({
   const revalidateIdRef = useRef<{ tabId: string; id: string } | null>(null);
   const initialPathsRef = useRef(initialPaths);
   const initialVisitsRef = useRef(initialVisits);
+  const initialLocksRef = useRef(initialLocks);
   const initialActiveIndexRef = useRef(initialActiveIndex);
   const viewSettingsReadyRef = useRef(false);
   const panelName = side === 'left' ? 'Левая панель' : 'Правая панель';
@@ -1581,7 +1587,11 @@ export function FilePanel({
         const parent = await parentDirectory(home).catch(() => null);
         if (cancelled) return;
         const saved = (initialPathsRef.current ?? [])
-          .map((path, index) => ({ path, visits: initialVisitsRef.current?.[index] ?? null }))
+          .map((path, index) => ({
+            path,
+            visits: initialVisitsRef.current?.[index] ?? null,
+            lock: initialLocksRef.current?.[index],
+          }))
           .filter((tab) => tab.path.length > 0 && !tab.path.includes('\0'))
           .slice(0, WORKSPACE_TAB_LIMIT);
         const paths = saved.length > 0
@@ -1590,7 +1600,16 @@ export function FilePanel({
         const initialTabs: PanelTab[] = [];
         for (const [index, path] of paths.entries()) {
           const id = createId();
-          initialTabs.push({ id, path, label: uniqueTabLabel(path, initialTabs, id, home) });
+          // Замок — та же позиция, что путь и журнал: у вкладки без записи в
+          // хранилище (и у стартовой пары) его нет, и вкладка остаётся обычной (#232).
+          const lock = saved[index]?.lock;
+          initialTabs.push({
+            id,
+            path,
+            label: uniqueTabLabel(path, initialTabs, id, home),
+            locked: lock ? true : undefined,
+            lockRoot: lock?.mode === 'revert' ? lock.root : undefined,
+          });
           // Журнал восстанавливается только у вкладок из хранилища: у стартовой
           // пары `[дом, родитель] своего журнала нет, и стек начинается с нуля.
           const visits = saved[index]?.visits;
@@ -1632,6 +1651,13 @@ export function FilePanel({
         // пишет из него `null`, а отличие `[]` от `undefined` заставило бы
         // каждую проверку полоски вкладок предсказывать счётчики.
         visits: log?.length ? log : undefined,
+        // Замок отдаётся той же формой, что держит панель: `keep` без пути,
+        // `revert` с путём на момент закрепления. Снятие — `undefined` по той же
+        // причине, что и пустой журнал: `workspace.ts` пишет из него `null`, а
+        // голое `null` заставило бы каждую проверку полоски вкладок предсказывать
+        // замки (замер 08.12, Этап 210).
+        lock: tab.locked !== true ? undefined
+          : tab.lockRoot === undefined ? { mode: 'keep' } : { mode: 'revert', root: tab.lockRoot },
       };
     }));
   }, [activeTabId, onTabsChange, side, tabs]);

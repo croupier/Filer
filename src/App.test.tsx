@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
-import { WORKSPACE_KEY } from './lib/workspace';
+import { WORKSPACE_KEY, type TabLock } from './lib/workspace';
 import { DEFAULT_LAYOUT, loadLayout, saveLayout } from './lib/layout';
 import { monitorKey, type MonitorRect, type WindowGeometry } from './lib/windowState';
 import { LIMITS_KEY } from './lib/jobLimits';
@@ -123,7 +123,7 @@ vi.mock('./lib/useJobs', () => ({
 }));
 
 vi.mock('./components/FilePanel', () => ({
-  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth, onCursorChange, onTransferEntries, showTabLockMark, tabLockReturnOnSwitch, sessionColors, onSessionColor }: {
+  FilePanel: ({ side, active, hidden, onSelectionChange, compare, panelCommand, initialVisits, initialLocks, editorProgram, columnKeys, onTabsChange, selectedOnly, onSelectedOnlyChange, cmdHistory, onCommandHistory, onCommandHistoryDrop, columnWidths, onColumnWidth, hexWidth, onHexWidth, onCursorChange, onTransferEntries, showTabLockMark, tabLockReturnOnSwitch, sessionColors, onSessionColor }: {
     side: 'left' | 'right';
     active: boolean;
     hidden: boolean;
@@ -131,11 +131,19 @@ vi.mock('./components/FilePanel', () => ({
     compare?: { data: { root: string }; token: number; deep: boolean; hideSame: boolean };
     panelCommand?: { side: 'left' | 'right'; kind: string; token: number; path?: string };
     initialVisits?: ({ path: string; visits: number }[] | null)[];
+    /// TC 2.7, #232: замок вкладки переживает перезапуск тем же слоем хранилища,
+    /// что и журналы, поэтому он читается позицией рядом с путём.
+    initialLocks?: (TabLock | null)[];
     editorProgram?: string;
     columnKeys?: ColumnKey[] | null;
     onTabsChange?: (
       side: 'left' | 'right',
-      tabs: { path: string; active: boolean; visits?: { path: string; visits: number }[] }[],
+      tabs: {
+        path: string;
+        active: boolean;
+        visits?: { path: string; visits: number }[];
+        lock?: TabLock | null;
+      }[],
     ) => void;
     selectedOnly?: boolean;
     onSelectedOnlyChange?: (next: boolean) => void;
@@ -174,6 +182,7 @@ vi.mock('./components/FilePanel', () => ({
       data-editor-program={editorProgram ?? null}
       data-column-keys={columnKeys ? JSON.stringify(columnKeys) : ''}
       data-initial-visits={initialVisits ? JSON.stringify(initialVisits) : undefined}
+      data-initial-locks={initialLocks ? JSON.stringify(initialLocks) : undefined}
       data-command={panelCommand ? `${panelCommand.side}:${panelCommand.kind}:${panelCommand.token}` : undefined}
       // WINSCP 1.5: переходам «Перейти» важен целевой путь, а не только сторона и род команды.
       data-command-path={panelCommand?.path ?? ''}
@@ -221,6 +230,34 @@ vi.mock('./components/FilePanel', () => ({
         ])}
       >
         Отдать журнал
+      </button>
+      {/* TC 2.7, #232: закрепление не меняет ни путей, ни журналов — проверка
+          роста хранилища строится тем же вызовом, но с полем замка. */}
+      <button
+        type="button"
+        onClick={() => onTabsChange?.(side, [
+          { path: '/tmp/src', active: true, lock: { mode: 'keep' } },
+        ])}
+      >
+        Отдать замок
+      </button>
+      <button
+        type="button"
+        onClick={() => onTabsChange?.(side, [
+          { path: '/tmp/src', active: true, lock: { mode: 'revert', root: '/tmp/2026' } },
+        ])}
+      >
+        Отдать мягкий замок
+      </button>
+      <button
+        type="button"
+        onClick={() => onTabsChange?.(side, [
+          // Форма совпадает с отдачей панели: снятый замок — отсутствие поля, а не
+          // `null` (тот же приём, что у пустого журнала).
+          { path: '/tmp/src', active: true },
+        ])}
+      >
+        Снять замок
       </button>
       <button
         type="button"
@@ -1448,6 +1485,92 @@ describe('журналы вкладок через хранилище (TC 3.10, 
     expect(saved.left?.paths).toEqual(['/tmp/src']);
     expect(saved.left?.visits).toEqual([[{ path: '/tmp/src', visits: 7 }]]);
     expect(saved.right?.visits).toEqual([null]);
+  });
+});
+
+// TC 2.7, #232: замок живёт в панели, но носителем его между перезапусками остаётся
+// запись workspace — App обязан отнести закреплённые позиции вниз при старте и принять
+// их обратно при смене замка, когда список вкладок не менялся ни на такт.
+describe('замки вкладок через хранилище (TC 2.7, #232)', () => {
+  const panelEl = (side: 'left' | 'right') =>
+    document.querySelector<HTMLElement>(`[data-panel="${side}"]`)!;
+  const savedLocks = (side: 'left' | 'right') =>
+    JSON.parse(panelEl(side).getAttribute('data-initial-locks') ?? 'null');
+  const stored = () => JSON.parse(localStorage.getItem(WORKSPACE_KEY) ?? '{}') as {
+    left?: { paths?: string[]; locks?: unknown };
+    right?: { locks?: unknown };
+  };
+
+  it('отдаёт панели сохранённые замки по позициям вкладок', async () => {
+    localStorage.setItem(WORKSPACE_KEY, JSON.stringify({
+      left: {
+        paths: ['/tmp/src', '/tmp/dst', '/tmp/x', '/tmp/y'],
+        active: 0,
+        locks: [{ mode: 'keep' }, { mode: 'revert', root: '/tmp/2025' }, { mode: 'unknown' }, 'не объект'],
+      },
+      right: { paths: ['/tmp'], active: 0 },
+    }));
+
+    render(<App />);
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+
+    // Неизвестный режим и мусор читаются как «вкладка не закреплена», а не отказом
+    // всей сессии; записи старше шага замков дают `null` у всех вкладок.
+    expect(savedLocks('left')).toEqual([
+      { mode: 'keep' }, { mode: 'revert', root: '/tmp/2025' }, null, null,
+    ]);
+    expect(savedLocks('right')).toEqual([null]);
+  });
+
+  it('отданный панелью замок уходит в хранилище той же стороны', async () => {
+    localStorage.setItem(WORKSPACE_KEY, JSON.stringify({
+      left: { paths: ['/tmp/src'], active: 0 },
+      right: { paths: ['/tmp'], active: 0 },
+    }));
+
+    render(<App />);
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+
+    fireEvent.click(within(panelEl('left')).getByRole('button', { name: 'Отдать замок' }));
+
+    expect(stored().left?.paths).toEqual(['/tmp/src']);
+    expect(stored().left?.locks).toEqual([{ mode: 'keep' }]);
+    expect(stored().right?.locks).toEqual([null]);
+  });
+
+  it('мягкий замок с другим сохранённым путём уходит в хранилище', async () => {
+    localStorage.setItem(WORKSPACE_KEY, JSON.stringify({
+      left: { paths: ['/tmp/src'], active: 0, locks: [{ mode: 'revert', root: '/tmp/2025' }] },
+      right: { paths: ['/tmp'], active: 0 },
+    }));
+
+    render(<App />);
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    expect(savedLocks('left')).toEqual([{ mode: 'revert', root: '/tmp/2025' }]);
+
+    // Тот же режим, другой путь: сверка только по режиму оставила бы в хранилище
+    // старый корень, и вкладка вернулась бы не туда, где её закрепили.
+    fireEvent.click(within(panelEl('left')).getByRole('button', { name: 'Отдать мягкий замок' }));
+
+    expect(stored().left?.locks).toEqual([{ mode: 'revert', root: '/tmp/2026' }]);
+  });
+
+  it('снятие замка доходит до хранилища', async () => {
+    localStorage.setItem(WORKSPACE_KEY, JSON.stringify({
+      left: { paths: ['/tmp/src'], active: 0, locks: [{ mode: 'keep' }] },
+      right: { paths: ['/tmp'], active: 0 },
+    }));
+
+    render(<App />);
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    expect(savedLocks('left')).toEqual([{ mode: 'keep' }]);
+
+    // Список вкладок тот же, без замка: короткое замыкание по путям оставило бы
+    // закрепление в хранилище, и отказ от него не пережил бы перезапуск.
+    fireEvent.click(within(panelEl('left')).getByRole('button', { name: 'Снять замок' }));
+
+    expect(stored().left?.paths).toEqual(['/tmp/src']);
+    expect(stored().left?.locks).toEqual([null]);
   });
 });
 

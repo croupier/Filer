@@ -22,6 +22,7 @@ import { hexGeom, type HexWidth } from '../lib/hexdump';
 import type { QuickViewEntry } from '../lib/quickView';
 import type { CompareRow, CompareSide, CompareVerdict, DirectoryPage, FileEntry, PanelCommand } from '../types';
 import type { Visit } from '../lib/navigationHistory';
+import type { TabLock } from '../lib/workspace';
 import { FilePanel } from './FilePanel';
 
 const mocks = vi.hoisted(() => ({
@@ -128,10 +129,12 @@ function hit(name: string, parent: string, root = '/tmp/home'): SearchHit {
 function renderPanel(options: {
   initialPaths?: string[];
   initialVisits?: (Visit[] | null)[];
+  /// TC 2.7, #232: замок той же позиции, что путь и журнал.
+  initialLocks?: (TabLock | null)[];
   initialActiveIndex?: number;
   onTabsChange?: (
     side: 'left' | 'right',
-    tabs: { path: string; active: boolean; visits?: Visit[] }[],
+    tabs: { path: string; active: boolean; visits?: Visit[]; lock?: TabLock | null }[],
   ) => void;
   onTransferEntries?: (entries: FileEntry[], destination: string, move: boolean, scope?: unknown) => void;
   onMenuAction?: (action: string, path: string[]) => void;
@@ -2075,7 +2078,9 @@ describe('FilePanel', () => {
       rightClick(strip()[1]);
       fireEvent.click(await screen.findByRole('menuitem', { name: /Закрыть другие/ }));
       await waitFor(() => expect(lastTabs(onTabsChange)).toEqual(['left', [
-        { path: '/tmp/a', active: false },
+        // Замок отдаётся наверх тем же полем, что приходит из хранилища: без него
+        // закреплённая вкладка ушла бы обычной, и снимок перезаписал бы замок (#232).
+        { path: '/tmp/a', active: false, lock: { mode: 'keep' } },
         { path: '/tmp/b', active: true },
       ]]));
     });
@@ -2552,6 +2557,102 @@ describe('FilePanel', () => {
       expect(dialog.querySelectorAll('[data-tab-diverge-mark]')).toHaveLength(1);
       expect(dialog.querySelector('[data-tab-diverge-mark]')?.textContent?.trim()).toBe('!');
       expect(dialog.querySelector('[data-tab-diverge-mark]')?.parentElement?.textContent).toContain('elsewhere');
+    });
+  });
+
+  // TC 2.7, #232: замок вкладки переживает перезапуск тем же слоем workspace, что
+  // и журналы. Без восстановленного замка закреплённая вкладка становится обычной:
+  // пользователь теряет ровно то, что закреплял ради безопасности.
+  describe('восстановление замка из хранилища (TC 2.7, #232)', () => {
+    const strip = () => Array.from(document.querySelectorAll('[data-tab-id]'));
+    const lastLoad = () => mocks.listDirectory.mock.calls.at(-1)?.[0] as string;
+    const lockedAttr = (index = 0) => strip()[index]?.getAttribute('data-tab-locked') ?? null;
+    const mark = (index = 0) => strip()[index]?.querySelector('[data-tab-diverge-mark]') ?? null;
+
+    const go = async (path: string) => {
+      const field = screen.getByRole('textbox', { name: 'Путь' });
+      fireEvent.change(field, { target: { value: path } });
+      fireEvent.keyDown(field, { key: 'Enter' });
+      await waitFor(() => expect(lastLoad()).toBe(path));
+      // То же ожидание, что на Этапе 188: правило 4 закрывает меню эффектом по пути,
+      // поэтому только запрос `listDirectory` не подтверждает применённый каталог.
+      await waitFor(() => expect(field).toHaveValue(path));
+    };
+
+    it('жёсткий замок из хранилища держит вкладку закрытой для навигации', async () => {
+      renderPanel({
+        initialPaths: ['/tmp/a', '/tmp/b'],
+        initialActiveIndex: 1,
+        initialLocks: [null, { mode: 'keep' }],
+      });
+      await screen.findByRole('button', { name: 'b' });
+      // Позиция замка — позиция пути: без сверки по индексу закреплённой оказалась бы
+      // первая вкладка, а не вторая.
+      expect(lockedAttr(0)).toBeNull();
+      expect(lockedAttr(1)).toBe('true');
+      // Закрыть закреплённую нельзя: признак виден и отключённой кнопкой ряда.
+      expect((screen.getByRole('button', { name: 'Закрыть вкладку b' }) as HTMLButtonElement).disabled).toBe(true);
+      await go('/tmp/elsewhere');
+      await waitFor(() => expect(strip()).toHaveLength(3));
+      // Восстановленный замок ведёт себя как поставленный в этой сессии: вход ушёл
+      // в новую вкладку, а закреплённая осталась на своём каталоге.
+      expect(strip()[1]?.textContent).toContain('b');
+      expect(lockedAttr(1)).toBe('true');
+      expect(lastLoad()).toBe('/tmp/elsewhere');
+    });
+
+    it('мягкий замок из хранилища держит сохранённый путь и возвращает по кнопке', async () => {
+      renderPanel({ initialPaths: ['/tmp/a'], initialLocks: [{ mode: 'revert', root: '/tmp/2025' }] });
+      await screen.findByRole('button', { name: 'a' });
+      expect(lockedAttr()).toBe('true');
+      // Жёсткий замок дал бы тот же `data-tab-locked`, но ни знака, ни возврата: без
+      // восстановленного `lockRoot` вкладка осталась бы на текущем каталоге.
+      expect(mark()?.textContent?.trim()).toBe('!');
+      fireEvent.click(strip()[0].querySelector('[data-tab-revert-button]')!);
+      await waitFor(() => expect(lastLoad()).toBe('/tmp/2025'));
+    });
+
+    it('запись старше шага замков восстанавливает обычные вкладки', async () => {
+      renderPanel({ initialPaths: ['/tmp/a', '/tmp/b'] });
+      await screen.findByRole('button', { name: 'b' });
+      // Ключа `locks` в хранилище нет — все вкладки без закрепления, а не отказ сессии.
+      expect(strip().map((row) => row.getAttribute('data-tab-locked'))).toEqual([null, null]);
+      expect(document.querySelectorAll('[data-tab-diverge-mark]')).toHaveLength(0);
+    });
+
+    it('восстановленный замок отдаётся наверх тем же полем', async () => {
+      const onTabsChange = vi.fn();
+      renderPanel({
+        initialPaths: ['/tmp/a', '/tmp/b'],
+        initialLocks: [{ mode: 'keep' }, { mode: 'revert', root: '/tmp/a/2025' }],
+        onTabsChange,
+      });
+      await screen.findByRole('button', { name: 'b' });
+      // Отдача наверх — вторая половина круга: без неё хранилище перезаписалось бы
+      // списком без замков при первой же смене вкладок.
+      await waitFor(() => expect(lastTabs(onTabsChange)).toEqual(['left', [
+        { path: '/tmp/a', active: true, lock: { mode: 'keep' } },
+        { path: '/tmp/b', active: false, lock: { mode: 'revert', root: '/tmp/a/2025' } },
+      ]]));
+    });
+
+    it('снятие восстановленного замка уходит наверх', async () => {
+      const onTabsChange = vi.fn();
+      renderPanel({ initialPaths: ['/tmp/a'], initialLocks: [{ mode: 'keep' }], onTabsChange });
+      await screen.findByRole('button', { name: 'a' });
+      // Предпосылка отрицания: восстановленный замок уже уехал наверх. Без неё
+      // снятие утверждало бы отсутствие признака, которого не было и до клика.
+      await waitFor(() => expect(lastTabs(onTabsChange)).toEqual(['left', [
+        { path: '/tmp/a', active: true, lock: { mode: 'keep' } },
+      ]]));
+      rightClick(strip()[0]);
+      // Доступное имя пункта держит горячую клавишу («Открепить вкладку Ctrl+Shift+L»),
+      // поэтому якорь только по началу строки (правило Этапа 188).
+      fireEvent.click(await screen.findByRole('menuitem', { name: /^Открепить вкладку/ }));
+      await waitFor(() => expect(lockedAttr()).toBeNull());
+      // Тот же список путей без поля: `undefined` читается хранилищем как снятие, и
+      // именно это отличает отказ от закрепления от молчания.
+      await waitFor(() => expect(lastTabs(onTabsChange)).toEqual(['left', [{ path: '/tmp/a', active: true }]]));
     });
   });
 
