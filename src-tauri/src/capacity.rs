@@ -2,13 +2,14 @@
 
 use crate::platform::quiet_command;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::async_runtime::spawn_blocking;
+use tauri::{AppHandle, Emitter};
 
 const MAX_ESTIMATE_ENTRIES: u64 = 100_000;
 
@@ -444,6 +445,151 @@ pub fn cancel_directory_footprint(request_id: String) -> bool {
     cancel_footprint(&request_id)
 }
 
+/// Живая строка запроса «Подсчитать занимаемое место» (TC 1.11).
+///
+/// Событие, а не один ответ: донор считает выделение целиком и показывает результат
+/// в конце, но на дереве из сотен тысяч объектов молчание неотличимо от зависания,
+/// поэтому путь отдаётся сразу, как только его обошли.
+pub const SPACE_EVENT: &str = "space://progress";
+
+/// Потолок объектов и бюджет явного запроса. Отличаются от доковых нарочно: док
+/// обязан ответить, пока пользователь читает предыдущую строку, а здесь он ждёт
+/// осознанно, и нижняя граница на большом дереве была бы обещанием, которое не
+/// выполняется никогда.
+const SPACE_MAX_ENTRIES: u64 = 2_000_000;
+const SPACE_BUDGET: Duration = Duration::from_secs(600);
+
+/// Одна строка живого ответа: завершившийся путь с его числами. Строка одна, а не
+/// накопленный список: фронт склеивает строки по `path`, и повторная разсылка всего
+/// уже посчитанного платила бы копированием на каждый путь.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceEvent {
+    pub request_id: String,
+    pub row: Footprint,
+    /// Номер пути в списке запроса, начиная с нуля.
+    pub index: usize,
+    /// Сколько путей осталось после этого. Поле нужно снятию: фронт обязан назвать
+    /// незамеренные объекты, а не показать молчаливый ноль.
+    pub remaining: usize,
+}
+
+/// Итог запроса: строки по путям плюс сводка. Числа сводки — суммы строк, а не
+/// пересчёт дерева: второй обход ради строки «итого» удвоил бы время запроса.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceOutcome {
+    pub request_id: String,
+    pub rows: Vec<Footprint>,
+    pub bytes: u64,
+    pub files: u64,
+    pub dirs: u64,
+    pub scanned: u64,
+    /// Хоть одна строка обошла не всё: сводка — нижняя граница.
+    pub incomplete: bool,
+    /// Снятие найдено в реестре: часть путей не считалась.
+    pub cancelled: bool,
+    /// Путей, до которых не дошло. Без них снятие выглядело бы как «посчитали всё».
+    pub skipped: usize,
+}
+
+/// Причина, по которой список путей нельзя считать, либо `None`. Отказ обязан быть
+/// текстом, а не нулями: фронт показывает сводку, и «0 байт» без причины читался бы
+/// как «выделение пустое», хотя курсор стоит на файле.
+fn space_refusal(paths: &[String]) -> Option<String> {
+    if paths.iter().all(|path| path.trim().is_empty()) {
+        return Some("нечего считать: список путей пуст".to_string());
+    }
+    None
+}
+
+/// Ядро запроса: обход идёт по списку путей выделения, поэтому порядок строк равен
+/// порядку путей, а повторный путь считается один раз. `publish` вызывается на каждую
+/// завершившуюся строку — команда раздаёт события, тест собирает их в вектор.
+fn measure_space(
+    request_id: &str,
+    paths: &[String],
+    cancel: Option<&AtomicBool>,
+    mut publish: impl FnMut(SpaceEvent),
+) -> SpaceOutcome {
+    let stopped = |flag: Option<&AtomicBool>| flag.is_some_and(|flag| flag.load(Ordering::SeqCst));
+    let mut unique: Vec<String> = Vec::with_capacity(paths.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(paths.len());
+    for path in paths {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        unique.push(trimmed.to_string());
+    }
+
+    let mut outcome = SpaceOutcome {
+        request_id: request_id.to_string(),
+        ..Default::default()
+    };
+    for (index, path) in unique.iter().enumerate() {
+        if stopped(cancel) {
+            outcome.skipped = unique.len() - index;
+            break;
+        }
+        let row = measure_footprint(Path::new(path), cancel, SPACE_MAX_ENTRIES, SPACE_BUDGET);
+        outcome.incomplete |= row.incomplete;
+        outcome.bytes = outcome.bytes.saturating_add(row.bytes);
+        outcome.files = outcome.files.saturating_add(row.files);
+        outcome.dirs = outcome.dirs.saturating_add(row.dirs);
+        outcome.scanned = outcome.scanned.saturating_add(row.scanned);
+        outcome.rows.push(row.clone());
+        publish(SpaceEvent {
+            request_id: request_id.to_string(),
+            row,
+            index,
+            remaining: unique.len() - index - 1,
+        });
+    }
+    // Снятие могло прийти на середине последнего обхода: тогда ни одна следующая
+    // итерация не началась, а строка уже помечена снятой. Без этого сводка
+    // называла бы оборванный замер полным.
+    outcome.cancelled = outcome.skipped > 0 || outcome.rows.iter().any(|row| row.cancelled);
+    outcome.incomplete |= outcome.cancelled;
+    outcome
+}
+
+/// «Подсчитать занимаемое место» (TC 1.11, `Ctrl+L`): занятость выделения или строки
+/// под курсором. Тот же реестр снятия, что у дока, и тот же ключ `requestId`:
+/// пустой id означает обход без канала отмены, и поток обязан дождаться своего.
+///
+/// Отличие от `directory_footprint` — бюджет и потолок: здесь пользователь ждёт
+/// осознанно, поэтому обход не сдаётся через две секунды.
+#[tauri::command]
+pub async fn selection_footprint(
+    app: AppHandle,
+    paths: Vec<String>,
+    request_id: String,
+) -> Result<SpaceOutcome, String> {
+    if let Some(reason) = space_refusal(&paths) {
+        return Err(reason);
+    }
+    let guard = (!request_id.trim().is_empty()).then(|| FootprintGuard::start(&request_id));
+    let cancel = guard.as_ref().map(|guard| Arc::clone(&guard.cancelled));
+    let emitter = app.clone();
+    let id = request_id.clone();
+    let outcome = spawn_blocking(move || {
+        measure_space(&id, &paths, cancel.as_deref(), |event| {
+            let _ = emitter.emit(SPACE_EVENT, event);
+        })
+    })
+    .await
+    .map_err(|error| format!("Подсчёт занятого места прерван: {error}"))?;
+    Ok(outcome)
+}
+
+/// Снятие подсчёта по id запроса. `false` — обход с таким id уже завершился, и это
+/// не ошибка отмены: диск больше не читается.
+#[tauri::command]
+pub fn cancel_selection_footprint(request_id: String) -> bool {
+    cancel_footprint(&request_id)
+}
+
 pub fn capacity_for_path(path: &str) -> Result<Capacity, String> {
     #[cfg(unix)]
     {
@@ -774,6 +920,221 @@ mod tests {
             !cancel_footprint(key),
             "запись осталась в реестре после выхода обхода"
         );
+    }
+
+    #[test]
+    fn space_rows_follow_the_request_order_and_publish_each_path_once() {
+        let root = crate::test_sandbox("space-order");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join("media")).unwrap();
+        fs::write(root.join("docs/a.bin"), vec![0u8; 7]).unwrap();
+        fs::write(root.join("media/b.bin"), vec![0u8; 4]).unwrap();
+        let docs = root.join("docs").to_string_lossy().into_owned();
+        let media = root.join("media").to_string_lossy().into_owned();
+        let stray = root.join("нет-такого-файла.bin").to_string_lossy().into_owned();
+        // Повтор и пустая строка не дают отдельной строки ответа: фронт считает
+        // выделение, а дубль той же директории удвоил бы итог.
+        let paths = vec![
+            docs.clone(),
+            "   ".to_string(),
+            media.clone(),
+            docs.clone(),
+            stray.clone(),
+        ];
+        let mut events: Vec<(usize, usize, String)> = Vec::new();
+        let outcome = measure_space("space-order", &paths, None, |event| {
+            events.push((event.index, event.remaining, event.row.path.clone()));
+        });
+
+        assert_eq!(
+            events,
+            vec![(0, 2, docs.clone()), (1, 1, media.clone()), (2, 0, stray.clone())],
+            "строки ушли не в порядке запроса или с дублями"
+        );
+        assert_eq!(outcome.rows.len(), 3);
+        assert_eq!(outcome.bytes, 11);
+        assert_eq!(outcome.files, 2);
+        assert_eq!(outcome.dirs, 0);
+        assert_eq!(outcome.scanned, 2, "записи отказного пути попали в счётчик");
+        assert_eq!(outcome.skipped, 0);
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.rows[0].error, None, "живой каталог назван отказом");
+        assert!(outcome.rows[2].error.is_some(), "отказ пути не назван");
+        assert!(
+            outcome.incomplete,
+            "итог с оборванным путём показан полным числом"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn space_row_of_a_complete_tree_is_not_marked_incomplete() {
+        let root = crate::test_sandbox("space-whole");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("b.bin"), vec![0u8; 4]).unwrap();
+        let paths = vec![root.to_string_lossy().into_owned()];
+        let mut published = 0;
+        let outcome = measure_space("space-whole", &paths, None, |_| published += 1);
+        assert_eq!(published, 1);
+        assert_eq!(outcome.bytes, 4);
+        assert_eq!(outcome.files, 1);
+        assert_eq!(outcome.skipped, 0);
+        assert!(!outcome.cancelled);
+        assert!(
+            !outcome.incomplete,
+            "полный обход помечен нижняя граница"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn space_sums_nothing_when_the_request_was_cancelled_before_it_started() {
+        let root = crate::test_sandbox("space-cancelled");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.bin"), vec![0u8; 8]).unwrap();
+        let flag = AtomicBool::new(true);
+        let paths = vec![
+            root.to_string_lossy().into_owned(),
+            "   ".to_string(),
+            root.join("a.bin").to_string_lossy().into_owned(),
+        ];
+        let mut published = 0;
+        let outcome = measure_space("space-cancelled", &paths, Some(&flag), |_| published += 1);
+        assert_eq!(published, 0, "снятый запрос опубликовал строку");
+        assert!(outcome.rows.is_empty(), "снятый запрос дал строки");
+        // Пустая строка не объект выделения, поэтому потолок — два пути, а не три.
+        assert_eq!(outcome.skipped, 2);
+        assert!(outcome.cancelled);
+        assert!(outcome.incomplete);
+        assert_eq!(outcome.bytes, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn space_cancellation_between_rows_keeps_the_first_row_and_names_the_rest() {
+        let root = crate::test_sandbox("space-mid-cancel");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join("media")).unwrap();
+        fs::write(root.join("docs/a.bin"), vec![0u8; 7]).unwrap();
+        fs::write(root.join("media/b.bin"), vec![0u8; 4]).unwrap();
+        let flag = AtomicBool::new(false);
+        let paths = vec![
+            root.join("docs").to_string_lossy().into_owned(),
+            root.join("media").to_string_lossy().into_owned(),
+        ];
+        let mut published = 0;
+        let outcome = measure_space("space-mid-cancel", &paths, Some(&flag), |_| {
+            published += 1;
+            // Пользователь снял подсчёт, пока первая строка уже ушла на фронт.
+            flag.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(published, 1, "снятие не оборвало вторую строку");
+        assert_eq!(outcome.rows.len(), 1);
+        assert_eq!(outcome.bytes, 7);
+        assert_eq!(outcome.skipped, 1);
+        assert!(
+            outcome.cancelled,
+            "оборванный подсчёт показан как дошедший до конца"
+        );
+        assert!(outcome.incomplete);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn space_cancellation_inside_a_single_walk_names_the_outcome_cancelled() {
+        let root = crate::test_sandbox("space-mid-walk");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // Каталог обязан заведомо читаться дольше задержки снятия: иначе единственная
+        // строка выходит целой, и снятие осталось бы заметно только по счётчику
+        // пропущенных путей (тот же приём, что в доковой проверке флага на середине
+        // каталога).
+        let entries = (FOOTPRINT_POLL_STEP * 24) as usize;
+        for index in 0..entries {
+            fs::write(root.join(format!("f{index}.bin")), b"x").unwrap();
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        let watcher = Arc::clone(&flag);
+        let signer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1));
+            watcher.store(true, Ordering::SeqCst);
+        });
+        let paths = vec![root.to_string_lossy().into_owned()];
+        let mut published = 0;
+        let outcome = measure_space("space-mid-walk", &paths, Some(&flag), |_| published += 1);
+        signer.join().unwrap();
+        assert_eq!(published, 1, "строка снятого обхода не ушла на фронт");
+        assert_eq!(
+            outcome.skipped, 0,
+            "снятие внутри обхода посчитано пропущенным путём"
+        );
+        assert!(outcome.rows[0].cancelled, "строка не заметила снятие");
+        assert!(
+            outcome.cancelled,
+            "итог назван посчитанным, хотя единственный обход оборван"
+        );
+        assert!(outcome.incomplete, "оборванный итог показан точным числом");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn space_refusal_needs_a_path_to_count() {
+        // Пустой список и список из пробелов отказывают, а смешанный — нет:
+        // живой путь рядом с пустой строкой обязан считаться. Снятие `trim` или
+        // замена `all` → `any` ломают именно смешанный случай, поэтому он здесь.
+        assert!(space_refusal(&[]).is_some());
+        let blanks: Vec<String> = vec!["".to_string(), "   ".to_string()];
+        let refusal = space_refusal(&blanks).unwrap_or_default();
+        assert!(refusal.contains("нечего считать"), "{refusal}");
+        let mixed: Vec<String> = vec!["   ".to_string(), "/tmp".to_string()];
+        assert!(space_refusal(&mixed).is_none(), "живой путь отвергнут");
+    }
+
+    #[test]
+    fn space_answers_use_camel_case_keys() {
+        let outcome = SpaceOutcome {
+            request_id: "space-202".to_string(),
+            rows: vec![Footprint {
+                path: "/tmp/документы".to_string(),
+                bytes: 7,
+                files: 1,
+                dirs: 0,
+                scanned: 1,
+                incomplete: false,
+                cancelled: false,
+                error: None,
+            }],
+            bytes: 7,
+            files: 1,
+            dirs: 0,
+            scanned: 1,
+            incomplete: false,
+            cancelled: false,
+            skipped: 0,
+        };
+        let value = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(value["requestId"], "space-202");
+        assert_eq!(value["rows"][0]["path"], "/tmp/документы");
+        assert_eq!(value["rows"][0]["scanned"], 1);
+        assert_eq!(value["rows"][0]["error"], serde_json::Value::Null);
+        assert_eq!(value["skipped"], 0);
+        assert!(value.get("request_id").is_none(), "snake_case ушёл на провод");
+
+        let event = SpaceEvent {
+            request_id: "space-202".to_string(),
+            row: outcome.rows[0].clone(),
+            index: 0,
+            remaining: 2,
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["requestId"], "space-202");
+        assert_eq!(value["index"], 0);
+        assert_eq!(value["remaining"], 2);
+        assert_eq!(value["row"]["files"], 1, "строка события не под `row`");
     }
 
     #[test]

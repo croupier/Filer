@@ -765,6 +765,60 @@ export async function cancelDirectoryFootprint(requestId: string): Promise<boole
   return invoke<boolean>('cancel_directory_footprint', { requestId });
 }
 
+/// Одна строка подсчёта занятого места (TC 1.11): завершившийся путь плюс его
+/// место в списке запроса. `remaining` нужен диалогу, а не бэкенду: снятие
+/// обязано назвать, сколько объектов осталось немеренными, иначе «отменено»
+/// выглядит как «посчитали всё и получилось мало».
+export interface SpaceProgress {
+  requestId: string;
+  row: DirectoryFootprint;
+  index: number;
+  remaining: number;
+}
+
+/// Итог подсчёта: строки по путям и сводка как сумма строк. `incomplete` и
+/// `cancelled` обязывают фронт назвать показанное число нижней границей.
+export interface SpaceOutcome {
+  requestId: string;
+  rows: DirectoryFootprint[];
+  bytes: number;
+  files: number;
+  dirs: number;
+  scanned: number;
+  incomplete: boolean;
+  cancelled: boolean;
+  skipped: number;
+}
+
+/// «Подсчитать занимаемое место» для списка путей выделения. Промис разрешается
+/// только в конце, а строки приходят отдельным потоком, поэтому диалог растёт по
+/// мере обхода и листинг не фризуется: тяжёлое чтение остаётся на стороне Rust.
+///
+/// Реестр снятия общий с доком, а ключ — свой: снятие по `requestId` обрывает именно
+/// этот подсчёт, а не зависевший замер строки курсора у того же пути.
+export async function selectionFootprint(paths: string[], requestId: string): Promise<SpaceOutcome> {
+  if (!isTauri()) throw new Error('В демо-режиме занятое место выделения не измеряется');
+  return invoke<SpaceOutcome>('selection_footprint', { paths, requestId });
+}
+
+/// Снятие подсчёта по id запроса. `false` — подсчёт уже завершился сам.
+export async function cancelSelectionFootprint(requestId: string): Promise<boolean> {
+  if (!isTauri() || !requestId) return false;
+  return invoke<boolean>('cancel_selection_footprint', { requestId });
+}
+
+/// Подписка на строки подсчёта. Отписка возвращается промисом, как у листинга:
+/// диалог закрывают кнопкой, а слушатель Tauri живёт до `unlisten`. Флага «уже
+/// отписались» здесь нет нарочно: до разрешения `listen` отписаться нечем, и ветка
+/// с таким флагом не наблюдалась бы ни одной проверкой.
+export async function subscribeToSpaceProgress(
+  handler: (event: SpaceProgress) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const unlisten = await listen<SpaceProgress>('space://progress', ({ payload }) => handler(payload));
+  return () => unlisten();
+}
+
 /// Ответ строки панели: что напечатано, с каким кодом завершилось и куда уйти.
 /// Формы совпадают с `CommandOutcome` из `src-tauri/src/cmdline.rs`: `exit` —
 /// `null`, когда кода нет (команда снята стеной или выполнена внутри), `directory`

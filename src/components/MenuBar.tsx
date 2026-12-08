@@ -81,6 +81,10 @@ const menus: MenuDefinition[] = [
       { label: 'Удалить', icon: Folder, shortcut: 'Del', action: 'file.delete' },
       { separator: true },
       { label: 'Свойства', icon: ListTree, shortcut: 'Alt+Enter', action: 'file.properties' },
+      // TC 1.11: донор держит пункт сразу за «Properties» («Properties», «Calculate occupied
+      // space...», «Multi-rename tool...», `.sandbox/tc-help/menu_files.htm`), а клавишу
+      // называет свою — `Ctrl+L` (`.sandbox/tc-help/keyboard.htm`).
+      { label: 'Подсчитать занимаемое место…', icon: ListTree, shortcut: 'Ctrl+L', action: 'file.space' },
       { label: 'Показать в проводнике', icon: Folder, action: 'file.reveal' },
       { label: 'Хеш SHA-256', icon: Hash, action: 'file.hash' },
       { separator: true },

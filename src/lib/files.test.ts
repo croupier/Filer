@@ -24,6 +24,9 @@ import {
   remoteHomePath,
   refreshObject,
   searchDirectory,
+  selectionFootprint,
+  subscribeToSpaceProgress,
+  cancelSelectionFootprint,
   subscribeToListingProgress,
   treeChildren,
   type SearchFilter,
@@ -122,6 +125,17 @@ vi.mock('@tauri-apps/api/window', () => ({
       Object.assign(this, { kind: 'size', width, height });
     }
   },
+}));
+
+// Поток строк подсчёта приходит мостом `listen`, и имя события — контракт с
+// `src-tauri/src/capacity.rs`: при расхождении обход работает, а диалог молчит, потому что
+// слушатель не вызывается ни разу. Другого наблюдателя у этой строки нет, поэтому её
+// читает перехват.
+const listened = vi.hoisted(() => vi.fn());
+const streamUnlisten = vi.hoisted(() => vi.fn());
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: (event: string, handler: (envelope: unknown) => void) => listened(event, handler),
 }));
 
 // Демо-режим намеренно имитирует задержку IPC, поэтому используем виртуальное время.
@@ -776,6 +790,75 @@ describe('занятость каталога (TC 3.2, #331 (а))', () => {
     await expect(directoryFootprint('/tmp/src', 'qv-fp-1'))
       .rejects.toThrow('В демо-режиме занятое место каталога не измеряется');
     await expect(cancelDirectoryFootprint('qv-fp-1')).resolves.toBe(false);
+    expect(invoked).not.toHaveBeenCalled();
+  });
+});
+
+/// TC 1.11 (`Ctrl+L`): обход выделения — отдельная команда со своим потоком строк.
+/// Имена аргументов читаются литералами целиком: контракт с `src-tauri/src/capacity.rs`
+/// нельзя сверить с тем же слоем, который он описывает.
+describe('подсчёт занятого места выделения через IPC (TC 1.11)', () => {
+  const answer = {
+    requestId: 'space-1', rows: [], bytes: 0, files: 0, dirs: 0,
+    scanned: 0, incomplete: false, cancelled: false, skipped: 0,
+  };
+
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invoked.mockReset();
+    listened.mockReset().mockResolvedValue(streamUnlisten);
+    streamUnlisten.mockReset();
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('выделение считается своей командой и своими именами аргументов', async () => {
+    invoked.mockResolvedValue(answer);
+    await expect(selectionFootprint(['/tmp/src/docs', '/tmp/src/media'], 'space-1')).resolves.toEqual(answer);
+    expect(JSON.stringify(invoked.mock.calls[0])).toBe(
+      '["selection_footprint",{"paths":["/tmp/src/docs","/tmp/src/media"],"requestId":"space-1"}]',
+    );
+  });
+
+  it('снятие выделения передаёт id своей формой', async () => {
+    invoked.mockResolvedValue(true);
+    await expect(cancelSelectionFootprint('space-1')).resolves.toBe(true);
+    expect(invoked).toHaveBeenCalledWith('cancel_selection_footprint', { requestId: 'space-1' });
+  });
+
+  it('пустой id снятия не уходит в бэкенд: обход выделения под ним не регистрировался', async () => {
+    await expect(cancelSelectionFootprint('')).resolves.toBe(false);
+    expect(invoked).not.toHaveBeenCalled();
+  });
+
+  it('подписка берёт имя потока целиком и отдаёт отписку слушателя', async () => {
+    const seen: unknown[] = [];
+    const unsubscribe = await subscribeToSpaceProgress((event) => { seen.push(event); });
+    expect(listened).toHaveBeenCalledTimes(1);
+    expect(listened.mock.calls[0][0]).toBe('space://progress');
+    // Обработчик моста получает конверт события, а слой читает тело: без распаковки
+    // `payload` в список лег бы `{ event, payload }` вместо строки обхода.
+    (listened.mock.calls[0][1] as (envelope: unknown) => void)({
+      payload: { requestId: 'space-1', row: { path: '/tmp/src/docs' }, index: 0, remaining: 1 },
+    });
+    expect(seen).toEqual([{ requestId: 'space-1', row: { path: '/tmp/src/docs' }, index: 0, remaining: 1 }]);
+    expect(streamUnlisten).not.toHaveBeenCalled();
+    unsubscribe();
+    expect(streamUnlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it('в демо-режиме обход отказывает, а подписка ничего не слушает', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(selectionFootprint(['/tmp/src/docs'], 'space-1'))
+      .rejects.toThrow('В демо-режиме занятое место выделения не измеряется');
+    await expect(cancelSelectionFootprint('space-1')).resolves.toBe(false);
+    const unsubscribe = await subscribeToSpaceProgress(() => {
+      throw new Error('в демо-режиме событий подсчёта не бывает');
+    });
+    expect(unsubscribe()).toBeUndefined();
+    expect(listened).not.toHaveBeenCalled();
     expect(invoked).not.toHaveBeenCalled();
   });
 });

@@ -29,6 +29,7 @@ mod tests {
                 crate::capacity::local_transfer_capacity,
                 crate::capacity::directory_footprint,
                 crate::capacity::cancel_directory_footprint,
+                crate::capacity::cancel_selection_footprint,
                 crate::remote::remote_parent_directory,
                 crate::sync::sync_plan,
                 crate::tree::tree_children,
@@ -505,6 +506,26 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Команда отмены подсчёта идёт через моку, потому что у неё нет ручки приложения.
+    /// Сама подсчёт-команда (`selection_footprint`) в этом списке отсутствовать не
+    /// может: `AppHandle` привязан к реальному рантайму, а мока — к `MockRuntime`,
+    /// и `generate_handler!` для мока не компилируется (тот же класс, что `run_task`
+    /// и `search_start`). Порядок строк, снятие дубликатов и отказ пустого списка
+    /// проверяются в `capacity.rs` прямо на `measure_space`, а имена ключей провода —
+    /// там же через `serde_json::to_value`.
+    #[test]
+    fn cancel_selection_footprint_answers_false_for_an_unknown_request() {
+        assert_eq!(
+            invoke(
+                "cancel_selection_footprint",
+                json!({ "requestId": "нет-такого-запроса-202" })
+            )
+            .expect("снятие должно ответить"),
+            false,
+            "несуществующий запрос снят"
+        );
+    }
+
     #[test]
     fn open_editor_launches_the_program_it_received() {
         let root = crate::test_sandbox("ipc-editor");
@@ -940,6 +961,45 @@ mod tests {
         assert!(
             unused.is_empty(),
             "в реестре появились мёртвые команды: {unused:?}"
+        );
+    }
+
+    /// TC 1.11 (`Ctrl+L`): имя потока подсчёта живёт в двух слоях — константа здесь и
+    /// литерал подписки в `src/lib/files.ts`. Расхождение не замечает ни сборка, ни
+    /// тесты фронта: обход читает диск и отвечает итогом, а строки в окно не приходят
+    /// ни разу, и список висит на «считаю…». Проверка читает фронт так же, как
+    /// `frontend_only_calls_registered_commands` читает реестр команд.
+    #[test]
+    fn frontend_space_stream_matches_backend_event() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri лежит в корне проекта")
+            .to_path_buf();
+        let files = fs::read_to_string(root.join("src/lib/files.ts"))
+            .expect("мост фронта читается: src/lib/files.ts");
+
+        let mut streams: Vec<String> = Vec::new();
+        for line in files.lines() {
+            if let Some((_head, rest)) = line.split_once("await listen<") {
+                if let Some(name) = rest.split('\'').nth(1) {
+                    streams.push(name.to_owned());
+                }
+            }
+        }
+
+        // Порог по количеству подписок путал бы законное удаление со сбоем разбора,
+        // поэтому проверяются якоря: их отсутствие и означает, что парсер не нашёл строки.
+        for anchor in ["remote://listing-progress", "search://results"] {
+            assert!(
+                streams.iter().any(|stream| stream == anchor),
+                "подписки фронта не разобрались: {streams:?}"
+            );
+        }
+
+        assert!(
+            streams.iter().any(|stream| stream == crate::capacity::SPACE_EVENT),
+            "имя потока подсчёта не совпадает с константой бэкенда {}: {streams:?}",
+            crate::capacity::SPACE_EVENT
         );
     }
 

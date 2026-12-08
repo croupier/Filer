@@ -450,3 +450,34 @@ describe('пункт «Открыть в SSH-клиенте» (WINSCP 1.7)', () 
     expect(items.indexOf(item)).toBe(items.indexOf(terminal) + 1);
   });
 });
+
+// TC 1.11: у донора «Calculate occupied space» стоит сразу за «Properties»
+// (`.sandbox/tc-help/menu_files.htm`), поэтому соседство проверяется по порядку пунктов,
+// а не по списку названий: перестановка местами донорский промах не меняет.
+describe('пункт «Подсчитать занимаемое место» (TC 1.11)', () => {
+  const openItem = () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Файл' }));
+    return screen.getByRole('menuitem', { name: /^Подсчитать занимаемое место/ });
+  };
+
+  it('печатает Ctrl+L и шлёт действие подсчёта', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+
+    const item = openItem();
+    expect(item.textContent).toContain('Ctrl+L');
+    expect(checkedMark(item)).toBe(false);
+
+    fireEvent.click(item);
+    expect(onAction).toHaveBeenCalledWith('file.space', ['Файл', 'Подсчитать занимаемое место…']);
+  });
+
+  it('держит пункт соседом «Свойств»', () => {
+    render(<MenuBar onAction={vi.fn()} showHidden bookmarks={[]} />);
+
+    const item = openItem();
+    const items = screen.getAllByRole('menuitem');
+    const properties = screen.getByRole('menuitem', { name: /^Свойства/ });
+    expect(items.indexOf(item)).toBe(items.indexOf(properties) + 1);
+  });
+});

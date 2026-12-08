@@ -6,6 +6,8 @@ import type { RenameTemplate } from '../lib/renameTemplates';
 import { MultiRenamePanel } from './MultiRenameDialog';
 import { ConflictPanel, type ConflictDecision } from './ConflictDialog';
 import { SearchPanel } from './SearchDialog';
+import { SpacePanel } from './SpaceDialog';
+import type { SpaceState } from '../lib/occupiedSpace';
 import { SettingsPanel, type SettingsPage } from './SettingsDialog';
 import type { TransferLimits } from '../lib/jobLimits';
 import type { AppSettings } from '../lib/settings';
@@ -96,6 +98,15 @@ export type DialogRequest =
       initialPage?: SettingsPage;
       onApplySettings: (settings: AppSettings) => void;
       onApplyLimits: (limits: TransferLimits) => void;
+    }
+  | {
+      /** Подсчёт занятого места (TC 1.11, `Ctrl+L`): состояние живёт в приложении,
+       * потому что поток строк и промис команды переживают перерисовку диалога, а
+       * закрытие обязано снять обход. */
+      kind: 'space';
+      title: string;
+      state: SpaceState;
+      onCancel: () => void;
     };
 
 const ACTION_LABELS: Record<SyncPlan['entries'][number]['action'], { label: string; tone: string }> =
@@ -166,6 +177,7 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
     request.kind === 'rename_many' ||
     request.kind === 'conflict' ||
     request.kind === 'search' ||
+    request.kind === 'space' ||
     request.kind === 'settings';
 
   return (
@@ -229,6 +241,8 @@ export function Dialog({ request, onClose }: { request: DialogRequest; onClose: 
             }}
             onClose={onClose}
           />
+        ) : request.kind === 'space' ? (
+          <SpacePanel state={request.state} onCancel={request.onCancel} onClose={onClose} />
         ) : request.kind === 'settings' ? (
           <SettingsPanel
             initialSettings={request.settings}

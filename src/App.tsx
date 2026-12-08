@@ -25,7 +25,7 @@ import { Dialog, type DialogRequest } from './components/Dialog';
 import type { SettingsPage } from './components/SettingsDialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { applyWindowFrame, cancelDirectoryFootprint, captureWindowFrame, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, openSshClient, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, remoteHostOf, rootDirectory, type SearchRequest } from './lib/files';
+import { applyWindowFrame, cancelDirectoryFootprint, cancelSelectionFootprint, captureWindowFrame, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, openSshClient, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, remoteHostOf, rootDirectory, selectionFootprint, subscribeToSpaceProgress, type SearchRequest } from './lib/files';
 import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
 import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
 import { quitGuard, runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
@@ -61,6 +61,16 @@ import {
 } from './lib/settings';
 import { findSessionColor, sessionKey, withSessionColor } from './lib/sessionColor';
 import { sshClientPlan } from './lib/sshClient';
+import {
+  spaceCancelRequested,
+  spaceFailed,
+  spaceLogLine,
+  spaceRequest,
+  spaceStart,
+  spaceWithEvent,
+  spaceWithOutcome,
+  type SpaceState,
+} from './lib/occupiedSpace';
 import {
   browseRefusal,
   browseStep,
@@ -2031,6 +2041,83 @@ export default function App() {
     setDialog({ kind: 'info', title: 'Свойства', rows });
   }, [activePanel, addLog, resolveSelection, selections]);
 
+  /// Подсчёт занятого места выделения (TC 1.11, «Calculate occupied space...», `Ctrl+L`;
+  /// `.sandbox/tc-help/keyboard.htm`, `.sandbox/tc-help/options_memory.htm`).
+  ///
+  /// Цель та же, что у других файловых команд: берётся зеркало выделения панели, а
+  /// не курсор мыши, — донор считает помеченные файлы и каталоги целиком и только
+  /// при пустом выделении берёт строку под курсором.
+  ///
+  /// Диалог открывается до ответа команды: обход живёт в фоновом потоке Rust и
+  /// приходит строками через `space://progress`, поэтому список растёт, а листинг не
+  /// фризуется. Запись в диалог идёт функциональным обновлением: окно могли закрыть
+  /// или перезапустить подсчёт, и снимок `dialog` в замыкании вернул бы на экран
+  /// устаревшее состояние. Кто владеет строками — решает слой слияния по `requestId`.
+  const askSpace = useCallback(async () => {
+    const selection = selections[activePanel];
+    const entries = await resolveSelection(selection);
+    if (!entries) return;
+    const cursor = cursorEntries[activePanel];
+    const request = spaceRequest(
+      entries.map((entry) => ({ path: entry.path, name: entry.name })),
+      cursor === null ? null : { path: cursor.path, name: cursor.name },
+    );
+    if ('refusal' in request) {
+      addLog(`Подсчёт занятого места: ${request.refusal}`, 'warning');
+      return;
+    }
+    const requestId = `space-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    // Запись идёт функциональным обновлением: окно могли закрыть или перезапустить
+    // подсчёт, и снимок `dialog` в замыкании вернул бы на экран устаревшее состояние.
+    // Сверка id запроса здесь не нужна — её держит слой слияния (`spaceWithEvent` и
+    // `spaceWithOutcome` смотрят на `requestId`), и второй страж только делал бы ветку
+    // слоя ненаблюдаемой.
+    const patch = (update: (state: SpaceState) => SpaceState) =>
+      setDialog((current) =>
+        current && current.kind === 'space'
+          ? { ...current, state: update(current.state) }
+          : current,
+      );
+    // Диалог ставится до подписки на поток: иначе первые строки обхода приходят в
+    // ещё не открытое окно, и пользователь видит пустой список, а не рост строк.
+    setDialog({
+      kind: 'space',
+      title: 'Занятое место',
+      state: spaceStart(requestId, request.objects),
+      onCancel: () => {
+        patch(spaceCancelRequested);
+        void cancelSelectionFootprint(requestId).catch(() => {});
+      },
+    });
+    const unsubscribe = await subscribeToSpaceProgress((event) => {
+      patch((state) => spaceWithEvent(state, event));
+    });
+    try {
+      const outcome = await selectionFootprint(request.objects.map((object) => object.path), requestId);
+      // Журнал считается по ответу бэкенда, а не по снимку диалога: окно могли закрыть,
+      // а результат обхода пользователь обязан увидеть в списке действий.
+      const final = spaceWithOutcome(spaceStart(requestId, request.objects), outcome);
+      addLog(spaceLogLine(final), outcome.cancelled ? 'warning' : 'info');
+      patch((state) => spaceWithOutcome(state, outcome));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      addLog(`Подсчёт занятого места: ${message}`, 'error');
+      patch((state) => spaceFailed(state, message));
+    } finally {
+      unsubscribe();
+    }
+  }, [activePanel, addLog, cursorEntries, resolveSelection, selections]);
+
+  /// Закрытие диалога. Для подсчёта занятого места это больше, чем снятие окна:
+  /// обход читает диск в фоновом потоке, и без снятия он дочитывал бы выделение,
+  /// которое пользователь уже перестал смотреть.
+  const closeDialog = useCallback(() => {
+    if (dialog && dialog.kind === 'space' && !dialog.state.finished) {
+      void cancelSelectionFootprint(dialog.state.requestId).catch(() => {});
+    }
+    setDialog(null);
+  }, [dialog]);
+
   /// Окно «Настройки» открывается с двух входов: кнопка в шапке — со страницы
   /// «Правка», пункт меню «Настроить колонки…» — со страницы «Колонки». Форма
   /// запроса одна, поэтому она собрана здесь.
@@ -2079,6 +2166,7 @@ export default function App() {
           { label: 'Delete', value: 'В корзину' },
           { label: 'Shift+Delete', value: 'Удалить безвозвратно' },
           { label: 'Alt+Enter', value: 'Свойства' },
+          { label: 'Ctrl+L', value: 'Подсчитать занимаемое место: помеченные файлы и каталоги целиком, без пометки — строка под курсором. Удалённый путь отказывает: обхода по SSH у команды нет' },
           { label: 'Ctrl+F1', value: 'Краткий список колонок (Имя · Расширение)' },
           { label: 'Ctrl+F2', value: 'Подробный список колонок (Имя · Размер · Изменён)' },
           { label: 'Shift+F1', value: 'Свой набор колонок: панель переключается между сохранённым набором и подробным' },
@@ -2185,6 +2273,14 @@ export default function App() {
           // Команда идёт панели: замки живут в её списке вкладок.
           event.preventDefault();
           runPanelCommand('lock-tab');
+        } else if (event.code === 'KeyL' && !event.shiftKey) {
+          // Голый Ctrl+L (TC 1.11, «Calculate occupied space (of the selected files)»,
+          // `.sandbox/tc-help/keyboard.htm`): диалог занятого места выделения. Сверка по
+          // `code`, как у `Ctrl+.` ниже: на русской раскладке клавиша даёт другой символ.
+          // Сдвиг отсекается не для порядка, а потому что ветка закрепления вкладки выше
+          // сравнивает `key`, и на чужой раскладке она своё сочетание не находит.
+          event.preventDefault();
+          void askSpace();
         } else if (event.key === '\\') {
           // Ctrl+\ (TC 2.7, #332 (в) шаг 3): ручной возврат активной вкладки на
           // закреплённый каталог. Донорский третий вектор возврата, действует и при
@@ -2335,7 +2431,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onHotkey);
     return () => window.removeEventListener('keydown', onHotkey);
-  }, [activePanel, activeJob, applyOrientation, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, cancel, dialog, goToOtherPanelPath, orientation, pasteClipboard, putSelectionOnClipboard, refreshPanels, toggleQuickView, toggleQuickWindow, toggleSyncBrowse, transfer]);
+  }, [activePanel, activeJob, applyOrientation, askAddBookmark, askAdvancedSearch, askCreate, askDelete, askMultiRename, askProperties, askRename, askSpace, cancel, dialog, goToOtherPanelPath, orientation, pasteClipboard, putSelectionOnClipboard, refreshPanels, toggleQuickView, toggleQuickWindow, toggleSyncBrowse, transfer]);
 
   /// Действия сводки сравнения в панели и пунктов меню. Объявлены до обработчика
   /// меню: `handleMenuAction` берёт их в зависимости, а ссылка на позднюю константу
@@ -2447,6 +2543,12 @@ export default function App() {
           break;
         case 'file.properties':
           askProperties();
+          break;
+        // TC 1.11: у донора пункт стоит сразу после «Свойства», поэтому и действие
+        // обрабатывается в том же порядке — третий вход (меню, контекст, клавиша)
+        // обязан вести себя так же, как первые два.
+        case 'file.space':
+          void askSpace();
           break;
         case 'file.reveal':
           askReveal();
@@ -2621,7 +2723,7 @@ export default function App() {
           break;
       }
     },
-    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, closeActivePanel, compareState, forgetWindowGeometries, goToHome, goToOtherPanelPath, goToRoot, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, resetDockWidth, runPanelCommand, saveDockWidth, saveWindowGeometry, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, toggleSyncBrowse, transfer],
+    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, askSpace, bookmarks, clearCompare, closeActivePanel, compareState, forgetWindowGeometries, goToHome, goToOtherPanelPath, goToRoot, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, resetDockWidth, runPanelCommand, saveDockWidth, saveWindowGeometry, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, toggleSyncBrowse, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -3065,7 +3167,7 @@ export default function App() {
         <span className="text-slate-600">v{APP_VERSION}</span>
       </footer>
 
-      {dialog && <Dialog request={dialog} onClose={() => setDialog(null)} />}
+      {dialog && <Dialog request={dialog} onClose={closeDialog} />}
     </div>
   );
 }

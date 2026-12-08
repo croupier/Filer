@@ -51,6 +51,7 @@ describe('контекстное меню локального файла', () =
       'selection.invert',
       'selection.by-ext',
       'file.properties',
+      'file.space',
     ]);
     // «Хеш» стал подменю: на верхнем уровне действия нет, алгоритмы — внутри.
     expect(group(build(), 'Хеш').map((item) => item.action)).toEqual([
@@ -88,6 +89,17 @@ describe('контекстное меню локального файла', () =
     expect(labels(build())[0]).toBe('Открыть');
     expect(labels(build({ entries: [{ path: 'C:\\tmp\\in', isDir: true }] }))[0]).toBe('Войти');
   });
+
+  it('подсчёт занятого места идёт за свойствами и называет клавишу', () => {
+    const items = build();
+    const found = actions(items);
+    // Соседство по списку действий: у донора пункт стоит сразу за «Properties»
+    // (`.sandbox/tc-help/menu_files.htm`).
+    expect(found.indexOf('file.space')).toBe(found.indexOf('file.properties') + 1);
+    const item = items.find((node) => node.action === 'file.space');
+    expect(item?.label).toBe('Подсчитать занимаемое место…');
+    expect(item?.shortcut).toBe('Ctrl+L');
+  });
 });
 
 describe('контекстное меню нескольких объектов', () => {
@@ -122,6 +134,15 @@ describe('контекстное меню SSH-панели', () => {
     expect(items.some((item) => item.label === 'Система')).toBe(false);
     // Фильтр живёт в списке, а не в оболочке: на SSH маска работает так же.
     expect(group(items, 'Фильтр').map((item) => item.action)).toContain('filter.preset:programs');
+  });
+
+  it('подсчёта занятого места в удалённом меню нет', () => {
+    // Своего обхода по SSH у команды нет: пункт, который всегда отказывает, только
+    // плодил бы ложный вход (#341). Локальное меню держит его своим соседством, и
+    // именно там проверка доказывает, что список и метки читаются.
+    const items = build({ ...remote, entries: [{ path: 'deploy@artsmolensk.ru:/var/log', isDir: true }] });
+    expect(actions(items)).not.toContain('file.space');
+    expect(labels(items)).not.toContain('Подсчитать занимаемое место…');
   });
 
   it('переименование есть у одного объекта, вход — только у каталога', () => {

@@ -30,6 +30,12 @@ const mocks = vi.hoisted(() => ({
   // и оба входа нужно видеть: запрос с id и снятие этого id на шаге курсора.
   directoryFootprint: vi.fn(),
   cancelDirectoryFootprint: vi.fn(),
+  // TC 1.11: подсчёт занятого места — запрос со снятием плюс поток строк. Проверке
+  // видны все три входа: какие пути ушли, что закрытие диалога сняло обход, и как
+  // строки потока легли в список.
+  selectionFootprint: vi.fn(),
+  cancelSelectionFootprint: vi.fn(),
+  subscribeToSpaceProgress: vi.fn(),
   // Строка 3.7 (заказ 07.12): закрытие окна — системный вызов, и оба его входа нужно
   // видеть: отказ в демо-режиме и принятое командой оболочкой окно.
   isTauri: vi.fn(),
@@ -68,6 +74,9 @@ vi.mock('./lib/files', async (importOriginal) => {
     readPreviewBytes: mocks.readPreviewBytes,
     directoryFootprint: mocks.directoryFootprint,
     cancelDirectoryFootprint: mocks.cancelDirectoryFootprint,
+    selectionFootprint: mocks.selectionFootprint,
+    cancelSelectionFootprint: mocks.cancelSelectionFootprint,
+    subscribeToSpaceProgress: mocks.subscribeToSpaceProgress,
   };
 });
 
@@ -529,6 +538,9 @@ vi.mock('./components/MenuBar', () => ({
         'panel.syncBrowse',
         // WINSCP 1.7: у внешнего клиента тоже два входа, и запуск проверяется обоими.
         'panel.sshClient',
+        // TC 1.11: у подсчёта занятого места два входа — клавиша и пункт меню «Файлы»,
+        // и оба обязаны привести к одному запросу, поэтому меню проверяется здесь же.
+        'file.space',
         'bookmark.home',
         // TC 3.6, шаг 2: оба входа в свой набор живут в меню «Вид».
         'panel.columns-custom',
@@ -613,6 +625,12 @@ beforeEach(() => {
   // тем же текстом, и тесты обязаны видеть отказ, пока не подставят свой ответ.
   mocks.directoryFootprint.mockReset().mockRejectedValue(new Error('В демо-режиме занятое место каталога не измеряется'));
   mocks.cancelDirectoryFootprint.mockReset().mockResolvedValue(false);
+  // TC 1.11: подсчёт занятого места выделения — те же три входа и тот же отказ по
+  // умолчанию. Поток строк закрыт пустым слушателем, иначе приложение подписано на
+  // `undefined` и проверка видит падение подписки вместо поведения диалога.
+  mocks.selectionFootprint.mockReset().mockRejectedValue(new Error('В демо-режиме занятое место выделения не измеряется'));
+  mocks.cancelSelectionFootprint.mockReset().mockResolvedValue(false);
+  mocks.subscribeToSpaceProgress.mockReset().mockResolvedValue(() => {});
   mocks.syncPlan.mockReset().mockResolvedValue({
     engine: 'rsync',
     entries: [],
@@ -1489,9 +1507,15 @@ describe('окно списка вкладок (TC 2.7)', () => {
     fireEvent.keyDown(window, { key: 'l', ctrlKey: true, shiftKey: true });
     await waitFor(() => expect(command()).toBe('left:lock-tab:1'));
 
-    // `Ctrl+L` без Shift свободы: новый токен здесь означал бы второй вызов
-    // команды панели, а заодно и снятие замка при наборе пути.
-    fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+    // Закрепление вкладки не должно заодно открывать подсчёт: флеш микрозадач здесь
+    // обязателен, иначе отсутствие диалога значило бы лишь «ещё не доехало».
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByRole('dialog', { name: 'Занятое место' })).toBeNull();
+
+    // `Ctrl+L` без Shift свобода от команды панели: новый токен здесь означал бы второй
+    // вызов команды панели, а заодно и снятие замка при наборе пути. Свою ветку клавиша
+    // находит в блоке «подсчёт занятого места в приложении (TC 1.11)».
+    fireEvent.keyDown(window, { key: 'l', ctrlKey: true, code: 'KeyL' });
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(command()).toBe('left:lock-tab:1');
   });
@@ -2586,6 +2610,470 @@ describe('счётчики в диалогах без повтора слова'
     // Разделитель разрядов — тонкий пробел, поэтому `\s` вместо литерального пробела.
     expect(dialog.textContent).toMatch(/свободно 1\s000 Б\./);
     expect(dialog.textContent).not.toMatch(/Б;\s*\./);
+  });
+});
+
+/// TC 1.11 (`Ctrl+L`, «Подсчитать занимаемое место»). Панель в этом файле замокана,
+/// поэтому здесь проверяется ровно то, за что отвечает приложение: какие пути ушли на
+/// обход, как строки потока легли в список, и что закрытие окна сняло запрос тем же
+/// id. Тексты строк и слияние потока живут в `occupiedSpace.test.ts`.
+describe('подсчёт занятого места в приложении (TC 1.11)', () => {
+  /// Строка обхода: поля заполняются литералами, а не берутся из слоя, иначе проверка
+  /// сверяла бы код сам с собой (правило о само согласованных утверждениях).
+  const footRow = (path: string, over: Record<string, unknown> = {}) => ({
+    path,
+    bytes: 0,
+    files: 0,
+    dirs: 0,
+    scanned: 0,
+    incomplete: false,
+    cancelled: false,
+    error: null,
+    ...over,
+  });
+  const spaceAnswer = (
+    requestId: string,
+    rows: Array<Record<string, unknown>>,
+    over: Record<string, unknown> = {},
+  ) => ({
+    requestId,
+    rows: rows.map((row) => footRow(String(row.path ?? ''), row)),
+    bytes: 0,
+    files: 0,
+    dirs: 0,
+    scanned: 0,
+    incomplete: false,
+    cancelled: false,
+    skipped: 0,
+    ...over,
+  });
+  const spaceEvent = (requestId: string, row: Record<string, unknown>, index: number, remaining: number) => ({
+    requestId,
+    row: footRow(String(row.path ?? ''), row),
+    index,
+    remaining,
+  });
+  const panel = () => screen.queryByRole('dialog', { name: 'Занятое место' });
+  const rowsOf = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll('[data-space-row]')).map((node) => node.getAttribute('data-space-row'));
+  const valuesOf = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll('[data-space-value]')).map((node) => node.textContent ?? '');
+  const namesOf = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll('[data-space-name]')).map((node) => node.textContent ?? '');
+  const progressOf = (root: HTMLElement) =>
+    root.querySelector('[data-space-progress]')?.textContent ?? '';
+  const summaryOf = (root: HTMLElement) => root.querySelector('[data-space-summary]')?.textContent ?? '';
+  const logLines = () =>
+    Array.from(document.querySelectorAll('[data-log]')).map((node) => ({
+      level: node.getAttribute('data-log'),
+      text: node.textContent ?? '',
+    }));
+  const told = (text: string, level: string) =>
+    logLines().some((line) => line.level === level && line.text === text);
+  const flash = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it('Ctrl+L ведёт обход по путям пометки и держит строки открытыми до ответа', async () => {
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.selectionFootprint.mockImplementation(
+      () => new Promise((resolve) => { held.finish = resolve; }),
+    );
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Занятое место' });
+    await waitFor(() => expect(mocks.selectionFootprint).toHaveBeenCalledTimes(1));
+    const [paths, requestId] = mocks.selectionFootprint.mock.calls[0];
+    expect(paths).toEqual(['/tmp/src/one/x.txt', '/tmp/src/two/y.txt']);
+    expect(typeof requestId).toBe('string');
+
+    // До ответа ни одна строка не закрыта: список показан целиком, и «считаю…» отличает
+    // незакрытую строку от «не посчитано», которое появляется после отказа или снятия.
+    expect(rowsOf(dialog)).toEqual(['pending', 'pending']);
+    expect(namesOf(dialog)).toEqual(['x.txt', 'y.txt']);
+    expect(valuesOf(dialog)).toEqual(['считаю…', 'считаю…']);
+    expect(progressOf(dialog)).toBe('занятое место: считаю 0 из 2');
+    expect(summaryOf(dialog)).toBe('итог: 0 Б, 0 файлов, 0 каталогов, 2 объекта не посчитано');
+    expect(dialog.querySelector('[data-space-state]')?.getAttribute('data-space-state')).toBe('running');
+    expect(within(dialog).getByRole('button', { name: 'Отмена' })).toBeEnabled();
+
+    held.finish?.(spaceAnswer(String(requestId), [
+      footRow('/tmp/src/one/x.txt', { bytes: 1, files: 1, dirs: 0, scanned: 1 }),
+      footRow('/tmp/src/two/y.txt', { bytes: 2, files: 2, dirs: 0, scanned: 1 }),
+    ], { bytes: 3, files: 3, scanned: 2 }));
+    await waitFor(() => expect(progressOf(dialog)).toBe('занятое место: посчитано 2 из 2'));
+    expect(rowsOf(dialog)).toEqual(['ready', 'ready']);
+    expect(dialog.querySelector('[data-space-state]')?.getAttribute('data-space-state')).toBe('done');
+    expect(valuesOf(dialog)).toEqual(['1 Б, 1 файл, 0 каталогов', '2 Б, 2 файла, 0 каталогов']);
+    expect(summaryOf(dialog)).toBe('итог: 3 Б, 3 файла, 0 каталогов');
+    expect(told('подсчёт занятого места: 3 Б, 3 файла на 2 объекта', 'info')).toBe(true);
+    // Обход закрыт — кнопка снятия больше не нужна: повторный вызов только стёр бы слово
+    // «снято», если пользователь успел нажать её до ответа.
+    expect(within(dialog).getByRole('button', { name: 'Отмена' })).toBeDisabled();
+  });
+
+  it('пункт меню ведёт тот же запрос, что клавиша', async () => {
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.selectionFootprint.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'file.space' }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Занятое место' });
+    await waitFor(() => expect(mocks.selectionFootprint).toHaveBeenCalledTimes(1));
+    expect(mocks.selectionFootprint.mock.calls[0][0]).toEqual(['/tmp/src/one/x.txt', '/tmp/src/two/y.txt']);
+    held.finish?.(spaceAnswer(String(mocks.selectionFootprint.mock.calls[0][1]), []));
+    await waitFor(() => expect(progressOf(dialog)).toBe('занятое место: посчитано 0 из 2'));
+  });
+
+  it('строка потока заполняет свою строку до ответа команды', async () => {
+    const held: { finish?: (value: unknown) => void } = {};
+    const stream: { emit?: (event: unknown) => void; closed?: boolean } = {};
+    mocks.selectionFootprint.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    mocks.subscribeToSpaceProgress.mockImplementation(async (handler: (event: unknown) => void) => {
+      stream.emit = handler;
+      return () => { stream.closed = true; };
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Занятое место' });
+    await waitFor(() => expect(stream.emit).toBeDefined());
+
+    // Первая строка потока: позиция берётся из чисел бэкенда, а не из длины списка, —
+    // снятие видно по строке раньше, чем разрешится промис команды.
+    act(() => {
+      stream.emit?.(spaceEvent(String(mocks.selectionFootprint.mock.calls[0][1]), {
+        path: '/tmp/src/one/x.txt', bytes: 4096, files: 7, dirs: 1, scanned: 9, incomplete: true,
+      }, 0, 1));
+    });
+    await flash();
+    expect(rowsOf(dialog)).toEqual(['ready', 'pending']);
+    expect(valuesOf(dialog)).toEqual(['не менее 4.00 КиБ, 7 файлов, 1 каталог', 'считаю…']);
+    expect(progressOf(dialog)).toBe('занятое место: считаю 1 из 2');
+    expect(summaryOf(dialog)).toBe('итог: не менее 4.00 КиБ, 7 файлов, 1 каталог, 1 объект не посчитано');
+
+    // Чужой `requestId` список портить не обязан: подсчёт можно перезапустить, не
+    // закрывая диалог, и старый поток не имеет права писать в новые строки.
+    act(() => {
+      stream.emit?.(spaceEvent('чужой-запрос', { path: '/tmp/src/two/y.txt', bytes: 9, files: 9, dirs: 9 }, 1, 0));
+    });
+    await flash();
+    expect(rowsOf(dialog)).toEqual(['ready', 'pending']);
+    expect(progressOf(dialog)).toBe('занятое место: считаю 1 из 2');
+
+    held.finish?.(spaceAnswer(String(mocks.selectionFootprint.mock.calls[0][1]), [
+      footRow('/tmp/src/one/x.txt', { bytes: 4096, files: 7, dirs: 1, scanned: 9, incomplete: true }),
+      footRow('/tmp/src/two/y.txt', { bytes: 2, files: 2, dirs: 0, scanned: 1 }),
+    ], { bytes: 4098, files: 9, dirs: 1, scanned: 10, incomplete: true }));
+    await waitFor(() => expect(rowsOf(dialog)).toEqual(['ready', 'ready']));
+    // Первая строка остаётся собой из потока, вторая дописана ответом: порядок списка —
+    // по запросу пользователя, а не по порядку прихода строк.
+    expect(valuesOf(dialog)).toEqual(['не менее 4.00 КиБ, 7 файлов, 1 каталог', '2 Б, 2 файла, 0 каталогов']);
+    expect(told('подсчёт занятого места: не менее 4.00 КиБ, 9 файлов на 2 объекта', 'info')).toBe(true);
+    // Подписка снимается на закрытии запроса: иначе второй подсчёт читал бы строки
+    // первого, и список пополнялся бы после ответа команды.
+    expect(stream.closed).toBe(true);
+  });
+
+  it('«Отмена» снимает обход по id запроса и оставляет незакрытые строки названными', async () => {
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.selectionFootprint.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Занятое место' });
+    await waitFor(() => expect(mocks.selectionFootprint).toHaveBeenCalledTimes(1));
+    const requestId = String(mocks.selectionFootprint.mock.calls[0][1]);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Отмена' }));
+    await waitFor(() => expect(mocks.cancelSelectionFootprint).toHaveBeenCalledWith(requestId));
+    // Гасится сразу, без ответа команды: повторный вызов обхода уже снят, и вторая
+    // попытка только перезаписала бы состояние, которое пользователь остановил.
+    expect(within(dialog).getByRole('button', { name: 'Отмена' })).toBeDisabled();
+
+    // Бэкенд отвечает снятием и только первой строкой: снятый обход не доходит до хвоста
+    // списка, и вторая строка обязана называть причину, а не молчать как строка после
+    // отказа команды.
+    held.finish?.(spaceAnswer(requestId, [
+      footRow('/tmp/src/one/x.txt', { bytes: 1, files: 1, dirs: 0, scanned: 1 }),
+    ], { bytes: 1, files: 1, scanned: 1, cancelled: true, skipped: 1 }));
+    await waitFor(() => expect(progressOf(dialog)).toBe('занятое место: подсчёт снят на 1 из 2'));
+    expect(rowsOf(dialog)).toEqual(['ready', 'pending']);
+    expect(valuesOf(dialog)).toEqual(['1 Б, 1 файл, 0 каталогов', 'не посчитано: подсчёт снят']);
+    expect(told('подсчёт занятого места: 1 Б, 1 файл на 2 объекта (снято)', 'warning')).toBe(true);
+  });
+
+  it('закрытие окна во время обхода снимает тот же запрос', async () => {
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.selectionFootprint.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Занятое место' });
+    await waitFor(() => expect(mocks.selectionFootprint).toHaveBeenCalledTimes(1));
+    const requestId = String(mocks.selectionFootprint.mock.calls[0][1]);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Закрыть' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(mocks.cancelSelectionFootprint).toHaveBeenCalledWith(requestId);
+    // Ответ приходит в уже закрытое окно, и журнал обязан назвать его всё равно:
+    // результат обхода пользователь читает по списку действий, а не по диалогу.
+    held.finish?.(spaceAnswer(requestId, [], { cancelled: true, skipped: 2 }));
+    await waitFor(() =>
+      expect(told('подсчёт занятого места: 0 Б, 0 файлов на 2 объекта (снято)', 'warning')).toBe(true),
+    );
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('отказ обхода остаётся в окне и в журнале уровнем ошибки', async () => {
+    // Без подстановки работает отказ слоя `files.ts` вне Tauri — тот, что пользователь
+    // увидит в демо-режиме. Молчание здесь означало бы «чисел нет, и причины нет».
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Занятое место' });
+    await waitFor(() => expect(summaryOf(dialog)).toBe('итог неизвестен: В демо-режиме занятое место выделения не измеряется'));
+    expect(progressOf(dialog)).toBe('занятое место: посчитано 0 из 2');
+    expect(rowsOf(dialog)).toEqual(['pending', 'pending']);
+    expect(valuesOf(dialog)).toEqual(['не посчитано', 'не посчитано']);
+    expect(told('Подсчёт занятого места: В демо-режиме занятое место выделения не измеряется', 'error')).toBe(true);
+  });
+
+  it('без пометки и курсора подсчёт отказывает и не зовёт обход', async () => {
+    render(<App />);
+
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+    await flash();
+
+    expect(panel()).toBeNull();
+    expect(mocks.selectionFootprint).not.toHaveBeenCalled();
+    expect(told('Подсчёт занятого места: нечего считать: ни один объект не помечен и курсор не стоит на строке', 'warning')).toBe(true);
+  });
+
+  it('пустая пометка берёт строку под курсором, а удалённая строка отказывает по имени', async () => {
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.selectionFootprint.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Курсор на каталог left' }));
+
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Занятое место' });
+    await waitFor(() => expect(mocks.selectionFootprint).toHaveBeenCalledTimes(1));
+    expect(mocks.selectionFootprint.mock.calls[0][0]).toEqual(['/tmp/left/docs']);
+    expect(within(dialog).getAllByText('docs')).toHaveLength(1);
+    const requestId = String(mocks.selectionFootprint.mock.calls[0][1]);
+    held.finish?.(spaceAnswer(requestId, [footRow('/tmp/left/docs', { bytes: 3072, files: 4, dirs: 2, scanned: 7 })], {
+      bytes: 3072, files: 4, dirs: 2, scanned: 7,
+    }));
+    await waitFor(() => expect(summaryOf(dialog)).toBe('итог: 3.00 КиБ, 4 файла, 2 каталога'));
+
+    // Удалённый курсор: своего обхода по SSH у команды нет, и вместо нуля по чужому
+    // диску называется объект (#341). Снятие диалога — тот же путь, что кнопка.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Курсор на удалённый left' }));
+
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+    await flash();
+
+    expect(panel()).toBeNull();
+    expect(mocks.selectionFootprint).toHaveBeenCalledTimes(1);
+    expect(told('Подсчёт занятого места: занятое место удалённого объекта не считается: onhost.txt', 'warning')).toBe(true);
+  });
+
+  it('Shift поверх Ctrl+L на русской раскладке остаётся вне подсчёта', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+
+    // `Ctrl+Shift+Л` на русской раскладке: ветка закрепления вкладки выше сравнивает
+    // `key` и своего символа не находит, а подсчёт обязан отказаться — он без Shift.
+    fireEvent.keyDown(window, { key: 'Л', code: 'KeyL', ctrlKey: true, shiftKey: true });
+    await flash();
+    expect(panel()).toBeNull();
+    expect(mocks.selectionFootprint).not.toHaveBeenCalled();
+
+    // Та же клавиша без сдвига на той же раскладке — свой вход: сверка идёт по `code`.
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.selectionFootprint.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    fireEvent.keyDown(window, { key: 'л', code: 'KeyL', ctrlKey: true });
+    await screen.findByRole('dialog', { name: 'Занятое место' });
+    held.finish?.(spaceAnswer(String(mocks.selectionFootprint.mock.calls[0][1]), []));
+  });
+
+  it('строка потока после снятия не возвращает кнопку в работу', async () => {
+    const held: { finish?: (value: unknown) => void } = {};
+    const stream: { emit?: (event: unknown) => void; closed?: boolean } = {};
+    mocks.selectionFootprint.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    mocks.subscribeToSpaceProgress.mockImplementation(async (handler: (event: unknown) => void) => {
+      stream.emit = handler;
+      return () => { stream.closed = true; };
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Занятое место' });
+    await waitFor(() => expect(stream.emit).toBeDefined());
+    const requestId = String(mocks.selectionFootprint.mock.calls[0][1]);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Отмена' }));
+    await waitFor(() => expect(mocks.cancelSelectionFootprint).toHaveBeenCalledWith(requestId));
+
+    // Снятие однократное: строка потока после нажатия не имеет права вернуть кнопку в
+    // работу, иначе пользователь видел бы «считаю» там, где обход уже остановлен.
+    act(() => {
+      stream.emit?.(spaceEvent(requestId, { path: '/tmp/src/one/x.txt', bytes: 5, files: 1, dirs: 0 }, 0, 1));
+    });
+    await flash();
+    expect(within(dialog).getByRole('button', { name: 'Отмена' })).toBeDisabled();
+    // Ответ бэкенда держит ту же строку, что уже отдана потоком: журнал и диалог
+    // обязаны назвать одно число, иначе пользователь сверял бы итог по другому списку.
+    held.finish?.(spaceAnswer(requestId, [
+      footRow('/tmp/src/one/x.txt', { bytes: 5, files: 1, dirs: 0, scanned: 1 }),
+    ], { bytes: 5, files: 1, scanned: 1, cancelled: true, skipped: 1 }));
+    await waitFor(() => expect(progressOf(dialog)).toBe('занятое место: подсчёт снят на 1 из 2'));
+    // Первая строка остаётся числами из потока, вторая называется снятой: ответ команды
+    // не имеет права ни стереть пришедшее, ни выставить его посчитанным.
+    expect(valuesOf(dialog)).toEqual(['5 Б, 1 файл, 0 каталогов', 'не посчитано: подсчёт снят']);
+    expect(told('подсчёт занятого места: 5 Б, 1 файл на 2 объекта (снято)', 'warning')).toBe(true);
+  });
+
+  it('перезапуск подсчёта не принимает строки старого потока', async () => {
+    const held: Array<{ finish?: (value: unknown) => void }> = [];
+    const streams: Array<(event: unknown) => void> = [];
+    mocks.selectionFootprint.mockImplementation(
+      () => new Promise((resolve) => { held.push({ finish: resolve }); }),
+    );
+    mocks.subscribeToSpaceProgress.mockImplementation(async (handler: (event: unknown) => void) => {
+      streams.push(handler);
+      return () => {};
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+    await waitFor(() => expect(mocks.selectionFootprint).toHaveBeenCalledTimes(1));
+    const first = String(mocks.selectionFootprint.mock.calls[0][1]);
+
+    // Закрытие снимает обход, но поток прежнего запроса ещё жив: промис команды не
+    // разрешён, и строка могла уйти до того, как бэкенд заметит снятие.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(mocks.cancelSelectionFootprint).toHaveBeenCalledWith(first));
+    expect(mocks.subscribeToSpaceProgress).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+    await waitFor(() => expect(mocks.selectionFootprint).toHaveBeenCalledTimes(2));
+    const dialog = screen.getByRole('dialog', { name: 'Занятое место' });
+    const second = String(mocks.selectionFootprint.mock.calls[1][1]);
+    expect(second).not.toBe(first);
+    expect(mocks.subscribeToSpaceProgress).toHaveBeenCalledTimes(2);
+
+    // Строка прежнего запроса идёт по пути, который есть и в новом списке: иначе окно
+    // отреагировало бы на любой id, а не на чужой.
+    act(() => {
+      streams[0](spaceEvent(first, { path: '/tmp/src/one/x.txt', bytes: 4096, files: 7, dirs: 1, scanned: 9 }, 0, 1));
+    });
+    await flash();
+    expect(progressOf(dialog)).toBe('занятое место: считаю 0 из 2');
+    expect(valuesOf(dialog)).toEqual(['считаю…', 'считаю…']);
+
+    // Тот же жест под своим id двигает строки: сверка обязана глушить чужой поток, а не
+    // весь подсчёт.
+    act(() => {
+      streams[1](spaceEvent(second, { path: '/tmp/src/one/x.txt', bytes: 5, files: 1, dirs: 0, scanned: 1 }, 0, 1));
+    });
+    await flash();
+    expect(progressOf(dialog)).toBe('занятое место: считаю 1 из 2');
+    expect(valuesOf(dialog)).toEqual(['5 Б, 1 файл, 0 каталогов', 'считаю…']);
+
+    held[0].finish?.(spaceAnswer(first, [], { cancelled: true, skipped: 2 }));
+    held[1].finish?.(spaceAnswer(second, [], { cancelled: true, skipped: 2 }));
+    await flash();
+  });
+
+  it('окно после ответа обхода не шлёт снятие завершённого запроса', async () => {
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.selectionFootprint.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Занятое место' });
+    await waitFor(() => expect(mocks.selectionFootprint).toHaveBeenCalledTimes(1));
+    const requestId = String(mocks.selectionFootprint.mock.calls[0][1]);
+    held.finish?.(spaceAnswer(requestId, [
+      footRow('/tmp/src/one/x.txt', { bytes: 1, files: 1, dirs: 0, scanned: 1 }),
+      footRow('/tmp/src/two/y.txt', { bytes: 2, files: 2, dirs: 0, scanned: 1 }),
+    ], { bytes: 3, files: 3, scanned: 2 }));
+    await waitFor(() => expect(progressOf(dialog)).toBe('занятое место: посчитано 2 из 2'));
+
+    // Обход уже закрыт ответом: снятие по тому же id ушло бы в реестр, где его нет, и
+    // журнал написал бы «снято» там, где числа посчитаны.
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Закрыть' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(mocks.cancelSelectionFootprint).not.toHaveBeenCalled();
+  });
+
+  it('в окне подсчёта остаётся кнопка панели, а не пара «Отмена»', async () => {
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.selectionFootprint.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Занятое место' });
+    // Снятие обхода живёт в самой панели: окно подсчёта относится к поверхностям, у которых
+    // свои действия, иначе под списком появились бы две одинаковые кнопки разного смысла.
+    // Широкая сетка — то же решение: у панели со своим списком есть что показывать.
+    expect(within(dialog).getAllByRole('button', { name: 'Отмена' })).toHaveLength(1);
+    expect(within(dialog).getByRole('button', { name: 'Отмена' })).toHaveAttribute('data-space-cancel');
+    expect(dialog.className).toContain('w-[620px]');
+
+    held.finish?.(spaceAnswer(String(mocks.selectionFootprint.mock.calls[0][1]), []));
+    await flash();
+  });
+
+  it('справка называет Ctrl+L и отказ для удалённого пути', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'help.keys.files' }));
+    const dialog = await waitFor(() => screen.getByRole('dialog', { name: 'Горячие клавиши' }));
+    // Клавиша без строки справки остаётся находкой из журнала: пользователь обязан прочесть
+    // и правило донора (помеченные, иначе курсор), и отказ для чужого диска.
+    const row = within(dialog).getByText('Ctrl+L').parentElement;
+    expect(row?.textContent).toContain('Подсчитать занимаемое место');
+    expect(row?.textContent).toContain('без пометки — строка под курсором');
+    expect(row?.textContent).toContain('обхода по SSH у команды нет');
+  });
+
+  it('строка отказа пути помечается отказом, а не нулями', async () => {
+    const held: { finish?: (value: unknown) => void } = {};
+    mocks.selectionFootprint.mockImplementation(() => new Promise((resolve) => { held.finish = resolve; }));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить объекты из подкаталогов слева' }));
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL', ctrlKey: true });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Занятое место' });
+    await waitFor(() => expect(mocks.selectionFootprint).toHaveBeenCalledTimes(1));
+    const requestId = String(mocks.selectionFootprint.mock.calls[0][1]);
+    // Отказ чтения самого объекта приходит строкой ответа, а не отказом команды: второй
+    // путь посчитан, и итог обязан назвать оба числа отдельно.
+    held.finish?.(spaceAnswer(requestId, [
+      footRow('/tmp/src/one/x.txt', { bytes: 0, files: 0, dirs: 0, scanned: 0, error: 'Отказано в доступе' }),
+      footRow('/tmp/src/two/y.txt', { bytes: 2, files: 2, dirs: 0, scanned: 1 }),
+    ], { bytes: 2, files: 2, scanned: 3 }));
+    await waitFor(() => expect(rowsOf(dialog)).toEqual(['error', 'ready']));
+    // «0 Б» без причины читалось бы как пустой файл, поэтому строка называет отказ,
+    // а итог ведёт такие объекты отдельной цифрой.
+    expect(valuesOf(dialog)).toEqual(['нет доступа: Отказано в доступе', '2 Б, 2 файла, 0 каталогов']);
+    expect(summaryOf(dialog)).toBe('итог: 2 Б, 2 файла, 0 каталогов, 1 объект без доступа');
+    expect(progressOf(dialog)).toBe('занятое место: посчитано 2 из 2');
   });
 });
 

@@ -91,6 +91,8 @@ pub fn run() {
             capacity::local_transfer_capacity,
             capacity::directory_footprint,
             capacity::cancel_directory_footprint,
+            capacity::selection_footprint,
+            capacity::cancel_selection_footprint,
             files::resolve_local_selection,
             files::parent_directory,
             files::prepare_transfer,

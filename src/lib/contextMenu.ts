@@ -246,6 +246,10 @@ function localMenu(input: ContextMenuInput, flags: Flags, multi: boolean): MenuN
     { ...filterSubmenu(), icon: Filter },
     DIVIDER,
     { label: 'Свойства', shortcut: 'Alt+Enter', action: 'file.properties', icon: Info },
+    // TC 1.11: донор ставит пункт сразу за «Properties» (`.sandbox/tc-help/menu_files.htm`).
+    // В меню удалённой панели его нет: своего обхода по SSH у команды нет, и пункт,
+    // который всегда отказывает, только плодил бы ложный вход (#341).
+    { label: 'Подсчитать занимаемое место…', shortcut: 'Ctrl+L', action: 'file.space', icon: Info },
     // Подменю вместо одного SHA-256: пользователь выбирает алгоритм (TC 1.12).
     { ...hashSubmenu(), icon: Hash },
     systemGroup(flags),
