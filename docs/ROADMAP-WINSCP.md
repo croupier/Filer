@@ -14,10 +14,10 @@
 
 ### Структурный блокер, который решает порядок волн
 
-Транспорт сейчас запускается жёстко неинтерактивно: `ssh -o BatchMode=yes -o ConnectTimeout=8` ([src-tauri/src/remote.rs:161](file:///D:/___Dev/_Desktop/Filer/src-tauri/src/remote.rs#L161), тот же флаг — `remote.rs:1159`, [src-tauri/src/sync.rs:643](file:///D:/___Dev/_Desktop/Filer/src-tauri/src/sync.rs#L643), `sync.rs:1197`). Следствия, проверенные кодом:
+Транспорт запускается жёстко неинтерактивно, и с Этапа 201 (`e9a7bc0`) это одна точка: таблица `SSH_OPTIONS` ([src-tauri/src/remote.rs:236](file:///D:/___Dev/_Desktop/Filer/src-tauri/src/remote.rs#L236)) из пяти пар `-o`, которую читают прямой `ssh`, `scp`, обёртка `ssh_wrap` и строка `rsync -e` (`rsync_transport()` там же, `remote.rs:252`). До этой правки полный блок стоял в четырёх литералах, а семь сборок транспорта не получали ни одной опции и наследовали политику с площадки. Следствия, проверенные кодом:
 
 - пароль и keyboard-interactive ввести некуда — доступен только ключ или настройка ОС;
-- prompt «сервер сменил ключ» невозможен, а значит `StrictHostKeyChecking` фактически не с чем показывать;
+- prompt «сервер сменил ключ» невозможен, поэтому `StrictHostKeyChecking=yes` с Этапа 201 (`e9a7bc0`) работает как отказ, а не как вопрос: причина — с отпечатком и адресом прежней записи — печатается первой строкой журнала, а диалога доверия нет (#339);
 - `chmod`/`chown`/сохранение прав и времени в путях передачи отсутствуют (в коде есть только `set_times` в тестах синхронизации);
 - возобновления нет: ни `--partial`, ни порога допустимого осадка, ни `Append`.
 
@@ -62,7 +62,7 @@
 |---|---|---|---|---|---|---|
 | 2.1 | `Login dialog` + Saved sites: протокол, host:port, пользователь, пароль, папки, переименование, клон, удаление, «Save Session as Site» | `[WS]` | WS | 4–6 | 2.5–7 | `SEC`, `W2` |
 | 2.2 | `Advanced Site Settings`: Directories (стартовые пути), Environment (shell, umask), Connection (timeout, keepalive), Transfer Settings, Endurance, Bugs (авто-workarounds) | `[WS]` | WS | 6–9 | 4–12 | `NET` |
-| 2.3 | Хост-ключ: снятие `BatchMode`, prompt при первом подключении, кэш `[SshHostKeys]`/known_hosts, предупреждение о смене ключа, pinning fingerprint | `[WS]` | WS | 4–6 | 3–8 | `SEC`, `NET`, `LIVE` |
+| 2.3 | Хост-ключ: снятие `BatchMode`, prompt при первом подключении, кэш `[SshHostKeys]`/known_hosts, предупреждение о смене ключа, pinning fingerprint | `[WS]` | WS | 4–6 | 3–8 | `SEC`, `NET`, `LIVE` — частично закрыто Этапом 201 (`e9a7bc0`): политика `StrictHostKeyChecking=yes` приписана явно и читается из одной таблицы всеми сборками транспорта, а смена ключа и неизвестный ключ названы причиной с отпечатком `SHA256:…` и адресом прежней записи. Не сделано: сам prompt, снятие `BatchMode`, кэш `[SshHostKeys]`, pinning и диалог доверия — #339. |
 | 2.4 | SSH-ключи: `.ppk`, OpenSSH, ssh.com с автоконвертацией, Pageant/ssh-agent, предложение перейти с пароля на ключ | `[WS]` | WS | 4–6 | 2.5–7 | `WIN`, `NET` |
 | 2.5 | Возобновление и переподключение: `Resume` с порогом осадка, `Append`, авто-reconnect во время передачи и в простое, «keep reconnecting for» | `[WS]` | WS | 6–9 | 4–12 | `NET`, `LIVE`; пересекается с бэклогом #30 и #173 |
 | 2.6 | Мастер-пароль и хранение секретов в хранилище ОС (Credential Manager / Keychain), метаданные подключений отдельно от секретов | `[TC+WS]` | WS | 4–6 | 3–8 | `SEC`, `WIN`, `TCC`; снятая без реализации #9 |
