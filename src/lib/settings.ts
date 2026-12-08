@@ -10,6 +10,7 @@ import {
 } from './hexdump';
 import { cleanStoredHistory } from './cmdHistory';
 import { clampQuickViewPx } from './quickView';
+import { parseWindowGeometries, type WindowGeometryMap } from './windowState';
 import {
   clampColumnWidth,
   columnsLabel,
@@ -80,6 +81,14 @@ export interface AppSettings {
   /// движения мыши. `null` — своей ширины нет, док делит дорожку противоположной панели.
   /// В стопке то же число держит высоту дока: дорожки в стопке идут по вертикали.
   quickViewWidth: number | null;
+  /// Сохранённые положение и размер окна — по одной записи на разрешение экрана
+  /// (строка 3.2 плана TC, #331 (г) шаг 2). Донор: «With this menu option the current
+  /// position and size of Total Commander is saved... The position is saved separately
+  /// for each screen resolution» (`.sandbox/tc-help/options_configsaveposition.htm`) и
+  /// `monitor(x,y,dx,dy;dpi)=x,y,dx,dy` в инициализационном файле
+  /// (`.sandbox/tc-help/inisettings3.htm`, строка 104). Ключ записи — та самая подпись
+  /// монитора из `windowState.ts`, пустая карта значит «пользователь ещё не сохранял».
+  windowGeometries: WindowGeometryMap;
 }
 
 /// Стороны панелей: те же слова, что `side` у `FilePanel`, и те же ключи, что у
@@ -111,6 +120,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showTabLockMark: true,
   tabLockReturnOnSwitch: true,
   quickViewWidth: null,
+  windowGeometries: {},
 };
 
 /// Потолок значения: путь длиннее почти наверняка вставлен случайно, и показывать
@@ -161,7 +171,7 @@ export function parseSettings(value: unknown): AppSettings {
   const raw = value as {
     editor?: unknown; columns?: unknown; columnWidths?: unknown; hexBytesPerLine?: unknown;
     saveCmdHistory?: unknown; cmdHistory?: unknown; showTabLockMark?: unknown;
-    tabLockReturnOnSwitch?: unknown; quickViewWidth?: unknown;
+    tabLockReturnOnSwitch?: unknown; quickViewWidth?: unknown; windowGeometries?: unknown;
   };
   // Флаг читается строго как `true`: всё остальное — «не сохранять», иначе
   // «история: null» или «история: "включи"» в файле включила бы запись секретов
@@ -184,6 +194,10 @@ export function parseSettings(value: unknown): AppSettings {
   const quickViewWidth = typeof raw.quickViewWidth === 'number' && Number.isFinite(raw.quickViewWidth)
     ? clampQuickViewPx(raw.quickViewWidth)
     : null;
+  // Карта положений окна разбирается целиком своим слоем: массив, строка и объект с
+  // битыми записями дают пустую карту, а не половину схемы, потому что частичная
+  // геометрия восстановила бы окно в координатах, которых пользователь не сохранял.
+  const windowGeometries = parseWindowGeometries(raw.windowGeometries);
   return {
     editor: cleanProgram(raw.editor),
     columns: parsePanelColumns(raw.columns),
@@ -194,6 +208,7 @@ export function parseSettings(value: unknown): AppSettings {
     showTabLockMark,
     tabLockReturnOnSwitch,
     quickViewWidth,
+    windowGeometries,
   };
 }
 
@@ -285,6 +300,21 @@ export function quickViewWidthNote(px: number | null): string {
   return px === null ? '' : ` · док: ${px} px`;
 }
 
+/// Сохранённые положения окон целиком приходят из слоя `windowState.ts`: этот
+/// setter только кладёт готовую карту, чтобы вызывающий код не смешивал правку
+/// карты с записью схемы.
+export function setWindowGeometries(settings: AppSettings, map: WindowGeometryMap): AppSettings {
+  return { ...settings, windowGeometries: map };
+}
+
+/// Часть сводки про положение окна. Пустая карта — штатное значение, и в журнале она
+/// ничего не добавляет. Непустая называет число записей: их столько, сколько
+/// разрешений экрана пользователь сохранил, и «Забыть» обязано снять именно их.
+export function windowGeometryNote(map: WindowGeometryMap): string {
+  const entries = Object.keys(map).length;
+  return entries === 0 ? '' : ` · окна: сохранено ${entries}`;
+}
+
 /// Часть сводки про знак вкладки. Включённый — штатное значение, и в журнале он
 /// ничего не добавляет: строка «Настройки: …» на каждое переключение не должна
 /// утверждать, что изменилось то, что не менялось. Скрытый назван словами,
@@ -317,7 +347,7 @@ export function cmdHistoryNote(settings: AppSettings): string {
 
 export function settingsSummary(settings: AppSettings): string {
   const { left, right } = settings.columns;
-  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}${tabLockMarkNote(settings)}${tabLockReturnNote(settings)}${quickViewWidthNote(settings.quickViewWidth)}`;
+  return `правка: ${editorLabel(settings)} · колонки: левая — ${columnsLabel(left)}, правая — ${columnsLabel(right)}${widthNotes(settings.columnWidths)}${hexWidthNote(settings.hexBytesPerLine)}${cmdHistoryNote(settings)}${tabLockMarkNote(settings)}${tabLockReturnNote(settings)}${quickViewWidthNote(settings.quickViewWidth)}${windowGeometryNote(settings.windowGeometries)}`;
 }
 
 /// Часть сводки про ширину hex-строки. Штатное значение ничего не добавляет — по той

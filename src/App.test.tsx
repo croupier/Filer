@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { WORKSPACE_KEY } from './lib/workspace';
 import { DEFAULT_LAYOUT, loadLayout, saveLayout } from './lib/layout';
+import { monitorKey, type MonitorRect, type WindowGeometry } from './lib/windowState';
 import { LIMITS_KEY } from './lib/jobLimits';
 import { DEFAULT_SETTINGS, SETTINGS_KEY } from './lib/settings';
 import type { ColumnKey, ColumnWidths } from './lib/columns';
@@ -29,6 +30,10 @@ const mocks = vi.hoisted(() => ({
   closeAppWindow: vi.fn(),
   destroyAppWindow: vi.fn(),
   onAppCloseRequested: vi.fn(),
+  // Строка 3.2 (шаг #331 (г) шаг 2): кадр окна — системный вызов в обе стороны, и порядок
+  // «снял → подогнал → поставил» проверка видит по отдельному списку.
+  captureWindowFrame: vi.fn(),
+  applyWindowFrame: vi.fn(),
   jobs: vi.fn(),
   cancel: vi.fn(),
   // Порядок системных вызовов значим: отмена обязана уйти до уничтожения окна.
@@ -43,6 +48,8 @@ vi.mock('./lib/files', async (importOriginal) => {
     closeAppWindow: mocks.closeAppWindow,
     destroyAppWindow: mocks.destroyAppWindow,
     onAppCloseRequested: mocks.onAppCloseRequested,
+    captureWindowFrame: mocks.captureWindowFrame,
+    applyWindowFrame: mocks.applyWindowFrame,
     expandSelection: mocks.expandSelection,
     findLeftoverArtifacts: mocks.findLeftoverArtifacts,
     checkTransferCapacity: mocks.checkTransferCapacity,
@@ -362,6 +369,7 @@ vi.mock('./components/MenuBar', () => ({
     quickWindow,
     quickViewWidth,
     quickViewWidthSaved,
+    windowGeometryCount,
   }: {
     onAction: (action: string, path: string[]) => void;
     compareActive?: boolean;
@@ -372,6 +380,7 @@ vi.mock('./components/MenuBar', () => ({
     quickWindow?: boolean;
     quickViewWidth?: number | null;
     quickViewWidthSaved?: number | null;
+    windowGeometryCount?: number;
   }) => (
     <div
       data-menu={compareActive ? 'active' : 'idle'}
@@ -385,6 +394,9 @@ vi.mock('./components/MenuBar', () => ({
       // в хранилище то, чего пользователь не закреплял.
       data-menu-quick-view-width={quickViewWidth ?? 'panel'}
       data-menu-quick-view-saved={quickViewWidthSaved ?? 'none'}
+      // TC 3.2, #331 (г) шаг 2: число сохранённых положений — оно же решает, активен ли
+      // пункт «Забыть», поэтому проверка видит его из приложения, а не из мока.
+      data-menu-window-geometries={windowGeometryCount ?? 0}
     >
       {[
         'panel.compare',
@@ -412,6 +424,9 @@ vi.mock('./components/MenuBar', () => ({
         // единственный вход, поэтому и состояние ширины наблюдаемо только через моки выше.
         'view.saveQuickViewWidth',
         'view.resetQuickViewWidth',
+        // TC 3.2, #331 (г) шаг 2: положение и размер окна — тоже только меню-входы.
+        'view.saveWindowGeometry',
+        'view.forgetWindowGeometries',
         // Справка вызывается только пунктом меню: клавиатурного входа у неё нет,
         // поэтому строки «Горячих клавиш» наблюдаемы через этот же список.
         'help.keys.files',
@@ -454,6 +469,10 @@ beforeEach(() => {
     return Promise.resolve();
   });
   mocks.onAppCloseRequested.mockReset().mockResolvedValue(() => {});
+  // Кадр окна по умолчанию не снимается: подставленный ответ нужен только прогонарам,
+  // которые изображают собранное приложение (`isTauri` тогда тоже поднят).
+  mocks.captureWindowFrame.mockReset().mockResolvedValue(null);
+  mocks.applyWindowFrame.mockReset().mockResolvedValue(undefined);
   mocks.jobs.mockReset().mockReturnValue([]);
   mocks.cancel.mockReset().mockImplementation((id: string) => {
     mocks.seq.push(`cancel:${id}`);
@@ -1868,6 +1887,7 @@ describe('App editor settings', () => {
       showTabLockMark: true,
       tabLockReturnOnSwitch: true,
       quickViewWidth: null,
+      windowGeometries: {},
     });
     expect(gear().getAttribute('title')).toBe('Настройки — правка: notepad2.exe');
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -3945,5 +3965,160 @@ describe('собственная ширина дока (TC 3.2, #331 (г), пр�
     drag(1000, 0);
     expect(dock().getAttribute('data-qv-width')).toBe('1200');
     expect(cols()).toBe('minmax(0px, 1fr) 46px 1200px');
+  });
+});
+
+/// Положение и размер окна (TC 3.2, #331 (г) шаг 2). Подпись монитора, годность прямоугольника
+/// и разбор карты считает чистый слой (`windowState.test.ts`), порядок системных вызовов —
+/// мост (`files.test.ts`); здесь проверяется то, что принадлежит приложению: команда пишет
+/// запись под живую подпись, старт восстанавливает окно ровно один раз и только по своей
+/// записи, а отказ оболочки назван в журнале, а не проглочен.
+describe('положение и размер окна (TC 3.2, #331 (г) шаг 2, приложение)', () => {
+  const main: MonitorRect = { x: 0, y: 0, width: 1920, height: 1080, scaleFactor: 1 };
+  const second: MonitorRect = { x: 1920, y: 0, width: 2560, height: 1440, scaleFactor: 1 };
+  const stored = () => JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}');
+  const logs = () => Array.from(document.querySelectorAll('[data-log]')).map((n) => n.textContent ?? '');
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const menu = () =>
+    document.querySelector('[data-menu-window-geometries]')?.getAttribute('data-menu-window-geometries');
+  const frame = (geometry: Partial<WindowGeometry>, monitor: MonitorRect = main) => ({
+    geometry: { x: 120, y: 80, width: 1280, height: 800, maximized: false, ...geometry },
+    monitor,
+  });
+  const seed = (map: Record<string, WindowGeometry>) =>
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...DEFAULT_SETTINGS, windowGeometries: map }));
+  const live = (monitor: MonitorRect = main, geometry: Partial<WindowGeometry> = {}) => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.captureWindowFrame.mockResolvedValue(frame(geometry, monitor));
+  };
+
+  it('команда пишет запись под подпись живого монитора', async () => {
+    live();
+    render(<App />);
+    click('view.saveWindowGeometry');
+    await waitFor(() =>
+      expect(stored().windowGeometries[monitorKey(main)]).toEqual({ x: 120, y: 80, width: 1280, height: 800, maximized: false }),
+    );
+    expect(logs().some((line) => line.includes('положение окна сохранено — 1280×800 в 120,80'))).toBe(true);
+    expect(menu()).toBe('1');
+  });
+
+  it('без живого окна команда отказывает и не трогает хранилище', async () => {
+    render(<App />);
+    click('view.saveWindowGeometry');
+    await waitFor(() => expect(logs().some((line) => line.includes('положение окна не сохранено'))).toBe(true));
+    expect(stored().windowGeometries ?? {}).toEqual({});
+    expect(mocks.applyWindowFrame).not.toHaveBeenCalled();
+  });
+
+  it('живой прямоугольник сохраняется подогнанным под экран', async () => {
+    live(main, { x: 1880, y: 40, width: 4000, height: 3000, maximized: true });
+    render(<App />);
+    click('view.saveWindowGeometry');
+    await waitFor(() =>
+      expect(stored().windowGeometries[monitorKey(main)]).toEqual({ x: 1840, y: 40, width: 1920, height: 1080, maximized: true }),
+    );
+    expect(logs().some((line) => line.includes('(развёрнуто)'))).toBe(true);
+  });
+
+  it('экран меньше минимального окна даёт отказ без записи', async () => {
+    live({ x: 0, y: 0, width: 800, height: 600, scaleFactor: 1 });
+    render(<App />);
+    click('view.saveWindowGeometry');
+    await waitFor(() => expect(logs().some((line) => line.includes('экран меньше минимального размера окна'))).toBe(true));
+    expect(stored().windowGeometries ?? {}).toEqual({});
+  });
+
+  it('старт с записью этого экрана восстанавливает кадр', async () => {
+    live();
+    seed({ [monitorKey(main)]: { x: 300, y: 200, width: 1024, height: 768, maximized: false } });
+    render(<App />);
+    await waitFor(() =>
+      expect(mocks.applyWindowFrame).toHaveBeenCalledWith({ x: 300, y: 200, width: 1024, height: 768, maximized: false }),
+    );
+    expect(logs().some((line) => line.includes('положение окна восстановлено — 1024×768 в 300,200'))).toBe(true);
+  });
+
+  it('старт без записей окно не трогает и молчит', () => {
+    live();
+    render(<App />);
+    expect(mocks.captureWindowFrame).not.toHaveBeenCalled();
+    expect(mocks.applyWindowFrame).not.toHaveBeenCalled();
+    expect(logs().some((line) => line.includes('положение окна'))).toBe(false);
+    expect(menu()).toBe('0');
+  });
+
+  it('запись другого монитора окно не перетягивает', async () => {
+    live();
+    seed({ [monitorKey(second)]: { x: 2100, y: 100, width: 1280, height: 800, maximized: false } });
+    render(<App />);
+    await waitFor(() => expect(logs().some((line) => line.includes('нет записи для этого монитора'))).toBe(true));
+    expect(mocks.applyWindowFrame).not.toHaveBeenCalled();
+  });
+
+  it('запись вне живого экрана остаётся на положении оболочки', async () => {
+    live();
+    seed({ [monitorKey(main)]: { x: 0, y: 5000, width: 1280, height: 800, maximized: false } });
+    render(<App />);
+    await waitFor(() => expect(logs().some((line) => line.includes('не помещается на экран'))).toBe(true));
+    expect(mocks.applyWindowFrame).not.toHaveBeenCalled();
+  });
+
+  it('отказ оболочки при восстановлении назван причиной', async () => {
+    live();
+    seed({ [monitorKey(main)]: { x: 300, y: 200, width: 1024, height: 768, maximized: false } });
+    mocks.applyWindowFrame.mockRejectedValue(new Error('нет разрешения'));
+    render(<App />);
+    await waitFor(() =>
+      expect(logs().some((line) => line.includes('положение окна не восстановлено: нет разрешения'))).toBe(true),
+    );
+  });
+
+  it('сохранение после старта не восстанавливает окно второй раз', async () => {
+    live();
+    seed({ [monitorKey(main)]: { x: 300, y: 200, width: 1024, height: 768, maximized: false } });
+    render(<App />);
+    await waitFor(() => expect(mocks.applyWindowFrame).toHaveBeenCalledTimes(1));
+    click('view.saveWindowGeometry');
+    await waitFor(() =>
+      expect(stored().windowGeometries[monitorKey(main)]).toEqual({ x: 120, y: 80, width: 1280, height: 800, maximized: false }),
+    );
+    expect(mocks.applyWindowFrame).toHaveBeenCalledTimes(1);
+  });
+
+  it('сохранение под живой подписью не стирает запись другого экрана', async () => {
+    seed({ [monitorKey(second)]: { x: 2100, y: 100, width: 1280, height: 800, maximized: false } });
+    live();
+    render(<App />);
+    click('view.saveWindowGeometry');
+    await waitFor(() => expect(Object.keys(stored().windowGeometries).length).toBe(2));
+    expect(stored().windowGeometries[monitorKey(second)]).toEqual({ x: 2100, y: 100, width: 1280, height: 800, maximized: false });
+    expect(menu()).toBe('2');
+  });
+
+  it('первое сохранение на пустом профиле не восстанавливает окно', async () => {
+    live();
+    render(<App />);
+    expect(mocks.captureWindowFrame).not.toHaveBeenCalled();
+    click('view.saveWindowGeometry');
+    await waitFor(() => expect(Object.keys(stored().windowGeometries).length).toBe(1));
+    expect(mocks.applyWindowFrame).not.toHaveBeenCalled();
+    const lines = logs().filter((line) => line.includes('положение окна'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('сохранено — 1280×800 в 120,80');
+  });
+
+  it('«Забыть» снимает все записи и называет их число', async () => {
+    live();
+    seed({
+      [monitorKey(main)]: { x: 300, y: 200, width: 1024, height: 768, maximized: false },
+      [monitorKey(second)]: { x: 2100, y: 100, width: 1280, height: 800, maximized: false },
+    });
+    render(<App />);
+    expect(menu()).toBe('2');
+    click('view.forgetWindowGeometries');
+    await waitFor(() => expect(stored().windowGeometries).toEqual({}));
+    expect(logs().some((line) => line.includes('положения окон забыты — снято записей: 2'))).toBe(true);
+    expect(menu()).toBe('0');
   });
 });

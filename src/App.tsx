@@ -24,7 +24,7 @@ import { Dialog, type DialogRequest } from './components/Dialog';
 import type { SettingsPage } from './components/SettingsDialog';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { cancelDirectoryFootprint, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, type SearchRequest } from './lib/files';
+import { applyWindowFrame, cancelDirectoryFootprint, captureWindowFrame, checkTransferCapacity, closeAppWindow, compareDirectories, currentPlatform, destroyAppWindow, directoryFootprint, exportBookmarks, expandSelection, findLeftoverArtifacts, importBookmarks, isRemotePath, isTauri, joinPath, knownDirectory, leftoverSummary, onAppCloseRequested, openTerminal, prepareCreate, prepareRename, prepareTransfer, readPreviewBytes, type SearchRequest } from './lib/files';
 import { emptySearchFilter, requestToDraft } from './lib/searchFilter';
 import { patchFromTask, patchIsNoop, stalePatch, type SearchPatch } from './lib/searchPatch';
 import { quitGuard, runTask, syncPlan, type JobEvent, type JobIdleEvent } from './lib/jobs';
@@ -44,6 +44,7 @@ import {
   type WorkspaceTab,
 } from './lib/workspace';
 import { layoutClasses, loadLayout, nextOrientation, orientationLabel, quickViewDragEdge, quickViewGridStyle, saveLayout, type PanelOrientation } from './lib/layout';
+import { fitGeometry, monitorKey, rememberGeometry, windowGeometryForgetLog, windowGeometryRestoreLog, windowGeometrySaveLog } from './lib/windowState';
 import { limitsAreDefault, limitsSummary, loadLimits, pushLimits, saveLimits, type TransferLimits } from './lib/jobLimits';
 import {
   loadSettings,
@@ -51,6 +52,7 @@ import {
   setHexWidth,
   setColumnWidth,
   setQuickViewWidth,
+  setWindowGeometries,
   settingsSummary,
   type AppSettings,
 } from './lib/settings';
@@ -648,6 +650,80 @@ export default function App() {
     setDockWidth(null);
     addLog(quickViewSizeLog(null), 'info');
   }, [addLog, applySettings, settings]);
+
+  /// «Вид → Сохранить положение окна» (TC 3.2, #331 (г) шаг 2): донорская
+  /// `Configuration/Save position`. Запись кладётся под подпись живого монитора, поэтому
+  /// перетянутое на другой экран окно ищет свою позицию, а не чужую за границей видимости.
+  /// Прямоугольник прогоняется через `fitGeometry` и здесь: сохранённая запись обязана быть
+  /// законной, иначе на следующем старте восстанавливать будет нечего.
+  const saveWindowGeometry = useCallback(async () => {
+    const frame = await captureWindowFrame();
+    if (!frame) {
+      addLog(windowGeometrySaveLog(null), 'warning');
+      return;
+    }
+    const fitted = fitGeometry(frame.geometry, frame.monitor);
+    if (!fitted) {
+      addLog(windowGeometrySaveLog(null, 'экран меньше минимального размера окна'), 'warning');
+      return;
+    }
+    const key = monitorKey(frame.monitor);
+    applySettings(setWindowGeometries(settings, rememberGeometry(settings.windowGeometries, key, fitted)));
+    addLog(windowGeometrySaveLog(fitted), 'info');
+  }, [addLog, applySettings, settings]);
+
+  /// «Вид → Забыть сохранённые положения окон»: снимаются все записи, а не только текущей
+  /// мыши — чистка нужна после переподключения мониторов, когда позиции перестали совпадать.
+  /// Счётчик читается до очистки, иначе журнал сказал бы «снято записей: 0».
+  const forgetWindowGeometries = useCallback(() => {
+    const entries = Object.keys(settings.windowGeometries).length;
+    applySettings(setWindowGeometries(settings, {}));
+    addLog(windowGeometryForgetLog(entries), 'info');
+  }, [addLog, applySettings, settings]);
+
+  /// Восстановление кадра на старте (TC 3.2, #331 (г) шаг 2). Страж на ref обязателен:
+  /// сохранение позиции меняет `settings.windowGeometries`, и без него окно прыгнуло бы на
+  /// сохранённые границы посреди работы. Пустая карта молчит: первый запуск касается всех,
+  /// а строка журнала на старте превратилась бы в шум; отказ назван, потому что пользователь
+  /// именно что сохранял окно и ждёт его на прежнем месте.
+  const geometryRestoredRef = useRef(false);
+  useEffect(() => {
+    if (!isTauri() || geometryRestoredRef.current) return;
+    // Страж ставится до проверки пустоты: попытка восстановления — одна на сеанс. Иначе
+    // первое сохранение на пустом профиле меняло бы карту, эффект запускался бы второй раз и
+    // применял ровно тот кадр, который только что снял, а журнал писал бы вторую строку —
+    // «сохранено» следом за «восстановлено» (замер мутконтроля 08.12.2026, кейс a15).
+    geometryRestoredRef.current = true;
+    const stored = settings.windowGeometries;
+    if (Object.keys(stored).length === 0) return;
+    void (async () => {
+      try {
+        const frame = await captureWindowFrame();
+        if (!frame) {
+          addLog(windowGeometryRestoreLog(null, 'оболочка не отдала экран'), 'warning');
+          return;
+        }
+        const saved = stored[monitorKey(frame.monitor)];
+        if (!saved) {
+          addLog(windowGeometryRestoreLog(null, null), 'info');
+          return;
+        }
+        const fitted = fitGeometry(saved, frame.monitor);
+        if (!fitted) {
+          addLog(windowGeometryRestoreLog(null, 'сохранённый прямоугольник не помещается на экран'), 'warning');
+          return;
+        }
+        await applyWindowFrame(fitted);
+        addLog(windowGeometryRestoreLog(fitted, null), 'info');
+      } catch (error) {
+        // Без строки в журнале отказ неотличим от «сохранили и молча проигнорировали».
+        addLog(
+          `положение окна не восстановлено: ${error instanceof Error ? error.message : String(error)}`,
+          'warning',
+        );
+      }
+    })();
+  }, [addLog, settings.windowGeometries]);
 
   const refreshPanels = useCallback(() => setReloadToken((token) => token + 1), []);
 
@@ -2266,9 +2342,17 @@ export default function App() {
         case 'view.resetQuickViewWidth':
           resetDockWidth();
           break;
+        // TC 3.2 (#331 (г) шаг 2): положение и размер окна — донорская команда пишет их
+        // отдельно для каждого экрана, поэтому вызов асинхронный и без `await` в диспетчере.
+        case 'view.saveWindowGeometry':
+          void saveWindowGeometry();
+          break;
+        case 'view.forgetWindowGeometries':
+          forgetWindowGeometries();
+          break;
       }
     },
-    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, closeActivePanel, compareState, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, resetDockWidth, runPanelCommand, saveDockWidth, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, transfer],
+    [activePanel, addLog, applyOrientation, askAddBookmark, askAdvancedSearch, askBookmarkFile, askCreate, askDelete, askHash, askMultiRename, askOpen, askProperties, askReveal, askRename, bookmarks, clearCompare, closeActivePanel, compareState, forgetWindowGeometries, openKnownDirectory, openPanelTerminal, orientation, openSettings, pasteClipboard, putSelectionOnClipboard, quitApp, refreshPanels, resetDockWidth, runPanelCommand, saveDockWidth, saveWindowGeometry, selectedOnly, showHelp, toggleCompareHideSame, toggleQuickView, toggleQuickWindow, toggleSelectedOnly, transfer],
   );
 
   const handleToolbarAction = useCallback(
@@ -2482,6 +2566,7 @@ export default function App() {
           quickWindow={quickWindow !== null}
           quickViewWidth={dockWidth}
           quickViewWidthSaved={settings.quickViewWidth}
+          windowGeometryCount={Object.keys(settings.windowGeometries).length}
         />
         <div className="ml-auto flex items-center gap-3">
           <span className="rounded-full border border-blue-400/15 bg-blue-500/8 px-2 py-0.5 text-[10px] font-medium text-blue-300">

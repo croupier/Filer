@@ -29,6 +29,7 @@ import {
   ScanEye,
   Settings2,
   SquareTerminal,
+  Trash2,
   Upload,
   X,
   type LucideIcon,
@@ -157,6 +158,11 @@ const menus: MenuDefinition[] = [
       // сохранённая ширина.
       { label: 'Сохранить ширину дока', icon: Save, action: 'view.saveQuickViewWidth' },
       { label: 'Вернуть ширину дока по панели', icon: RotateCcw, action: 'view.resetQuickViewWidth' },
+      // TC 3.2, #331 (г) шаг 2: та же донорская `Configuration/Save position` для окна
+      // целиком. Пункт — глагол, а не переключатель: донор тоже пишет положение по команде,
+      // отдельно для каждого экрана, и не держит настройку «запоминать всегда».
+      { label: 'Сохранить положение окна', icon: Save, action: 'view.saveWindowGeometry' },
+      { label: 'Забыть сохранённые положения окон', icon: Trash2, action: 'view.forgetWindowGeometries' },
       { label: 'Крупные значки', icon: LayoutPanelTop, checked: false, action: 'view.icons', disabled: true },
       // TC 3.6, шаг 2: первый пункт переключает активную панель, второй открывает
       // окно настроек сразу на странице «Колонки».
@@ -226,6 +232,9 @@ interface MenuBarProps {
   quickViewWidth?: number | null;
   /** TC 3.2 (#331 (г)): ширина, сохранённая в настройках — снимать есть что. */
   quickViewWidthSaved?: number | null;
+  /** TC 3.2 (#331 (г) шаг 2): сколько положений окна запомнено — пункт «Забыть» нужен,
+   *  только когда есть что стирать; «Сохранить» активно всегда, оно пишет новую запись. */
+  windowGeometryCount?: number;
 }
 
 export function MenuBar({
@@ -240,6 +249,7 @@ export function MenuBar({
   quickWindow = false,
   quickViewWidth = null,
   quickViewWidthSaved = null,
+  windowGeometryCount = 0,
 }: MenuBarProps) {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const hoverOpenedRef = useRef<string | null>(null);
@@ -279,6 +289,9 @@ export function MenuBar({
           // её перетащили либо она пришла из настроек); «Вернуть» — когда есть что снимать.
           if (item.action === 'view.saveQuickViewWidth') return { ...item, disabled: quickViewWidth === null };
           if (item.action === 'view.resetQuickViewWidth') return { ...item, disabled: quickViewWidthSaved === null };
+          // TC 3.2, #331 (г) шаг 2: «Забыть» тухо, если сохранено ровно ноль положений —
+          // иначе пункт обещает действие, которое ничего не меняет.
+          if (item.action === 'view.forgetWindowGeometries') return { ...item, disabled: windowGeometryCount === 0 };
           if (item.action === 'view.stacked') {
             const next = orientationMenuItem(orientation);
             return { ...item, ...next, icon: orientation === 'stacked' ? Columns3 : Rows3, checked: orientation === 'stacked' };

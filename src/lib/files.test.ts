@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  applyWindowFrame,
   cancelCommandLine,
   cancelDirectoryFootprint,
   cancelRemoteListing,
+  captureWindowFrame,
   closeAppWindow,
   destroyAppWindow,
   directoryFootprint,
@@ -48,6 +50,20 @@ const windowDestroy = vi.hoisted(() => vi.fn());
 const onCloseRequested = vi.hoisted(() => vi.fn());
 const windowUnlisten = vi.hoisted(() => vi.fn());
 
+// Кадр окна (#331 (г) шаг 2) читается и ставится тем же перехватом. Порядок вызовов
+// значим: размер обязан предшествовать позиции, иначе окно встанет в координаты, снятые
+// для прежнего размера, а развёрнутость трогается только при расхождении записи с окном.
+const frameState = vi.hoisted(() => ({
+  position: { x: 120, y: 80 },
+  size: { width: 1280, height: 800 },
+  maximized: false,
+  monitor: null as
+    | { position: { x: number; y: number }; size: { width: number; height: number }; scaleFactor: number }
+    | null,
+}));
+const frameCalls = vi.hoisted(() => [] as string[]);
+const frameApplied = vi.hoisted(() => ({ size: null as unknown, position: null as unknown }));
+
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({
     close: windowClose,
@@ -56,7 +72,53 @@ vi.mock('@tauri-apps/api/window', () => ({
       onCloseRequested(handler);
       return Promise.resolve(windowUnlisten);
     },
+    outerPosition: () => {
+      frameCalls.push('outerPosition');
+      return Promise.resolve(frameState.position);
+    },
+    outerSize: () => {
+      frameCalls.push('outerSize');
+      return Promise.resolve(frameState.size);
+    },
+    isMaximized: () => {
+      frameCalls.push('isMaximized');
+      return Promise.resolve(frameState.maximized);
+    },
+    setSize: (size: unknown) => {
+      frameCalls.push('setSize');
+      frameApplied.size = size;
+      return Promise.resolve();
+    },
+    setPosition: (position: unknown) => {
+      frameCalls.push('setPosition');
+      frameApplied.position = position;
+      return Promise.resolve();
+    },
+    maximize: () => {
+      frameCalls.push('maximize');
+      frameState.maximized = true;
+      return Promise.resolve();
+    },
+    unmaximize: () => {
+      frameCalls.push('unmaximize');
+      frameState.maximized = false;
+      return Promise.resolve();
+    },
   }),
+  currentMonitor: () => {
+    frameCalls.push('currentMonitor');
+    return Promise.resolve(frameState.monitor);
+  },
+  PhysicalPosition: class {
+    constructor(x: number, y: number) {
+      Object.assign(this, { kind: 'position', x, y });
+    }
+  },
+  PhysicalSize: class {
+    constructor(width: number, height: number) {
+      Object.assign(this, { kind: 'size', width, height });
+    }
+  },
 }));
 
 // Демо-режим намеренно имитирует задержку IPC, поэтому используем виртуальное время.
@@ -672,5 +734,86 @@ describe('занятость каталога (TC 3.2, #331 (а))', () => {
       .rejects.toThrow('В демо-режиме занятое место каталога не измеряется');
     await expect(cancelDirectoryFootprint('qv-fp-1')).resolves.toBe(false);
     expect(invoked).not.toHaveBeenCalled();
+  });
+});
+
+// Строка 3.2, шаг #331 (г) (Этап 193): снятие и установка кадра окна. Мост обязан отдавать
+// физические пиксели (логические поплыли бы вместе с `scaleFactor` между запусками) и
+// называть отказ, а не молчать: пользователь нажал «Сохранить положение окна» и ждёт числа.
+describe('кадр окна приложения (строка 3.2, шаг #331 (г))', () => {
+  const monitor = { position: { x: 0, y: 0 }, size: { width: 1920, height: 1080 }, scaleFactor: 1.5 };
+
+  beforeEach(() => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    frameState.position = { x: 120, y: 80 };
+    frameState.size = { width: 1280, height: 800 };
+    frameState.maximized = false;
+    frameState.monitor = monitor;
+    frameCalls.length = 0;
+    frameApplied.size = null;
+    frameApplied.position = null;
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('снятие отдаёт геометрию и экран физическими пикселями', async () => {
+    const frame = await captureWindowFrame();
+    expect(frame).toEqual({
+      geometry: { x: 120, y: 80, width: 1280, height: 800, maximized: false },
+      monitor: { x: 0, y: 0, width: 1920, height: 1080, scaleFactor: 1.5 },
+    });
+  });
+
+  it('снятие несёт и развёрнутое состояние окна', async () => {
+    frameState.maximized = true;
+    const frame = await captureWindowFrame();
+    expect(frame?.geometry.maximized).toBe(true);
+  });
+
+  it('снятие без монитора отвечает пустотой, а не нулями', async () => {
+    frameState.monitor = null;
+    expect(await captureWindowFrame()).toBeNull();
+    expect(frameCalls).toContain('currentMonitor');
+  });
+
+  it('в демо-режиме снятие не трогает оболочку', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    expect(await captureWindowFrame()).toBeNull();
+    expect(frameCalls).toEqual([]);
+  });
+
+  it('установка ставит размер раньше позиции', async () => {
+    await applyWindowFrame({ x: 300, y: 200, width: 1024, height: 768, maximized: false });
+    expect(frameCalls.indexOf('setSize')).toBeLessThan(frameCalls.indexOf('setPosition'));
+    expect(frameApplied.size).toEqual({ kind: 'size', width: 1024, height: 768 });
+    expect(frameApplied.position).toEqual({ kind: 'position', x: 300, y: 200 });
+  });
+
+  it('установка не трогает развёрнутость, когда она совпадает', async () => {
+    await applyWindowFrame({ x: 300, y: 200, width: 1024, height: 768, maximized: false });
+    expect(frameCalls).not.toContain('maximize');
+    expect(frameCalls).not.toContain('unmaximize');
+  });
+
+  it('установка разворачивает окно по развёрнутой записи', async () => {
+    await applyWindowFrame({ x: 300, y: 200, width: 1024, height: 768, maximized: true });
+    expect(frameCalls).toContain('maximize');
+    expect(frameCalls).not.toContain('unmaximize');
+  });
+
+  it('установка сворачивает развёрнутое окно по записи о нормальном размере', async () => {
+    frameState.maximized = true;
+    await applyWindowFrame({ x: 300, y: 200, width: 1024, height: 768, maximized: false });
+    expect(frameCalls).toContain('unmaximize');
+    expect(frameCalls).not.toContain('maximize');
+  });
+
+  it('в демо-режиме установка отказывает названной причиной', async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await expect(applyWindowFrame({ x: 1, y: 2, width: 1024, height: 768, maximized: false }))
+      .rejects.toThrow('окно приложения недоступно');
+    expect(frameCalls).toEqual([]);
   });
 });

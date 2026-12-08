@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { getCurrentWindow } from '@tauri-apps/api/window';
+import { getCurrentWindow, currentMonitor, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/window';
+import type { MonitorRect, WindowGeometry } from './windowState';
 import type {
   Bookmark,
   CompareOutcome,
@@ -96,6 +97,49 @@ export async function closeAppWindow() {
 export async function destroyAppWindow() {
   if (!isTauri()) throw new Error('В демо-режиме окно приложения недоступно');
   await getCurrentWindow().destroy();
+}
+
+/// Кадр окна: собственные границы в физических пикселях и экран, на котором окно
+/// стоит (TC 3.2, #331 (г) шаг 2). `null` — оболочка не отдала монитор: без него
+/// нечем назвать ключ записи, и сохранять нечего. В демо-режиме окна нет, и это не
+/// отказ, а отсутствие оболочки — как у `refreshObject`.
+export async function captureWindowFrame(): Promise<{ geometry: WindowGeometry; monitor: MonitorRect } | null> {
+  if (!isTauri()) return null;
+  const win = getCurrentWindow();
+  const [position, size, monitor] = await Promise.all([win.outerPosition(), win.outerSize(), currentMonitor()]);
+  if (!position || !size || !monitor) return null;
+  return {
+    geometry: {
+      x: position.x,
+      y: position.y,
+      width: size.width,
+      height: size.height,
+      maximized: await win.isMaximized(),
+    },
+    monitor: {
+      x: monitor.position.x,
+      y: monitor.position.y,
+      width: monitor.size.width,
+      height: monitor.size.height,
+      scaleFactor: monitor.scaleFactor,
+    },
+  };
+}
+
+/// Восстановление кадра (TC 3.2, #331 (г) шаг 2). Размер идёт раньше позиции: окно
+/// упирается в границы экрана, и координата, посчитанная для прежнего размера,
+/// иначе уехала бы за нижний край. Развёрнутое состояние меняется только когда оно
+/// и вправду расходится — `unmaximize()` по развёрнутому окну иначе сбросил бы его
+/// при каждом запуске.
+export async function applyWindowFrame(geometry: WindowGeometry): Promise<void> {
+  if (!isTauri()) throw new Error('В демо-режиме окно приложения недоступно');
+  const win = getCurrentWindow();
+  await win.setSize(new PhysicalSize(geometry.width, geometry.height));
+  await win.setPosition(new PhysicalPosition(geometry.x, geometry.y));
+  const maximized = await win.isMaximized();
+  if (maximized === geometry.maximized) return;
+  if (geometry.maximized) await win.maximize();
+  else await win.unmaximize();
 }
 
 /// Слушатель закрытия окна оболочкой: крестик, `Alt+F4`, `Cmd+Q` (TC 3.12, #333 (а)).

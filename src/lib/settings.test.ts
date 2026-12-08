@@ -15,7 +15,9 @@ import {
   setTabLockMark,
   setQuickViewWidth,
   setTabLockReturn,
+  setWindowGeometries,
   settingsSummary,
+  windowGeometryNote,
 } from './settings';
 import { MAX_QUICK_VIEW_PX, MIN_QUICK_VIEW_PX } from './quickView';
 
@@ -90,7 +92,7 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
   it('сохранение пишет наружу ровно то, что читает', () => {
     saveSettings({ ...DEFAULT_SETTINGS, editor: '  notepad2.exe  ', columnWidths: { left: { size: 140 }, right: {} } });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null}',
+      '{"editor":"notepad2.exe","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{}}',
     );
     expect(loadSettings()).toEqual({
       editor: 'notepad2.exe',
@@ -102,13 +104,14 @@ describe('настройки правки (TC 3.5 шаг 1, чистый сло�
       showTabLockMark: true,
       tabLockReturnOnSwitch: true,
       quickViewWidth: null,
+      windowGeometries: {},
     });
   });
 
   it('сохранение не оставляет в хранилище ничего кроме схемы', () => {
-    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true, quickViewWidth: null });
+    saveSettings({ editor: '', columns: NO_COLUMNS, columnWidths: NO_WIDTHS, hexBytesPerLine: 16, saveCmdHistory: false, cmdHistory: [], showTabLockMark: true, tabLockReturnOnSwitch: true, quickViewWidth: null, windowGeometries: {} });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{}}',
     );
     expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
   });
@@ -220,9 +223,10 @@ describe('наборы колонок по панелям в настройка�
       showTabLockMark: true,
       tabLockReturnOnSwitch: true,
       quickViewWidth: null,
+      windowGeometries: {},
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null}',
+      '{"editor":"","columns":{"left":["name","extension"],"right":["name","size"]},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{}}',
     );
     expect(loadSettings()).toEqual({
       ...DEFAULT_SETTINGS,
@@ -341,7 +345,7 @@ describe('ширины колонок по панелям в настройка�
   it('ширины доживают до перезапуска кругом через хранилище', () => {
     saveSettings(setColumnWidth(setColumnWidth(DEFAULT_SETTINGS, 'right', 'extension', 80), 'left', 'size', 140));
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null}',
+      '{"editor":"","columns":{"left":null,"right":null},"columnWidths":{"left":{"size":140},"right":{"extension":80}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{}}',
     );
     expect(loadSettings().columnWidths).toEqual({ left: { size: 140 }, right: { extension: 80 } });
   });
@@ -360,6 +364,7 @@ describe('ширины колонок по панелям в настройка�
       showTabLockMark: true,
       tabLockReturnOnSwitch: true,
       quickViewWidth: null,
+      windowGeometries: {},
     });
   });
 });
@@ -376,9 +381,10 @@ describe('порядок набора в хранилище (TC 3.6 шаг 5, #2
       showTabLockMark: true,
       tabLockReturnOnSwitch: true,
       quickViewWidth: null,
+      windowGeometries: {},
     });
     expect(localStorage.getItem(SETTINGS_KEY)).toBe(
-      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null}',
+      '{"editor":"","columns":{"left":["name","extension","size"],"right":null},"columnWidths":{"left":{},"right":{}},"hexBytesPerLine":16,"saveCmdHistory":false,"cmdHistory":[],"showTabLockMark":true,"tabLockReturnOnSwitch":true,"quickViewWidth":null,"windowGeometries":{}}',
     );
     expect(loadSettings().columns.left).toEqual(['name', 'extension', 'size']);
   });
@@ -608,5 +614,49 @@ describe('сохранённая ширина дока в настройках (
   it('сводка называет ширину только когда она сохранена', () => {
     expect(settingsSummary(DEFAULT_SETTINGS)).not.toContain('док:');
     expect(settingsSummary(setQuickViewWidth(DEFAULT_SETTINGS, 437))).toContain(' · док: 437 px');
+  });
+});
+
+/// Сохранённые положения окна (TC 3.2, #331 (г) шаг 2). Разбор и подгонка прямоугольника —
+/// слой `windowState.test.ts`; здесь проверяется хранилище: карта ездит туда и обратно,
+/// чужие ключи и битые записи в неё не попадают, а сводка молчит, пока ничего не сохранено.
+describe('сохранённые положения окна в настройках (TC 3.2, #331 (г) шаг 2)', () => {
+  const key = 'monitor(0,0,1920,1080;1)';
+  const box = { x: 120, y: 80, width: 1280, height: 800, maximized: false };
+
+  it('старое хранилище без поля читается пустой картой', () => {
+    localStorage.setItem(SETTINGS_KEY, '{"editor":"micro"}');
+    expect(loadSettings().windowGeometries).toEqual({});
+    expect(parseSettings({}).windowGeometries).toEqual({});
+  });
+
+  it('карта ездит в хранилище и обратно без потерь', () => {
+    saveSettings(setWindowGeometries(DEFAULT_SETTINGS, { [key]: box }));
+    expect(localStorage.getItem(SETTINGS_KEY)).toContain('"windowGeometries"');
+    expect(loadSettings().windowGeometries).toEqual({ [key]: box });
+  });
+
+  it('битые ключи и записи не доживают до перезапуска', () => {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({
+      ...DEFAULT_SETTINGS,
+      windowGeometries: { [key]: box, 'editor': box, 'monitor(0,0,1,1;1)': { x: 0, y: 0, width: 4, height: 4 } },
+    }));
+    expect(loadSettings().windowGeometries).toEqual({ [key]: box });
+  });
+
+  it('сеттер отдаёт копию, а не тот же буфер', () => {
+    const next = setWindowGeometries(DEFAULT_SETTINGS, { [key]: box });
+    expect(next.windowGeometries[key]).toEqual(box);
+    expect(next).not.toBe(DEFAULT_SETTINGS);
+    expect(DEFAULT_SETTINGS.windowGeometries).toEqual({});
+    expect(setWindowGeometries(next, {}).windowGeometries).toEqual({});
+  });
+
+  it('сводка называет число записей только когда они есть', () => {
+    expect(settingsSummary(DEFAULT_SETTINGS)).not.toContain('окна:');
+    expect(windowGeometryNote({})).toBe('');
+    expect(settingsSummary(setWindowGeometries(DEFAULT_SETTINGS, { [key]: box })))
+      .toContain(' · окна: сохранено 1');
+    expect(windowGeometryNote({ [key]: box, 'monitor(1920,0,2560,1440;1)': box })).toBe(" · окна: сохранено 2");
   });
 });

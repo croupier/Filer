@@ -278,3 +278,33 @@ describe('пункты ширины дока в меню «Вид» (TC 3.2, #33
     expect(onAction).toHaveBeenCalledWith('view.resetQuickViewWidth', ['Вид', 'Вернуть ширину дока по панели']);
   });
 });
+
+/// Пункты положения окна (TC 3.2, #331 (г) шаг 2). Донорская команда одна
+/// (`Configuration/Save position`), у нас к ней добавлен сброс: после переподключения
+/// мониторов сохранённые подписи остаются в хранилище, и снимать их обязан кто-то в меню.
+describe('пункты «Сохранить положение окна» и «Забыть сохранённые положения окон»', () => {
+  it('без сохранённых записей сброс туго, сохранение активно', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    expect(screen.getByRole('menuitem', { name: /Сохранить положение окна/ })).not.toBeDisabled();
+    expect(screen.getByRole('menuitem', { name: /Забыть сохранённые положения/ })).toBeDisabled();
+  });
+
+  it('сохранённая запись включает сброс, и оба пункта вызывают свои команды', () => {
+    const onAction = vi.fn();
+    render(<MenuBar onAction={onAction} showHidden bookmarks={[]} windowGeometryCount={2} />);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    expect(screen.getByRole('menuitem', { name: /Забыть сохранённые положения/ })).not.toBeDisabled();
+    fireEvent.click(screen.getByRole('menuitem', { name: /Сохранить положение окна/ }));
+    expect(onAction).toHaveBeenCalledWith('view.saveWindowGeometry', ['Вид', 'Сохранить положение окна']);
+    // Клик по пункту закрывает раскрывшийся список — то же поведение донора, поэтому второй
+    // вход открывается заново; проверка без этого клика читала бы закрытое меню.
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вид' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Забыть сохранённые положения/ }));
+    expect(onAction).toHaveBeenCalledWith('view.forgetWindowGeometries', [
+      'Вид',
+      'Забыть сохранённые положения окон',
+    ]);
+  });
+});
