@@ -18,7 +18,8 @@ import { QuickViewPane } from './components/QuickViewPane';
 import { QuickViewWindow } from './components/QuickViewWindow';
 import type { QuickViewOwnerAction } from './components/QuickViewBody';
 import { quickViewLog, quickViewSizeLog, quickWindowLog, type FootprintState, type QuickViewEntry } from './lib/quickView';
-import { decodePreview, type PreviewView } from './lib/preview';
+import { type PreviewView } from './lib/preview';
+import { decodeChecksumList, utf16OrderLabel } from './lib/checksumEncoding';
 import type { HexWidth } from './lib/hexdump';
 import { FilePanel } from './components/FilePanel';
 import { Dialog, type DialogRequest } from './components/Dialog';
@@ -2252,8 +2253,9 @@ export default function App() {
   ///
   /// Тело списка читается окном просмотра с потолком: «список прочитан не целиком»
   /// обязан попасть в состояние (`truncated` → `incomplete`), иначе короткий ответ
-  /// команды выглядел бы как полное совпадение. Двоичное тело отказывает по имени —
-  /// UTF-16 без BOM неотличим от двоичного, и молча сравнить его по байтам нельзя.
+  /// команды выглядел бы как полное совпадение. Кодировку называет слой `checksumEncoding`:
+  /// UTF-16 без знака кодировки открывается, когда порядок байтов однозначен, а спорное
+  /// тело и двоичное остаются отказом словом — молча сравнить побайтовый мусор нельзя.
   const askVerifyChecksums = useCallback(async () => {
     const marked = await resolveSelection(selections[activePanel]);
     if (!marked) return;
@@ -2276,14 +2278,23 @@ export default function App() {
         addLog(`сверка сумм: список ${list.name} не читается — ${message}`, 'error');
         return;
       }
-      const decoded = decodePreview(bytes);
-      if (decoded.binary) {
-        addLog(`сверка сумм: ${list.name} не похож на текстовый список`, 'warning');
+      const truncated = bytes.length >= CHECKSUM_LIST_MAX_BYTES;
+      const read = decodeChecksumList(bytes, { truncated });
+      if ('refusal' in read) {
+        addLog(`сверка сумм: ${list.name} ${read.refusal}`, 'warning');
         return;
       }
-      const parse = parseChecksumList(decoded.text, {
+      // Догадка о порядке байтов называется журналом: сверка по угаданному тексту не имеет
+      // права выглядеть так, будто файл прочитан безусловно.
+      if (read.order !== null) {
+        addLog(
+          `сверка сумм: ${list.name} прочитан как ${utf16OrderLabel(read.order)} без знака кодировки`,
+          'info',
+        );
+      }
+      const parse = parseChecksumList(read.text, {
         fileName: list.name,
-        truncated: bytes.length >= CHECKSUM_LIST_MAX_BYTES,
+        truncated,
       });
       plans.push({
         list: list.name,

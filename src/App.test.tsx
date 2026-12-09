@@ -3811,6 +3811,213 @@ describe('сверка контрольных сумм в приложении (
   });
 });
 
+// TC 1.12, #343 (остаток по чтению): тело списка бывает в UTF-16 без знака кодировки, и
+// приложение обязано открыть такой файл, назвать догадку журналом и не открывать спорное
+// тело. Разбор байт — в `src/lib/checksumEncoding.ts`, здесь проверяется обвязка: уровень и
+// текст строки журнала, какие цели ушли на площадку и чего не произошло при отказе.
+describe('кодировка тела списка сумм в приложении (TC 1.12, #343)', () => {
+  /// Тела строятся побайтно: `TextEncoder` умеет только UTF-8, а признак порядка живёт в
+  /// чётности нулей, то есть в байтах, а не в строке.
+  const le = (text: string) => {
+    const bytes: number[] = [];
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      bytes.push(code & 0xff, code >> 8);
+    }
+    return new Uint8Array(bytes);
+  };
+  const be = (text: string) => {
+    const bytes: number[] = [];
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      bytes.push(code >> 8, code & 0xff);
+    }
+    return new Uint8Array(bytes);
+  };
+  const logLines = () =>
+    Array.from(document.querySelectorAll('[data-log]')).map((node) => ({
+      level: node.getAttribute('data-log'),
+      text: node.textContent ?? '',
+    }));
+  const told = (text: string, level: string) =>
+    logLines().some((line) => line.level === level && line.text === text);
+  const flash = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const startWith = async (bytes: Uint8Array) => {
+    mocks.readPreviewBytes.mockResolvedValue(bytes);
+    mocks.verifyChecksums.mockImplementation(() => new Promise(() => {}));
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Выделить один файл слева' }));
+    fireEvent.click(screen.getByRole('button', { name: 'file.verifyChecksums' }));
+    await flash();
+  };
+
+  it('список UTF-16 без знака открывается сверкой', async () => {
+    await startWith(le('a.txt 4a3f1b2c\nb.txt deadbeef\n'));
+
+    const panel = await screen.findByRole('dialog', { name: 'Контрольные суммы' });
+    expect(panel.querySelector('[data-verify-state]')?.getAttribute('data-verify-state')).toBe(
+      'running',
+    );
+    await waitFor(() => expect(mocks.verifyChecksums).toHaveBeenCalledTimes(1));
+    expect(mocks.verifyChecksums.mock.calls[0][0]).toEqual([
+      { name: 'a.txt', path: '/tmp/src/a.txt', digest: '4a3f1b2c', algorithm: 'crc32' },
+      { name: 'b.txt', path: '/tmp/src/b.txt', digest: 'deadbeef', algorithm: 'crc32' },
+    ]);
+  });
+
+  it('распознанный порядок байтов назван журналом на уровне info', async () => {
+    await startWith(le('a.txt 4a3f1b2c\n'));
+
+    await waitFor(() =>
+      expect(
+        told(
+          'сверка сумм: a.txt прочитан как UTF-16 с прямым порядком байтов без знака кодировки',
+          'info',
+        ),
+      ).toBe(true),
+    );
+    // Тот же текст на другом уровне был бы другой строкой: уровень стоит в атрибуте, и
+    // поиск подстроки по содержимому не отличил бы «info» от «warning».
+    expect(
+      told(
+        'сверка сумм: a.txt прочитан как UTF-16 с прямым порядком байтов без знака кодировки',
+        'warning',
+      ),
+    ).toBe(false);
+  });
+
+  it('список UTF-16 с обратным порядком читается тем же разбором', async () => {
+    await startWith(be('a.txt 4a3f1b2c\n'));
+
+    await waitFor(() => expect(mocks.verifyChecksums).toHaveBeenCalledTimes(1));
+    expect(mocks.verifyChecksums.mock.calls[0][0]).toEqual([
+      { name: 'a.txt', path: '/tmp/src/a.txt', digest: '4a3f1b2c', algorithm: 'crc32' },
+    ]);
+    await waitFor(() =>
+      expect(
+        told(
+          'сверка сумм: a.txt прочитан как UTF-16 с обратным порядком байтов без знака кодировки',
+          'info',
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it('порядок узнаётся и при кириллических именах без знака кодировки', async () => {
+    await startWith(le('файл-отчёт.tar 9c3e2a17\n'));
+
+    await waitFor(() => expect(mocks.verifyChecksums).toHaveBeenCalledTimes(1));
+    expect(mocks.verifyChecksums.mock.calls[0][0]).toEqual([
+      {
+        name: 'файл-отчёт.tar',
+        path: '/tmp/src/файл-отчёт.tar',
+        digest: '9c3e2a17',
+        algorithm: 'crc32',
+      },
+    ]);
+  });
+
+  it('непечатное тело под признаком UTF-16 не открывает окно', async () => {
+    await startWith(le('a.txt 4a3f\n\u0007b\n\u0007c\n\u0007d\n'));
+
+    await waitFor(() =>
+      expect(
+        told(
+          'сверка сумм: a.txt похож на UTF-16 без знака кодировки, но тело после разбора непечатное',
+          'warning',
+        ),
+      ).toBe(true),
+    );
+    expect(screen.queryByRole('dialog', { name: 'Контрольные суммы' })).toBeNull();
+    expect(mocks.verifyChecksums).not.toHaveBeenCalled();
+  });
+
+  it('смешанная чётность нулей остаётся отказом двоичного тела', async () => {
+    // Ноль на чужой стороне — тот же вход, что у двоичного файла: догадки слой не строит.
+    await startWith(new Uint8Array([...le('a.txt 4a3f1b2c\nb.txt deadbeef\n'), 0x00]));
+
+    await waitFor(() =>
+      expect(told('сверка сумм: a.txt не похож на текстовый список', 'warning')).toBe(true),
+    );
+    expect(screen.queryByRole('dialog', { name: 'Контрольные суммы' })).toBeNull();
+    expect(mocks.verifyChecksums).not.toHaveBeenCalled();
+  });
+
+  it('ansi-список читается без строки о догадке', async () => {
+    // Байты cp1251: знак кодировки у однобайтовой страницы неточен, и слой называет её
+    // молча. Строка о догадке появилась бы только там, где порядок действительно угадан.
+    const cp1251 = new Uint8Array([
+      0xf4, 0xe0, 0xe9, 0xeb, 0x2e, 0x74, 0x78, 0x74, 0x20, 0x34, 0x61, 0x33, 0x66, 0x31, 0x62,
+      0x32, 0x63, 0x0a,
+    ]);
+    await startWith(cp1251);
+
+    await waitFor(() => expect(mocks.verifyChecksums).toHaveBeenCalledTimes(1));
+    expect(mocks.verifyChecksums.mock.calls[0][0]).toEqual([
+      { name: 'файл.txt', path: '/tmp/src/файл.txt', digest: '4a3f1b2c', algorithm: 'crc32' },
+    ]);
+    expect(logLines().some((line) => line.text.includes('без знака кодировки'))).toBe(false);
+  });
+
+  /// Тело списка размером в потолок чтения (4 МиБ) и то же тело с лишним байтом — серединой
+  /// кодового блока. Строится побайтно: `le()` на двух миллионах знаков собирает массив
+  /// чисел, и каждая проверка платила бы за это секунду.
+  const ceilingBody = (oddTail: boolean) => {
+    const CEILING = 4 * 1024 * 1024;
+    const line = 'a.txt 4a3f1b2c\n';
+    const units = CEILING / 2 - line.length;
+    const bytes = new Uint8Array(CEILING + (oddTail ? 1 : 0));
+    for (let i = 0; i < line.length; i += 1) {
+      bytes[i * 2] = line.charCodeAt(i);
+      bytes[i * 2 + 1] = 0;
+    }
+    for (let i = 0; i < units; i += 1) {
+      // Хвост — комментарий разбора строк: он доводит размер до потолка, не добавляя целей.
+      bytes[line.length * 2 + i * 2] = 0x3b;
+      bytes[line.length * 2 + i * 2 + 1] = 0;
+    }
+    if (oddTail) bytes[CEILING] = 0x61;
+    return bytes;
+  };
+  const summaryOf = (root: HTMLElement) =>
+    root.querySelector('[data-verify-summary]')?.textContent ?? '';
+
+  it('тело ровно в потолке чтения названо проверенным не целиком', async () => {
+    const bytes = ceilingBody(false);
+    expect(bytes.length).toBe(4 * 1024 * 1024);
+    await startWith(bytes);
+
+    await waitFor(() => expect(mocks.verifyChecksums).toHaveBeenCalledTimes(1));
+    const panel = await screen.findByRole('dialog', { name: 'Контрольные суммы' });
+    expect(summaryOf(panel)).toContain('список проверен не целиком');
+  });
+
+  it('список на потолке чтения остаётся усечённым, а не порченным', async () => {
+    // Лишний байт за потолком — середина кодового блока: без названной обрезки тот же вход
+    // дал бы непечатное тело и отказ, а без признака усечения короткий ответ выглядел бы
+    // полным сравнением.
+    const bytes = ceilingBody(true);
+    expect(bytes.length % 2).toBe(1);
+
+    await startWith(bytes);
+
+    await waitFor(() => expect(mocks.verifyChecksums).toHaveBeenCalledTimes(1));
+    expect(mocks.verifyChecksums.mock.calls[0][0]).toEqual([
+      { name: 'a.txt', path: '/tmp/src/a.txt', digest: '4a3f1b2c', algorithm: 'crc32' },
+    ]);
+    await waitFor(() =>
+      expect(
+        told(
+          'сверка сумм: a.txt прочитан как UTF-16 с прямым порядком байтов без знака кодировки',
+          'info',
+        ),
+      ).toBe(true),
+    );
+    const panel = await screen.findByRole('dialog', { name: 'Контрольные суммы' });
+    expect(summaryOf(panel)).toContain('список проверен не целиком');
+  });
+});
+
 // TC 1.12, #343 первая половина: «Создать список сумм» считает отпечатки помеченных
 // объектов и пишет файл рядом с каталогом панели. Форма списка следует за методом,
 // поэтому проверки читают и текст записи, а не только факт вызова команды.
