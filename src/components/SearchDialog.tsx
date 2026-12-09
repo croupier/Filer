@@ -12,7 +12,7 @@ import {
   type TriState,
 } from '../lib/searchFilter';
 import { presetDraft, type SearchPreset } from '../lib/searchPresets';
-
+import { DATE_PRESETS, dateWindowNote, matchDatePreset } from '../lib/searchDatePresets';
 /// Диалог «Расширенный поиск» (строка 2.5 плана TC, `Alt+F7`). Условия считаются
 /// в `lib/searchFilter.ts`, здесь только поля: панель обязана показывать те же
 /// ограничения, которые уходят в обход, иначе чип результата врут.
@@ -90,6 +90,10 @@ export function SearchPanel({
   /// в обход уходят только заполненные строки.
   const addBlankRoot = () => setDraft((current) => ({ ...current, roots: [...current.roots, ''] }));
 
+  /// Сутки берутся на каждый рендер: окно пресета привязано к календарному дню,
+  /// поэтому вчерашний «7 дней» сегодня уже не активен, хотя поля не менялись.
+  const dateNow = new Date();
+  const dateMatch = matchDatePreset(draft, dateNow);
   return (
     <div className="space-y-3 text-[12px] text-slate-200">
       <div className="flex flex-wrap items-center gap-1 rounded-md border border-white/8 bg-[#0e1219] px-2 py-1.5">
@@ -289,6 +293,35 @@ export function SearchPanel({
             </select>
           </div>
         </Field>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-[11px] text-slate-500">границы правки:</span>
+        {DATE_PRESETS.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            data-search-date-preset={preset.id}
+            aria-pressed={dateMatch !== null && dateMatch.preset.id === preset.id}
+            title={preset.hint}
+            onClick={() => {
+              const picked = preset.range(dateNow);
+              patch({ modifiedAfter: picked.from, modifiedBefore: picked.to });
+            }}
+            className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+              dateMatch !== null && dateMatch.preset.id === preset.id
+                ? 'border-blue-400/50 bg-blue-500/20 text-blue-100'
+                : 'border-white/10 text-slate-400 hover:bg-white/5 hover:text-slate-200'
+            }`}
+          >
+            {preset.label}
+          </button>
+        ))}
+        {dateMatch !== null && (
+          <span data-search-date-note className="text-[11px] text-slate-500">
+            {dateWindowNote(dateMatch.window)}
+          </span>
+        )}
       </div>
 
       <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-3">

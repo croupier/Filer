@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SearchRequest } from '../lib/files';
 import { emptyDraft, type SearchDraft } from '../lib/searchFilter';
 import { SearchPanel } from './SearchDialog';
@@ -275,5 +275,115 @@ describe('сохранённые профили запроса (TC 2.5, Load/Sav
     fireEvent.change(nameField(), { target: { value: 'Новый' } });
     fireEvent.keyDown(nameField(), { key: 'Enter' });
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+});
+
+describe('полоса быстрых границ правки (TC 2.5, #225 (а))', () => {
+  /// Сутки заморожены: окна привязаны к календарному дню, и без фиксированного
+  /// «сейчас» ожидания менялись бы вместе с датой прогона стенда. Таймеры не
+  /// подменяются — только `Date`, иначе `waitFor` у соседей ждёт вечно.
+  const FROZEN = new Date(2026, 10, 17, 9, 30);
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(FROZEN);
+  });
+  afterEach(() => vi.useRealTimers());
+
+  const afterField = () => document.querySelector('[aria-label="Дата изменения не раньше"]') as HTMLInputElement;
+  const beforeField = () => document.querySelector('[aria-label="Дата изменения не позже"]') as HTMLInputElement;
+  const presetButton = (id: string) =>
+    document.querySelector(`[data-search-date-preset="${id}"]`) as HTMLButtonElement;
+  const pressedFlags = () =>
+    Array.from(document.querySelectorAll('[data-search-date-preset]')).map((button) => button.getAttribute('aria-pressed'));
+  const widthNote = () => document.querySelector('[data-search-date-note]')?.textContent ?? null;
+  const datedProfile = (id: string, name: string, from: string, to: string) => ({
+    id,
+    name,
+    draft: { ...emptyDraft(['/tmp/границы'], false), modifiedAfter: from, modifiedBefore: to },
+  });
+
+  it('полоса границ правки рисует четыре кнопки и не отмечает ни одну', () => {
+    dialog();
+    const labels = Array.from(document.querySelectorAll('[data-search-date-preset]')).map((button) => button.textContent);
+    expect(labels).toEqual(['сегодня', '7 дней', '30 дней', 'этот год']);
+    expect(pressedFlags()).toEqual(['false', 'false', 'false', 'false']);
+    expect(widthNote()).toBeNull();
+    expect(presetButton('today').getAttribute('title')).toBe(
+      'Одни сутки: левая граница равна правой, вечер сегодняшнего дня входит.',
+    );
+  });
+
+  it('кнопка «7 дней» заполняет оба поля даты и отмечает себя', () => {
+    dialog();
+    fireEvent.click(presetButton('last7'));
+    expect(afterField().value).toBe('2026-11-11');
+    expect(beforeField().value).toBe('2026-11-17');
+    expect(pressedFlags()).toEqual(['false', 'true', 'false', 'false']);
+    expect(widthNote()).toBe('окно 7 дней, вечер правой границы входит');
+    expect(presetButton('last7').getAttribute('class')).toContain('bg-blue-500/20');
+    expect(presetButton('last30').getAttribute('class')).toContain('text-slate-400');
+  });
+
+  it('граница «сегодня» равняет поля и не трогает маски, размер и вид объекта', () => {
+    dialog();
+    const masks = screen.getByRole('textbox', { name: 'Маски имени' });
+    fireEvent.change(masks, { target: { value: '*.log' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Минимальный размер' }), { target: { value: '3' } });
+    fireEvent.click(screen.getByRole('button', { name: 'каталоги' }));
+    fireEvent.click(presetButton('today'));
+    expect(afterField().value).toBe('2026-11-17');
+    expect(beforeField().value).toBe('2026-11-17');
+    expect(masks).toHaveValue('*.log');
+    expect(pressedFlags()).toEqual(['true', 'false', 'false', 'false']);
+    expect(screen.getByRole('textbox', { name: 'Минимальный размер' })).toHaveValue('3');
+    expect(summary()).toContain('изменён с 2026-11-17');
+    expect(summary()).toContain('изменён до 2026-11-17');
+  });
+
+  it('правка левой границы руками снимает отметку пресета и плашку ширины', () => {
+    dialog();
+    fireEvent.click(presetButton('thisYear'));
+    expect(pressedFlags()).toEqual(['false', 'false', 'false', 'true']);
+    fireEvent.change(afterField(), { target: { value: '2026-01-02' } });
+    expect(pressedFlags()).toEqual(['false', 'false', 'false', 'false']);
+    expect(widthNote()).toBeNull();
+    expect(afterField().value).toBe('2026-01-02');
+  });
+
+  it('плашка годового окна называет ширину по местным суткам', () => {
+    dialog();
+    fireEvent.click(presetButton('thisYear'));
+    expect(widthNote()).toBe('окно 321 день, вечер правой границы входит');
+  });
+
+  it('профиль с годовой границей отмечает кнопку без единого клика', () => {
+    dialog({ presets: [datedProfile('d1', 'Год', '2026-01-01', '2026-11-17')] });
+    fireEvent.click(document.querySelector('[data-search-preset="d1"]') as HTMLButtonElement);
+    expect(afterField().value).toBe('2026-01-01');
+    expect(beforeField().value).toBe('2026-11-17');
+    expect(pressedFlags()).toEqual(['false', 'false', 'false', 'true']);
+    expect(widthNote()).toBe('окно 321 день, вечер правой границы входит');
+  });
+
+  it('профиль с чужим окном заполняет поля, но не отмечает границу', () => {
+    dialog({ presets: [datedProfile('d2', 'Неделя', '2026-11-05', '2026-11-12')] });
+    fireEvent.click(document.querySelector('[data-search-preset="d2"]') as HTMLButtonElement);
+    expect(afterField().value).toBe('2026-11-05');
+    expect(beforeField().value).toBe('2026-11-12');
+    expect(pressedFlags()).toEqual(['false', 'false', 'false', 'false']);
+    expect(widthNote()).toBeNull();
+  });
+
+  it('на следующий день вчерашнее окно остаётся в полях, но уже не отмечено', () => {
+    dialog();
+    fireEvent.click(presetButton('last7'));
+    expect(pressedFlags()).toEqual(['false', 'true', 'false', 'false']);
+    vi.setSystemTime(new Date(2026, 10, 18, 9, 30));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Маски имени' }), { target: { value: '*.txt' } });
+    expect(afterField().value).toBe('2026-11-11');
+    expect(beforeField().value).toBe('2026-11-17');
+    expect(pressedFlags()).toEqual(['false', 'false', 'false', 'false']);
+    expect(widthNote()).toBeNull();
   });
 });
